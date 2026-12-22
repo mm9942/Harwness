@@ -79,7 +79,10 @@ mod tests {
             ..Default::default()
         };
         let wire = serde_json::to_value(&safe)?;
-        assert_eq!(safe, serde_json::from_value::<RequestInspector>(wire.clone())?);
+        assert_eq!(
+            safe,
+            serde_json::from_value::<RequestInspector>(wire.clone())?
+        );
         for (field, invalid) in [
             ("toolIds", serde_json::json!(["untrusted label"])),
             (

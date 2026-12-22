@@ -400,7 +400,11 @@ impl SealedDeliveryStore {
     /// older and equal-but-different states are refused.
     pub fn reopen(root: &Path, minimum: SealedDeliveryCheckpoint) -> Result<Self, Error> {
         let store = Self::new(
-            PrivateDirectory::open(root)?.protected(JournalRole::Recipient, minimum.scope, false)?,
+            PrivateDirectory::open(root)?.protected(
+                JournalRole::Recipient,
+                minimum.scope,
+                false,
+            )?,
             minimum,
         );
         store.checkpoint()?;
@@ -1671,9 +1675,14 @@ impl PrivateDirectory {
             // Only a commitment-only sender floor or an offline upgrade reader.
             return self.raw_optional(name, limit);
         };
-        self.raw_optional(name, limit.checked_add(custody::OVERHEAD).ok_or(Error::Capacity)?)?
-            .map(|wire| key.open(name, &wire, limit))
-            .transpose()
+        self.raw_optional(
+            name,
+            limit
+                .checked_add(custody::OVERHEAD)
+                .ok_or(Error::Capacity)?,
+        )?
+        .map(|wire| key.open(name, &wire, limit))
+        .transpose()
     }
 
     fn raw_optional(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>, Error> {
@@ -1713,7 +1722,11 @@ impl PrivateDirectory {
         if u64::try_from(bytes.len()).map_or(true, |length| length > limit) {
             return Err(Error::Capacity);
         }
-        let sealed = self.custody.as_ref().map(|key| key.seal(name, bytes)).transpose()?;
+        let sealed = self
+            .custody
+            .as_ref()
+            .map(|key| key.seal(name, bytes))
+            .transpose()?;
         let bytes = sealed.as_deref().unwrap_or(bytes);
         match write_atomic_at_with_outcome(
             self.dir.as_fd(),
@@ -1836,9 +1849,17 @@ mod tests {
         );
         std::fs::write(journal.join(CHILD_INFO_STAGED), &next_wire)?;
         assert!(ledger.staged_child_info(22).is_err());
-        ledger.journal.files.write(CHILD_INFO_STAGED, &next_wire, MAX_SEALED_CONTROL_FRAME_BYTES as u64)?;
+        ledger.journal.files.write(
+            CHILD_INFO_STAGED,
+            &next_wire,
+            MAX_SEALED_CONTROL_FRAME_BYTES as u64,
+        )?;
         assert_eq!(ledger.staged_child_info(22).err(), Some(Error::Conflict));
-        ledger.journal.files.write(CHILD_INFO_STAGED, &wire, MAX_SEALED_CONTROL_FRAME_BYTES as u64)?;
+        ledger.journal.files.write(
+            CHILD_INFO_STAGED,
+            &wire,
+            MAX_SEALED_CONTROL_FRAME_BYTES as u64,
+        )?;
         assert_eq!(
             ledger.reserve_child_info(&frame_header, &wire, 22).err(),
             Some(Error::Duplicate)

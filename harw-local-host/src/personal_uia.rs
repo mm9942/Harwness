@@ -16,10 +16,10 @@ use harw_core::{
 use harw_extension_api::ExtFuture;
 use harw_protocol::{Cursor, items::TurnItem, uia::AssistantCapability};
 use harw_runtime::{
-    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
+    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture,
+    PersonalTurnLease, PersonalTurnMessage, PersonalUiaComposer, RuntimeError,
     personal_persona::PersonalPersonaDisclosureAuthority,
     personal_recall::{PersonalRecallCommitGate, PersonalRecallSelection},
-    PersonalTurnMessage, PersonalUiaComposer, RuntimeError,
 };
 use harw_session_host::{
     AssistantSubmitHorizon, AssistantTurnTarget, AssistantTurnWriter, HostConnection,

@@ -1176,10 +1176,15 @@ fn reconciled_release_queries_only_the_owned_table_after_a_missing_reply() -> Te
             ],
         ]);
         let mut session = Session::new(kernel, FIRST);
-        assert_eq!(session.release_reconciled(chain_suffix)?, Outcome::TableAbsent);
+        assert_eq!(
+            session.release_reconciled(chain_suffix)?,
+            Outcome::TableAbsent
+        );
 
         let [mutation, lookup] = session.transport().sent.as_slice() else {
-            return Err(TestError::Unexpected("expected one mutation and one lookup".into()));
+            return Err(TestError::Unexpected(
+                "expected one mutation and one lookup".into(),
+            ));
         };
         assert_eq!(mutation, batch.as_bytes());
         let mut exact_lookup = Vec::new();
@@ -1195,7 +1200,10 @@ fn reconciled_release_queries_only_the_owned_table_after_a_missing_reply() -> Te
         assert_eq!(lookup, &exact_lookup);
 
         let events = &session.transport().events;
-        let mut lookup_reads = events.iter().rev().take_while(|event| **event != Event::Send);
+        let mut lookup_reads = events
+            .iter()
+            .rev()
+            .take_while(|event| **event != Event::Send);
         assert!(lookup_reads.all(|event| *event == Event::Recv(RecvMode::Poll)));
     }
     Ok(())
@@ -1209,7 +1217,9 @@ fn reconciled_release_preserves_ambiguous_or_definite_errors_without_proof() -> 
     let mut duplicate = reply(query_seq, -ENOENT, GETTABLE, 20)?;
     duplicate.extend(reply(query_seq, -ENOENT, GETTABLE, 20)?);
     let mut positive = valid_negative.clone();
-    let message_type = positive.get_mut(4..6).ok_or_else(missing("lookup reply type"))?;
+    let message_type = positive
+        .get_mut(4..6)
+        .ok_or_else(missing("lookup reply type"))?;
     message_type.copy_from_slice(&NEWTABLE.to_ne_bytes());
 
     for answers in [
@@ -1232,7 +1242,10 @@ fn reconciled_release_preserves_ambiguous_or_definite_errors_without_proof() -> 
 
     let kernel = FakeKernel::answering(vec![vec![Step::kernel(reply(FIRST, -EPERM, BEGIN, 4)?)]]);
     let mut session = Session::new(kernel, FIRST);
-    assert_eq!(session.release_reconciled(None), Err(NftError::PermissionDenied));
+    assert_eq!(
+        session.release_reconciled(None),
+        Err(NftError::PermissionDenied)
+    );
     assert_eq!(session.transport().sent.len(), 1);
     Ok(())
 }

@@ -330,12 +330,18 @@ impl View {
                 Self::model(app, live)
             }
             DriverEvent::ApprovalDone(reference, id)
-                if self.target.as_ref().is_some_and(|target| target.same(&reference)) =>
+                if self
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.same(&reference)) =>
             {
                 self.remove_approval(app, &id)
             }
             DriverEvent::ApprovalRefused(reference, id)
-                if self.target.as_ref().is_some_and(|target| target.same(&reference))
+                if self
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.same(&reference))
                     && self.deciding.as_ref() == Some(&id) =>
             {
                 self.show_approval(app);
@@ -810,7 +816,7 @@ impl View {
             && !matches!(&event,TuiEvent::Key(key) if key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(key.code,KeyCode::Char('d' | 'D')))
         {
-            return self.question_event(app,event,input_time,driver);
+            return self.question_event(app, event, input_time, driver);
         }
         match event {
             TuiEvent::Key(key) => {
@@ -1177,13 +1183,13 @@ impl View {
         self.close_question(app);
         self.approval_shown = None;
         self.deciding = None;
-        if let Some(request)=self.approvals.front()
+        if let Some(request) = self.approvals.front()
             && !request.is_expired(jiff::Timestamp::now())
-            && let Some(question)=question::Question::open(app,request)
+            && let Some(question) = question::Question::open(app, request)
         {
             app.pending_approval_dialog = None;
-            self.question=Some(question);
-            app.overlay=None;
+            self.question = Some(question);
+            app.overlay = None;
             self.workers.clear();
             return;
         }
@@ -1245,14 +1251,17 @@ impl View {
             self.input_after.get_or_insert_with(Instant::now);
         }
         let area = app.last_regions.get().dialog;
-        let visible = if let Some(question)=&self.question {
+        let visible = if let Some(question) = &self.question {
             match question {
-                question::Question::Prompt(_) =>
-                    app.plan_ui.is_open() && area.is_some_and(|area| area.width >= 18 && area.height >= 7),
+                question::Question::Prompt(_) => {
+                    app.plan_ui.is_open()
+                        && area.is_some_and(|area| area.width >= 18 && area.height >= 7)
+                }
                 question::Question::Unavailable => !self.switching,
             }
         } else {
-            app.pending_approval_dialog.is_some() && area.is_some_and(|area| area.width >= 12 && area.height >= 6)
+            app.pending_approval_dialog.is_some()
+                && area.is_some_and(|area| area.width >= 12 && area.height >= 6)
         };
         if visible {
             self.approval_shown.get_or_insert_with(Instant::now);
@@ -1303,13 +1312,13 @@ impl View {
             return;
         };
         let request_id = request.id.clone();
-        let params=ApprovalRespondParams {
+        let params = ApprovalRespondParams {
             request_id: request_id.clone(),
             decision,
             reason,
         };
-        if let Some(action)=Action::reviewed_response(reference,request,params)
-            && self.send(app,driver,action)
+        if let Some(action) = Action::reviewed_response(reference, request, params)
+            && self.send(app, driver, action)
         {
             self.deciding = Some(request_id);
         }
@@ -1345,7 +1354,8 @@ impl View {
             self.show_approval(app);
         }
         redraw |= before != self.approvals.len();
-        if self.active.is_some() || app.pending_approval_dialog.is_some() || self.question.is_some() {
+        if self.active.is_some() || app.pending_approval_dialog.is_some() || self.question.is_some()
+        {
             spinner.tick();
             redraw = true;
         }

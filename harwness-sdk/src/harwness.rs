@@ -283,8 +283,11 @@ impl Harwness {
         }
         #[cfg(feature = "agent-tools")]
         for (alias, source) in &inner.remote_tools {
-            let provider = harw_tool_remote::RemoteToolProvider::from_scoped_client(source.client.clone(), alias)
-                .map_err(|error| SdkError::invalid("remote_tools", error.to_string()))?;
+            let provider = harw_tool_remote::RemoteToolProvider::from_scoped_client(
+                source.client.clone(),
+                alias,
+            )
+            .map_err(|error| SdkError::invalid("remote_tools", error.to_string()))?;
             builder = builder.mixed_remote_tools(provider);
         }
         if let Some(id) = id {

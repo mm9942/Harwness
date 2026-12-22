@@ -1633,7 +1633,9 @@ fn collect_events(items: &[TurnItem], seen_tools: &mut BTreeSet<String>) -> Vec<
                     events.push(OwnedEvent::Output { tool, text });
                 }
             }
-            TurnItem::AssistantMessage(_) | TurnItem::Reasoning(_) | TurnItem::Error(_)
+            TurnItem::AssistantMessage(_)
+            | TurnItem::Reasoning(_)
+            | TurnItem::Error(_)
             | TurnItem::BackgroundResult(_) => {}
         }
     }

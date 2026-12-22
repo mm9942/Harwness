@@ -962,7 +962,10 @@ mod tests {
     #[test]
     fn test_escalator_audit_and_warden_helpers_are_exclusive() {
         let allowed = graph(vec![
-            node("harw-escalator", &["harw-dod-ladder", "harw-escalator-audit"]),
+            node(
+                "harw-escalator",
+                &["harw-dod-ladder", "harw-escalator-audit"],
+            ),
             node("harw-warden", &["harw-dod-nft"]),
         ]);
         assert!(evaluate(&allowed).is_green());
@@ -970,7 +973,10 @@ mod tests {
         let denied = graph(vec![
             node("harw-escalator", &["harw-dod-nft", "unknown-sensor"]),
             node("harw-escalator-audit", &["harw-dod-netlink"]),
-            node("harw-sentinel", &["harw-escalator-audit", "harw-dod-ladder"]),
+            node(
+                "harw-sentinel",
+                &["harw-escalator-audit", "harw-dod-ladder"],
+            ),
         ]);
         let report = evaluate(&denied);
         for chain in [
@@ -980,7 +986,10 @@ mod tests {
             "harw-sentinel → harw-escalator-audit",
             "harw-sentinel → harw-dod-ladder",
         ] {
-            assert!(report.violations.iter().any(|v| v.contains(chain)), "{chain}");
+            assert!(
+                report.violations.iter().any(|v| v.contains(chain)),
+                "{chain}"
+            );
         }
     }
 
@@ -1012,9 +1021,11 @@ mod tests {
         include_runtime_edges(&mut g, &ManifestEdges::runtime(&root, &packages));
         let report = evaluate(&g);
         assert_eq!(report.violations.len(), 2, "{report:?}");
-        assert!(report.violations.iter().any(|v| {
-            v.contains("harw-escalator → harw-escalator-audit → harw-dod-bpf")
-        }));
+        assert!(
+            report.violations.iter().any(|v| {
+                v.contains("harw-escalator → harw-escalator-audit → harw-dod-bpf")
+            })
+        );
         Ok(())
     }
 

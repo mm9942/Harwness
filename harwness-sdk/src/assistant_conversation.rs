@@ -11,7 +11,8 @@ use crate::{
 };
 
 pub use harw_session_remote::{
-    AssistantConversationObservation, AssistantConversationPage, AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
+    AssistantConversationObservation, AssistantConversationPage,
+    AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 
@@ -31,7 +32,12 @@ impl<'selection> AssistantConversation<'selection> {
         receipts: &'selection AssistantReceiptSelection,
         cancellation: ConnectCancellation,
     ) -> Self {
-        Self { channel, selection, receipts, cancellation }
+        Self {
+            channel,
+            selection,
+            receipts,
+            cancellation,
+        }
     }
 
     /// Fetch history. Only a newest-page fetch can establish permission for
@@ -41,13 +47,16 @@ impl<'selection> AssistantConversation<'selection> {
         before: Option<&AssistantHistoryCursor>,
         limit: NonZeroU16,
     ) -> crate::Result<AssistantConversationPage> {
-        self.channel.history(
-            &self.selection.instance,
-            self.selection.config_revision,
-            before,
-            limit,
-            &self.cancellation,
-        ).await.map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+        self.channel
+            .history(
+                &self.selection.instance,
+                self.selection.config_revision,
+                before,
+                limit,
+                &self.cancellation,
+            )
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
     /// Read a page with optional per-message continuation cursors.
@@ -129,7 +138,10 @@ impl<'selection> AssistantConversation<'selection> {
 
     /// Prepare one message. Keep its receipt handle before dispatch if the
     /// caller needs to recover the result after a disconnected reply.
-    pub fn prepare_submit(&self, text: &str) -> crate::Result<AssistantSubmitIntent, AssistantSubmissionError> {
+    pub fn prepare_submit(
+        &self,
+        text: &str,
+    ) -> crate::Result<AssistantSubmitIntent, AssistantSubmissionError> {
         let intent = self.channel.prepare_submit(
             &self.selection.instance,
             self.selection.config_revision,
@@ -148,11 +160,13 @@ impl<'selection> AssistantConversation<'selection> {
         &self,
         intent: &AssistantSubmitIntent,
     ) -> crate::Result<Vec<u8>> {
-        self.channel.encode_submit_checkpoint(
-            &self.selection.instance,
-            self.selection.config_revision,
-            &intent.inner,
-        ).map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+        self.channel
+            .encode_submit_checkpoint(
+                &self.selection.instance,
+                self.selection.config_revision,
+                &intent.inner,
+            )
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
     /// Attempt this exact prepared request once.
@@ -160,7 +174,9 @@ impl<'selection> AssistantConversation<'selection> {
         &mut self,
         intent: AssistantSubmitIntent,
     ) -> crate::Result<AssistantSubmitOutcome, AssistantSubmissionError> {
-        self.channel.submit_prepared(intent.inner, &self.cancellation).await
+        self.channel
+            .submit_prepared(intent.inner, &self.cancellation)
+            .await
     }
 
     /// Attempt exactly one explicit send. A RefreshRequired outcome leaves
@@ -169,12 +185,14 @@ impl<'selection> AssistantConversation<'selection> {
         &mut self,
         text: &str,
     ) -> crate::Result<AssistantSubmitOutcome, AssistantSubmissionError> {
-        self.channel.submit(
-            &self.selection.instance,
-            self.selection.config_revision,
-            text,
-            &self.cancellation,
-        ).await
+        self.channel
+            .submit(
+                &self.selection.instance,
+                self.selection.config_revision,
+                text,
+                &self.cancellation,
+            )
+            .await
     }
 
     /// Cancel this exact conversation visit.

@@ -8,13 +8,14 @@ use harw_node_transport::{
     ClientOptions, LocalNode, ML_DSA_65_SIGNATURE_LEN, NodeTransportClient,
     OwnerProcessChannelBinding, node_key_fingerprint,
 };
-use harw_onion::{IsolationScope, OnionClient, OnionError, OnionFailureKind};
-use harw_protocol::onion_rollover::{
-    Digest, hub_observer::{HubObserverCheckpoint, HubObserverScope},
-};
-use http::StatusCode;
 #[cfg(feature = "hub-owner-process-custody")]
 use harw_node_transport::{NodeBody, owner_process_channel_binding_of};
+use harw_onion::{IsolationScope, OnionClient, OnionError, OnionFailureKind};
+use harw_protocol::onion_rollover::{
+    Digest,
+    hub_observer::{HubObserverCheckpoint, HubObserverScope},
+};
+use http::StatusCode;
 #[cfg(feature = "hub-owner-process-custody")]
 use http::{Request, Response};
 #[cfg(feature = "hub-owner-process-custody")]
@@ -29,9 +30,9 @@ use crate::owner_ingress::placement_json_response;
 #[cfg(feature = "hub-owner-process-custody")]
 use crate::owner_placement_listener::refusal;
 use crate::owner_proof_exchange::json_request;
-use crate::owner_report::{json_len, read_json};
 #[cfg(feature = "hub-owner-process-custody")]
 use crate::owner_report::request_len;
+use crate::owner_report::{json_len, read_json};
 
 #[cfg(any(test, feature = "hub-owner-process-custody"))]
 use harw_protocol::onion_rollover::RouteVersion;
@@ -90,8 +91,12 @@ impl VerifiedHubSuccessor<'_> {
     ) -> Result<(), ProcessProofError> {
         ensure_before(self.expires_at)?;
         if checkpoint_for_pin(self.pin, scope, candidate)? != self.checkpoint
-            || peer_binding(&self.channel, true, &scope.owner_node, scope.owner_transport_key)?
-                != self.binding
+            || peer_binding(
+                &self.channel,
+                true,
+                &scope.owner_node,
+                scope.owner_transport_key,
+            )? != self.binding
         {
             return Err(ProcessProofError::Scope);
         }
@@ -200,25 +205,40 @@ pub async fn prove_hub_successor<'a>(
     // deadline and the exact process pin before constructing the challenge.
     ensure_before(authenticate_until).map_err(|_| HubIngressError::Expired)?;
     pin.ensure_live().map_err(refused)?;
-    let channel = client.owner_process_channel_binding().ok_or(HubIngressError::Unauthenticated)?;
-    let binding = peer_binding(&channel, true, &scope.owner_node, scope.owner_transport_key).map_err(refused)?;
+    let channel = client
+        .owner_process_channel_binding()
+        .ok_or(HubIngressError::Unauthenticated)?;
+    let binding = peer_binding(&channel, true, &scope.owner_node, scope.owner_transport_key)
+        .map_err(refused)?;
     let mut nonce = [0; 32];
-    SystemRandom::new().fill(&mut nonce).map_err(|_| HubIngressError::Unavailable)?;
-    let transcript = proof_transcript(pin, &nonce, &binding, &candidate.scope, &checkpoint).map_err(refused)?;
-    let expires_at = limited_deadline(deadline, PROOF_BUDGET).map_err(|_| HubIngressError::Unavailable)?;
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| HubIngressError::Unavailable)?;
+    let transcript =
+        proof_transcript(pin, &nonce, &binding, &candidate.scope, &checkpoint).map_err(refused)?;
+    let expires_at =
+        limited_deadline(deadline, PROOF_BUDGET).map_err(|_| HubIngressError::Unavailable)?;
     let request = json_request(
         HUB_SUCCESSOR_PROOF_PATH,
-        &SuccessorRequest { version: VERSION, nonce, checkpoint },
+        &SuccessorRequest {
+            version: VERSION,
+            nonce,
+            checkpoint,
+        },
         REQUEST_CAP,
     )?;
     let signature = tokio::time::timeout_at(expires_at.into(), async {
-        let mut response = client.send_request(request).await.map_err(|_| HubIngressError::Unavailable)?;
+        let mut response = client
+            .send_request(request)
+            .await
+            .map_err(|_| HubIngressError::Unavailable)?;
         if response.status() != StatusCode::OK {
             return Err(HubIngressError::Forbidden);
         }
         let len = json_len(response.headers(), RESPONSE_CAP)?;
         let bytes = read_json(response.body_mut(), len, RESPONSE_CAP).await?;
-        let proof: SuccessorResponse = serde_json::from_slice(&bytes).map_err(|_| HubIngressError::InvalidReport)?;
+        let proof: SuccessorResponse =
+            serde_json::from_slice(&bytes).map_err(|_| HubIngressError::InvalidReport)?;
         if proof.version != VERSION {
             return Err(HubIngressError::Forbidden);
         }
@@ -227,7 +247,14 @@ pub async fn prove_hub_successor<'a>(
     .await
     .map_err(|_| HubIngressError::Unavailable)??;
     verify_proof(pin, &transcript, &signature).map_err(refused)?;
-    let proof = VerifiedHubSuccessor { pin, channel, binding, checkpoint, expires_at, _client: client };
+    let proof = VerifiedHubSuccessor {
+        pin,
+        channel,
+        binding,
+        checkpoint,
+        expires_at,
+        _client: client,
+    };
     proof.authorizes(scope, candidate).map_err(refused)?;
     Ok(proof)
 }
@@ -246,20 +273,33 @@ where
     B::Data: AsRef<[u8]> + Send,
 {
     let work = async {
-        let channel = owner_process_channel_binding_of(&request).ok_or(HubIngressError::Unauthenticated)?;
-        peer_binding(&channel, false, &policy.scope.hub_node, policy.scope.hub_transport_key)
-            .map_err(|_| HubIngressError::Unauthenticated)?;
+        let channel =
+            owner_process_channel_binding_of(&request).ok_or(HubIngressError::Unauthenticated)?;
+        peer_binding(
+            &channel,
+            false,
+            &policy.scope.hub_node,
+            policy.scope.hub_transport_key,
+        )
+        .map_err(|_| HubIngressError::Unauthenticated)?;
         let len = request_len(&request, HUB_SUCCESSOR_PROOF_PATH, REQUEST_CAP)?;
-        let _slot = INGRESS_CAPACITY.try_acquire().map_err(|_| HubIngressError::Busy)?;
+        let _slot = INGRESS_CAPACITY
+            .try_acquire()
+            .map_err(|_| HubIngressError::Busy)?;
         let bytes = read_json(request.body_mut(), len, REQUEST_CAP).await?;
-        let proof: SuccessorRequest = serde_json::from_slice(&bytes).map_err(|_| HubIngressError::InvalidReport)?;
+        let proof: SuccessorRequest =
+            serde_json::from_slice(&bytes).map_err(|_| HubIngressError::InvalidReport)?;
         if proof.version != VERSION {
             return Err(HubIngressError::Forbidden);
         }
-        let signature = custody.sign_hub_successor(&channel, &policy, proof.nonce, proof.checkpoint)
+        let signature = custody
+            .sign_hub_successor(&channel, &policy, proof.nonce, proof.checkpoint)
             .map_err(|_| HubIngressError::Forbidden)?;
-        let response = serde_json::to_vec(&SuccessorResponse { version: VERSION, signature: signature.to_vec() })
-            .map_err(|_| HubIngressError::Unavailable)?;
+        let response = serde_json::to_vec(&SuccessorResponse {
+            version: VERSION,
+            signature: signature.to_vec(),
+        })
+        .map_err(|_| HubIngressError::Unavailable)?;
         if !channel.is_live() || !policy.is_current() {
             return Err(HubIngressError::Forbidden);
         }
@@ -291,7 +331,10 @@ pub struct LocalHubSuccessorPolicy<'a> {
 impl LocalHubSuccessorPolicy<'_> {
     pub(super) fn is_current(&self) -> bool {
         Instant::now() < self.expires_at
-            && self.scope.matches_client(self.active_client_scope, self.active_client_authority).is_ok()
+            && self
+                .scope
+                .matches_client(self.active_client_scope, self.active_client_authority)
+                .is_ok()
             && self.active_route == &self.candidate.owner_route
             && self.active_client_record == self.candidate.client_record
             && (self.publication_current)()
@@ -310,7 +353,9 @@ pub(super) fn checkpoint_for_pin(
     {
         return Err(ProcessProofError::Scope);
     }
-    candidate.commitment(scope).map_err(|_| ProcessProofError::Scope)
+    candidate
+        .commitment(scope)
+        .map_err(|_| ProcessProofError::Scope)
 }
 
 pub(super) fn peer_binding(
@@ -320,12 +365,17 @@ pub(super) fn peer_binding(
     key: Digest,
 ) -> Result<Digest, ProcessProofError> {
     let peer = &channel.peer().node_id;
-    if channel.is_dialer() != dialer || peer.as_str() != node
-        || key == [0; 32] || channel.verified_peer_key_fingerprint() != Some(key)
+    if channel.is_dialer() != dialer
+        || peer.as_str() != node
+        || key == [0; 32]
+        || channel.verified_peer_key_fingerprint() != Some(key)
     {
         return Err(ProcessProofError::Scope);
     }
-    channel.export_for_peer(peer).filter(|binding| *binding != [0; 32]).ok_or(ProcessProofError::Scope)
+    channel
+        .export_for_peer(peer)
+        .filter(|binding| *binding != [0; 32])
+        .ok_or(ProcessProofError::Scope)
 }
 
 pub(super) fn proof_transcript(
@@ -366,7 +416,9 @@ fn verify_proof(
 
 fn limited_deadline(deadline: Instant, cap: Duration) -> Result<Instant, ProcessProofError> {
     ensure_before(deadline)?;
-    let capped = Instant::now().checked_add(cap).ok_or(ProcessProofError::Unavailable)?;
+    let capped = Instant::now()
+        .checked_add(cap)
+        .ok_or(ProcessProofError::Unavailable)?;
     Ok(deadline.min(capped))
 }
 
@@ -460,12 +512,19 @@ mod tests {
     }
 
     #[test]
-    fn successor_signature_commits_to_nonce_channel_scope_and_candidate() -> Result<(), ProcessProofError> {
+    fn successor_signature_commits_to_nonce_channel_scope_and_candidate()
+    -> Result<(), ProcessProofError> {
         let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32])
             .map_err(|_| ProcessProofError::Unavailable)?;
         let process_key = key.public_key().as_ref();
         let node_key = [4; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
-        let pin = DestinationProcessKeyPin::new("owner", "instance", NonZeroU64::MIN, process_key, &node_key)?;
+        let pin = DestinationProcessKeyPin::new(
+            "owner",
+            "instance",
+            NonZeroU64::MIN,
+            process_key,
+            &node_key,
+        )?;
         let mut scope = HubObserverScope {
             deployment: "test".into(),
             client_scope: [1; 32],
@@ -484,28 +543,50 @@ mod tests {
             version: HUB_OBSERVER_VERSION,
             scope: scope.commitment().map_err(|_| ProcessProofError::Scope)?,
             prior: None,
-            owner_route: RouteVersion { generation: 1, locator: format!("{}.onion:443", "b".repeat(56)) },
+            owner_route: RouteVersion {
+                generation: 1,
+                locator: format!("{}.onion:443", "b".repeat(56)),
+            },
             client_record: [3; 32],
         };
         let checkpoint = checkpoint_for_pin(&pin, &scope, &candidate)?;
         let transcript = proof_transcript(&pin, &[8; 32], &[9; 32], &candidate.scope, &checkpoint)?;
         let mut signature = [0; ML_DSA_65_SIGNATURE_LEN];
-        assert_eq!(key.sign(&transcript, &mut signature).map_err(|_| ProcessProofError::Unavailable)?, signature.len());
+        assert_eq!(
+            key.sign(&transcript, &mut signature)
+                .map_err(|_| ProcessProofError::Unavailable)?,
+            signature.len()
+        );
         verify_proof(&pin, &transcript, &signature)?;
         for (nonce, channel) in [([6; 32], [9; 32]), ([8; 32], [6; 32])] {
             let other = proof_transcript(&pin, &nonce, &channel, &candidate.scope, &checkpoint)?;
-            assert_eq!(verify_proof(&pin, &other, &signature), Err(ProcessProofError::InvalidSignature));
+            assert_eq!(
+                verify_proof(&pin, &other, &signature),
+                Err(ProcessProofError::InvalidSignature)
+            );
         }
         candidate.client_record = [10; 32];
         let other = checkpoint_for_pin(&pin, &scope, &candidate)?;
         let altered = proof_transcript(&pin, &[8; 32], &[9; 32], &candidate.scope, &other)?;
-        assert_eq!(verify_proof(&pin, &altered, &signature), Err(ProcessProofError::InvalidSignature));
+        assert_eq!(
+            verify_proof(&pin, &altered, &signature),
+            Err(ProcessProofError::InvalidSignature)
+        );
         scope.owner_process_key = [11; 32];
         candidate.scope = scope.commitment().map_err(|_| ProcessProofError::Scope)?;
-        assert_eq!(checkpoint_for_pin(&pin, &scope, &candidate), Err(ProcessProofError::Scope));
-        assert_eq!(proof_transcript(&pin, &[0; 32], &[9; 32], &candidate.scope, &checkpoint), Err(ProcessProofError::Scope));
+        assert_eq!(
+            checkpoint_for_pin(&pin, &scope, &candidate),
+            Err(ProcessProofError::Scope)
+        );
+        assert_eq!(
+            proof_transcript(&pin, &[0; 32], &[9; 32], &candidate.scope, &checkpoint),
+            Err(ProcessProofError::Scope)
+        );
         pin.withdraw();
-        assert_eq!(verify_proof(&pin, &transcript, &signature), Err(ProcessProofError::Scope));
+        assert_eq!(
+            verify_proof(&pin, &transcript, &signature),
+            Err(ProcessProofError::Scope)
+        );
         Ok(())
     }
 }

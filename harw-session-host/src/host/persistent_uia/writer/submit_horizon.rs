@@ -5,11 +5,11 @@ use std::sync::Arc;
 use harw_protocol::{Cursor, uia::AssistantCapability};
 use harw_session_store::TranscriptReader;
 
-use super::{
-    history::{HistoryHorizon, MAX_TRANSCRIPT_BYTES, reader_permit, verify_horizon},
-    AssistantTurnTarget, AssistantTurnWriter, WriterHorizon, WriterMount,
-};
 use super::super::{AssistantAdmission, HostConnection, unavailable};
+use super::{
+    AssistantTurnTarget, AssistantTurnWriter, WriterHorizon, WriterMount,
+    history::{HistoryHorizon, MAX_TRANSCRIPT_BYTES, reader_permit, verify_horizon},
+};
 use crate::{HostError, uia_catalog::PersonalUiaRecord};
 
 /// An in-process proof of the exact history available to this viewer.
@@ -45,7 +45,11 @@ impl AssistantSubmitHorizon {
     }
 
     fn cursor(&self) -> Cursor {
-        Cursor { generation: 0, durable: self.horizon.head, live: 0 }
+        Cursor {
+            generation: 0,
+            durable: self.horizon.head,
+            live: 0,
+        }
     }
 
     fn admits_send(&self, admission: &AssistantAdmission, target: &AssistantTurnTarget) -> bool {
@@ -70,7 +74,9 @@ impl AssistantSubmitHorizon {
             return Err(HostError::Revoked);
         }
         mount.confirm_directory()?;
-        let current = mount.catalog.read_for_coordinator(&self.admission.instance)?;
+        let current = mount
+            .catalog
+            .read_for_coordinator(&self.admission.instance)?;
         if current.as_ref() != Some(&self.binding) {
             return Err(HostError::Revoked);
         }
@@ -90,14 +96,19 @@ impl HostConnection {
         horizon: &AssistantSubmitHorizon,
     ) -> Result<Cursor, HostError> {
         self.revalidate_persistent_uia(&horizon.admission).await?;
-        let mount = self.persistent_uia_authority(AssistantCapability::ReadConversation)?
-            .writer_for(horizon.instance()).cloned().ok_or_else(unavailable)?;
+        let mount = self
+            .persistent_uia_authority(AssistantCapability::ReadConversation)?
+            .writer_for(horizon.instance())
+            .cloned()
+            .ok_or_else(unavailable)?;
         let proof = horizon.clone();
         let permit = reader_permit()?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             proof.check(&mount).map(|_| ())
-        }).await.map_err(|_| HostError::Storage("personal UIA horizon lookup stopped".into()))??;
+        })
+        .await
+        .map_err(|_| HostError::Storage("personal UIA horizon lookup stopped".into()))??;
         self.revalidate_persistent_uia(&horizon.admission).await?;
         Ok(horizon.cursor())
     }
@@ -114,8 +125,11 @@ impl HostConnection {
         if !horizon.admits_send(&admission, &target) {
             return Err(HostError::Revoked);
         }
-        let mount = self.persistent_uia_authority(AssistantCapability::SendMessage)?
-            .writer_for(admission.instance()).cloned().ok_or_else(unavailable)?;
+        let mount = self
+            .persistent_uia_authority(AssistantCapability::SendMessage)?
+            .writer_for(admission.instance())
+            .cloned()
+            .ok_or_else(unavailable)?;
         let _permit = reader_permit()?;
         let snapshot = horizon.check(&mount)?;
         let mut writer = self.acquire_personal_writer(

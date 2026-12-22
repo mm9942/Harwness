@@ -220,59 +220,77 @@ impl EmbeddedAgent {
 
     #[cfg(all(target_os = "linux", feature = "eop-client-gateway"))]
     pub(crate) fn with_gateway_mount(
-        mut self, evidence: crate::deployment::network::GatewayMountEvidence,
+        mut self,
+        evidence: crate::deployment::network::GatewayMountEvidence,
     ) -> RuntimeResult<Self> {
         self.gateway_mount = Some(evidence);
         if !self.has_gateway_mount() {
-            return Err(RuntimeError::Config { detail: "native gateway unavailable".into() });
+            return Err(RuntimeError::Config {
+                detail: "native gateway unavailable".into(),
+            });
         }
         Ok(self)
     }
 
     #[cfg(all(target_os = "linux", feature = "eop-client-gateway"))]
     pub(crate) fn has_gateway_mount(&self) -> bool {
-        self.gateway_mount.as_ref().is_some_and(|mount| mount.matches(self))
+        self.gateway_mount
+            .as_ref()
+            .is_some_and(|mount| mount.matches(self))
     }
 
     #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
     pub(crate) fn admits_gateway_child(&self, digest: harw_types::ContentDigest) -> bool {
-        self.gateway_mount.as_ref().is_some_and(|mount| {
-            mount.matches(self) && mount.admits_child(digest)
-        })
+        self.gateway_mount
+            .as_ref()
+            .is_some_and(|mount| mount.matches(self) && mount.admits_child(digest))
     }
 
     /// The network worker's grant is installed only by its authenticated
     /// deployment owner. Clones carry weak evidence, never signing keys.
     #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
     pub(crate) fn with_network_mount(
-        mut self, evidence: crate::deployment::network::NetworkMountEvidence,
+        mut self,
+        evidence: crate::deployment::network::NetworkMountEvidence,
     ) -> RuntimeResult<Self> {
         self.network_mount = Some(evidence);
         if !self.has_network_mount() {
-            return Err(RuntimeError::Config { detail: "native worker mount unavailable".into() });
+            return Err(RuntimeError::Config {
+                detail: "native worker mount unavailable".into(),
+            });
         }
         Ok(self)
     }
 
     #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
     pub(crate) fn has_network_mount(&self) -> bool {
-        self.network_mount.as_ref().is_some_and(|mount| mount.matches(self))
+        self.network_mount
+            .as_ref()
+            .is_some_and(|mount| mount.matches(self))
     }
 
     #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
-    pub(crate) fn network_turn_token(&self, prompt: &str) -> Option<harw_types::cancel::CancelToken> {
+    pub(crate) fn network_turn_token(
+        &self,
+        prompt: &str,
+    ) -> Option<harw_types::cancel::CancelToken> {
         self.network_mount.as_ref()?.turn_token(self, prompt)
     }
 
     #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
     pub(crate) fn network_worker_session(
-        &self, home: &std::path::Path, workspace: &std::path::Path,
+        &self,
+        home: &std::path::Path,
+        workspace: &std::path::Path,
     ) -> Option<harw_types::SessionId> {
         self.network_mount.as_ref()?.session(self, home, workspace)
     }
 
     #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
-    pub(crate) fn network_worker_config(&self, config: &mut harw_config::ResolvedConfig) -> Option<()> {
+    pub(crate) fn network_worker_config(
+        &self,
+        config: &mut harw_config::ResolvedConfig,
+    ) -> Option<()> {
         self.network_mount.as_ref()?.configure(self, config)
     }
 

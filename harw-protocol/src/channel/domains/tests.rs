@@ -134,20 +134,43 @@ fn wake_is_an_exclusive_dod_visit_even_on_legacy_sessions() {
         granted: ClientCaps::OBSERVE,
     };
     assert!(Dod.negotiated_domain_method(METHOD_DOD_WAKE, &ack));
-    for channel in [Session, Files, Assistant, ClientChannel::Endpoint, Terminal, OperatorCommand,
-        ClientChannel::Control].into_iter().chain(CLIENT_DOMAINS)
+    for channel in [
+        Session,
+        Files,
+        Assistant,
+        ClientChannel::Endpoint,
+        Terminal,
+        OperatorCommand,
+        ClientChannel::Control,
+    ]
+    .into_iter()
+    .chain(CLIENT_DOMAINS)
     {
         assert!(!channel.negotiated_domain_method(METHOD_DOD_WAKE, &ack));
         assert!(!channel.admits_on_visit(METHOD_DOD_WAKE, false));
         assert!(!channel.admits_on_visit(METHOD_DOD_WAKE, true));
         assert!(!channel.dod_wake_hello(ack.wire_minor, Some(ack.granted), &ack.features));
     }
-    for method in [METHOD_DOD_SNAPSHOT, METHOD_DOD_OVERVIEW, METHOD_DOD_ASK_ANSWER,
-        METHOD_DOD_ASK_RECEIPT, METHOD_SESSION_LIST, METHOD_SESSION_HELLO] {
+    for method in [
+        METHOD_DOD_SNAPSHOT,
+        METHOD_DOD_OVERVIEW,
+        METHOD_DOD_ASK_ANSWER,
+        METHOD_DOD_ASK_RECEIPT,
+        METHOD_SESSION_LIST,
+        METHOD_SESSION_HELLO,
+    ] {
         assert!(!Dod.negotiated_domain_method(method, &ack));
     }
-    for extra in [DOD_READ_V1, DOD_WAKE_V1, DOD_OVERVIEW_V1, DOD_INBOX_V1, DOD_ANSWER_V1,
-        DOD_ANSWER_RECEIPT_V1, CLOUD_FILES_V1, "unknown"] {
+    for extra in [
+        DOD_READ_V1,
+        DOD_WAKE_V1,
+        DOD_OVERVIEW_V1,
+        DOD_INBOX_V1,
+        DOD_ANSWER_V1,
+        DOD_ANSWER_RECEIPT_V1,
+        CLOUD_FILES_V1,
+        "unknown",
+    ] {
         ack.features.push(extra.into());
         assert!(!Dod.negotiated_domain_method(METHOD_DOD_WAKE, &ack));
         ack.features.pop();

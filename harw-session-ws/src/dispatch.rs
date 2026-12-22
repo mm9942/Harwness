@@ -24,6 +24,17 @@
 use std::sync::Arc;
 
 use harw_protocol::agent_tools::{self, AgentToolPort, BoundToolCall};
+use harw_protocol::channel::{
+    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_CYCLE_START_FEATURE, ASSISTANT_DISCOVERY_FEATURE,
+    ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_HISTORY_FEATURE,
+    ASSISTANT_HISTORY_OBSERVATION_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_INBOX_FEATURE,
+    ASSISTANT_LIFECYCLE_FEATURE, ASSISTANT_PERMISSIONS_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE,
+    ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SETTINGS_FEATURE, ASSISTANT_SETUP_FEATURE,
+    ASSISTANT_SUBMIT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
+    ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, ASSISTANT_WORKBENCH_FEATURE,
+    AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+    MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES,
+};
 use harw_protocol::methods::{
     GATEWAY_ADMIN_METHODS, GATEWAY_READ_METHODS, METHOD_APPROVAL_RESP,
     METHOD_GATEWAY_CONNECTIONS_LIST, METHOD_GATEWAY_CONNECTIONS_REVOKE, METHOD_GATEWAY_DRAIN,
@@ -38,6 +49,14 @@ use harw_protocol::methods::{
 use harw_protocol::methods::{
     METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
     METHOD_JOBS_RETRY,
+};
+use harw_protocol::methods::{
+    METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START, METHOD_ASSISTANT_DISCOVERY,
+    METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART, METHOD_ASSISTANT_INBOX,
+    METHOD_ASSISTANT_JOB_STATUS, METHOD_ASSISTANT_LIFECYCLE, METHOD_ASSISTANT_PERMISSIONS,
+    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SETTINGS,
+    METHOD_ASSISTANT_SETUP, METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_SUBMIT_STATUS,
+    METHOD_ASSISTANT_WORK_DRIVER_STATUS, METHOD_ASSISTANT_WORKBENCH,
 };
 use harw_protocol::methods::{
     METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
@@ -66,41 +85,25 @@ use harw_protocol::session_wire::{
     CatalogGetParams, CommandRunParams, CommandsListParams, ConfigGetParams, ConfigResetParams,
     ConfigSetParams, SecretPutParams, StepUpCancelParams, StepUpConfirmParams,
 };
+use harw_protocol::uia::{
+    AssistantCapability, AssistantCyclePreview, AssistantCycleStartReply, AssistantHistoryPage,
+    AssistantHistoryPart, AssistantHistoryPartRequest, AssistantHistoryRequest,
+    AssistantInboxReply, AssistantInboxRequest, AssistantInstanceId, AssistantJobStatusReply,
+    AssistantJobStatusRequest, AssistantLearningReply, AssistantLearningRequest,
+    AssistantLifecycleReply, AssistantLifecycleRequest, AssistantMemoryReply,
+    AssistantMemoryRequest, AssistantObservedHistoryPage, AssistantOutreachReply,
+    AssistantOutreachRequest, AssistantOwnerWorkReference, AssistantPermissionsReply,
+    AssistantPermissionsRequest, AssistantPersonaRevisionReply, AssistantPersonaRevisionRequest,
+    AssistantPlanningReply, AssistantPlanningRequest, AssistantPresentationSnapshot,
+    AssistantSchedulingReply, AssistantSchedulingRequest, AssistantSettingsReply,
+    AssistantSettingsRequest, AssistantSetupReply, AssistantSetupRequest, AssistantSubmitOutcome,
+    AssistantSubmitReply, AssistantSubmitRequest, AssistantSubmitStatusReply,
+    AssistantSubmitStatusRequest, AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
+    AssistantWorkbenchReply, AssistantWorkbenchRequest, DiscoveryPage, DiscoveryRequest,
+};
 use harw_protocol::{
     ClientCaps, FrameSource, GatewayPort, PortError, RequestEnvelope, ResponseEnvelope,
     SessionPort, ToolPort,
-};
-use harw_protocol::channel::{
-    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_CYCLE_START_FEATURE, ASSISTANT_HISTORY_FEATURE,
-    ASSISTANT_HISTORY_OBSERVATION_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE, ASSISTANT_INBOX_FEATURE, ASSISTANT_PERMISSIONS_FEATURE, ASSISTANT_SETUP_FEATURE, ASSISTANT_WORKBENCH_FEATURE, MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES, ASSISTANT_SETTINGS_FEATURE, ASSISTANT_LIFECYCLE_FEATURE,
-    ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
-    ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
-    ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE,
-    AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
-};
-use harw_protocol::methods::{
-    METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START,
-    METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART, METHOD_ASSISTANT_JOB_STATUS,
-    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_ASSISTANT_INBOX, METHOD_ASSISTANT_PERMISSIONS, METHOD_ASSISTANT_SETUP, METHOD_ASSISTANT_WORKBENCH, METHOD_ASSISTANT_SETTINGS, METHOD_ASSISTANT_LIFECYCLE, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
-    METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS, METHOD_ASSISTANT_DISCOVERY,
-};
-use harw_protocol::uia::{
-    AssistantCapability, AssistantCyclePreview, AssistantCycleStartReply, AssistantOwnerWorkReference,
-    AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartRequest,
-    AssistantHistoryRequest, AssistantInstanceId, AssistantObservedHistoryPage,
-    AssistantJobStatusReply, AssistantJobStatusRequest,
-    AssistantPersonaRevisionReply, AssistantPersonaRevisionRequest,
-    AssistantInboxReply, AssistantInboxRequest,
-    AssistantPermissionsReply, AssistantPermissionsRequest,
-    AssistantSetupReply, AssistantSetupRequest,
-    AssistantWorkbenchReply, AssistantWorkbenchRequest,
-    AssistantLearningReply, AssistantLearningRequest,
-    AssistantMemoryReply, AssistantMemoryRequest,
-    AssistantPlanningReply, AssistantOutreachReply, AssistantSchedulingReply, AssistantPlanningRequest, AssistantOutreachRequest, AssistantSchedulingRequest,
-    AssistantSettingsReply, AssistantSettingsRequest, AssistantLifecycleReply, AssistantLifecycleRequest,
-    AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
-    AssistantPresentationSnapshot, AssistantSubmitOutcome, AssistantSubmitReply, AssistantSubmitRequest,
-    AssistantSubmitStatusReply, AssistantSubmitStatusRequest, DiscoveryPage, DiscoveryRequest,
 };
 use harw_types::{ItemId, SessionId};
 use serde::Serialize;
@@ -111,15 +114,15 @@ use crate::codec::{error_response, ok_response};
 use crate::response_guard::{PrivateResponse, PrivateResponseGuard};
 
 mod cycle;
-mod persona_revision;
+mod endpoint;
 mod inbox;
 mod permissions;
-mod setup;
-mod workbench;
+mod persona_revision;
 mod review;
 mod settings;
-mod endpoint;
+mod setup;
 pub(crate) mod wake;
+mod workbench;
 
 /// Outcome of one dispatched request.
 pub enum Dispatched {
@@ -167,27 +170,35 @@ pub struct Ports {
 
 /// Application operations on an authenticated dedicated Assistant carrier.
 pub trait AssistantPresentationPort: Send + Sync {
-    fn presentation_available(&self) -> bool { true }
+    fn presentation_available(&self) -> bool {
+        true
+    }
 
     /// The endpoint feature negotiates a mutually exclusive, observation-only
     /// visit. No Assistant request or grant is available on that visit.
-    fn endpoint_available(&self) -> bool { false }
+    fn endpoint_available(&self) -> bool {
+        false
+    }
 
     /// Independent issuer approval and exact creator session. No endpoint
     /// directory or other operation can be combined with this feature.
-    fn session_context_available(&self) -> bool { false }
+    fn session_context_available(&self) -> bool {
+        false
+    }
 
     fn session_context(
         &self,
         _request: harw_protocol::endpoint::context::Request,
-    ) -> harw_protocol::PortFuture<'_, PrivateResponse<harw_protocol::endpoint::context::Reply>> {
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<harw_protocol::endpoint::context::Reply>>
+    {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
     fn endpoint(
         &self,
         _request: harw_protocol::endpoint::EndpointRequest,
-    ) -> harw_protocol::PortFuture<'_, PrivateResponse<harw_protocol::endpoint::EndpointResponse>> {
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<harw_protocol::endpoint::EndpointResponse>>
+    {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
@@ -515,9 +526,13 @@ const ASSISTANT_SUBMIT_CAPS: ClientCaps = ClientCaps {
 };
 
 /// A short synchronous decision ordered against this WebSocket's retirement.
-pub type CarrierDecisionGate = Arc<dyn Fn(
-    &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
-) -> Result<(), harw_protocol::PortError> + Send + Sync>;
+pub type CarrierDecisionGate = Arc<
+    dyn Fn(
+            &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+        ) -> Result<(), harw_protocol::PortError>
+        + Send
+        + Sync,
+>;
 
 impl std::fmt::Debug for Ports {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -626,7 +641,10 @@ impl Ports {
 
     /// Bind DoD's durable decision only after taking custody of the carrier.
     #[must_use]
-    pub fn with_dod_carrier(mut self, bind: impl Fn(CarrierDecisionGate) + Send + Sync + 'static) -> Self {
+    pub fn with_dod_carrier(
+        mut self,
+        bind: impl Fn(CarrierDecisionGate) + Send + Sync + 'static,
+    ) -> Self {
         self.dod_carrier = Some(Arc::new(bind));
         self
     }
@@ -634,7 +652,10 @@ impl Ports {
     /// Share the ordered socket lifetime gate with another dedicated client
     /// domain. Each visit can own only one application policy.
     #[must_use]
-    pub fn with_client_carrier(self, bind: impl Fn(CarrierDecisionGate) + Send + Sync + 'static) -> Self {
+    pub fn with_client_carrier(
+        self,
+        bind: impl Fn(CarrierDecisionGate) + Send + Sync + 'static,
+    ) -> Self {
         self.with_dod_carrier(bind)
     }
 }
@@ -699,13 +720,19 @@ pub(crate) async fn dispatch_ports_with_background_results(
         return dispatch_assistant(ports.session.as_ref(), assistant, granted, request).await;
     }
     if let Some(agent_tools) = &ports.agent_tools {
-        return Dispatched::Response(dispatch_agent_tools(agent_tools.as_ref(), granted, request).await);
+        return Dispatched::Response(
+            dispatch_agent_tools(agent_tools.as_ref(), granted, request).await,
+        );
     }
     if request.method == harw_protocol::methods::METHOD_DOD_OVERVIEW {
         let started = std::time::Instant::now();
         let port = Arc::clone(&ports.session);
-        let response = decoded_call(request.id, request.params,
-            |query: harw_protocol::dod::OverviewRequest| port.dod_overview(query)).await;
+        let response = decoded_call(
+            request.id,
+            request.params,
+            |query: harw_protocol::dod::OverviewRequest| port.dod_overview(query),
+        )
+        .await;
         if response.error.is_some() {
             return Dispatched::Response(response);
         }
@@ -781,8 +808,8 @@ async fn dispatch_assistant(
         return review::execute(carrier, id, method.as_str(), params, granted).await;
     }
     match method.as_str() {
-        METHOD_SESSION_HELLO => {
-            Dispatched::Response(decoded_call(id, params, |mut params: HelloParams| async move {
+        METHOD_SESSION_HELLO => Dispatched::Response(
+            decoded_call(id, params, |mut params: HelloParams| async move {
                 let requested = |feature| params.features.iter().any(|offered| offered == feature);
                 if let Some(kind) = review::offered(&params) {
                     if !carrier.reader.presentation_available() {
@@ -854,7 +881,8 @@ async fn dispatch_assistant(
                         && requested(ASSISTANT_HISTORY_OBSERVATION_FEATURE)
                         && carrier.reader.observed_history_available(),
                     submit_status: requested(ASSISTANT_SUBMIT_STATUS_FEATURE)
-                        && carrier.bind_gate.is_some() && carrier.reader.submit_status_available(),
+                        && carrier.bind_gate.is_some()
+                        && carrier.reader.submit_status_available(),
                     job_status: requested(ASSISTANT_ACTIVITY_FEATURE)
                         && carrier.bind_gate.is_some()
                         && carrier.reader.job_status_available(),
@@ -871,27 +899,42 @@ async fn dispatch_assistant(
                     historical_receipt: false,
                     submit: false,
                 };
-                if (!features.presentation && !features.history && !features.submit_status
-                    && !features.job_status && !features.work_driver_status)
-                    || params.requested_caps.is_some_and(|caps| !caps.observe) {
+                if (!features.presentation
+                    && !features.history
+                    && !features.submit_status
+                    && !features.job_status
+                    && !features.work_driver_status)
+                    || params.requested_caps.is_some_and(|caps| !caps.observe)
+                {
                     return Err(PortError::Denied("Assistant feature unavailable".into()));
                 }
-                features.submit = features.history && requested(ASSISTANT_SUBMIT_FEATURE)
-                    && params.requested_caps.is_some_and(|caps| caps.observe && caps.steer)
-                    && carrier.bind_gate.is_some() && carrier.reader.submit_available();
-                params.requested_caps = Some(if features.submit { ASSISTANT_SUBMIT_CAPS } else { ClientCaps::OBSERVE });
+                features.submit = features.history
+                    && requested(ASSISTANT_SUBMIT_FEATURE)
+                    && params
+                        .requested_caps
+                        .is_some_and(|caps| caps.observe && caps.steer)
+                    && carrier.bind_gate.is_some()
+                    && carrier.reader.submit_available();
+                params.requested_caps = Some(if features.submit {
+                    ASSISTANT_SUBMIT_CAPS
+                } else {
+                    ClientCaps::OBSERVE
+                });
                 features.historical_receipt = features.submit_status
                     && requested(ASSISTANT_HISTORICAL_RECEIPT_FEATURE)
                     && carrier.reader.historical_receipt_available();
                 params.features.clear();
                 let mut ack = session.hello(params).await?;
-                if ack.granted != ClientCaps::OBSERVE && !(features.submit && ack.granted == ASSISTANT_SUBMIT_CAPS) {
+                if ack.granted != ClientCaps::OBSERVE
+                    && !(features.submit && ack.granted == ASSISTANT_SUBMIT_CAPS)
+                {
                     return Err(PortError::Denied("Assistant channel unavailable".into()));
                 }
                 features.submit &= ack.granted == ASSISTANT_SUBMIT_CAPS;
-                carrier.features.set(features).map_err(|_| {
-                    PortError::Protocol("Assistant hello already completed".into())
-                })?;
+                carrier
+                    .features
+                    .set(features)
+                    .map_err(|_| PortError::Protocol("Assistant hello already completed".into()))?;
                 ack.features = [
                     (features.presentation, ASSISTANT_PRESENTATION_FEATURE),
                     (features.discovery, ASSISTANT_DISCOVERY_FEATURE),
@@ -908,15 +951,27 @@ async fn dispatch_assistant(
                     ),
                     (features.submit, ASSISTANT_SUBMIT_FEATURE),
                     (features.history_part, ASSISTANT_HISTORY_PART_FEATURE),
-                    (features.history_observation, ASSISTANT_HISTORY_OBSERVATION_FEATURE),
-                ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
+                    (
+                        features.history_observation,
+                        ASSISTANT_HISTORY_OBSERVATION_FEATURE,
+                    ),
+                ]
+                .into_iter()
+                .filter(|(enabled, _)| *enabled)
+                .map(|(_, name)| name.into())
+                .collect();
                 Ok(ack)
-            }).await)
-        }
-        harw_protocol::endpoint::context::METHOD if negotiated.session_context && granted == ClientCaps::OBSERVE => {
+            })
+            .await,
+        ),
+        harw_protocol::endpoint::context::METHOD
+            if negotiated.session_context && granted == ClientCaps::OBSERVE =>
+        {
             endpoint::read_context(carrier, id, params).await
         }
-        harw_protocol::endpoint::METHOD if negotiated.endpoint && granted == ClientCaps::OBSERVE => {
+        harw_protocol::endpoint::METHOD
+            if negotiated.endpoint && granted == ClientCaps::OBSERVE =>
+        {
             endpoint::execute(carrier, id, params).await
         }
         METHOD_ASSISTANT_LIFECYCLE if negotiated.lifecycle && granted == ASSISTANT_SUBMIT_CAPS => {
@@ -928,7 +983,9 @@ async fn dispatch_assistant(
         METHOD_ASSISTANT_INBOX if negotiated.inbox && granted == ClientCaps::OBSERVE => {
             inbox::read(carrier, id, params).await
         }
-        METHOD_ASSISTANT_PERMISSIONS if negotiated.permissions && granted == ClientCaps::OBSERVE => {
+        METHOD_ASSISTANT_PERMISSIONS
+            if negotiated.permissions && granted == ClientCaps::OBSERVE =>
+        {
             permissions::read(carrier, id, params).await
         }
         METHOD_ASSISTANT_SETUP if negotiated.setup && granted == ClientCaps::OBSERVE => {
@@ -959,58 +1016,98 @@ async fn dispatch_assistant(
         }
         METHOD_ASSISTANT_PRESENTATION if granted.observe && negotiated.presentation => {
             let Ok(params) = serde_json::from_value::<AssistantPresentationRequest>(params) else {
-                return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant presentation request");
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant presentation request",
+                );
             };
             let requested = params.instance_id;
-            let response = carrier.reader.presentation(requested.clone()).await.and_then(|mut snapshot| {
-                if snapshot.instance.key.instance_id != requested {
-                    return Err(PortError::NotFound);
-                }
-                let history_current = negotiated.history && carrier.reader.history_available();
-                let can_read = history_current && snapshot.capabilities.contains(&AssistantCapability::ReadConversation);
-                let can_submit = negotiated.submit && can_read && carrier.reader.submit_available();
-                snapshot.capabilities.retain(|capability| {
-                    *capability == AssistantCapability::Discover
-                        || (can_read && *capability == AssistantCapability::ReadConversation)
-                        || (can_submit && *capability == AssistantCapability::SendMessage)
+            let response = carrier
+                .reader
+                .presentation(requested.clone())
+                .await
+                .and_then(|mut snapshot| {
+                    if snapshot.instance.key.instance_id != requested {
+                        return Err(PortError::NotFound);
+                    }
+                    let history_current = negotiated.history && carrier.reader.history_available();
+                    let can_read = history_current
+                        && snapshot
+                            .capabilities
+                            .contains(&AssistantCapability::ReadConversation);
+                    let can_submit =
+                        negotiated.submit && can_read && carrier.reader.submit_available();
+                    snapshot.capabilities.retain(|capability| {
+                        *capability == AssistantCapability::Discover
+                            || (can_read && *capability == AssistantCapability::ReadConversation)
+                            || (can_submit && *capability == AssistantCapability::SendMessage)
+                    });
+                    if !snapshot
+                        .capabilities
+                        .contains(&AssistantCapability::ReadConversation)
+                    {
+                        snapshot.unread_count = None;
+                    }
+                    snapshot.avatar = None;
+                    snapshot.validate().map_err(|_| {
+                        PortError::Protocol("invalid Assistant presentation".into())
+                    })?;
+                    Ok(snapshot)
                 });
-                if !snapshot.capabilities.contains(&AssistantCapability::ReadConversation) {
-                    snapshot.unread_count = None;
-                }
-                snapshot.avatar = None;
-                snapshot.validate().map_err(|_| PortError::Protocol("invalid Assistant presentation".into()))?;
-                Ok(snapshot)
-            });
             Dispatched::Response(encode(id, response))
         }
-        METHOD_ASSISTANT_HISTORY if granted.observe && negotiated.history
-            && carrier.reader.history_available() => {
+        METHOD_ASSISTANT_HISTORY
+            if granted.observe && negotiated.history && carrier.reader.history_available() =>
+        {
             let Ok(request) = serde_json::from_value::<AssistantHistoryRequest>(params) else {
-                return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant history request");
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant history request",
+                );
             };
             if request.validate().is_err() {
-                return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant history request");
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant history request",
+                );
             }
             let instance_id = request.instance_id.clone();
             let revision = request.config_revision;
             let limit = usize::from(request.limit.get());
-            let issue_proof = request.before.is_none() && negotiated.submit && carrier.reader.submit_available();
+            let issue_proof =
+                request.before.is_none() && negotiated.submit && carrier.reader.submit_available();
             let response = if negotiated.history_observation {
-                if !carrier.reader.observed_history_available() || !carrier.reader.history_part_available() {
+                if !carrier.reader.observed_history_available()
+                    || !carrier.reader.history_part_available()
+                {
                     return Dispatched::Response(port_error(id, &PortError::NotFound));
                 }
                 carrier.reader.observed_history(request, issue_proof).await
             } else {
-                carrier.reader.history(request, issue_proof).await.map(|private| PrivateResponse {
-                    value: AssistantObservedHistoryPage { page: private.value, observations: Vec::new() },
-                    guard: private.guard,
-                })
-            }.and_then(|mut private| {
+                carrier
+                    .reader
+                    .history(request, issue_proof)
+                    .await
+                    .map(|private| PrivateResponse {
+                        value: AssistantObservedHistoryPage {
+                            page: private.value,
+                            observations: Vec::new(),
+                        },
+                        guard: private.guard,
+                    })
+            }
+            .and_then(|mut private| {
                 let page = &mut private.value.page;
-                if page.instance.key.instance_id != instance_id || page.config_revision != revision {
+                if page.instance.key.instance_id != instance_id || page.config_revision != revision
+                {
                     return Err(PortError::NotFound);
                 }
-                if page.messages.len() > limit || (page.next.is_some() && page.messages.len() != limit) {
+                if page.messages.len() > limit
+                    || (page.next.is_some() && page.messages.len() != limit)
+                {
                     return Err(PortError::Protocol("invalid Assistant history page".into()));
                 }
                 if !issue_proof {
@@ -1142,27 +1239,45 @@ async fn dispatch_assistant(
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
-        METHOD_ASSISTANT_SUBMIT_STATUS if granted.observe && negotiated.submit_status
-            && carrier.reader.submit_status_available() => {
+        METHOD_ASSISTANT_SUBMIT_STATUS
+            if granted.observe
+                && negotiated.submit_status
+                && carrier.reader.submit_status_available() =>
+        {
             let Ok(request) = serde_json::from_value::<AssistantSubmitStatusRequest>(params) else {
-                return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant status request");
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant status request",
+                );
             };
             if request.validate().is_err()
                 || (request.historical.is_some() && !negotiated.historical_receipt)
             {
-                return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant status request");
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant status request",
+                );
             }
             let expected = request.clone();
-            let response = carrier.reader.submit_status(request).await.and_then(|private| {
-                let reply = &private.value;
-                if reply.instance != expected.instance || reply.config_revision != expected.config_revision
-                    || reply.request_id != expected.request_id
-                {
-                    return Err(PortError::NotFound);
-                }
-                reply.validate().map_err(|_| PortError::Protocol("invalid Assistant status reply".into()))?;
-                Ok(private)
-            });
+            let response = carrier
+                .reader
+                .submit_status(request)
+                .await
+                .and_then(|private| {
+                    let reply = &private.value;
+                    if reply.instance != expected.instance
+                        || reply.config_revision != expected.config_revision
+                        || reply.request_id != expected.request_id
+                    {
+                        return Err(PortError::NotFound);
+                    }
+                    reply.validate().map_err(|_| {
+                        PortError::Protocol("invalid Assistant status reply".into())
+                    })?;
+                    Ok(private)
+                });
             match response {
                 Ok(PrivateResponse { value, guard }) => Dispatched::GuardedResponse {
                     response: encode(id, Ok(value)),
@@ -1171,43 +1286,91 @@ async fn dispatch_assistant(
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
-        METHOD_ASSISTANT_SUBMIT if granted == ASSISTANT_SUBMIT_CAPS && negotiated.submit
-            && carrier.reader.submit_available() => {
+        METHOD_ASSISTANT_SUBMIT
+            if granted == ASSISTANT_SUBMIT_CAPS
+                && negotiated.submit
+                && carrier.reader.submit_available() =>
+        {
             let Ok(request) = serde_json::from_value::<AssistantSubmitRequest>(params) else {
-                return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant submit request");
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant submit request",
+                );
             };
             if request.validate().is_err() {
-                return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant submit request");
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant submit request",
+                );
             }
             let request_id = request.request_id.clone();
             match carrier.reader.submit(request).await {
-                Ok(AssistantSubmissionResponse::Completed { user_message, assistant_message, guard }) => {
+                Ok(AssistantSubmissionResponse::Completed {
+                    user_message,
+                    assistant_message,
+                    guard,
+                }) => {
                     let reply = AssistantSubmitReply {
                         request_id,
-                        outcome: AssistantSubmitOutcome::Completed { user_message, assistant_message },
+                        outcome: AssistantSubmitOutcome::Completed {
+                            user_message,
+                            assistant_message,
+                        },
                     };
                     if reply.validate().is_err() {
                         return Dispatched::Response(port_error(
-                            id, &PortError::Protocol("invalid Assistant submit reply".into()),
+                            id,
+                            &PortError::Protocol("invalid Assistant submit reply".into()),
                         ));
                     }
-                    Dispatched::GuardedResponse { response: encode(id, Ok(reply)), guard }
+                    Dispatched::GuardedResponse {
+                        response: encode(id, Ok(reply)),
+                        guard,
+                    }
                 }
                 Ok(AssistantSubmissionResponse::RefreshRequired) => Dispatched::Response(encode(
-                    id, Ok(AssistantSubmitReply { request_id, outcome: AssistantSubmitOutcome::RefreshRequired }),
+                    id,
+                    Ok(AssistantSubmitReply {
+                        request_id,
+                        outcome: AssistantSubmitOutcome::RefreshRequired,
+                    }),
                 )),
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
-        METHOD_ASSISTANT_CYCLE_PREVIEW | METHOD_ASSISTANT_CYCLE_START
-        | harw_protocol::endpoint::METHOD | harw_protocol::endpoint::context::METHOD
-        | METHOD_ASSISTANT_PERSONA_REVISION | METHOD_ASSISTANT_INBOX | METHOD_ASSISTANT_PERMISSIONS | METHOD_ASSISTANT_SETUP | METHOD_ASSISTANT_WORKBENCH | harw_protocol::methods::METHOD_ASSISTANT_LEARNING | harw_protocol::methods::METHOD_ASSISTANT_MEMORY | harw_protocol::methods::METHOD_ASSISTANT_PLANNING | harw_protocol::methods::METHOD_ASSISTANT_OUTREACH | harw_protocol::methods::METHOD_ASSISTANT_SCHEDULING | METHOD_ASSISTANT_SETTINGS | METHOD_ASSISTANT_LIFECYCLE
-        | METHOD_ASSISTANT_DISCOVERY | METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY
-        | METHOD_ASSISTANT_HISTORY_PART | METHOD_ASSISTANT_SUBMIT
-        | METHOD_ASSISTANT_SUBMIT_STATUS | METHOD_ASSISTANT_JOB_STATUS | METHOD_ASSISTANT_WORK_DRIVER_STATUS => {
+        METHOD_ASSISTANT_CYCLE_PREVIEW
+        | METHOD_ASSISTANT_CYCLE_START
+        | harw_protocol::endpoint::METHOD
+        | harw_protocol::endpoint::context::METHOD
+        | METHOD_ASSISTANT_PERSONA_REVISION
+        | METHOD_ASSISTANT_INBOX
+        | METHOD_ASSISTANT_PERMISSIONS
+        | METHOD_ASSISTANT_SETUP
+        | METHOD_ASSISTANT_WORKBENCH
+        | harw_protocol::methods::METHOD_ASSISTANT_LEARNING
+        | harw_protocol::methods::METHOD_ASSISTANT_MEMORY
+        | harw_protocol::methods::METHOD_ASSISTANT_PLANNING
+        | harw_protocol::methods::METHOD_ASSISTANT_OUTREACH
+        | harw_protocol::methods::METHOD_ASSISTANT_SCHEDULING
+        | METHOD_ASSISTANT_SETTINGS
+        | METHOD_ASSISTANT_LIFECYCLE
+        | METHOD_ASSISTANT_DISCOVERY
+        | METHOD_ASSISTANT_PRESENTATION
+        | METHOD_ASSISTANT_HISTORY
+        | METHOD_ASSISTANT_HISTORY_PART
+        | METHOD_ASSISTANT_SUBMIT
+        | METHOD_ASSISTANT_SUBMIT_STATUS
+        | METHOD_ASSISTANT_JOB_STATUS
+        | METHOD_ASSISTANT_WORK_DRIVER_STATUS => {
             rejected(id, error_codes::DENIED, "Assistant method unavailable")
         }
-        _ => rejected(id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel"),
+        _ => rejected(
+            id,
+            error_codes::METHOD_NOT_FOUND,
+            "method not admitted on this channel",
+        ),
     }
 }
 
@@ -1260,7 +1423,9 @@ async fn dispatch_agent_tools(
     granted: ClientCaps,
     request: RequestEnvelope,
 ) -> ResponseEnvelope {
-    let RequestEnvelope { id, method, params, .. } = request;
+    let RequestEnvelope {
+        id, method, params, ..
+    } = request;
     if method == METHOD_SESSION_HELLO {
         return match decode::<HelloParams>(&id, params) {
             Ok(params) if endpoint::offered(&params) => endpoint::unavailable(id),
@@ -1276,8 +1441,15 @@ async fn dispatch_agent_tools(
             Err(response) => *response,
         };
     }
-    if !matches!(method.as_str(), agent_tools::LIST | agent_tools::CALL | agent_tools::CANCEL) {
-        return error_response(id, error_codes::METHOD_NOT_FOUND, "unknown agent tool method");
+    if !matches!(
+        method.as_str(),
+        agent_tools::LIST | agent_tools::CALL | agent_tools::CANCEL
+    ) {
+        return error_response(
+            id,
+            error_codes::METHOD_NOT_FOUND,
+            "unknown agent tool method",
+        );
     }
     if !granted.tool_call {
         return error_response(id, error_codes::DENIED, "agent tool capability not granted");
@@ -1292,7 +1464,11 @@ async fn dispatch_agent_tools(
             Ok(params) => encode(id, port.cancel_bound_tool(params).await),
             Err(response) => *response,
         },
-        _ => error_response(id, error_codes::INVALID_PARAMS, "agent tool list takes no parameters"),
+        _ => error_response(
+            id,
+            error_codes::INVALID_PARAMS,
+            "agent tool list takes no parameters",
+        ),
     }
 }
 
@@ -1418,9 +1594,9 @@ async fn dispatch_with_background_results(
             match decode::<HelloParams>(&id, params) {
                 // Wake negotiation is reachable only from the authenticated
                 // DoD socket driver, never through an ordinary dispatch call.
-                Ok(params) if wake::requested(&params.features) => error_response(
-                    id, error_codes::DENIED, "DoD wake registration unavailable",
-                ),
+                Ok(params) if wake::requested(&params.features) => {
+                    error_response(id, error_codes::DENIED, "DoD wake registration unavailable")
+                }
                 Ok(params) if endpoint::offered(&params) => endpoint::unavailable(id),
                 Ok(params) if cycle::offered(&params) => cycle::unavailable(id),
                 Ok(params) if settings::offered(&params) => settings::unavailable(id),
@@ -1429,7 +1605,9 @@ async fn dispatch_with_background_results(
                 Ok(params) if setup::offered(&params) => setup::unavailable(id),
                 Ok(params) if workbench::offered(&params) => workbench::unavailable(id),
                 Ok(params) if review::offered(&params).is_some() => review::unavailable(id),
-                Ok(params) if persona_revision::offered(&params) => persona_revision::unavailable(id),
+                Ok(params) if persona_revision::offered(&params) => {
+                    persona_revision::unavailable(id)
+                }
                 Ok(params) => encode(id, port.hello(params).await),
                 Err(response) => *response,
             }
@@ -1471,14 +1649,12 @@ async fn dispatch_with_background_results(
         METHOD_SESSION_HISTORY => match decode::<HistoryParams>(&id, params) {
             Ok(params) => encode(
                 id,
-                port.history(params)
-                    .await
-                    .map(|mut frames| {
-                        for frame in &mut frames {
-                            crate::codec::project_background_result(frame, background_results);
-                        }
-                        HistoryResult { frames }
-                    }),
+                port.history(params).await.map(|mut frames| {
+                    for frame in &mut frames {
+                        crate::codec::project_background_result(frame, background_results);
+                    }
+                    HistoryResult { frames }
+                }),
             ),
             Err(response) => *response,
         },
@@ -1554,7 +1730,11 @@ async fn dispatch_with_background_results(
         }
         harw_protocol::methods::METHOD_CLOUD_FILES => match serde_json::from_value(params) {
             Ok(command) => encode(id, port.cloud_files(command).await),
-            Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid Cloud Files command"),
+            Err(_) => error_response(
+                id,
+                error_codes::INVALID_PARAMS,
+                "invalid Cloud Files command",
+            ),
         },
         harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK => match serde_json::from_value(params) {
             Ok(request) if !id.is_empty() && id.len() <= crate::file_chunk::MAX_ID => {
@@ -1590,14 +1770,24 @@ async fn dispatch_with_background_results(
             decoded_call(id, params, |params: SubmitParams| port.submit(params)).await
         }
         harw_protocol::fleet_turn::METHOD => {
-            decoded_call(id, params, |params: harw_protocol::fleet_turn::FleetTurnRequest| {
-                port.submit_fleet_turn(params)
-            }).await
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::fleet_turn::FleetTurnRequest| {
+                    port.submit_fleet_turn(params)
+                },
+            )
+            .await
         }
         harw_protocol::fleet_turn::RECEIPT_METHOD => {
-            decoded_call(id, params, |prior: harw_protocol::fleet_turn::FleetTurnReceiptRef| {
-                port.fleet_turn_receipt(prior)
-            }).await
+            decoded_call(
+                id,
+                params,
+                |prior: harw_protocol::fleet_turn::FleetTurnReceiptRef| {
+                    port.fleet_turn_receipt(prior)
+                },
+            )
+            .await
         }
         METHOD_TURN_INTERRUPT => {
             decoded_call(id, params, |params: InterruptParams| port.interrupt(params)).await
@@ -1663,9 +1853,12 @@ async fn dispatch_with_background_results(
             .await
         }
         harw_protocol::channel::METHOD_ATTACHMENT_READ => {
-            decoded_call(id, params, |params: harw_protocol::channel::AttachmentRead| {
-                port.attachment_read(params)
-            }).await
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::channel::AttachmentRead| port.attachment_read(params),
+            )
+            .await
         }
         harw_protocol::methods::METHOD_FILE_READ => {
             decoded_call(
@@ -1813,12 +2006,14 @@ async fn dispatch_with_background_results(
         harw_protocol::channel::METHOD_JOB_EVENTS => {
             decoded_call(id, params, |params: harw_protocol::channel::JobEvents| {
                 port.job_events(params)
-            }).await
+            })
+            .await
         }
         harw_protocol::channel::METHOD_JOB_CONTROL => {
             decoded_call(id, params, |params: harw_protocol::channel::JobControl| {
                 port.job_control(params)
-            }).await
+            })
+            .await
         }
         METHOD_JOBS_LIST => {
             decoded_call(id, null_to_object(params), |params: JobsListParams| {
@@ -2119,8 +2314,8 @@ fn internal(id: String, error: &serde_json::Error) -> ResponseEnvelope {
 
 #[cfg(test)]
 mod tests {
-    mod session_context;
     mod history_part;
+    mod session_context;
 
     use std::sync::Mutex;
 
@@ -2487,7 +2682,10 @@ mod tests {
 
     #[tokio::test]
     async fn assistant_dispatch_is_exact_and_presentation_only() -> TestResult {
-        use std::{num::NonZeroU64, sync::atomic::{AtomicUsize, Ordering}};
+        use std::{
+            num::NonZeroU64,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
 
         use harw_protocol::uia::{
             AssistantAvailability, AssistantInstanceKey, AssistantInstanceRef, AssistantScope,
@@ -2582,7 +2780,11 @@ mod tests {
                 })
             }
 
-            fn history(&self, _: AssistantHistoryRequest, _: bool) -> PortFuture<'_, PrivateResponse<AssistantHistoryPage>> {
+            fn history(
+                &self,
+                _: AssistantHistoryRequest,
+                _: bool,
+            ) -> PortFuture<'_, PrivateResponse<AssistantHistoryPage>> {
                 self.history_calls.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async {
                     Ok(PrivateResponse {
@@ -2642,73 +2844,113 @@ mod tests {
         let regular = Ports::session_only(session.clone());
         let selected = Ports::assistant_only(session.clone(), reader.clone());
         let call = |method, params| request(method, params);
-        let presentation = || call(METHOD_ASSISTANT_PRESENTATION, json!({"instance_id": "uia-1"}));
+        let presentation = || {
+            call(
+                METHOD_ASSISTANT_PRESENTATION,
+                json!({"instance_id": "uia-1"}),
+            )
+        };
 
         let reply = plain(dispatch_ports(&regular, ClientCaps::OBSERVE, presentation()).await)?;
         assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
         let reply = plain(dispatch_ports(&selected, ClientCaps::NONE, presentation()).await)?;
         assert_eq!(error_code(&reply), Some(error_codes::DENIED));
         for method in [METHOD_SESSION_LIST, METHOD_TURN_SUBMIT] {
-            let reply = plain(dispatch_ports(&selected, ClientCaps::OBSERVE, call(method, json!({}))).await)?;
+            let reply = plain(
+                dispatch_ports(&selected, ClientCaps::OBSERVE, call(method, json!({}))).await,
+            )?;
             assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
         }
         assert_eq!(reader.calls.load(Ordering::Relaxed), 0);
         assert!(session.calls().is_empty());
 
-        let hello = call(METHOD_SESSION_HELLO, json!({
-            "client_label": "fixture", "wire_minor": 1,
-            "features": [ASSISTANT_PRESENTATION_FEATURE, "other"],
-        }));
+        let hello = call(
+            METHOD_SESSION_HELLO,
+            json!({
+                "client_label": "fixture", "wire_minor": 1,
+                "features": [ASSISTANT_PRESENTATION_FEATURE, "other"],
+            }),
+        );
         let reply = plain(dispatch_ports(&selected, ClientCaps::NONE, hello).await)?;
-        let ack: HelloAck = ctx(serde_json::from_value(reply.result.ok_or("missing hello")?), "hello")?;
+        let ack: HelloAck = ctx(
+            serde_json::from_value(reply.result.ok_or("missing hello")?),
+            "hello",
+        )?;
         assert_eq!(ack.features, vec![ASSISTANT_PRESENTATION_FEATURE]);
         assert_eq!(ack.granted, ClientCaps::OBSERVE);
 
-        let invalid = call(METHOD_ASSISTANT_PRESENTATION, json!({"instance_id": "uia-1", "owner": "other"}));
+        let invalid = call(
+            METHOD_ASSISTANT_PRESENTATION,
+            json!({"instance_id": "uia-1", "owner": "other"}),
+        );
         let reply = plain(dispatch_ports(&selected, ack.granted, invalid).await)?;
         assert_eq!(error_code(&reply), Some(error_codes::INVALID_PARAMS));
-        let mismatch = call(METHOD_ASSISTANT_PRESENTATION, json!({"instance_id": "uia-2"}));
+        let mismatch = call(
+            METHOD_ASSISTANT_PRESENTATION,
+            json!({"instance_id": "uia-2"}),
+        );
         let reply = plain(dispatch_ports(&selected, ack.granted, mismatch).await)?;
         assert_eq!(error_code(&reply), Some(error_codes::NOT_FOUND));
         let reply = plain(dispatch_ports(&selected, ack.granted, presentation()).await)?;
         let snapshot: AssistantPresentationSnapshot = ctx(
-            serde_json::from_value(reply.result.ok_or("missing presentation")?), "presentation",
+            serde_json::from_value(reply.result.ok_or("missing presentation")?),
+            "presentation",
         )?;
         assert_eq!(snapshot.capabilities, vec![AssistantCapability::Discover]);
         assert!(snapshot.unread_count.is_none());
         assert_eq!(reader.calls.load(Ordering::Relaxed), 2);
         assert_eq!(session.calls(), vec!["hello"]);
 
-        let history = || call(METHOD_ASSISTANT_HISTORY, json!({
-            "instance_id": "uia-1", "config_revision": 1, "limit": 8,
-        }));
+        let history = || {
+            call(
+                METHOD_ASSISTANT_HISTORY,
+                json!({
+                    "instance_id": "uia-1", "config_revision": 1, "limit": 8,
+                }),
+            )
+        };
         let reply = plain(dispatch_ports(&regular, ClientCaps::OBSERVE, history()).await)?;
         assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
         let reply = plain(dispatch_ports(&selected, ack.granted, history()).await)?;
         assert_eq!(error_code(&reply), Some(error_codes::DENIED));
         assert_eq!(reader.history_calls.load(Ordering::Relaxed), 0);
 
-        let history_carrier = Ports::assistant_only(Arc::new(FakePort::new(false)?), reader.clone());
-        let hello = call(METHOD_SESSION_HELLO, json!({
-            "client_label": "fixture", "wire_minor": 1, "features": [ASSISTANT_HISTORY_FEATURE],
-        }));
+        let history_carrier =
+            Ports::assistant_only(Arc::new(FakePort::new(false)?), reader.clone());
+        let hello = call(
+            METHOD_SESSION_HELLO,
+            json!({
+                "client_label": "fixture", "wire_minor": 1, "features": [ASSISTANT_HISTORY_FEATURE],
+            }),
+        );
         let reply = plain(dispatch_ports(&history_carrier, ClientCaps::NONE, hello).await)?;
-        let ack: HelloAck = ctx(serde_json::from_value(reply.result.ok_or("missing hello")?), "hello")?;
+        let ack: HelloAck = ctx(
+            serde_json::from_value(reply.result.ok_or("missing hello")?),
+            "hello",
+        )?;
         assert_eq!(ack.features, vec![ASSISTANT_HISTORY_FEATURE]);
         let reply = plain(dispatch_ports(&history_carrier, ack.granted, presentation()).await)?;
         assert_eq!(error_code(&reply), Some(error_codes::DENIED));
-        let invalid = call(METHOD_ASSISTANT_HISTORY, json!({
-            "instance_id": "uia-1", "config_revision": 1, "limit": 9,
-        }));
+        let invalid = call(
+            METHOD_ASSISTANT_HISTORY,
+            json!({
+                "instance_id": "uia-1", "config_revision": 1, "limit": 9,
+            }),
+        );
         let reply = plain(dispatch_ports(&history_carrier, ack.granted, invalid).await)?;
         assert_eq!(error_code(&reply), Some(error_codes::INVALID_PARAMS));
-        let mismatch = call(METHOD_ASSISTANT_HISTORY, json!({
-            "instance_id": "uia-1", "config_revision": 2, "limit": 8,
-        }));
+        let mismatch = call(
+            METHOD_ASSISTANT_HISTORY,
+            json!({
+                "instance_id": "uia-1", "config_revision": 2, "limit": 8,
+            }),
+        );
         let reply = plain(dispatch_ports(&history_carrier, ack.granted, mismatch).await)?;
         assert_eq!(error_code(&reply), Some(error_codes::NOT_FOUND));
         let dispatched = dispatch_ports(&history_carrier, ack.granted, history()).await;
-        assert!(matches!(dispatched, Dispatched::GuardedResponse { response, .. } if response.error.is_none()));
+        assert!(
+            matches!(dispatched, Dispatched::GuardedResponse { response, .. } if response.error.is_none())
+        );
         assert_eq!(reader.history_calls.load(Ordering::Relaxed), 2);
 
         let status_request = AssistantSubmitStatusRequest {
@@ -2717,37 +2959,65 @@ mod tests {
             request_id: "original-user-request".into(),
             historical: None,
         };
-        let request_value = ctx(serde_json::to_value(&status_request), "encode receipt query")?;
-        let reply = plain(dispatch_ports(
-            &regular, ClientCaps::OBSERVE, call(METHOD_ASSISTANT_SUBMIT_STATUS, request_value.clone()),
-        ).await)?;
+        let request_value = ctx(
+            serde_json::to_value(&status_request),
+            "encode receipt query",
+        )?;
+        let reply = plain(
+            dispatch_ports(
+                &regular,
+                ClientCaps::OBSERVE,
+                call(METHOD_ASSISTANT_SUBMIT_STATUS, request_value.clone()),
+            )
+            .await,
+        )?;
         assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
-        let reply = plain(dispatch_ports(
-            &history_carrier, ack.granted, call(METHOD_ASSISTANT_SUBMIT_STATUS, request_value.clone()),
-        ).await)?;
+        let reply = plain(
+            dispatch_ports(
+                &history_carrier,
+                ack.granted,
+                call(METHOD_ASSISTANT_SUBMIT_STATUS, request_value.clone()),
+            )
+            .await,
+        )?;
         assert_eq!(error_code(&reply), Some(error_codes::DENIED));
 
         let receipt_carrier = Ports::assistant_with_carrier_gate(
-            Arc::new(FakePort::new(false)?), reader.clone(), |_| {},
+            Arc::new(FakePort::new(false)?),
+            reader.clone(),
+            |_| {},
         );
-        let hello = call(METHOD_SESSION_HELLO, json!({
-            "client_label": "fixture", "wire_minor": 1, "features": [ASSISTANT_SUBMIT_STATUS_FEATURE],
-        }));
+        let hello = call(
+            METHOD_SESSION_HELLO,
+            json!({
+                "client_label": "fixture", "wire_minor": 1, "features": [ASSISTANT_SUBMIT_STATUS_FEATURE],
+            }),
+        );
         let reply = plain(dispatch_ports(&receipt_carrier, ClientCaps::NONE, hello).await)?;
-        let ack: HelloAck = ctx(serde_json::from_value(reply.result.ok_or("missing hello")?), "hello")?;
+        let ack: HelloAck = ctx(
+            serde_json::from_value(reply.result.ok_or("missing hello")?),
+            "hello",
+        )?;
         assert_eq!(ack.features, vec![ASSISTANT_SUBMIT_STATUS_FEATURE]);
         assert_eq!(ack.granted, ClientCaps::OBSERVE);
         let dispatched = dispatch_ports(
-            &receipt_carrier, ack.granted, call(METHOD_ASSISTANT_SUBMIT_STATUS, request_value),
-        ).await;
+            &receipt_carrier,
+            ack.granted,
+            call(METHOD_ASSISTANT_SUBMIT_STATUS, request_value),
+        )
+        .await;
         let Dispatched::GuardedResponse { response, .. } = dispatched else {
             return Err("status reply must remain private".into());
         };
         let reply: AssistantSubmitStatusReply = ctx(
-            serde_json::from_value(response.result.ok_or("missing status")?), "decode receipt reply",
+            serde_json::from_value(response.result.ok_or("missing status")?),
+            "decode receipt reply",
         )?;
         assert_eq!(reply.request_id, status_request.request_id);
-        assert!(matches!(reply.status, harw_protocol::uia::AssistantSubmitStatus::Unknown));
+        assert!(matches!(
+            reply.status,
+            harw_protocol::uia::AssistantSubmitStatus::Unknown
+        ));
 
         let activity_request = AssistantJobStatusRequest {
             instance: reader.snapshot.instance.clone(),
@@ -2778,8 +3048,11 @@ mod tests {
         )?;
         assert_eq!(error_code(&reply), Some(error_codes::DENIED));
 
-        let activity_carrier =
-            Ports::assistant_with_carrier_gate(Arc::new(FakePort::new(false)?), reader.clone(), |_| {});
+        let activity_carrier = Ports::assistant_with_carrier_gate(
+            Arc::new(FakePort::new(false)?),
+            reader.clone(),
+            |_| {},
+        );
         let hello = call(
             METHOD_SESSION_HELLO,
             json!({
@@ -2910,7 +3183,10 @@ mod tests {
                 self.armed.load(Ordering::Acquire)
             }
 
-            fn submit(&self, _: AssistantSubmitRequest) -> PortFuture<'_, AssistantSubmissionResponse> {
+            fn submit(
+                &self,
+                _: AssistantSubmitRequest,
+            ) -> PortFuture<'_, AssistantSubmissionResponse> {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async { Ok(AssistantSubmissionResponse::RefreshRequired) })
             }
@@ -2920,23 +3196,37 @@ mod tests {
         let selected = || -> TestResult<Ports> {
             let current = reader.clone();
             Ok(Ports::assistant_with_carrier_gate(
-                Arc::new(FakePort::new(false)?), reader.clone(),
+                Arc::new(FakePort::new(false)?),
+                reader.clone(),
                 move |_| current.armed.store(true, Ordering::Release),
             ))
         };
-        let hello = || request(METHOD_SESSION_HELLO, json!({
-            "client_label": "fixture", "wire_minor": 1,
-            "features": [ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_FEATURE],
-            "requested_caps": ASSISTANT_SUBMIT_CAPS,
-        }));
-        let submit = || request(METHOD_ASSISTANT_SUBMIT, json!({
-            "instance_id": "uia-1", "config_revision": 2, "request_id": "request-1",
-            "proof": harw_types::ContentDigest::of(b"opaque proof"), "text": "hello",
-        }));
+        let hello = || {
+            request(
+                METHOD_SESSION_HELLO,
+                json!({
+                    "client_label": "fixture", "wire_minor": 1,
+                    "features": [ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_FEATURE],
+                    "requested_caps": ASSISTANT_SUBMIT_CAPS,
+                }),
+            )
+        };
+        let submit = || {
+            request(
+                METHOD_ASSISTANT_SUBMIT,
+                json!({
+                    "instance_id": "uia-1", "config_revision": 2, "request_id": "request-1",
+                    "proof": harw_types::ContentDigest::of(b"opaque proof"), "text": "hello",
+                }),
+            )
+        };
 
         let read_only = selected()?;
         let reply = plain(dispatch_ports(&read_only, ClientCaps::NONE, hello()).await)?;
-        let ack: HelloAck = ctx(serde_json::from_value(reply.result.ok_or("missing hello")?), "hello")?;
+        let ack: HelloAck = ctx(
+            serde_json::from_value(reply.result.ok_or("missing hello")?),
+            "hello",
+        )?;
         assert_eq!(ack.features, vec![ASSISTANT_HISTORY_FEATURE]);
         assert_eq!(ack.granted, ClientCaps::OBSERVE);
         let reply = plain(dispatch_ports(&read_only, ack.granted, submit()).await)?;
@@ -2946,13 +3236,25 @@ mod tests {
         let interactive = selected()?;
         interactive.carrier_binder().ok_or("missing binder")?(Arc::new(|write| write()));
         let reply = plain(dispatch_ports(&interactive, ClientCaps::NONE, hello()).await)?;
-        let ack: HelloAck = ctx(serde_json::from_value(reply.result.ok_or("missing hello")?), "hello")?;
+        let ack: HelloAck = ctx(
+            serde_json::from_value(reply.result.ok_or("missing hello")?),
+            "hello",
+        )?;
         assert_eq!(ack.granted, ASSISTANT_SUBMIT_CAPS);
-        assert_eq!(ack.features, vec![ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_FEATURE]);
+        assert_eq!(
+            ack.features,
+            vec![ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_FEATURE]
+        );
         let reply = plain(dispatch_ports(&interactive, ack.granted, submit()).await)?;
-        let result: AssistantSubmitReply = ctx(serde_json::from_value(reply.result.ok_or("missing outcome")?), "submit")?;
+        let result: AssistantSubmitReply = ctx(
+            serde_json::from_value(reply.result.ok_or("missing outcome")?),
+            "submit",
+        )?;
         assert_eq!(result.request_id, "request-1");
-        assert!(matches!(result.outcome, AssistantSubmitOutcome::RefreshRequired));
+        assert!(matches!(
+            result.outcome,
+            AssistantSubmitOutcome::RefreshRequired
+        ));
         assert_eq!(reader.calls.load(Ordering::Relaxed), 1);
         Ok(())
     }

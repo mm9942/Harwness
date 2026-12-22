@@ -31,8 +31,8 @@ mod operator_routes;
 pub use operator_routes::{AssistantOperatorRoute, AssistantRouteInput, AssistantRouteStatus};
 mod permissions;
 pub use permissions::{AssistantPermissionsReply, AssistantPermissionsRequest};
-mod setup;
 mod learning;
+mod setup;
 pub use learning::{
     ASSISTANT_LEARNING_MAX_ROWS, AssistantLearningAction, AssistantLearningField,
     AssistantLearningProposal, AssistantLearningReply, AssistantLearningRequest,
@@ -40,15 +40,16 @@ pub use learning::{
 };
 mod memory;
 pub use memory::{
-    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryReply,
-    AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRight, AssistantMemoryRow,
-    AssistantMemorySource,
+    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, AssistantMemoryAccess, AssistantMemoryAction,
+    AssistantMemoryReply, AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRight,
+    AssistantMemoryRow, AssistantMemorySource,
 };
 mod outreach;
 pub use outreach::{
-    ASSISTANT_OUTREACH_MAX_CONTACTS, ASSISTANT_OUTREACH_PAUSE_HOURS, ASSISTANT_OUTREACH_REVIEW_SECS,
-    AssistantOutreachAction, AssistantOutreachChange, AssistantOutreachContact, AssistantOutreachReply,
-    AssistantOutreachRequest, AssistantOutreachResult,
+    ASSISTANT_OUTREACH_MAX_CONTACTS, ASSISTANT_OUTREACH_PAUSE_HOURS,
+    ASSISTANT_OUTREACH_REVIEW_SECS, AssistantOutreachAction, AssistantOutreachChange,
+    AssistantOutreachContact, AssistantOutreachReply, AssistantOutreachRequest,
+    AssistantOutreachResult,
 };
 mod planning;
 pub use planning::{
@@ -56,33 +57,34 @@ pub use planning::{
     AssistantGoalRow, AssistantPlanRow, AssistantPlanningAction, AssistantPlanningChange,
     AssistantPlanningReply, AssistantPlanningRequest, AssistantPlanningResult, AssistantTaskRow,
 };
-mod workbench;
 mod scheduling;
+mod workbench;
 pub use scheduling::{
-    ASSISTANT_SCHEDULING_PAGE, ASSISTANT_SCHEDULING_REVIEW_SECS, ASSISTANT_REMINDER_BYTES,
+    ASSISTANT_REMINDER_BYTES, ASSISTANT_SCHEDULING_PAGE, ASSISTANT_SCHEDULING_REVIEW_SECS,
     AssistantScheduleChange, AssistantSchedulingAction, AssistantSchedulingReply,
     AssistantSchedulingRequest, AssistantSchedulingResult,
-};
-pub use workbench::{
-    ASSISTANT_NOTE_BYTES, ASSISTANT_WORKBENCH_PAGE, AssistantNoteAuthor, AssistantNoteRow,
-    AssistantScheduleKind, AssistantScheduleRow, AssistantScheduleStatus,
-    AssistantWorkbenchAction, AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult,
 };
 pub use setup::{
     AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupReply, AssistantSetupRequest,
 };
-mod persona_revision;
+pub use workbench::{
+    ASSISTANT_NOTE_BYTES, ASSISTANT_WORKBENCH_PAGE, AssistantNoteAuthor, AssistantNoteRow,
+    AssistantScheduleKind, AssistantScheduleRow, AssistantScheduleStatus, AssistantWorkbenchAction,
+    AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult,
+};
 mod lifecycle;
+mod persona_revision;
 pub use lifecycle::{
-    AssistantLifecycleAction, AssistantLifecycleChange, AssistantLifecycleReply, AssistantLifecycleRequest,
+    AssistantLifecycleAction, AssistantLifecycleChange, AssistantLifecycleReply,
+    AssistantLifecycleRequest,
 };
 mod settings;
 pub use settings::{
-    AssistantModelChoice, AssistantSettingsChange, AssistantSettingsReply, AssistantSettingsRequest,
-    MAX_ASSISTANT_MODEL_CHOICES,
+    AssistantModelChoice, AssistantSettingsChange, AssistantSettingsReply,
+    AssistantSettingsRequest, MAX_ASSISTANT_MODEL_CHOICES,
 };
-mod receipt_wire;
 mod note_suggestion;
+mod receipt_wire;
 pub use note_suggestion::AssistantNoteSuggestion;
 mod submit_wire;
 mod work_reference;
@@ -90,11 +92,11 @@ pub use activity_wire::{
     AssistantCycleResult, AssistantJobState, AssistantJobStatusReply, AssistantJobStatusRequest,
 };
 pub use history_wire::{
-    AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartRequest,
-    AssistantHistoryRecordedAt, AssistantHistoryRequest, AssistantHistoryRole,
-    AssistantObservedHistoryPage, AssistantRecordedItem,
-    AssistantHistoryToken, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
-    MAX_ASSISTANT_HISTORY_TEXT_BYTES,
+    AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPart,
+    AssistantHistoryPartRequest, AssistantHistoryRecordedAt, AssistantHistoryRequest,
+    AssistantHistoryRole, AssistantHistoryToken, AssistantObservedHistoryPage,
+    AssistantRecordedItem, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES,
+    MAX_ASSISTANT_HISTORY_PAGE_MESSAGES, MAX_ASSISTANT_HISTORY_TEXT_BYTES,
 };
 pub use persona_revision::{AssistantPersonaRevisionReply, AssistantPersonaRevisionRequest};
 pub use receipt_wire::{
@@ -104,8 +106,8 @@ pub use receipt_wire::{
 pub use submit_wire::{
     AssistantSubmitOutcome, AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
     MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
-    is_personal_author_item_id, personal_author_item_id,
-    is_personal_interaction_item_id, personal_interaction_item_id,
+    is_personal_author_item_id, is_personal_interaction_item_id, personal_author_item_id,
+    personal_interaction_item_id,
 };
 pub use work_reference::{AssistantOwnerWorkReference, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES};
 
@@ -310,7 +312,8 @@ impl AssistantPresentationSnapshot {
         let mut seen = HashSet::new();
         if self.capabilities.iter().any(|action| !seen.insert(*action))
             || !seen.contains(&AssistantCapability::Discover)
-            || (self.unread_count.is_some() && !seen.contains(&AssistantCapability::ReadConversation))
+            || (self.unread_count.is_some()
+                && !seen.contains(&AssistantCapability::ReadConversation))
         {
             return Err(UiaProtocolError::Capabilities);
         }
@@ -390,16 +393,16 @@ pub struct DiscoveryPage {
     pub next: Option<DiscoveryCursor>,
 }
 
-fn deserialize_capabilities<'de, D>(
-    deserializer: D,
-) -> Result<Vec<AssistantCapability>, D::Error>
+fn deserialize_capabilities<'de, D>(deserializer: D) -> Result<Vec<AssistantCapability>, D::Error>
 where
     D: Deserializer<'de>,
 {
     deserialize_rows::<_, _, MAX_CAPABILITIES>(deserializer)
 }
 
-fn deserialize_entries<'de, D>(deserializer: D) -> Result<Vec<AssistantPresentationSnapshot>, D::Error>
+fn deserialize_entries<'de, D>(
+    deserializer: D,
+) -> Result<Vec<AssistantPresentationSnapshot>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -457,7 +460,10 @@ impl DiscoveryPage {
 
     pub fn validate_for(&self, request: &DiscoveryRequest) -> Result<(), UiaProtocolError> {
         if self.entries.len() > usize::from(request.limit.get())
-            || self.next.as_ref().is_some_and(|next| request.cursor.as_ref() == Some(next))
+            || self
+                .next
+                .as_ref()
+                .is_some_and(|next| request.cursor.as_ref() == Some(next))
         {
             return Err(UiaProtocolError::Page);
         }
@@ -512,9 +518,9 @@ fn opaque_token(text: &str) -> bool {
 fn activity_work_id(text: &str) -> bool {
     text.len() <= MAX_SCOPE_ID_BYTES
         && !matches!(text, "" | "." | "..")
-        && text.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
-        })
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
 fn scope_id(text: &str) -> bool {
@@ -526,7 +532,9 @@ fn scope_id(text: &str) -> bool {
 #[must_use]
 pub fn is_safe_display_name(name: &str) -> bool {
     safe_text(name, MAX_DISPLAY_NAME_CHARS)
-        && name.chars().any(|ch| !ch.is_whitespace() && !matches!(ch, '\u{200c}' | '\u{200d}'))
+        && name
+            .chars()
+            .any(|ch| !ch.is_whitespace() && !matches!(ch, '\u{200c}' | '\u{200d}'))
 }
 
 fn safe_text(text: &str, max_chars: usize) -> bool {

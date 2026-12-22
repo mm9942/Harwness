@@ -31,7 +31,9 @@ pub fn is_personal_interaction_item_id(id: &ItemId) -> bool {
         .strip_prefix(PERSONAL_INTERACTION_PREFIX)
         .is_some_and(|suffix| {
             suffix.len() == 64
-                && suffix.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                && suffix
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         })
 }
 
@@ -88,7 +90,10 @@ impl AssistantSubmitRequest {
         if !valid_request_id(&self.request_id)
             || self.text.len() > MAX_ASSISTANT_SUBMIT_TEXT_BYTES
             || self.text.trim().is_empty()
-            || self.text.chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            || self
+                .text
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
         {
             return Err(UiaProtocolError::Submit);
         }
@@ -121,8 +126,13 @@ impl AssistantSubmitReply {
         if !valid_request_id(&self.request_id) {
             return Err(UiaProtocolError::Submit);
         }
-        if let AssistantSubmitOutcome::Completed { user_message, assistant_message } = &self.outcome
-            && (user_message == assistant_message || !valid_item(user_message) || !valid_item(assistant_message))
+        if let AssistantSubmitOutcome::Completed {
+            user_message,
+            assistant_message,
+        } = &self.outcome
+            && (user_message == assistant_message
+                || !valid_item(user_message)
+                || !valid_item(assistant_message))
         {
             return Err(UiaProtocolError::Submit);
         }
@@ -138,7 +148,7 @@ pub(super) fn valid_item(value: &ItemId) -> bool {
     let value = value.as_str();
     !value.is_empty()
         && value.len() <= 128
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
-        })
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }

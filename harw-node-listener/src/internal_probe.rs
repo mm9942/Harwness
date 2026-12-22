@@ -4,14 +4,17 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use harw_node_transport::{
-    AuthHubNodeSigner, AuthHubSign, LivePinnedPeers, LocalNode, NodeBody, NodeIdentity, NodeTransportServer, OwnerProcessChannelBinding,
-    PinnedPeers, ServerOptions, TranscriptWrappedVerifier, node_key_fingerprint,
-    owner_process_channel_binding_of, peer_of,
+    AuthHubNodeSigner, AuthHubSign, LivePinnedPeers, LocalNode, NodeBody, NodeIdentity,
+    NodeTransportServer, OwnerProcessChannelBinding, PinnedPeers, ServerOptions,
+    TranscriptWrappedVerifier, node_key_fingerprint, owner_process_channel_binding_of, peer_of,
 };
 use harw_onion::rotation::LocatorVersion;
 use harw_onion::{AcceptedOnionStream, OnionPlane, OnionPublication, OnionServiceId};
@@ -19,8 +22,8 @@ use harw_protocol::internal_probe::{InternalProbeReply, MAX_INTERNAL_PROBE_RESPO
 use harw_types::{ContentDigest, NodeId};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt as _;
-use tokio::sync::watch;
 use hyper::body::{Body as _, Incoming};
+use tokio::sync::watch;
 
 use crate::{ListenerError, box_response, status};
 
@@ -36,13 +39,16 @@ pub mod child_info_broker;
 #[cfg(feature = "onion-child-info-broker")]
 mod grant_deadline;
 mod rollover;
+use attempt_child_info::Attempts;
 pub use attempt_child_info::ChildInfoAttemptRegistration;
 pub use child_info::{
     InternalPeerAdmission, InternalSealedChildInfoHandler, SealedChildInfoIntakeOutcome,
     SealedChildInfoReceiptOutcome,
 };
-use attempt_child_info::Attempts;
-pub use rollover::{InternalCandidateOwner, InternalCandidateRoute, InternalCommitRequest, InternalStageObservation, InternalStageRequest};
+pub use rollover::{
+    InternalCandidateOwner, InternalCandidateRoute, InternalCommitRequest,
+    InternalStageObservation, InternalStageRequest,
+};
 
 /// The authenticated readiness path.
 pub use harw_protocol::internal_probe::INTERNAL_PROBE_PATH;
@@ -98,7 +104,9 @@ impl InternalProbeIntake {
         let client_key = node_key_fingerprint(&client.public_key)
             .ok_or_else(|| ListenerError::Host("invalid client service identity".into()))?;
         if client.node_id == identity.node_id || client_key == local {
-            return Err(ListenerError::Host("client and internal identities overlap".into()));
+            return Err(ListenerError::Host(
+                "client and internal identities overlap".into(),
+            ));
         }
         let mut pinned = HashMap::new();
         let mut keys = HashSet::new();
@@ -106,13 +114,20 @@ impl InternalProbeIntake {
         for (node, key) in pins {
             let hash = node_key_fingerprint(&key)
                 .ok_or_else(|| ListenerError::Host("invalid internal peer key".into()))?;
-            if pinned.len() >= MAX_PEERS || node == identity.node_id || node == client.node_id
-                || hash == local || hash == client_key || !keys.insert(hash)
+            if pinned.len() >= MAX_PEERS
+                || node == identity.node_id
+                || node == client.node_id
+                || hash == local
+                || hash == client_key
+                || !keys.insert(hash)
                 || pinned.insert(node.clone(), hash).is_some()
             {
-                return Err(ListenerError::Host("internal peer configuration refused".into()));
+                return Err(ListenerError::Host(
+                    "internal peer configuration refused".into(),
+                ));
             }
-            peers.pin(node, key)
+            peers
+                .pin(node, key)
                 .map_err(|_| ListenerError::Host("invalid internal peer pin".into()))?;
         }
         if pinned.is_empty() {
@@ -122,17 +137,27 @@ impl InternalProbeIntake {
             .and_then(|signer| signer.with_self_check(identity.public_key.clone()))
             .map_err(|_| ListenerError::Host("internal service signer unavailable".into()))?;
         let transport_pins = LivePinnedPeers::new(peers);
-        let attempts = Arc::new(Attempts::new(transport_pins.clone(), Some(client_key), pinned.len()));
+        let attempts = Arc::new(Attempts::new(
+            transport_pins.clone(),
+            Some(client_key),
+            pinned.len(),
+        ));
         let transport = NodeTransportServer::new(
             LocalNode::new(identity, Arc::new(signer)),
             Arc::new(TranscriptWrappedVerifier::for_service(transport_pins)),
-            ServerOptions { max_connections: 8, ..ServerOptions::default() },
+            ServerOptions {
+                max_connections: 8,
+                ..ServerOptions::default()
+            },
         )
         .map_err(|_| ListenerError::Host("internal transport initialization refused".into()))?;
         Ok(Self {
             service,
             expected,
-            peers: Arc::new(PeerPolicy { pinned, current: Arc::new(current) }),
+            peers: Arc::new(PeerPolicy {
+                pinned,
+                current: Arc::new(current),
+            }),
             transport,
             attempts,
             peer_work: None,
@@ -187,7 +212,8 @@ impl InternalProbeIntake {
         {
             return Err(ListenerError::UnknownPeer);
         }
-        self.attempts.register(node, public_key, context, handler, current)
+        self.attempts
+            .register(node, public_key, context, handler, current)
     }
 
     /// Explicitly mount opaque mailboxes on this internal publication.
@@ -224,7 +250,8 @@ impl InternalProbeIntake {
         handshake_timeout: Duration,
     ) -> Result<(), ListenerError> {
         let (io, ingress) = stream.into_parts();
-        self.serve_application(io, ingress.publication(), handshake_timeout, None).await
+        self.serve_application(io, ingress.publication(), handshake_timeout, None)
+            .await
     }
 
     async fn serve_application(
@@ -234,7 +261,8 @@ impl InternalProbeIntake {
         handshake_timeout: Duration,
         route: Option<InternalCandidateRoute>,
     ) -> Result<(), ListenerError> {
-        if *self.draining.borrow() || !publication.is_live()
+        if *self.draining.borrow()
+            || !publication.is_live()
             || publication.plane() != OnionPlane::Internal
             || publication.service_id() != &self.service
             || publication.locator() != self.expected.locator()
@@ -247,28 +275,42 @@ impl InternalProbeIntake {
             publication: publication.clone(),
             peers: self.peers.clone(),
             draining: draining.clone(),
-            memory: self.memory.as_ref().filter(|_| route.is_none()).map(|handler| {
-                memory::Connection::new(
-                    handler.clone(), self.local_node_id().clone(), self.local_key,
+            memory: self
+                .memory
+                .as_ref()
+                .filter(|_| route.is_none())
+                .map(|handler| {
+                    memory::Connection::new(
+                        handler.clone(),
+                        self.local_node_id().clone(),
+                        self.local_key,
+                    )
+                }),
+            peer_work: self
+                .peer_work
+                .as_ref()
+                .filter(|_| route.is_none())
+                .map(|handler| {
+                    peer_work::Connection::new(
+                        handler.clone(),
+                        self.local_node_id().clone(),
+                        self.local_key,
+                    )
+                }),
+            child_info: route.is_none().then(|| {
+                child_info::Service::new(
+                    self.attempts.clone(),
+                    publication.clone(),
+                    draining.clone(),
+                    self.local_node_id().clone(),
+                    self.local_key,
                 )
             }),
-            peer_work: self.peer_work.as_ref().filter(|_| route.is_none()).map(|handler| {
-                peer_work::Connection::new(
-                    handler.clone(), self.local_node_id().clone(), self.local_key,
-                )
-            }),
-            child_info: route.is_none().then(|| child_info::Service::new(
-                self.attempts.clone(),
-                publication.clone(),
-                draining.clone(),
-                self.local_node_id().clone(),
-                self.local_key,
-            )),
             #[cfg(feature = "onion-child-info-broker")]
-            child_info_broker: (route.is_none() && !self.child_info_broker.is_empty()).then(|| {
-                child_info_broker::Connection::new(self.child_info_broker.clone())
-            }),
-            rollover: route.map(|route| rollover::CandidateService::new(route, publication.clone())),
+            child_info_broker: (route.is_none() && !self.child_info_broker.is_empty())
+                .then(|| child_info_broker::Connection::new(self.child_info_broker.clone())),
+            rollover: route
+                .map(|route| rollover::CandidateService::new(route, publication.clone())),
         };
         tokio::select! {
             biased;
@@ -284,7 +326,6 @@ impl InternalProbeIntake {
             }
         }
     }
-
 }
 
 #[derive(Clone)]
@@ -302,16 +343,27 @@ struct Probe {
 
 impl Probe {
     fn admitted(&self, request: &Request<Incoming>) -> bool {
-        let Ok(peer) = peer_of(request) else { return false; };
-        let Some(channel) = owner_process_channel_binding_of(request) else { return false; };
-        !*self.draining.borrow() && self.publication.is_live() && channel.is_live() && !channel.is_dialer()
+        let Ok(peer) = peer_of(request) else {
+            return false;
+        };
+        let Some(channel) = owner_process_channel_binding_of(request) else {
+            return false;
+        };
+        !*self.draining.borrow()
+            && self.publication.is_live()
+            && channel.is_live()
+            && !channel.is_dialer()
             && channel.peer() == &peer
-            && channel.verified_peer_key_fingerprint()
+            && channel
+                .verified_peer_key_fingerprint()
                 .is_some_and(|key| self.peers.admits(&peer.node_id, key))
     }
 
     fn respond(&self, request: Request<Incoming>) -> Response<NodeBody> {
-        let child_admission = self.child_info.as_ref().and_then(|route| route.authenticate(&request));
+        let child_admission = self
+            .child_info
+            .as_ref()
+            .and_then(|route| route.authenticate(&request));
         if child_admission.is_none() && !self.admitted(&request) {
             return box_response(status(StatusCode::FORBIDDEN, ""));
         }
@@ -321,7 +373,8 @@ impl Probe {
         if request.method() != Method::GET {
             return box_response(status(StatusCode::METHOD_NOT_ALLOWED, ""));
         }
-        if !request.body().is_end_stream() || request.headers().contains_key(http::header::UPGRADE) {
+        if !request.body().is_end_stream() || request.headers().contains_key(http::header::UPGRADE)
+        {
             return box_response(status(StatusCode::BAD_REQUEST, ""));
         }
         let body = InternalProbeReply {
@@ -330,10 +383,15 @@ impl Probe {
             publication_generation: self.publication.generation(),
         };
         let bytes = match serde_json::to_vec(&body) {
-            Ok(bytes) if bytes.len() <= MAX_INTERNAL_PROBE_RESPONSE
-                && child_admission.as_ref().map_or_else(
-                    || self.admitted(&request), InternalPeerAdmission::is_live,
-                ) => bytes,
+            Ok(bytes)
+                if bytes.len() <= MAX_INTERNAL_PROBE_RESPONSE
+                    && child_admission.as_ref().map_or_else(
+                        || self.admitted(&request),
+                        InternalPeerAdmission::is_live,
+                    ) =>
+            {
+                bytes
+            }
             _ => return box_response(status(StatusCode::SERVICE_UNAVAILABLE, "")),
         };
         let body = http_body_util::Full::new(bytes::Bytes::from(bytes))
@@ -344,7 +402,10 @@ impl Probe {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
-        if request.headers().contains_key(harw_protocol::internal_probe::memory::CAPABILITY_HEADER) {
+        if request
+            .headers()
+            .contains_key(harw_protocol::internal_probe::memory::CAPABILITY_HEADER)
+        {
             if let Some(route) = &self.memory {
                 route.negotiate(self, &request, &mut response);
             }
@@ -355,7 +416,10 @@ impl Probe {
         {
             return response;
         }
-        if request.headers().contains_key(harw_protocol::internal_probe::runtime::HEADER) {
+        if request
+            .headers()
+            .contains_key(harw_protocol::internal_probe::runtime::HEADER)
+        {
             if let (Some(route), Some(admission)) = (&self.child_info, child_admission.as_ref()) {
                 route.negotiate_runtime(admission, &request, &mut response);
             }
@@ -411,7 +475,12 @@ impl tower_service::Service<Request<Incoming>> for Probe {
                     None => box_response(status(StatusCode::NOT_FOUND, "")),
                 });
             }
-            if matches!(request.uri().path(), harw_protocol::onion_rollover::PROBE_PATH | harw_protocol::onion_rollover::COMMITTED_PATH | harw_protocol::onion_rollover::STATE_PATH) {
+            if matches!(
+                request.uri().path(),
+                harw_protocol::onion_rollover::PROBE_PATH
+                    | harw_protocol::onion_rollover::COMMITTED_PATH
+                    | harw_protocol::onion_rollover::STATE_PATH
+            ) {
                 if let Some(rollover) = service.rollover.as_ref() {
                     return Ok(rollover.handle(request).await);
                 }

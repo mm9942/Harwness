@@ -864,7 +864,10 @@ impl ChildStreamBlock {
                 ))));
                 true
             }
-            TurnEvent::ItemAdded { item: TurnItem::BackgroundResult(item), .. } => {
+            TurnEvent::ItemAdded {
+                item: TurnItem::BackgroundResult(item),
+                ..
+            } => {
                 if !item.result.is_valid() {
                     return false;
                 }

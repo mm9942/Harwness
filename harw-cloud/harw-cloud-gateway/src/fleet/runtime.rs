@@ -27,18 +27,18 @@ const CONTACT_LIMIT: Duration = Duration::from_secs(60);
 const MAX_INFLIGHT: usize = 16;
 const CANDIDATE_PROOF_SERVICES: usize = 66;
 
+#[cfg(feature = "hub-fleet-compile")]
+#[path = "compile_runtime.rs"]
+pub(super) mod compile_runtime;
 #[cfg(feature = "hub-fleet-hosted-turns")]
-#[path = "turn_runtime.rs"]
-mod turn_runtime;
+#[path = "process_runtime.rs"]
+mod process_runtime;
 #[cfg(feature = "hub-fleet-hosted-turns")]
 #[path = "reservation_leases.rs"]
 mod reservation_leases;
 #[cfg(feature = "hub-fleet-hosted-turns")]
-#[path = "process_runtime.rs"]
-mod process_runtime;
-#[cfg(feature = "hub-fleet-compile")]
-#[path = "compile_runtime.rs"]
-pub(super) mod compile_runtime;
+#[path = "turn_runtime.rs"]
+mod turn_runtime;
 
 pub struct FleetRuntime {
     pub(super) dialer: FleetDialer,
@@ -232,24 +232,52 @@ impl FleetRuntime {
             return refusal();
         }
         #[cfg(feature = "hub-fleet-compile")]
-        if matches!(path.as_str(), COMPILE_START_PATH | COMPILE_ADMIT_PATH | COMPILE_LOOKUP_PATH | COMPILE_CONFIRM_PATH) {
-            let response = self.route_compile(&path, request.into_body(), ingress.clone()).await;
+        if matches!(
+            path.as_str(),
+            COMPILE_START_PATH | COMPILE_ADMIT_PATH | COMPILE_LOOKUP_PATH | COMPILE_CONFIRM_PATH
+        ) {
+            let response = self
+                .route_compile(&path, request.into_body(), ingress.clone())
+                .await;
             return if ingress.live() { response } else { refusal() };
         }
         #[cfg(feature = "hub-fleet-hosted-turns")]
-        if matches!(path.as_str(), PROCESS_RESERVE_PATH | PROCESS_OFFER_PATH | PROCESS_LOOKUP_PATH) {
-            let response = self.route_process(&path, request.into_body(), ingress.clone()).await;
-            return if ingress.live() && self.trust.role_is_current() { response } else { refusal() };
+        if matches!(
+            path.as_str(),
+            PROCESS_RESERVE_PATH | PROCESS_OFFER_PATH | PROCESS_LOOKUP_PATH
+        ) {
+            let response = self
+                .route_process(&path, request.into_body(), ingress.clone())
+                .await;
+            return if ingress.live() && self.trust.role_is_current() {
+                response
+            } else {
+                refusal()
+            };
         }
         #[cfg(feature = "hub-fleet-hosted-turns")]
-        if matches!(path.as_str(), HOSTED_TURN_PLACEMENT_PATH | HOSTED_TURN_RESERVE_PATH
-            | HOSTED_TURN_OBSERVE_PATH | HOSTED_TURN_LOOKUP_PATH)
-        {
-            let response = self.route_hosted_turn(&path, request.into_body(), ingress.clone()).await;
-            return if ingress.live() && self.trust.role_is_current() { response } else { refusal() };
+        if matches!(
+            path.as_str(),
+            HOSTED_TURN_PLACEMENT_PATH
+                | HOSTED_TURN_RESERVE_PATH
+                | HOSTED_TURN_OBSERVE_PATH
+                | HOSTED_TURN_LOOKUP_PATH
+        ) {
+            let response = self
+                .route_hosted_turn(&path, request.into_body(), ingress.clone())
+                .await;
+            return if ingress.live() && self.trust.role_is_current() {
+                response
+            } else {
+                refusal()
+            };
         }
         let response = match path.as_str() {
-            STATUS_PATH | MEMBERSHIP_PATH | BEGIN_PATH | ADVANCE_PATH | OUTCOME_PATH
+            STATUS_PATH
+            | MEMBERSHIP_PATH
+            | BEGIN_PATH
+            | ADVANCE_PATH
+            | OUTCOME_PATH
             | CANDIDATE_AUTHORITY_PATH => {
                 if !matches!(self.authority, Authority::Hub { .. }) {
                     return refusal();
@@ -278,7 +306,10 @@ impl FleetRuntime {
                     .await
             }
             ASSIGNMENT_PATH => {
-                let Some(peer) = self.authenticate_service(&ingress, Role::Worker, false).await else {
+                let Some(peer) = self
+                    .authenticate_service(&ingress, Role::Worker, false)
+                    .await
+                else {
                     return refusal();
                 };
                 self.from_worker(&path, request.into_body(), ingress.clone(), peer)
@@ -286,10 +317,19 @@ impl FleetRuntime {
             }
             _ => return refusal(),
         };
-        if ingress.live() && (path == PROBE_PATH || self.trust.role_is_current()) { response } else { refusal() }
+        if ingress.live() && (path == PROBE_PATH || self.trust.role_is_current()) {
+            response
+        } else {
+            refusal()
+        }
     }
 
-    async fn authenticate_service(&self, ingress: &Ingress, role: Role, probe: bool) -> Option<PeerBinding> {
+    async fn authenticate_service(
+        &self,
+        ingress: &Ingress,
+        role: Role,
+        probe: bool,
+    ) -> Option<PeerBinding> {
         let trust = self.trust.clone();
         let ingress = ingress.clone();
         tokio::task::spawn_blocking(move || {
@@ -302,9 +342,9 @@ impl FleetRuntime {
                 ingress.peer(trust.as_ref(), role)
             }
         })
-            .await
-            .ok()
-            .flatten()
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn from_owner<B>(
@@ -338,7 +378,9 @@ impl FleetRuntime {
                 Err(error) => reply::<()>(Err(error)),
             },
             ADVANCE_PATH => match decode::<AdvanceRequest, _>(body, CONTROL_LIMIT).await {
-                Ok(request) if super::machine::valid_id(&request.id) && request.digest != [0; 32] => {
+                Ok(request)
+                    if super::machine::valid_id(&request.id) && request.digest != [0; 32] =>
+                {
                     reply(self.advance(ingress, actor, request).await)
                 }
                 Ok(_) => reply::<()>(Err(FleetError::Invalid)),
@@ -378,10 +420,7 @@ impl FleetRuntime {
         };
         let mut candidates = Vec::new();
         let mut workers = Vec::new();
-        let contact = self
-            .contact
-            .lock()
-            .map_err(|_| FleetError::Unavailable)?;
+        let contact = self.contact.lock().map_err(|_| FleetError::Unavailable)?;
         for membership in &snapshot.grants {
             let endpoint = &membership.grant.endpoint;
             match membership.grant.role {
@@ -389,9 +428,7 @@ impl FleetRuntime {
                 Role::Worker => workers.push(WorkerStatus {
                     membership: membership.clone(),
                     adopted_generation: match &coordinator {
-                        CoordinatorStatus::Active(hub)
-                            if state.worker_adopted(endpoint) =>
-                        {
+                        CoordinatorStatus::Active(hub) if state.worker_adopted(endpoint) => {
                             Some(hub.generation)
                         }
                         _ => None,
@@ -436,8 +473,12 @@ impl FleetRuntime {
             store.read(|state| {
                 ingress.owner(trust, &actor)?;
                 let snapshot = state.snapshot(&actor)?;
-                let original = state.candidate_authority_origin(&request.candidate)?.clone();
-                if original.endpoint != request.predecessor || original.generation != request.generation {
+                let original = state
+                    .candidate_authority_origin(&request.candidate)?
+                    .clone();
+                if original.endpoint != request.predecessor
+                    || original.generation != request.generation
+                {
                     return Err(FleetError::Stale);
                 }
                 let mut selected = BTreeSet::from([
@@ -446,7 +487,9 @@ impl FleetRuntime {
                 ]);
                 let mut hosts = BTreeSet::from([actor.clone()]);
                 for row in &snapshot.grants {
-                    if row.revoked.is_none() || (row.grant.role == Role::Worker && row.retirement.is_none()) {
+                    if row.revoked.is_none()
+                        || (row.grant.role == Role::Worker && row.retirement.is_none())
+                    {
                         selected.insert((row.grant.role, row.grant.endpoint.clone()));
                         hosts.insert(row.grant.host.clone());
                     }
@@ -454,12 +497,18 @@ impl FleetRuntime {
                 if selected.len() > CANDIDATE_PROOF_SERVICES {
                     return Err(FleetError::Capacity);
                 }
-                let services: Vec<_> = selected.into_iter().filter_map(|(role, endpoint)| {
-                    current_candidate_service(trust, endpoint, role)
-                }).collect();
-                if ![&request.predecessor, &request.candidate].into_iter().all(|required| {
-                    services.iter().any(|row| row.role == Role::HubCandidate && &row.endpoint == required)
-                }) {
+                let services: Vec<_> = selected
+                    .into_iter()
+                    .filter_map(|(role, endpoint)| current_candidate_service(trust, endpoint, role))
+                    .collect();
+                if ![&request.predecessor, &request.candidate]
+                    .into_iter()
+                    .all(|required| {
+                        services
+                            .iter()
+                            .any(|row| row.role == Role::HubCandidate && &row.endpoint == required)
+                    })
+                {
                     return Err(FleetError::Denied);
                 }
                 let grant = match state.current_role(Role::HubCandidate, &request.candidate) {
@@ -468,37 +517,73 @@ impl FleetRuntime {
                         CandidateGrant::Current(grant.clone())
                     }
                     Some(_) => return Err(FleetError::Denied),
-                    None if snapshot.grants.iter().any(|row| row.grant.role == Role::HubCandidate
-                        && row.grant.endpoint == request.candidate && row.revoked.is_some()) => CandidateGrant::Revoked,
+                    None if snapshot.grants.iter().any(|row| {
+                        row.grant.role == Role::HubCandidate
+                            && row.grant.endpoint == request.candidate
+                            && row.revoked.is_some()
+                    }) =>
+                    {
+                        CandidateGrant::Revoked
+                    }
                     None => CandidateGrant::AwaitingExternalGrant,
                 };
-                let current_members = hosts.into_iter().filter(|host| trust.member_is_current(host)).collect();
+                let current_members = hosts
+                    .into_iter()
+                    .filter(|host| trust.member_is_current(host))
+                    .collect();
                 let status = runtime.status_view(state, snapshot)?;
                 ingress.owner(trust, &actor)?;
                 // The exact enrolled candidate and origin must remain independently pinned.
-                if ![&request.predecessor, &request.candidate].into_iter().all(|required| {
-                    services.iter().find(|row| row.role == Role::HubCandidate && &row.endpoint == required)
-                        .is_some_and(|earlier| current_candidate_service(trust, required.clone(), Role::HubCandidate)
-                            .as_ref() == Some(earlier))
-                }) {
+                if ![&request.predecessor, &request.candidate]
+                    .into_iter()
+                    .all(|required| {
+                        services
+                            .iter()
+                            .find(|row| row.role == Role::HubCandidate && &row.endpoint == required)
+                            .is_some_and(|earlier| {
+                                current_candidate_service(
+                                    trust,
+                                    required.clone(),
+                                    Role::HubCandidate,
+                                )
+                                .as_ref()
+                                    == Some(earlier)
+                            })
+                    })
+                {
                     return Err(FleetError::Denied);
                 }
                 let can_request_candidate_grant = grant == CandidateGrant::AwaitingExternalGrant
                     && state.active().is_ok_and(|active| active == &original);
-                let enrollment_recorded_revision = if let Some(receipt) = &request.enrollment_receipt {
-                    match &receipt.change {
-                        MembershipChange::Grant(grant) if grant.host == actor
-                            && grant.role == Role::HubCandidate && grant.endpoint == request.candidate
-                            && grant.worker_epoch.is_none() => {}
-                        _ => return Err(FleetError::Denied),
-                    }
-                    state.membership_retry(&actor, &receipt.id, receipt.digest()?)?
-                } else { None };
+                let enrollment_recorded_revision =
+                    if let Some(receipt) = &request.enrollment_receipt {
+                        match &receipt.change {
+                            MembershipChange::Grant(grant)
+                                if grant.host == actor
+                                    && grant.role == Role::HubCandidate
+                                    && grant.endpoint == request.candidate
+                                    && grant.worker_epoch.is_none() => {}
+                            _ => return Err(FleetError::Denied),
+                        }
+                        state.membership_retry(&actor, &receipt.id, receipt.digest()?)?
+                    } else {
+                        None
+                    };
                 ingress.owner(trust, &actor)?;
-                Ok(CandidateAuthorityView { request, owner: actor, original, status, grant,
-                    can_request_candidate_grant, enrollment_recorded_revision, current_members, services })
+                Ok(CandidateAuthorityView {
+                    request,
+                    owner: actor,
+                    original,
+                    status,
+                    grant,
+                    can_request_candidate_grant,
+                    enrollment_recorded_revision,
+                    current_members,
+                    services,
+                })
             })
-        }).await
+        })
+        .await
     }
 
     async fn membership(
@@ -694,7 +779,9 @@ impl FleetRuntime {
             TransferOutcome::Unknown => return Ok(outcome),
             TransferOutcome::Pending(transition) => transition.digest,
             TransferOutcome::Surrendered(decision) => decision.stage.transition.digest,
-            TransferOutcome::Committed(receipt) => receipt.surrender.decision.stage.transition.digest,
+            TransferOutcome::Committed(receipt) => {
+                receipt.surrender.decision.stage.transition.digest
+            }
         };
         if original_digest != request.digest {
             return Err(FleetError::Conflict);
@@ -702,7 +789,8 @@ impl FleetRuntime {
         match &outcome {
             TransferOutcome::Unknown => Ok(outcome),
             TransferOutcome::Pending(transition) => {
-                self.advance_fencing(ingress, actor, transition.clone(), outcome).await
+                self.advance_fencing(ingress, actor, transition.clone(), outcome)
+                    .await
             }
             TransferOutcome::Surrendered(decision) => {
                 let artifact = self.release_surrender(&ingress, &actor, decision).await?;
@@ -791,9 +879,8 @@ impl FleetRuntime {
     ) -> Result<TransferOutcome> {
         let fence = self
             .with_hub({
-                let (ingress, actor, id) = (
-                    ingress.clone(), actor.clone(), transition.operation.clone(),
-                );
+                let (ingress, actor, id) =
+                    (ingress.clone(), actor.clone(), transition.operation.clone());
                 move |store, trust| {
                     store.read(|state| {
                         ingress.owner(trust, &actor)?;
@@ -1001,11 +1088,20 @@ impl FleetRuntime {
                 let trust = self.trust.clone();
                 let peer = peer.clone();
                 tokio::task::spawn_blocking(move || {
-                    if !ingress.live() || trust.probe_service(&peer.node, peer.fingerprint).as_ref() != Some(&peer) {
+                    if !ingress.live()
+                        || trust.probe_service(&peer.node, peer.fingerprint).as_ref() != Some(&peer)
+                    {
                         return Err(FleetError::Denied);
                     }
-                    Ok(ProbeReply { probe, endpoint, role: Role::HubCandidate, enrolled_hub: None })
-                }).await.map_err(|_| FleetError::Unavailable)?
+                    Ok(ProbeReply {
+                        probe,
+                        endpoint,
+                        role: Role::HubCandidate,
+                        enrolled_hub: None,
+                    })
+                })
+                .await
+                .map_err(|_| FleetError::Unavailable)?
             }
             Authority::Hub { .. } => Err(FleetError::Denied),
             Authority::Worker(_) => {
@@ -1163,10 +1259,12 @@ impl FleetRuntime {
             .await
             .map_err(|_| FleetError::Unavailable)?
             .ok_or(FleetError::Denied)?;
-        self.dialer.call_while(target, &remote, path, input, || {
-            self.trust.role_is_current()
-                && self.trust.service_identity(target, role).as_ref() == Some(&remote)
-        }).await
+        self.dialer
+            .call_while(target, &remote, path, input, || {
+                self.trust.role_is_current()
+                    && self.trust.service_identity(target, role).as_ref() == Some(&remote)
+            })
+            .await
     }
 
     fn observe(&self, peer: &PeerBinding) {
@@ -1191,11 +1289,23 @@ fn current_candidate_service(
     let (worker_epoch, surrender) = match role {
         Role::HubCandidate => {
             let key = trust.surrender_verifier(&endpoint)?;
-            (None, Some(CandidateSurrenderPin { version: key.version(), public_key: key.public_key().to_vec() }))
+            (
+                None,
+                Some(CandidateSurrenderPin {
+                    version: key.version(),
+                    public_key: key.public_key().to_vec(),
+                }),
+            )
         }
         Role::Worker => (trust.worker_epoch(&endpoint), None),
     };
-    Some(CandidateServiceProof { endpoint, role, public_key: identity.public_key, worker_epoch, surrender })
+    Some(CandidateServiceProof {
+        endpoint,
+        role,
+        public_key: identity.public_key,
+        worker_epoch,
+        surrender,
+    })
 }
 
 pub(super) fn worker_probe_reply(

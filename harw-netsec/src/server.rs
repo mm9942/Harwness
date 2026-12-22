@@ -36,7 +36,9 @@ use bytes::Bytes;
 use harw_types::Clock;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Incoming};
-use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, TRANSFER_ENCODING, UPGRADE};
+use hyper::header::{
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, TRANSFER_ENCODING, UPGRADE,
+};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -49,9 +51,8 @@ use tokio::task::JoinSet;
 
 use crate::api::{
     self, CapabilitiesResponse, Endpoint, ErrorBody, ErrorDetail, HealthResponse,
-    NodeActionRequest, NodeList, OwnerAuthorityResponse, OwnerEpochResponse, PROTOCOL_VERSION, ResolveError, RouteList,
-    SERVICE_NAME,
-    VersionResponse, ZoneList,
+    NodeActionRequest, NodeList, OwnerAuthorityResponse, OwnerEpochResponse, PROTOCOL_VERSION,
+    ResolveError, RouteList, SERVICE_NAME, VersionResponse, ZoneList,
 };
 use crate::config::NetsecConfig;
 use crate::error::{NetsecError, NetsecResult};
@@ -481,17 +482,20 @@ impl NetsecService {
         let id = parse_node_id(raw)?;
         let permit = Arc::clone(&self.owner_epoch_permits)
             .try_acquire_owned()
-            .map_err(|_| ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "epoch_lookup_unavailable",
-                "owner epoch lookup unavailable",
-            ))?;
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "epoch_lookup_unavailable",
+                    "owner epoch lookup unavailable",
+                )
+            })?;
         self.run(move |store| {
             // If the peer abandons the request, keep the slot until its
             // blocking worker exits. The versions share this one budget.
             let _permit = permit;
             store.active_owner_epoch(&id)
-        }).await
+        })
+        .await
     }
 
     /// Runs blocking store work off the async executor.

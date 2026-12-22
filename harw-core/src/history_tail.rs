@@ -324,9 +324,12 @@ fn render_group_body(group: &[&TurnItem]) -> Option<String> {
                 serde_json::to_string(&r.result)
                     .unwrap_or_else(|_| "<unserializable tool result>".to_owned()),
             ),
-            TurnItem::BackgroundResult(item) if item.result.is_valid() =>
-                format!("background result: {}", item.result.body()),
-            TurnItem::BackgroundResult(_) | TurnItem::Reasoning(_) | TurnItem::Error(_) => return None,
+            TurnItem::BackgroundResult(item) if item.result.is_valid() => {
+                format!("background result: {}", item.result.body())
+            }
+            TurnItem::BackgroundResult(_) | TurnItem::Reasoning(_) | TurnItem::Error(_) => {
+                return None;
+            }
         };
         lines.push(line);
     }

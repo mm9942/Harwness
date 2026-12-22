@@ -26,7 +26,10 @@
 #[cfg(feature = "private-payload-logs")]
 const _: () = assert!(matches!(
     log::STATIC_MAX_LEVEL,
-    log::LevelFilter::Off | log::LevelFilter::Error | log::LevelFilter::Warn | log::LevelFilter::Info
+    log::LevelFilter::Off
+        | log::LevelFilter::Error
+        | log::LevelFilter::Warn
+        | log::LevelFilter::Info
 ));
 
 pub mod agent_proof;

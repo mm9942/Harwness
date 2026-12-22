@@ -79,7 +79,9 @@ impl Arbiter {
         head: Cursor,
     ) -> SubmitResult {
         self.submit_reserved(input, expect_head, force, head, |_, _| Ok(()))
-            .unwrap_or_else(|error| SubmitResult::Denied { reason: error.to_string() })
+            .unwrap_or_else(|error| SubmitResult::Denied {
+                reason: error.to_string(),
+            })
     }
 
     pub(crate) fn submit_reserved(
@@ -95,22 +97,37 @@ impl Arbiter {
         }
         let fingerprint = fingerprint(&input, expect_head, force);
         if let Some(position) = self.duplicate_position(&input.client_msg_id) {
-            if self.seen.iter().find(|(id, _)| id == &input.client_msg_id)
+            if self
+                .seen
+                .iter()
+                .find(|(id, _)| id == &input.client_msg_id)
                 .is_none_or(|(_, known)| *known != fingerprint)
             {
-                return Ok(SubmitResult::Denied { reason: "submission ID is bound to another prompt".into() });
+                return Ok(SubmitResult::Denied {
+                    reason: "submission ID is bound to another prompt".into(),
+                });
             }
             self.touch(&input.client_msg_id, fingerprint);
             return Ok(SubmitResult::Accepted { position });
         }
         let rewrite = input.rewind_before.is_some();
-        if rewrite && (force || expect_head.generation != head.generation || expect_head.durable != head.durable) {
+        if rewrite
+            && (force
+                || expect_head.generation != head.generation
+                || expect_head.durable != head.durable)
+        {
             return Ok(SubmitResult::Stale { head });
         }
         if (rewrite && (self.running.is_some() || !self.queue.is_empty()))
-            || self.rewrite_running || self.queue.iter().any(|queued| queued.rewind_before.is_some())
+            || self.rewrite_running
+            || self
+                .queue
+                .iter()
+                .any(|queued| queued.rewind_before.is_some())
         {
-            return Ok(SubmitResult::Denied { reason: "an exact edit needs an idle, unqueued session".into() });
+            return Ok(SubmitResult::Denied {
+                reason: "an exact edit needs an idle, unqueued session".into(),
+            });
         }
         if !force && head.is_durably_ahead_of(&expect_head) {
             return Ok(SubmitResult::Stale { head });
@@ -175,7 +192,9 @@ impl Arbiter {
         if self.running.as_deref() == Some(id) {
             return Some(0);
         }
-        self.queue.iter().position(|input| input.client_msg_id == id)
+        self.queue
+            .iter()
+            .position(|input| input.client_msg_id == id)
             .map(|index| self.position_of(index))
     }
 
@@ -263,11 +282,18 @@ pub(crate) fn fingerprint(input: &TurnInput, expect_head: Cursor, force: bool) -
 
 fn validate(input: &TurnInput) -> Result<(), String> {
     if let Some(target) = &input.rewind_before
-        && (target.is_empty() || target.len() > 128 || !target.bytes().all(|b| b.is_ascii_graphic()) || !input.images.is_empty() || !input.files.is_empty())
+        && (target.is_empty()
+            || target.len() > 128
+            || !target.bytes().all(|b| b.is_ascii_graphic())
+            || !input.images.is_empty()
+            || !input.files.is_empty())
     {
         return Err("invalid exact edit target or client image payload".into());
     }
-    if input.text.trim().is_empty() && input.files.is_empty() && !(input.rewind_before.is_some() && input.text.is_empty()) {
+    if input.text.trim().is_empty()
+        && input.files.is_empty()
+        && !(input.rewind_before.is_some() && input.text.is_empty())
+    {
         return Err("empty submission".into());
     }
     if input.text.len() > MAX_TEXT_BYTES {
@@ -327,21 +353,48 @@ mod tests {
         let mut request = input("retry", ConnectionId(1))?;
         request.text.clear();
         request.rewind_before = Some("target".into());
-        assert_eq!(arbiter.submit(request.clone(), at(9), false, at(8)), SubmitResult::Stale { head: at(8) });
-        assert_eq!(arbiter.submit(request.clone(), at(8), false, at(8)), SubmitResult::Accepted { position: 0 });
+        assert_eq!(
+            arbiter.submit(request.clone(), at(9), false, at(8)),
+            SubmitResult::Stale { head: at(8) }
+        );
+        assert_eq!(
+            arbiter.submit(request.clone(), at(8), false, at(8)),
+            SubmitResult::Accepted { position: 0 }
+        );
         assert!(arbiter.next_input().is_some());
-        assert_eq!(arbiter.submit(request.clone(), at(8), false, at(12)), SubmitResult::Accepted { position: 0 });
+        assert_eq!(
+            arbiter.submit(request.clone(), at(8), false, at(12)),
+            SubmitResult::Accepted { position: 0 }
+        );
         request.origin = ConnectionId(2);
         let same_durable = Cursor { live: 4, ..at(8) };
-        assert_eq!(arbiter.submit(request.clone(), same_durable, false, at(12)), SubmitResult::Accepted { position: 0 });
-        assert!(matches!(arbiter.submit(request.clone(), at(9), false, at(12)), SubmitResult::Denied { .. }));
-        assert!(matches!(arbiter.submit(request.clone(), at(8), true, at(12)), SubmitResult::Denied { .. }));
+        assert_eq!(
+            arbiter.submit(request.clone(), same_durable, false, at(12)),
+            SubmitResult::Accepted { position: 0 }
+        );
+        assert!(matches!(
+            arbiter.submit(request.clone(), at(9), false, at(12)),
+            SubmitResult::Denied { .. }
+        ));
+        assert!(matches!(
+            arbiter.submit(request.clone(), at(8), true, at(12)),
+            SubmitResult::Denied { .. }
+        ));
         let mut other_actor = request.clone();
         other_actor.actor = ApprovalActor::Operator { id: "uid:2".into() };
-        assert!(matches!(arbiter.submit(other_actor, at(8), false, at(12)), SubmitResult::Denied { .. }));
+        assert!(matches!(
+            arbiter.submit(other_actor, at(8), false, at(12)),
+            SubmitResult::Denied { .. }
+        ));
         request.rewind_before = Some("other".into());
-        assert!(matches!(arbiter.submit(request, at(8), false, at(12)), SubmitResult::Denied { .. }));
-        assert!(matches!(arbiter.submit(input("append", ConnectionId(1))?, at(12), false, at(12)), SubmitResult::Denied { .. }));
+        assert!(matches!(
+            arbiter.submit(request, at(8), false, at(12)),
+            SubmitResult::Denied { .. }
+        ));
+        assert!(matches!(
+            arbiter.submit(input("append", ConnectionId(1))?, at(12), false, at(12)),
+            SubmitResult::Denied { .. }
+        ));
         arbiter.finish();
         assert!(arbiter.next_input().is_none());
         Ok(())

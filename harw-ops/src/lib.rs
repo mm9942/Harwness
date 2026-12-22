@@ -202,8 +202,8 @@ pub mod add_workdir;
 pub mod agent;
 pub mod analyze;
 pub mod approval;
-mod assistant;
 pub mod approve;
+mod assistant;
 pub mod attach;
 pub mod bug_report;
 pub mod cancel;
@@ -293,9 +293,9 @@ pub mod work;
 pub mod work_result;
 // R14: `work_driver.*` (enqueue/status/stop) — nur Tool- und Web-Flächen,
 // registriert über `register_work_driver_tools` neben der Planungsfläche.
+pub mod proactive;
 pub mod work_driver;
 pub mod workbench;
-pub mod proactive;
 
 use std::sync::{Arc, OnceLock};
 
@@ -794,7 +794,12 @@ mod tests {
     /// und `approval`. Die genehmigende Begründung für jede Zeile steht am
     /// jeweiligen `#[operation(...)]`-Aufruf in der Op-Datei (siehe dort).
     const EXPECTED_WEB_SURFACES: &[(&str, &str, WebMethod, ApprovalPolicy)] = &[
-        ("assistant.client", "/api/assistant", WebMethod::Post, ApprovalPolicy::None),
+        (
+            "assistant.client",
+            "/api/assistant",
+            WebMethod::Post,
+            ApprovalPolicy::None,
+        ),
         ("help", "/api/help", WebMethod::Get, ApprovalPolicy::None),
         (
             "status",

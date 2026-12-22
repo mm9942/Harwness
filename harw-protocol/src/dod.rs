@@ -62,11 +62,17 @@ impl ApplicationWindow {
     fn valid(&self, as_of_unix: i64) -> bool {
         self.host_epoch > 0
             && self.rows.len() <= MAX_APPLICATION_EVENTS
-            && self.rows.first().is_none_or(|first| first.sequence <= self.dropped.saturating_add(1))
-            && self.rows.iter().all(|row| row.sequence > 0
-                && row.observed_unix > 0 && row.observed_unix <= as_of_unix)
-            && self.rows.windows(2).all(|pair| matches!(pair, [left, right]
-                if left.sequence.checked_add(1) == Some(right.sequence)))
+            && self
+                .rows
+                .first()
+                .is_none_or(|first| first.sequence <= self.dropped.saturating_add(1))
+            && self.rows.iter().all(|row| {
+                row.sequence > 0 && row.observed_unix > 0 && row.observed_unix <= as_of_unix
+            })
+            && self.rows.windows(2).all(|pair| {
+                matches!(pair, [left, right]
+                if left.sequence.checked_add(1) == Some(right.sequence))
+            })
     }
 }
 
@@ -185,10 +191,18 @@ pub struct FeedPage {
 impl SnapshotRequest {
     pub fn validate(&self) -> Result<(), crate::PortError> {
         if self.assignments_only && *self != Self::assigned() {
-            return Err(crate::PortError::Protocol("invalid DoD assignment query".into()));
+            return Err(crate::PortError::Protocol(
+                "invalid DoD assignment query".into(),
+            ));
         }
-        if self.verdict_before.as_ref().is_some_and(|cursor| !self.include_verdicts || !cursor.valid()) {
-            return Err(crate::PortError::Protocol("invalid DoD verdict cursor".into()));
+        if self
+            .verdict_before
+            .as_ref()
+            .is_some_and(|cursor| !self.include_verdicts || !cursor.valid())
+        {
+            return Err(crate::PortError::Protocol(
+                "invalid DoD verdict cursor".into(),
+            ));
         }
         if self
             .feed
@@ -552,10 +566,11 @@ impl InboxPage {
                 .is_some_and(|cursor| !cursor.valid())
             || self.terminal.len() > MAX_RECENT_DISPATCH
             || self.terminal.iter().any(|row| !row.valid())
-            || (!self.coverage_gap && self
-                .terminal
-                .last()
-                .is_some_and(|row| self.terminal_committed.as_ref() != Some(&row.position)))
+            || (!self.coverage_gap
+                && self
+                    .terminal
+                    .last()
+                    .is_some_and(|row| self.terminal_committed.as_ref() != Some(&row.position)))
         {
             return Err(invalid());
         }
@@ -804,9 +819,11 @@ pub const MAX_CONTAINMENT_AGE_SECS: u64 = 30;
 
 impl LiveContainment {
     fn valid(&self, finding: &FindingRow, as_of: i64) -> bool {
-        let current = |time| (finding.observed_unix..=as_of).contains(&time)
-            && time >= 0
-            && as_of.abs_diff(time) <= MAX_CONTAINMENT_AGE_SECS;
+        let current = |time| {
+            (finding.observed_unix..=as_of).contains(&time)
+                && time >= 0
+                && as_of.abs_diff(time) <= MAX_CONTAINMENT_AGE_SECS
+        };
         let has_rule = self.network_ingress.is_some() || self.network_egress.is_some();
         digest_hex(&self.target_digest)
             && !finding.scope_obfuscated
@@ -816,18 +833,22 @@ impl LiveContainment {
             && uuid_v4(&finding.id)
             && current(self.observed_unix)
             && match (self.warden_hold_checked_unix, self.warden_thaw_at_unix) {
-                (Some(checked), Some(deadline)) =>
+                (Some(checked), Some(deadline)) => {
                     self.warden_marker_present == Some(true)
                         && self.freeze_requested == Some(true)
-                        && current(checked) && checked <= self.observed_unix
+                        && current(checked)
+                        && checked <= self.observed_unix
                         && as_of.abs_diff(checked) <= harw_types::dod_audit::MAX_TIMED_HOLD_AGE_SECS
-                        && deadline > as_of,
+                        && deadline > as_of
+                }
                 (None, None) => true,
                 _ => false,
             }
             && self.network_generation.is_some() == has_rule
             && self.network_observed_unix.is_some() == has_rule
-            && self.network_observed_unix.is_none_or(|time| current(time) && time <= self.observed_unix)
+            && self
+                .network_observed_unix
+                .is_none_or(|time| current(time) && time <= self.observed_unix)
     }
 }
 
@@ -857,7 +878,9 @@ mod assigned;
 mod overview;
 mod wake;
 pub use assigned::{AssignedIncident, AssignmentAdvice, MAX_ASSIGNED_INCIDENTS};
-pub use overview::{MAX_OVERVIEW_PEERS, OverviewReply, OverviewRequest, OverviewScope, OverviewSummary};
+pub use overview::{
+    MAX_OVERVIEW_PEERS, OverviewReply, OverviewRequest, OverviewScope, OverviewSummary,
+};
 pub use wake::{MAX_WAKE_MESSAGE_BYTES, MAX_WAKE_TTL_SECS, WakeReply, WakeRequest};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -955,12 +978,18 @@ impl Snapshot {
     pub fn validate(&self) -> Result<(), crate::PortError> {
         if !assigned::valid(self)
             || (self.defense_audit_unreadable && self.defense_audit.is_some())
-            || self.application.as_ref().is_some_and(|window| !window.valid(self.as_of_unix))
-            || self.defense_audit.as_ref().is_some_and(|audit| !audit.validate_at(self.as_of_unix))
             || self
-            .owner_status
-            .as_deref()
-            .is_some_and(|status| !label(status))
+                .application
+                .as_ref()
+                .is_some_and(|window| !window.valid(self.as_of_unix))
+            || self
+                .defense_audit
+                .as_ref()
+                .is_some_and(|audit| !audit.validate_at(self.as_of_unix))
+            || self
+                .owner_status
+                .as_deref()
+                .is_some_and(|status| !label(status))
             || !self.valid_health()
             || !self.valid_findings()
             || self.verdicts.as_ref().is_some_and(|page| !page.valid())
@@ -975,11 +1004,14 @@ impl Snapshot {
 
     /// Validate the page against the exact cursor the caller supplied.
     pub fn validate_replay(&self, request: Option<&FeedRequest>) -> Result<(), crate::PortError> {
-        let Some(page) = &self.feed else { return Ok(()); };
+        let Some(page) = &self.feed else {
+            return Ok(());
+        };
         let invalid = || crate::PortError::Protocol("invalid DoD feed continuation".into());
         let after = request.ok_or_else(invalid)?.after.as_ref();
         let Some(first) = page.rows.first() else {
-            return if page.next.as_ref() == after && !page.more
+            return if page.next.as_ref() == after
+                && !page.more
                 && (page.gap || self.feed_head.as_ref() == after)
             {
                 Ok(())
@@ -990,11 +1022,14 @@ impl Snapshot {
         if page.next.as_ref() == after || (page.more && page.next == self.feed_head) {
             return Err(invalid());
         }
-        if !page.gap && match after {
-            Some(after) if first.instance.as_deref() == Some(after.instance.as_str()) =>
-                after.sequence.checked_add(1) != first.sequence,
-            _ => first.sequence != Some(1),
-        } {
+        if !page.gap
+            && match after {
+                Some(after) if first.instance.as_deref() == Some(after.instance.as_str()) => {
+                    after.sequence.checked_add(1) != first.sequence
+                }
+                _ => first.sequence != Some(1),
+            }
+        {
             return Err(invalid());
         }
         if !page.gap && !page.more && page.next != self.feed_head {
@@ -1003,13 +1038,21 @@ impl Snapshot {
         Ok(())
     }
 
-    pub fn validate_verdict_page(&self, before: Option<&VerdictCursor>) -> Result<(), crate::PortError> {
+    pub fn validate_verdict_page(
+        &self,
+        before: Option<&VerdictCursor>,
+    ) -> Result<(), crate::PortError> {
         if self.verdicts.as_ref().is_some_and(|page| {
-            (page.cursor_lost && before.is_none()) || before.is_some_and(|cursor| {
-                page.rows.last().is_some_and(|row| row.sequence >= cursor.sequence)
-            })
+            (page.cursor_lost && before.is_none())
+                || before.is_some_and(|cursor| {
+                    page.rows
+                        .last()
+                        .is_some_and(|row| row.sequence >= cursor.sequence)
+                })
         }) {
-            return Err(crate::PortError::Protocol("invalid DoD verdict continuation".into()));
+            return Err(crate::PortError::Protocol(
+                "invalid DoD verdict continuation".into(),
+            ));
         }
         Ok(())
     }
@@ -1019,11 +1062,18 @@ impl Snapshot {
             && (self.source != ExportSource::System
                 || self.health_schema_version != Some(SCHEMA_V1)
                 || self.health_stale != Some(false)
-                || !self.health_written_unix.is_some_and(|at| at > 0 && at <= self.as_of_unix
-                    && self.as_of_unix.abs_diff(at) <= harw_types::dod_health::MAX_HEALTH_AGE_SECS)
+                || !self.health_written_unix.is_some_and(|at| {
+                    at > 0
+                        && at <= self.as_of_unix
+                        && self.as_of_unix.abs_diff(at)
+                            <= harw_types::dod_health::MAX_HEALTH_AGE_SECS
+                })
                 || self.sensors_truncated
                 || !harw_types::dod_health::valid_sensor_inventory(ids)
-                || self.sensors.iter().any(|row| ids.binary_search(&row.id).is_err()))
+                || self
+                    .sensors
+                    .iter()
+                    .any(|row| ids.binary_search(&row.id).is_err()))
         {
             return false;
         }
@@ -1063,7 +1113,8 @@ impl Snapshot {
         let readable = self.findings_state == ReadState::Readable;
         let verified = self.source == ExportSource::System;
         if self.findings_retained_total.is_some_and(|total| {
-            !verified || !readable
+            !verified
+                || !readable
                 || total.min(MAX_FINDINGS as u64) != self.findings.len() as u64
                 || self.findings_complete != (total <= MAX_FINDINGS as u64)
         }) {
@@ -1089,15 +1140,26 @@ impl Snapshot {
                 verified
                     && self.health_schema_version == Some(SCHEMA_V1)
                     && self.health_stale == Some(false)
-                    && self.health_written_unix.is_some_and(|at| at <= self.as_of_unix)
+                    && self
+                        .health_written_unix
+                        .is_some_and(|at| at <= self.as_of_unix)
                     && sample.valid(row, self.as_of_unix)
             })
         };
         self.feed_head.as_ref().is_none_or(FeedCursor::valid)
-            && self.feed.as_ref().is_none_or(|page| page.valid() && page.rows.iter().all(valid_observation))
+            && self
+                .feed
+                .as_ref()
+                .is_none_or(|page| page.valid() && page.rows.iter().all(valid_observation))
             && self.findings.len() <= MAX_FINDINGS
-            && self.findings.iter().all(|row| row.valid() && valid_observation(row)
-                && (verified || (row.basis.is_none() && row.sensor.is_none() && row.record_digest.is_none())))
+            && self.findings.iter().all(|row| {
+                row.valid()
+                    && valid_observation(row)
+                    && (verified
+                        || (row.basis.is_none()
+                            && row.sensor.is_none()
+                            && row.record_digest.is_none()))
+            })
     }
 }
 
@@ -1164,8 +1226,10 @@ fn follow(first: &FindingRow, second: &FindingRow) -> bool {
 impl VerdictPage {
     fn valid(&self) -> bool {
         if self.state != ReadState::Readable {
-            return self.retained_total.is_none() && self.rows.is_empty()
-                && self.next_before.is_none() && !self.cursor_lost;
+            return self.retained_total.is_none()
+                && self.rows.is_empty()
+                && self.next_before.is_none()
+                && !self.cursor_lost;
         }
         if self.rows.len() > MAX_VERDICTS
             || self
@@ -1173,9 +1237,11 @@ impl VerdictPage {
                 .is_none_or(|n| n < self.rows.len() as u64)
             || (self.cursor_lost && (!self.rows.is_empty() || self.next_before.is_some()))
             || self.next_before.as_ref().is_some_and(|cursor| {
-                !cursor.valid() || self.rows.first().is_none_or(|row| {
-                    row.sequence != cursor.sequence || row.verdict_digest != cursor.verdict_digest
-                })
+                !cursor.valid()
+                    || self.rows.first().is_none_or(|row| {
+                        row.sequence != cursor.sequence
+                            || row.verdict_digest != cursor.verdict_digest
+                    })
             })
         {
             return false;
@@ -1263,26 +1329,44 @@ mod tests {
     }
 
     #[test]
-    fn application_rows_are_closed_ordered_bounded_and_independent() -> Result<(), crate::PortError> {
+    fn application_rows_are_closed_ordered_bounded_and_independent() -> Result<(), crate::PortError>
+    {
         let row = |sequence| ApplicationObservation {
-            sequence, observed_unix: 1, event: ApplicationEvent::TerminalOpened,
+            sequence,
+            observed_unix: 1,
+            event: ApplicationEvent::TerminalOpened,
         };
         let mut snapshot = empty();
         snapshot.application = Some(ApplicationWindow {
-            host_epoch: 9, dropped: 1, rows: vec![row(2), row(3)],
+            host_epoch: 9,
+            dropped: 1,
+            rows: vec![row(2), row(3)],
         });
         snapshot.validate()?;
         for rows in [
-            vec![row(0)], vec![row(3)], vec![row(2), row(2)], vec![row(1), row(3)],
-            vec![ApplicationObservation { observed_unix: 2, ..row(1) }],
+            vec![row(0)],
+            vec![row(3)],
+            vec![row(2), row(2)],
+            vec![row(1), row(3)],
+            vec![ApplicationObservation {
+                observed_unix: 2,
+                ..row(1)
+            }],
             (1..=65).map(row).collect(),
         ] {
-            snapshot.application = Some(ApplicationWindow { host_epoch: 9, dropped: 1, rows });
+            snapshot.application = Some(ApplicationWindow {
+                host_epoch: 9,
+                dropped: 1,
+                rows,
+            });
             assert!(snapshot.validate().is_err());
         }
-        assert!(serde_json::from_str::<ApplicationObservation>(
-            r#"{"sequence":1,"observed_unix":1,"event":"terminal_opened","argv":[]}"#,
-        ).is_err());
+        assert!(
+            serde_json::from_str::<ApplicationObservation>(
+                r#"{"sequence":1,"observed_unix":1,"event":"terminal_opened","argv":[]}"#,
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -1300,22 +1384,37 @@ mod tests {
         snapshot.findings_complete = true;
         snapshot.findings_retained_total = Some(1);
         let sample = LiveContainment {
-            target_digest: "cd".repeat(32), observed_unix: 49,
-            freeze_requested: Some(true), kernel_frozen: Some(false),
-            warden_marker_present: None, network_observed_unix: Some(20),
-            warden_hold_checked_unix: None, warden_thaw_at_unix: None,
-            network_generation: Some(4), network_ingress: Some(true), network_egress: None,
+            target_digest: "cd".repeat(32),
+            observed_unix: 49,
+            freeze_requested: Some(true),
+            kernel_frozen: Some(false),
+            warden_marker_present: None,
+            network_observed_unix: Some(20),
+            warden_hold_checked_unix: None,
+            warden_thaw_at_unix: None,
+            network_generation: Some(4),
+            network_ingress: Some(true),
+            network_egress: None,
         };
         snapshot.findings.push(FindingRow {
-            id:"919e0f2a-e61c-4330-b937-2ff06d707dce".into(),
-            instance:Some("0b4dac99-8300-42da-bb65-c44740a638d4".into()),
-            sequence:Some(1), sensor:Some("exec".into()), rule:"exec".into(),
-            severity:"high".into(), summary:"evidence".into(), observed_unix:1,
-            scope_obfuscated:false, basis:Some(FindingBasis::Observed),
-            record_digest:Some("ab".repeat(32)), containment:Some(sample),
+            id: "919e0f2a-e61c-4330-b937-2ff06d707dce".into(),
+            instance: Some("0b4dac99-8300-42da-bb65-c44740a638d4".into()),
+            sequence: Some(1),
+            sensor: Some("exec".into()),
+            rule: "exec".into(),
+            severity: "high".into(),
+            summary: "evidence".into(),
+            observed_unix: 1,
+            scope_obfuscated: false,
+            basis: Some(FindingBasis::Observed),
+            record_digest: Some("ab".repeat(32)),
+            containment: Some(sample),
         });
         snapshot.validate()?;
-        assert_eq!(serde_json::from_slice::<Snapshot>(&serde_json::to_vec(&snapshot)?)?, snapshot);
+        assert_eq!(
+            serde_json::from_slice::<Snapshot>(&serde_json::to_vec(&snapshot)?)?,
+            snapshot
+        );
         for mutation in 0..8 {
             let mut changed = snapshot.clone();
             let row = changed.findings.first_mut().ok_or("missing finding")?;
@@ -1388,11 +1487,21 @@ mod tests {
     fn defense_audit_absence_and_refusal_remain_distinct_on_the_wire() {
         let age = std::time::Duration::from_secs(30);
         let mut snapshot = empty();
-        assert_eq!(snapshot.defense_audit_state(age), DefenseAuditState::Missing);
+        assert_eq!(
+            snapshot.defense_audit_state(age),
+            DefenseAuditState::Missing
+        );
         snapshot.defense_audit_unreadable = true;
         assert!(snapshot.validate().is_ok());
-        assert_eq!(snapshot.defense_audit_state(age), DefenseAuditState::Invalid);
-        snapshot.defense_audit = Some(harw_types::dod_audit::DefenseAudit::capture(1, false, Vec::new()));
+        assert_eq!(
+            snapshot.defense_audit_state(age),
+            DefenseAuditState::Invalid
+        );
+        snapshot.defense_audit = Some(harw_types::dod_audit::DefenseAudit::capture(
+            1,
+            false,
+            Vec::new(),
+        ));
         assert!(snapshot.validate().is_err());
     }
 
@@ -1505,16 +1614,35 @@ mod tests {
 
     #[test]
     fn replay_cannot_skip_a_contiguous_boundary_or_advertise_a_repeated_cursor() {
-        let pos = |sequence| FeedCursor { instance: "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".into(), sequence };
-        let row = |position: FeedCursor| FindingRow {
-            id: "finding".into(), rule: "rule".into(), severity: "low".into(), observed_unix: 1,
-            summary: "evidence".into(), instance: Some(position.instance), sequence: Some(position.sequence),
-            scope_obfuscated: false, basis: None, sensor: None, record_digest: None, containment: None,
+        let pos = |sequence| FeedCursor {
+            instance: "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".into(),
+            sequence,
         };
-        let request = FeedRequest { after: Some(pos(4)) };
+        let row = |position: FeedCursor| FindingRow {
+            id: "finding".into(),
+            rule: "rule".into(),
+            severity: "low".into(),
+            observed_unix: 1,
+            summary: "evidence".into(),
+            instance: Some(position.instance),
+            sequence: Some(position.sequence),
+            scope_obfuscated: false,
+            basis: None,
+            sensor: None,
+            record_digest: None,
+            containment: None,
+        };
+        let request = FeedRequest {
+            after: Some(pos(4)),
+        };
         let mut snapshot = empty();
         snapshot.feed_head = Some(pos(7));
-        snapshot.feed = Some(FeedPage { gap: false, more: true, next: Some(pos(5)), rows: vec![row(pos(5))] });
+        snapshot.feed = Some(FeedPage {
+            gap: false,
+            more: true,
+            next: Some(pos(5)),
+            rows: vec![row(pos(5))],
+        });
         assert!(snapshot.validate_replay(Some(&request)).is_ok());
         let page = snapshot.feed.as_mut().unwrap();
         page.rows = vec![row(pos(6))];

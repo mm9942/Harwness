@@ -808,7 +808,11 @@ impl JobMeta {
     #[must_use]
     pub fn job_cgroup_observation(&self) -> Option<harw_types::ContentDigest> {
         self.job_cgroup_path()?;
-        self.identity.as_ref()?.dedicated_cgroup.as_ref()?.observation
+        self.identity
+            .as_ref()?
+            .dedicated_cgroup
+            .as_ref()?
+            .observation
     }
 
     /// Die persistierte Identität des Gruppenführers: `identity` (v2), sonst

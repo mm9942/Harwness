@@ -192,7 +192,7 @@ use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
 
 mod profile;
-#[cfg(all(target_os="linux",feature="onion"))]
+#[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) use profile::personal_admission;
 
 #[path = "job_worker_kanban.rs"]
@@ -564,7 +564,8 @@ impl WorkerServices {
         detached: Option<crate::chat_work_driver::DetachedLaunch>,
     ) -> bool {
         self.run_ready_lane(record, detached, JobWorkerOptions::default())
-            .await.unwrap_or(false)
+            .await
+            .unwrap_or(false)
     }
 
     // Claims `work_id` and drives it to its durable commit under
@@ -841,7 +842,11 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
         {
             continue;
         }
-        if !profile::may_serve(&services.store, services.context.runtime_root.as_ref(), &record) {
+        if !profile::may_serve(
+            &services.store,
+            services.context.runtime_root.as_ref(),
+            &record,
+        ) {
             continue;
         }
         // Arbeitstreiber: eigene Lane, damit ein langer Lauf die übrigen
@@ -964,7 +969,9 @@ pub(crate) async fn run_admitted_work_driver(
     _owner: harw_job_store::RecordLock,
     launch: crate::chat_work_driver::DetachedLaunch,
 ) -> Result<(), String> {
-    if !work_driver_job::is_work_driver_kind(&record.job.kind) || record.job.state != JobState::Ready {
+    if !work_driver_job::is_work_driver_kind(&record.job.kind)
+        || record.job.state != JobState::Ready
+    {
         return Err("only an admitted Ready WorkDriver job can be launched".to_owned());
     }
     let work_id = record.job.id.clone();
@@ -976,7 +983,9 @@ pub(crate) async fn run_admitted_work_driver(
         context,
     );
     services.driver_model_route = launch.model_route;
-    let committed = services.run_ready_lane(record, Some(launch), options).await?;
+    let committed = services
+        .run_ready_lane(record, Some(launch), options)
+        .await?;
     if committed {
         return Ok(());
     }
@@ -985,8 +994,10 @@ pub(crate) async fn run_admitted_work_driver(
     let current = tokio::task::spawn_blocking({
         let work_id = work_id.clone();
         move || store.get(&work_id)
-    }).await.map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
     if current.job.state == JobState::Ready {
         return Err(format!("WorkDriver job {work_id} was not claimed"));
     }
@@ -1056,27 +1067,28 @@ async fn drive_worker_loop(
         }
         // The global writer serializes limit changes with all claims.
         // Adjust the local task pools only after a valid profile read.
-        lane.admission_available = match profile::refresh(Arc::clone(&services.store), options).await {
-            Ok(Some(status)) => {
-                for lane_status in status {
-                    if let Some(pool) = lane.lanes.lane(&lane_status.lane)
-                        && lane_status.limit != pool.limit()
-                    {
-                        pool.set_limit(lane_status.limit);
+        lane.admission_available =
+            match profile::refresh(Arc::clone(&services.store), options).await {
+                Ok(Some(status)) => {
+                    for lane_status in status {
+                        if let Some(pool) = lane.lanes.lane(&lane_status.lane)
+                            && lane_status.limit != pool.limit()
+                        {
+                            pool.set_limit(lane_status.limit);
+                        }
                     }
+                    failed = false;
+                    true
                 }
-                failed = false;
-                true
-            }
-            Ok(None) => false,
-            Err(error) => {
-                if !failed {
-                    tracing::warn!(%error, "profile admission unavailable, waiting for repair");
+                Ok(None) => false,
+                Err(error) => {
+                    if !failed {
+                        tracing::warn!(%error, "profile admission unavailable, waiting for repair");
+                    }
+                    failed = true;
+                    false
                 }
-                failed = true;
-                false
-            }
-        };
+            };
         if *shutdown.borrow() {
             break;
         }
@@ -1274,10 +1286,17 @@ async fn execute_prompt_claim(
         #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
         if claim.job.kind == JobKind::Worker && context.runtime_root.is_some() {
             return native_worker::execute(
-                claim, &input, job_store, &submitter_id, control.cancellation(),
-            ).await;
+                claim,
+                &input,
+                job_store,
+                &submitter_id,
+                control.cancellation(),
+            )
+            .await;
         }
-        return JobOutcome::Failed { reason: "native worker owner unavailable".to_owned() };
+        return JobOutcome::Failed {
+            reason: "native worker owner unavailable".to_owned(),
+        };
     }
 
     let prompt = match prompt_from_input(&input) {
@@ -1459,13 +1478,24 @@ async fn run_prompt_turn(
     let mount_started = tokio::time::Instant::now();
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     let child_info = if claim.job.kind == JobKind::Worker {
-        let grant = child_info_sender::mount(&claim, Arc::clone(&job_store), control.cancellation());
+        let grant =
+            child_info_sender::mount(&claim, Arc::clone(&job_store), control.cancellation());
         match tokio::time::timeout(wall.duration, grant).await {
             Ok(Ok(sender)) => sender,
-            Ok(Err(())) => return ledger.finish(JobOutcome::Blocked {
-                reason: "independent Internal worker enrollment unavailable".into(),
-            }).await,
-            Err(_) => return ledger.finish(JobOutcome::Failed { reason: wall.reason }).await,
+            Ok(Err(())) => {
+                return ledger
+                    .finish(JobOutcome::Blocked {
+                        reason: "independent Internal worker enrollment unavailable".into(),
+                    })
+                    .await;
+            }
+            Err(_) => {
+                return ledger
+                    .finish(JobOutcome::Failed {
+                        reason: wall.reason,
+                    })
+                    .await;
+            }
         }
     } else {
         None
@@ -1477,7 +1507,11 @@ async fn run_prompt_turn(
     };
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     if wall.duration.is_zero() {
-        return ledger.finish(JobOutcome::Failed { reason: wall.reason }).await;
+        return ledger
+            .finish(JobOutcome::Failed {
+                reason: wall.reason,
+            })
+            .await;
     }
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     let turn_started = tokio::time::Instant::now();
@@ -1543,7 +1577,12 @@ async fn run_prompt_turn(
     let outcome = ledger.finish(outcome).await;
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     if let Some(sender) = child_info {
-        sender.publish_completed(&outcome, wall.duration.saturating_sub(turn_started.elapsed())).await;
+        sender
+            .publish_completed(
+                &outcome,
+                wall.duration.saturating_sub(turn_started.elapsed()),
+            )
+            .await;
     }
     outcome
 }
@@ -6118,17 +6157,30 @@ mod tests {
     async fn malformed_native_selection_never_enters_the_local_prompt_path() -> TestResult {
         let temp = temp_dir()?;
         let store = Arc::new(JobStore::new(temp.path()));
-        admit(&store, &ready_record("invalid-native", serde_json::json!({
-            "embedded_worker": null,
-            "prompt": "must not run as an ordinary prompt"
-        }))?)?;
+        admit(
+            &store,
+            &ready_record(
+                "invalid-native",
+                serde_json::json!({
+                    "embedded_worker": null,
+                    "prompt": "must not run as an ordinary prompt"
+                }),
+            )?,
+        )?;
         let provider = Arc::new(RecordingModelProvider::new());
         run_job_worker_once(
-            store.clone(), Arc::new(JobExecutionRegistry::new()),
-            provider.clone(), None, job_context(temp.path())?,
-        ).await;
+            store.clone(),
+            Arc::new(JobExecutionRegistry::new()),
+            provider.clone(),
+            None,
+            job_context(temp.path())?,
+        )
+        .await;
         assert!(provider.recorded().is_empty());
-        assert!(matches!(completion_of(&store, "invalid-native")?, JobOutcome::Failed { .. }));
+        assert!(matches!(
+            completion_of(&store, "invalid-native")?,
+            JobOutcome::Failed { .. }
+        ));
         Ok(())
     }
 
@@ -7048,7 +7100,9 @@ mod tests {
                 serde_json::json!(harw_types::ContentDigest::of(b"lost launch"));
             admit(&store, &missing)?;
             assert!(!services.run_ready_driver(missing.clone(), None).await);
-            let unchanged = store.get(&missing.job.id).map_err(ctx("job after refusal"))?;
+            let unchanged = store
+                .get(&missing.job.id)
+                .map_err(ctx("job after refusal"))?;
             assert_eq!(unchanged.lease_epoch, 0);
             assert_eq!(unchanged.job.state, JobState::Ready);
             assert_eq!(drivers.started.load(Ordering::SeqCst), 0);
@@ -7105,14 +7159,21 @@ mod tests {
             assert_eq!(poll_ready_jobs(&services, &mut lane).await, 1);
             assert_eq!(drivers.started.load(Ordering::SeqCst), 0);
             assert_eq!(state_of(&store, "a-driver")?, JobState::Ready);
-            assert!(matches!(completion_of(&store, "b-prompt")?, JobOutcome::Succeeded { .. }));
+            assert!(matches!(
+                completion_of(&store, "b-prompt")?,
+                JobOutcome::Succeeded { .. }
+            ));
             assert!(executions.is_empty());
             lane.admission_available = true;
             assert_eq!(poll_ready_jobs(&services, &mut lane).await, 0);
             drivers.wait_started(1).await?;
             drivers.release.send_replace(true);
-            assert_eq!(tokio::time::timeout(WAIT, lane.drain()).await
-                .map_err(ctx("driver did not recover after admission resumed"))?, 1);
+            assert_eq!(
+                tokio::time::timeout(WAIT, lane.drain())
+                    .await
+                    .map_err(ctx("driver did not recover after admission resumed"))?,
+                1
+            );
             Ok(())
         }
 

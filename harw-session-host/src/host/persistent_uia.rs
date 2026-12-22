@@ -7,18 +7,21 @@ use std::{
 
 mod discovery;
 mod writer;
-pub use writer::{AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider};
 pub use writer::{
-    AssistantInteractionCheck, AssistantInteractionHorizon, AssistantInteractionReceipt,
-    AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard,
-    AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
-    AssistantWorkbenchProjection, AssistantWorkbenchProvider,
-    AssistantLearningProvider, AssistantMemoryProvider, AssistantPlanningProvider, AssistantOutreachProvider, AssistantSchedulingProvider,
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
-    AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
-    AssistantHistoryRole, AssistantSendGate, AssistantSubmitHorizon, AssistantTurnTarget,
-    AssistantTurnWriter,
-    AssistantSubmitStatus, MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
+    AssistantDeliveryGuard, AssistantDeliveryScope, AssistantHistoryCursor,
+    AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPartCursor,
+    AssistantHistoryPartPage, AssistantHistoryRequest, AssistantHistoryRole,
+    AssistantInboxDeliveryGuard, AssistantInteractionCheck, AssistantInteractionHorizon,
+    AssistantInteractionReceipt, AssistantLearningProvider, AssistantMemoryProvider,
+    AssistantNotebookDeliveryGuard, AssistantNotebookWitness, AssistantOutreachProvider,
+    AssistantPlanningProvider, AssistantSchedulingProvider, AssistantSendGate,
+    AssistantSetupProjection, AssistantSetupProvider, AssistantSubmitHorizon,
+    AssistantSubmitStatus, AssistantTurnTarget, AssistantTurnWriter, AssistantWorkbenchProjection,
+    AssistantWorkbenchProvider, MAX_ASSISTANT_HISTORY_MESSAGES,
+    canonical_persistent_uia_user_message_id,
+};
+pub use writer::{
+    AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
 };
 pub use writer::{
     CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
@@ -79,10 +82,12 @@ impl AssistantDeviceGrant {
                     crate::uia_grants::permits_personal_cycle(&self.capabilities)
                 }
                 AssistantCapability::ManageLifecycle => {
-                    self.lifecycle_scope.is_some() && crate::uia_grants::permits_lifecycle(&self.capabilities)
+                    self.lifecycle_scope.is_some()
+                        && crate::uia_grants::permits_lifecycle(&self.capabilities)
                 }
                 AssistantCapability::Configure => {
-                    self.settings_scope.is_some() && crate::uia_grants::permits_settings(&self.capabilities)
+                    self.settings_scope.is_some()
+                        && crate::uia_grants::permits_settings(&self.capabilities)
                 }
                 AssistantCapability::ReadPersonaRevision => {
                     crate::uia_grants::permits_persona_revision(&self.capabilities)
@@ -155,7 +160,6 @@ pub trait AssistantGrantAuthority: Send + Sync {
     ) -> Result<(), HostError> {
         Err(HostError::Revoked)
     }
-
 }
 
 /// Trusted reader for one already authorized instance. Calculate viewer
@@ -422,11 +426,19 @@ impl HostConnection {
         capability: AssistantCapability,
     ) -> Result<&MountedAssistantAuthority, HostError> {
         let caps = self.granted()?;
-        let permitted = if matches!(capability, AssistantCapability::Configure | AssistantCapability::ManageLifecycle) {
+        let permitted = if matches!(
+            capability,
+            AssistantCapability::Configure | AssistantCapability::ManageLifecycle
+        ) {
             self.identity.principal.tier() == harw_types::PermissionTier::Owner
                 && self.identity.caps.approve
                 && self.persistent_uia_delivery.is_some()
-                && caps == (ClientCaps { observe: true, steer: true, ..ClientCaps::NONE })
+                && caps
+                    == (ClientCaps {
+                        observe: true,
+                        steer: true,
+                        ..ClientCaps::NONE
+                    })
         } else if capability == AssistantCapability::DelegateTasks {
             // The Assistant channel negotiates only observe and steer. The
             // independent approval opt-in is the authenticated device policy,
@@ -489,7 +501,8 @@ impl HostConnection {
         instance_id: AssistantInstanceId,
         capability: AssistantCapability,
     ) -> Result<AssistantAdmission, HostError> {
-        self.admit_personal_read(instance_id, capability, false).await
+        self.admit_personal_read(instance_id, capability, false)
+            .await
     }
 
     // Companion rights constrain access to a narrower read surface without
@@ -600,8 +613,11 @@ impl HostConnection {
                 .contains(&AssistantCapability::ReadConversation);
         let writer = if include_unread {
             self.persistent_uia_authority(AssistantCapability::ReadConversation)?
-                .writer_for(&instance).cloned()
-        } else { None };
+                .writer_for(&instance)
+                .cloned()
+        } else {
+            None
+        };
         static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let permit = READERS
             .try_acquire()
@@ -612,14 +628,16 @@ impl HostConnection {
             if let Some(snapshot) = &mut view
                 && let Some(writer) = writer
                 && snapshot.instance == instance
-                && snapshot.capabilities.contains(&AssistantCapability::ReadConversation)
+                && snapshot
+                    .capabilities
+                    .contains(&AssistantCapability::ReadConversation)
                 && snapshot.unread_count.is_none()
             {
                 // Optional projection. A busy or corrupt history must never
                 // fabricate a zero count or block other authorized surfaces.
-                snapshot.unread_count = writer.unread_count(
-                    &instance, snapshot.config_revision, &snapshot.definition,
-                ).ok();
+                snapshot.unread_count = writer
+                    .unread_count(&instance, snapshot.config_revision, &snapshot.definition)
+                    .ok();
             }
             Ok::<_, HostError>(view)
         })

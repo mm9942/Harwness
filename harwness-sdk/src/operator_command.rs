@@ -41,12 +41,19 @@ impl OperatorCommandClient {
     pub fn with_managed_rollover(mut self, owner: Arc<MountedRollover>) -> crate::Result<Self> {
         if !owner.matches_profile(&self.profile.0)
             || !owner.matches_recipient(self.context.rollover_identity())
-            || self.managed.as_ref().is_some_and(|current| !Arc::ptr_eq(current, &owner))
+            || self
+                .managed
+                .as_ref()
+                .is_some_and(|current| !Arc::ptr_eq(current, &owner))
         {
             return Err(crate::SdkError::from_rollover(crate::RolloverError::Scope));
         }
         if self.managed.is_none() {
-            self.scope = Arc::new((*self.scope).clone().with_enrollment(owner.enrollment_digest()));
+            self.scope = Arc::new(
+                (*self.scope)
+                    .clone()
+                    .with_enrollment(owner.enrollment_digest()),
+            );
         }
         self.managed = Some(owner);
         Ok(self)
@@ -126,7 +133,12 @@ impl OperatorCommandClient {
         }
         let (local, verifier) = self.context.shared_carrier_identity();
         let connection = harw_session_remote::connect_operator_command_over(
-            stream, &self.profile.0, local, verifier, transport, cancellation,
+            stream,
+            &self.profile.0,
+            local,
+            verifier,
+            transport,
+            cancellation,
         )
         .await
         .map_err(RemoteConnectError::from_remote)?;
@@ -456,16 +468,25 @@ pub struct OperatorCommandConnection {
 }
 
 impl OperatorCommandConnection {
-
     #[cfg(all(unix, feature = "fleet"))]
     pub(crate) async fn fleet_offer(
         &mut self,
         profile: &str,
         id: String,
-    ) -> Result<(harw_protocol::fleet_process::ProcessOffer, OperatorCommandReceipt), OperatorCommandError> {
-        let offer = self.connection.prepare_fleet_process(profile, id).await
+    ) -> Result<
+        (
+            harw_protocol::fleet_process::ProcessOffer,
+            OperatorCommandReceipt,
+        ),
+        OperatorCommandError,
+    > {
+        let offer = self
+            .connection
+            .prepare_fleet_process(profile, id)
+            .await
             .map_err(OperatorCommandError::from_remote)?;
-        let receipt = OperatorCommandReceipt::new(offer.placement.receipt.clone(), self.scope.clone());
+        let receipt =
+            OperatorCommandReceipt::new(offer.placement.receipt.clone(), self.scope.clone());
         Ok((offer, receipt))
     }
 
@@ -474,7 +495,10 @@ impl OperatorCommandConnection {
         &mut self,
         offer: &harw_protocol::fleet_process::ProcessOffer,
     ) -> Result<OperatorCommandStatus, OperatorCommandError> {
-        let status = self.connection.commit_fleet_process(offer).await
+        let status = self
+            .connection
+            .commit_fleet_process(offer)
+            .await
             .map_err(OperatorCommandError::from_remote)?;
         Ok(OperatorCommandStatus::from_remote(status, &self.scope))
     }
@@ -488,7 +512,11 @@ impl OperatorCommandConnection {
     /// The fixed profiles that were granted and ready during negotiation.
     #[must_use]
     pub fn profiles(&self) -> &[OperatorCommandProfile] {
-        if self.connection.route_retired() { &[] } else { &self.profiles }
+        if self.connection.route_retired() {
+            &[]
+        } else {
+            &self.profiles
+        }
     }
 
     /// Whether this socket is receiving output for a newly submitted command.
@@ -659,8 +687,14 @@ mod tests {
             .expect("trusted source");
         assert!(context.operator_commands(&trusted).is_ok());
         for (foreign, kind) in [
-            (target("server-a", "22", 443), crate::RemoteConnectErrorKind::PinMismatch),
-            (target("server-b", "11", 443), crate::RemoteConnectErrorKind::UnknownPeer),
+            (
+                target("server-a", "22", 443),
+                crate::RemoteConnectErrorKind::PinMismatch,
+            ),
+            (
+                target("server-b", "11", 443),
+                crate::RemoteConnectErrorKind::UnknownPeer,
+            ),
         ] {
             assert!(matches!(
                 context.operator_commands(&foreign),

@@ -8,7 +8,10 @@ use harw_protocol::{
 use harw_types::{
     AuthStrength, IngressSurface, PermissionTier, PrincipalKind, TenantId, TrustZone,
 };
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Immutable startup grant. Removal requires restarting this host; device
 /// revocation, pin-policy change and role demotion are checked on each read.
@@ -83,12 +86,13 @@ impl DodReadGrant {
     /// evidence of current Owner status or an unrevoked membership.
     #[must_use]
     pub fn matches_member(&self, member: &crate::membership::VerifiedUserMembership) -> bool {
-        self.scope() == (
-            member.tenant.as_str(),
-            member.device.as_str(),
-            member.node.as_str(),
-            &member.key_fingerprint,
-        )
+        self.scope()
+            == (
+                member.tenant.as_str(),
+                member.device.as_str(),
+                member.node.as_str(),
+                &member.key_fingerprint,
+            )
     }
 
     /// Stable audit identity derived from the exact grant, not user input.
@@ -143,9 +147,8 @@ pub struct DodReadOptions {
 
 /// Enter the still-current advisory authority for one nonblocking socket
 /// poll. Implementations must not retain any policy lock across polls.
-pub type DodOverviewDelivery = Arc<
-    dyn Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> + Send + Sync,
->;
+pub type DodOverviewDelivery =
+    Arc<dyn Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> + Send + Sync>;
 
 /// Run one immediate local registration change under live visit authority.
 /// Prepare data before entry. Never perform network I/O in this callback.
@@ -167,9 +170,8 @@ pub type DodWakeProvider = Arc<
 
 /// Runs the local decision rename while its authority is held. Remote I/O and
 /// staged-file writes precede this action. Directory sync follows the rename.
-pub type DodDecisionGate = Arc<
-    dyn Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> + Send + Sync,
->;
+pub type DodDecisionGate =
+    Arc<dyn Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> + Send + Sync>;
 
 /// Request-scoped authority from the session host. Local owners can still
 /// recheck current admission. A remote owner uses the separate decision gate
@@ -183,10 +185,17 @@ pub struct DodAnswerAuthority {
 
 impl DodAnswerAuthority {
     pub(crate) fn new(current: Arc<dyn Fn() -> bool + Send + Sync>, gate: DodDecisionGate) -> Self {
-        Self { current, gate, committed: Arc::new(AtomicBool::new(false)) }
+        Self {
+            current,
+            gate,
+            committed: Arc::new(AtomicBool::new(false)),
+        }
     }
 
-    pub fn decide(&self, write: &mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> {
+    pub fn decide(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
         (self.gate)(write)?;
         self.committed.store(true, Ordering::Release);
         Ok(())
@@ -206,11 +215,7 @@ impl std::ops::Deref for DodAnswerAuthority {
 }
 
 pub type DodAnswerProvider = Arc<
-    dyn Fn(
-            &str,
-            AnswerRequest,
-            DodAnswerAuthority,
-        ) -> Result<AnswerReceipt, PortError>
+    dyn Fn(&str, AnswerRequest, DodAnswerAuthority) -> Result<AnswerReceipt, PortError>
         + Send
         + Sync,
 >;

@@ -271,14 +271,26 @@ impl SessionView {
                     })
                     .collect();
                 let flat = text_of(&m.content);
-                let image_count = m.content.iter().filter(|part| {
-                    matches!(part, ContentPart::Media { .. } | ContentPart::ImageUrl { .. })
-                }).count();
+                let image_count = m
+                    .content
+                    .iter()
+                    .filter(|part| {
+                        matches!(
+                            part,
+                            ContentPart::Media { .. } | ContentPart::ImageUrl { .. }
+                        )
+                    })
+                    .count();
                 if image_count != 0 || flat.split('\n').any(|line| line == "[image]") {
-                    let authored = m.content.iter().filter_map(|part| match part {
-                        ContentPart::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    }).collect::<Vec<_>>().join("\n");
+                    let authored = m
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     user_presentation = Some(UserPresentation {
                         text: authored,
                         image_count: u32::try_from(image_count).unwrap_or(u32::MAX),
@@ -314,9 +326,13 @@ impl SessionView {
                     return;
                 }
                 let cut = text.floor_char_boundary(
-                    text.len().min(harw_protocol::session_wire::MAX_VISIBLE_REASONING_BYTES),
+                    text.len()
+                        .min(harw_protocol::session_wire::MAX_VISIBLE_REASONING_BYTES),
                 );
-                (reasoning.id.as_str(), EntryKind::Reasoning(text[..cut].to_owned()))
+                (
+                    reasoning.id.as_str(),
+                    EntryKind::Reasoning(text[..cut].to_owned()),
+                )
             }
             TurnItem::ToolResult(_) => return,
         };
@@ -654,12 +670,15 @@ mod tests {
             size_bytes: 5,
             sha256: "ab".repeat(32),
         };
-        let message = item(1, TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
-            id: harw_types::ItemId::from_str("file-message"),
-            content: Vec::new(),
-            files: vec![file.clone()],
-            file_context: "model-visible text".into(),
-        }));
+        let message = item(
+            1,
+            TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
+                id: harw_types::ItemId::from_str("file-message"),
+                content: Vec::new(),
+                files: vec![file.clone()],
+                file_context: "model-visible text".into(),
+            }),
+        );
         let mut view = SessionView::new();
         view.apply(&message);
         view.apply(&message);
@@ -725,11 +744,15 @@ mod tests {
                 raw_content: vec!["do not render this".to_owned()],
             })
         };
-        view.apply(&item(1, item_with_reasoning("public", vec!["Provider-visible reasoning".into()])));
+        view.apply(&item(
+            1,
+            item_with_reasoning("public", vec!["Provider-visible reasoning".into()]),
+        ));
         view.apply(&item(2, item_with_reasoning("private", Vec::new())));
         ensure(view.transcript().len() == 1, "ignore opaque-only reasoning")?;
         ensure(
-            view.transcript()[0].kind == EntryKind::Reasoning("Provider-visible reasoning".to_owned()),
+            view.transcript()[0].kind
+                == EntryKind::Reasoning("Provider-visible reasoning".to_owned()),
             "show only the public display text",
         )
     }

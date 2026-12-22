@@ -465,7 +465,11 @@ async fn discovery_pages_fit_the_frame_and_include_each_visible_id_once() -> Tes
     let names = (0..harw_protocol::uia::MAX_PROFILE_ASSISTANTS)
         .map(|index| format!("uia-{index:02}"))
         .collect::<Vec<_>>();
-    let keys = names.iter().rev().map(|name| (name.as_str(), 0)).collect::<Vec<_>>();
+    let keys = names
+        .iter()
+        .rev()
+        .map(|name| (name.as_str(), 0))
+        .collect::<Vec<_>>();
     let directory = mount(&fx.host, root.path(), vec![a.clone()], &keys)?;
     for (_, store) in &directory.stores {
         store.grant(&a, None, Timestamp::MAX, &[Discover])?;

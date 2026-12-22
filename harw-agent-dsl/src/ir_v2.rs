@@ -41,8 +41,8 @@ use time::OffsetDateTime;
 use crate::context_program::SectionStrength;
 use crate::diagnostics::Diagnostic;
 use crate::ids::{DefinitionId, Version};
-use crate::roles::AgentRoleId;
 use crate::persona::PersonaDefinition;
+use crate::roles::AgentRoleId;
 
 /// Schema label of [`AgentIr`].
 pub const AGENT_IR_SCHEMA: &str = "harwness.agent-ir/v2";

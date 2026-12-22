@@ -260,16 +260,21 @@ pub fn status(ctx: &DodClientContext) -> DodStatus {
             .collect()
     });
     let warden = warden_state(&ctx.warden_flag, &units);
-    let (health, unsupported_health_schema_version, health_export) = match read_health_document(&export_paths.health) {
-        Ok(HealthDocumentRead::Supported(report)) => (Some(report), None, ExportState::Readable),
-        Ok(HealthDocumentRead::Missing) => (None, None, ExportState::Missing),
-        Ok(HealthDocumentRead::Unsupported { version }) => (
-            None,
-            Some(version.get()),
-            ExportState::Unreadable { reason: format!("unsupported health schema {version}") },
-        ),
-        Err(error) => (None, None, ExportState::from_error(&error)),
-    };
+    let (health, unsupported_health_schema_version, health_export) =
+        match read_health_document(&export_paths.health) {
+            Ok(HealthDocumentRead::Supported(report)) => {
+                (Some(report), None, ExportState::Readable)
+            }
+            Ok(HealthDocumentRead::Missing) => (None, None, ExportState::Missing),
+            Ok(HealthDocumentRead::Unsupported { version }) => (
+                None,
+                Some(version.get()),
+                ExportState::Unreadable {
+                    reason: format!("unsupported health schema {version}"),
+                },
+            ),
+            Err(error) => (None, None, ExportState::from_error(&error)),
+        };
     let (findings, findings_export) =
         match read_findings_tail(&export_paths.findings, MAX_TAIL_BYTES, ctx.now) {
             Ok(tail) => (

@@ -217,16 +217,24 @@ fn full_receipt_journal_retains_originals_and_refuses_new_work_after_restart() -
         let mut table = gateway.service.table.lock().expect("fixture table");
         table.receipts = reopen()?;
         assert_eq!(table.receipts, MAX_RECEIPTS);
-        assert_eq!(table.check_capacity(&gateway.owner.device), Err(Refusal::Busy));
+        assert_eq!(
+            table.check_capacity(&gateway.owner.device),
+            Err(Refusal::Busy)
+        );
     }
-    let retry = access.submit(spec, first.clone()).expect("original receipt");
+    let retry = access
+        .submit(spec, first.clone())
+        .expect("original receipt");
     assert!(retry.run.is_none());
     assert_eq!(retry.status.state, CommandState::OutcomeUnknown);
     assert_eq!(journal.record_count()?, MAX_RECEIPTS);
     seed(MAX_RECEIPTS)?;
     assert!(reopen().is_err());
     assert_eq!(journal.record_count()?, MAX_RECEIPTS + 1);
-    assert_eq!(access.status(&first).expect("retained receipt"), retry.status);
+    assert_eq!(
+        access.status(&first).expect("retained receipt"),
+        retry.status
+    );
     Ok(())
 }
 
@@ -357,7 +365,9 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
     let stage = || (&writer).write_all(&[local::COMMIT]);
     let release = || (&writer).write_all(&[local::RELEASE]);
     assert_eq!(
-        access.authority.authorize_gate(&run, profile, 1, false, stage),
+        access
+            .authority
+            .authorize_gate(&run, profile, 1, false, stage),
         Ok(())
     );
     let mut decision = [0];
@@ -380,7 +390,9 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
         .map_err(|_| io::Error::other("fixture state unavailable"))?
         .stop = Some(CommandState::Cancelled);
     assert_eq!(
-        access.authority.authorize_gate(&run, profile, 1, true, release),
+        access
+            .authority
+            .authorize_gate(&run, profile, 1, true, release),
         Err(Refusal::Busy)
     );
     run.inner
@@ -392,7 +404,9 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
         .grants
         .replace(2, vec![Gateway::grant(&gateway.owner)])?;
     assert_eq!(
-        access.authority.authorize_gate(&run, profile, 1, true, release),
+        access
+            .authority
+            .authorize_gate(&run, profile, 1, true, release),
         Err(Refusal::Denied)
     );
     assert_eq!(
@@ -783,9 +797,19 @@ fn command_profiles_require_distinct_launcher_accounts_even_with_distinct_socket
     other.info.id = "another".into();
     other.info.account = "some_other_account_label".into();
     other.socket = other.socket.with_file_name("another-launcher.sock");
-    assert!(indexed_profiles(vec![original.clone(), other.clone()], 5555, ExecutionScope::Isolated).is_err());
+    assert!(
+        indexed_profiles(
+            vec![original.clone(), other.clone()],
+            5555,
+            ExecutionScope::Isolated
+        )
+        .is_err()
+    );
     other.launcher_uid += 1;
-    assert_eq!(indexed_profiles(vec![original, other], 5555, ExecutionScope::Isolated)?.len(), 2);
+    assert_eq!(
+        indexed_profiles(vec![original, other], 5555, ExecutionScope::Isolated)?.len(),
+        2
+    );
     Ok(())
 }
 

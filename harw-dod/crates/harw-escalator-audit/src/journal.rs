@@ -10,7 +10,9 @@ use std::path::Path;
 
 use harw_dod_sentinel::spool::SpoolId;
 use harw_dod_warden_proto::{AuthorizationBody, WardenAction};
-use harw_fsutil::{AtomicWriteOptions, OpenMode, open_beneath, same_file_at, write_atomic_at_with_outcome};
+use harw_fsutil::{
+    AtomicWriteOptions, OpenMode, open_beneath, same_file_at, write_atomic_at_with_outcome,
+};
 use harw_types::dod_audit::{DefenseAction, DefenseAudit, DefenseAuditRow, DefenseOutcome};
 use harw_types::{ContentDigest, FindingId};
 use jiff::Timestamp;
@@ -137,7 +139,11 @@ impl<'owner> Journal<'owner> {
         owner_lock: &'owner File,
         uid: u32,
     ) -> io::Result<Self> {
-        let journal = Self { directory, uid, owner_lock };
+        let journal = Self {
+            directory,
+            uid,
+            owner_lock,
+        };
         journal.confirm_owner()?;
         // Clones of the owner's open file description retain the same lock.
         // Another process opening the same inode cannot bypass a held lock.
@@ -175,8 +181,11 @@ impl<'owner> Journal<'owner> {
             if entries.len() == MAX_APPROVALS * 2 {
                 return Err(invalid());
             }
-            let (digest, action) = stem.strip_suffix(".thaw")
-                .map_or((stem, DefenseAction::Freeze), |digest| (digest, DefenseAction::Thaw));
+            let (digest, action) = stem
+                .strip_suffix(".thaw")
+                .map_or((stem, DefenseAction::Freeze), |digest| {
+                    (digest, DefenseAction::Thaw)
+                });
             let record_digest: ContentDigest = digest.parse().map_err(|_| invalid())?;
             if record_digest.to_string() != digest {
                 return Err(invalid());
@@ -190,12 +199,16 @@ impl<'owner> Journal<'owner> {
     }
 
     pub(super) fn snapshot(&self) -> io::Result<DefenseAudit> {
-        let rows = self.entries()?.into_iter().map(|(_, entry)| DefenseAuditRow {
-            record_digest: entry.proposal.record_digest,
-            issued_unix: entry.authorization.issued_at.as_second(),
-            action: entry.proposal.action,
-            outcome: entry.outcome,
-        }).collect();
+        let rows = self
+            .entries()?
+            .into_iter()
+            .map(|(_, entry)| DefenseAuditRow {
+                record_digest: entry.proposal.record_digest,
+                issued_unix: entry.authorization.issued_at.as_second(),
+                action: entry.proposal.action,
+                outcome: entry.outcome,
+            })
+            .collect();
         let retired = match self.read::<RetirementWire>(FLOOR)? {
             Some(RetirementWire::Legacy(observed)) => observed != i64::MIN,
             Some(RetirementWire::Current(retirement)) => {
@@ -222,7 +235,10 @@ impl<'owner> Journal<'owner> {
         let outcome_is_valid = outcome == expected.outcome
             || expected.outcome == DefenseOutcome::Unresolved
                 && if expected.submission_started {
-                    matches!(outcome, DefenseOutcome::RecordedExecution | DefenseOutcome::RecordedFailure)
+                    matches!(
+                        outcome,
+                        DefenseOutcome::RecordedExecution | DefenseOutcome::RecordedFailure
+                    )
                 } else {
                     outcome == DefenseOutcome::Denied
                 };
@@ -230,12 +246,20 @@ impl<'owner> Journal<'owner> {
         if &current != expected
             || !outcome_is_valid
             || expected.hold_settled && !hold_settled
-            || settling && !(expected.proposal.action == DefenseAction::Freeze
-                && matches!(outcome, DefenseOutcome::ObservedFrozen | DefenseOutcome::RecordedExecution))
+            || settling
+                && !(expected.proposal.action == DefenseAction::Freeze
+                    && matches!(
+                        outcome,
+                        DefenseOutcome::ObservedFrozen | DefenseOutcome::RecordedExecution
+                    ))
         {
             return Err(invalid());
         }
-        let entry = Entry { outcome, hold_settled, ..current };
+        let entry = Entry {
+            outcome,
+            hold_settled,
+            ..current
+        };
         let bytes = serde_json::to_vec(&entry)?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             return Err(invalid());
@@ -273,7 +297,9 @@ impl<'owner> Journal<'owner> {
         {
             return Err(invalid());
         }
-        serde_json::from_slice(&bytes).map(Some).map_err(io::Error::other)
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(io::Error::other)
     }
 }
 
@@ -289,11 +315,7 @@ fn check_private_file(file: &File, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn project(
-    entry: &Entry,
-    record_digest: ContentDigest,
-    action: DefenseAction,
-) -> io::Result<()> {
+fn project(entry: &Entry, record_digest: ContentDigest, action: DefenseAction) -> io::Result<()> {
     if entry.proposal.record_digest != record_digest
         || SpoolId::parse(&entry.spool_id).is_none_or(|id| id.digest() != record_digest)
         || entry.authorization.finding_id != entry.proposal.finding
@@ -302,12 +324,26 @@ fn project(
         || entry.authorization.action.cgroup() != &entry.authorization.target.path
         || entry.proposal.action != action
         || !matches!(
-            (action, &entry.authorization.action, &entry.proposal.original),
-            (DefenseAction::Freeze, WardenAction::FreezeCgroup { .. }, None)
-                | (DefenseAction::Thaw, WardenAction::ThawCgroup { .. }, Some(_))
+            (
+                action,
+                &entry.authorization.action,
+                &entry.proposal.original
+            ),
+            (
+                DefenseAction::Freeze,
+                WardenAction::FreezeCgroup { .. },
+                None
+            ) | (
+                DefenseAction::Thaw,
+                WardenAction::ThawCgroup { .. },
+                Some(_)
+            )
         )
         || (!entry.submission_started
-            && !matches!(entry.outcome, DefenseOutcome::Denied | DefenseOutcome::Unresolved))
+            && !matches!(
+                entry.outcome,
+                DefenseOutcome::Denied | DefenseOutcome::Unresolved
+            ))
     {
         return Err(invalid());
     }
@@ -315,5 +351,8 @@ fn project(
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid private Escalator approval journal")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid private Escalator approval journal",
+    )
 }

@@ -266,7 +266,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     }
 
     #[cfg(feature = "onion")]
-    pub(crate) fn retain_route(&mut self, route: crate::ChannelLiveness, record: harw_protocol::onion_rollover::Digest) {
+    pub(crate) fn retain_route(
+        &mut self,
+        route: crate::ChannelLiveness,
+        record: harw_protocol::onion_rollover::Digest,
+    ) {
         self.route = Some(route);
         self.managed_route_record = Some(record);
     }
@@ -285,7 +289,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     }
 
     #[cfg(feature = "onion")]
-    pub(crate) fn monitor_rollover(&mut self, owner: std::sync::Arc<crate::rollover::MountedRollover>) {
+    pub(crate) fn monitor_rollover(
+        &mut self,
+        owner: std::sync::Arc<crate::rollover::MountedRollover>,
+    ) {
         let monitor = owner.monitor_session();
         self._rollover = Some((owner, monitor));
     }
@@ -428,9 +435,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             && self.attached.is_some()
             && !self.pending.is_empty()
             && self.pending.len() < MAX_IN_FLIGHT_INPUT - 1
-            && self.pending.iter().all(|(item, _)| matches!(item,
-                Pending::Input { start, end } if end - start <= IMMEDIATE_INPUT_BYTES as u64
-            ))
+            && self.pending.iter().all(|(item, _)| {
+                matches!(item,
+                    Pending::Input { start, end } if end - start <= IMMEDIATE_INPUT_BYTES as u64
+                )
+            })
     }
 
     /// Sends one v2 resize behind outstanding short input on the same socket.
@@ -439,7 +448,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             return Err(TerminalError::Pending);
         }
         size.validate().map_err(|_| TerminalError::Invalid)?;
-        self.send(encode(&Client::Resize { size })?, Pending::Resize(size)).await
+        self.send(encode(&Client::Resize { size })?, Pending::Resize(size))
+            .await
     }
 
     pub async fn begin_detach(&mut self) -> Result<(), TerminalError> {
@@ -498,7 +508,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             && match self.pending.back() {
                 None => true,
                 Some((Pending::Input { start, end }, _)) => {
-                    self.version == TerminalVersion::V2 && end - start <= IMMEDIATE_INPUT_BYTES as u64
+                    self.version == TerminalVersion::V2
+                        && end - start <= IMMEDIATE_INPUT_BYTES as u64
                 }
                 // v2 has an exact resize result. A resize cannot change the
                 // consumed input offset, and the listener replies in order.
@@ -514,10 +525,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
         if !self.can_send_immediate_input(bytes.len()) {
             return Err(TerminalError::Pending);
         }
-        let start = self.pending.iter().rev().find_map(|(item, _)| match item {
-            Pending::Input { end, .. } => Some(*end),
-            _ => None,
-        }).unwrap_or(self.attachment()?.input);
+        let start = self
+            .pending
+            .iter()
+            .rev()
+            .find_map(|(item, _)| match item {
+                Pending::Input { end, .. } => Some(*end),
+                _ => None,
+            })
+            .unwrap_or(self.attachment()?.input);
         self.send_input_at(start, bytes).await
     }
 
@@ -751,9 +767,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
                 self.attached.as_mut().ok_or(Disconnect::Protocol)?.size = size;
                 TerminalEvent::Resized(size)
             }
-            (Pending::Resize(expected), Server::ResizeRefused { requested, unchanged })
-                if self.version == TerminalVersion::V2 && *expected == requested
-                    && self.attached.as_ref().is_some_and(|attached| attached.size == unchanged) =>
+            (
+                Pending::Resize(expected),
+                Server::ResizeRefused {
+                    requested,
+                    unchanged,
+                },
+            ) if self.version == TerminalVersion::V2
+                && *expected == requested
+                && self
+                    .attached
+                    .as_ref()
+                    .is_some_and(|attached| attached.size == unchanged) =>
             {
                 TerminalEvent::ResizeRefused(requested)
             }

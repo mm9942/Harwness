@@ -189,7 +189,9 @@ impl ChannelKey {
     fn dial_class(&self) -> DialClass {
         match self.family {
             ChannelFamily::Client(ClientChannel::Session) => DialClass::Session,
-            ChannelFamily::Client(ClientChannel::JobControl | ClientChannel::DodAction) => DialClass::Decision,
+            ChannelFamily::Client(ClientChannel::JobControl | ClientChannel::DodAction) => {
+                DialClass::Decision
+            }
             _ => DialClass::Auxiliary,
         }
     }
@@ -357,7 +359,11 @@ impl DialSlots {
         }
         .transpose()
         .map_err(|_| failure(ConnectFailureKind::Cancelled))?;
-        let auxiliary = match self.auxiliary.as_ref().filter(|_| class != DialClass::Session) {
+        let auxiliary = match self
+            .auxiliary
+            .as_ref()
+            .filter(|_| class != DialClass::Session)
+        {
             Some(slots) => Some(slots.clone().acquire_owned().await),
             None => None,
         }
@@ -536,7 +542,10 @@ impl<T: ReusableChannel> ChannelManager<T> {
 
     /// Capture the lifetime of the exact network used by an isolated dial.
     #[cfg(feature = "onion")]
-    pub(crate) fn network_liveness(&self, generation: NonZeroU64) -> Option<crate::ChannelLiveness> {
+    pub(crate) fn network_liveness(
+        &self,
+        generation: NonZeroU64,
+    ) -> Option<crate::ChannelLiveness> {
         let state = self.0.lock();
         (state.network == generation)
             .then(|| crate::ChannelLiveness::new(state.network_fence.clone(), None))
@@ -590,7 +599,10 @@ impl<T: ReusableChannel> ChannelManager<T> {
     /// Own a key whose purpose cannot be owned by another concurrent caller.
     #[must_use]
     pub fn lease_unique(&self, key: ChannelKey) -> UniqueChannelLease<T> {
-        UniqueChannelLease { manager: self.clone(), key }
+        UniqueChannelLease {
+            manager: self.clone(),
+            key,
+        }
     }
 
     /// Retire the exact configured authorization scope. A new enrollment
@@ -758,8 +770,7 @@ impl<T: ReusableChannel> ChannelManager<T> {
             if let Some(waiter) = existing {
                 (waiter, false, None)
             } else {
-                if !self.0.can_admit(&state, key.dial_class())
-                    && !state.entries.contains_key(&key)
+                if !self.0.can_admit(&state, key.dial_class()) && !state.entries.contains_key(&key)
                 {
                     return Err(failure(ConnectFailureKind::Unavailable));
                 }
@@ -783,7 +794,14 @@ impl<T: ReusableChannel> ChannelManager<T> {
             let jitter = self.0.jitter.fetch_add(1, Ordering::Relaxed) % 191;
             let key = key.clone();
             tokio::spawn(async move {
-                let attempt = recover(slots, key.dial_class(), &flight.cancel, deadline, jitter, dial);
+                let attempt = recover(
+                    slots,
+                    key.dial_class(),
+                    &flight.cancel,
+                    deadline,
+                    jitter,
+                    dial,
+                );
                 let result = tokio::select! {
                     biased;
                     () = flight.cancel.cancelled() => Err(failure(ConnectFailureKind::Cancelled)),
@@ -818,12 +836,17 @@ impl<T: ReusableChannel> Manager<T> {
         if class == DialClass::Session || self.slots.auxiliary.is_none() {
             return true;
         }
-        let active = |class| state.entries.iter().any(|(key, entry)| {
-            key.dial_class() == class && !matches!(entry, Entry::Terminal(..))
-        });
+        let active = |class| {
+            state.entries.iter().any(|(key, entry)| {
+                key.dial_class() == class && !matches!(entry, Entry::Terminal(..))
+            })
+        };
         let reserved = usize::from(!active(DialClass::Session))
-            + usize::from(class == DialClass::Auxiliary && self.slots.bulk.is_some()
-                && !active(DialClass::Decision));
+            + usize::from(
+                class == DialClass::Auxiliary
+                    && self.slots.bulk.is_some()
+                    && !active(DialClass::Decision),
+            );
         occupied + reserved < self.limits.channels
     }
 
@@ -1055,15 +1078,31 @@ mod tests {
         let old = key(channel, first)?;
         let new = key(channel, next)?;
         let mut lease = manager.lease_unique(old.clone());
-        assert!(lease.retain_pinned_network(&manager, channel, &new).is_err());
+        assert!(
+            lease
+                .retain_pinned_network(&manager, channel, &new)
+                .is_err()
+        );
         manager.advance_network(next)?;
         other.advance_network(next)?;
         assert!(lease.retain_pinned_network(&other, channel, &new).is_err());
         let mut foreign = new.clone();
         foreign.peer_key = [3; 32];
-        assert!(lease.retain_pinned_network(&manager, channel, &foreign).is_err());
-        assert!(lease.retain_pinned_network(&manager, ClientChannel::Attachments, &new).is_err());
-        assert!(lease.retain_pinned_network(&manager, channel, &old).is_err());
+        assert!(
+            lease
+                .retain_pinned_network(&manager, channel, &foreign)
+                .is_err()
+        );
+        assert!(
+            lease
+                .retain_pinned_network(&manager, ClientChannel::Attachments, &new)
+                .is_err()
+        );
+        assert!(
+            lease
+                .retain_pinned_network(&manager, channel, &old)
+                .is_err()
+        );
         assert_eq!(lease.key(), &old);
         lease.retain_pinned_network(&manager, channel, &new)?;
         assert_eq!(lease.key(), &new);
@@ -1076,12 +1115,22 @@ mod tests {
         let server = NodeId::try_from_str("gateway")?;
         let locator: OnionLocator =
             "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?;
-        let make = |channel, options: &ConnectOptions| ChannelKey::client(
-            [1; 32], server.clone(), [2; 32], locator.clone(),
-            channel, ClientChannelScope { profile_revision: network,
-                locator_generation: LocatorGeneration::FIRST, network_generation: network,
-                purpose: b"one-subscription" }, options,
-        );
+        let make = |channel, options: &ConnectOptions| {
+            ChannelKey::client(
+                [1; 32],
+                server.clone(),
+                [2; 32],
+                locator.clone(),
+                channel,
+                ClientChannelScope {
+                    profile_revision: network,
+                    locator_generation: LocatorGeneration::FIRST,
+                    network_generation: network,
+                    purpose: b"one-subscription",
+                },
+                options,
+            )
+        };
         let manager = ChannelManager::<TestConnection>::default();
         let deadline = Instant::now() + Duration::from_secs(3);
         let cancel = ConnectCancellation::new();
@@ -1090,10 +1139,16 @@ mod tests {
             let mut options = ConnectOptions::new("one-socket");
             let original = make(channel, &options)?;
             assert!(keys.insert(original.clone()));
-            let first = manager.acquire(original.clone(), deadline, &cancel,
-                |_| async { Ok(TestConnection::default()) }).await?;
-            let second = manager.acquire(original.clone(), deadline, &cancel,
-                |_| async { Err(failure(ConnectFailureKind::UnsupportedRoute)) }).await?;
+            let first = manager
+                .acquire(original.clone(), deadline, &cancel, |_| async {
+                    Ok(TestConnection::default())
+                })
+                .await?;
+            let second = manager
+                .acquire(original.clone(), deadline, &cancel, |_| async {
+                    Err(failure(ConnectFailureKind::UnsupportedRoute))
+                })
+                .await?;
             assert!(Arc::ptr_eq(&first, &second));
             options.limits.response_buffer += 1;
             assert_ne!(original, make(channel, &options)?);
@@ -1165,27 +1220,63 @@ mod tests {
         let network = NonZeroU64::MIN;
         let manager = ChannelManager::<TestConnection>::configured(
             network,
-            ChannelLimits { channels: 3, parallel_dials: 3, ..ChannelLimits::default() },
+            ChannelLimits {
+                channels: 3,
+                parallel_dials: 3,
+                ..ChannelLimits::default()
+            },
             true,
         );
         {
             let slots = &manager.0.slots;
             let _bulk = slots.acquire(DialClass::Auxiliary).await?;
             let limit = Duration::from_millis(1);
-            assert!(tokio::time::timeout(limit, slots.acquire(DialClass::Auxiliary)).await.is_err());
-            let _decision = tokio::time::timeout(limit, slots.acquire(DialClass::Decision)).await??;
-            assert!(tokio::time::timeout(limit, slots.acquire(DialClass::Decision)).await.is_err());
+            assert!(
+                tokio::time::timeout(limit, slots.acquire(DialClass::Auxiliary))
+                    .await
+                    .is_err()
+            );
+            let _decision =
+                tokio::time::timeout(limit, slots.acquire(DialClass::Decision)).await??;
+            assert!(
+                tokio::time::timeout(limit, slots.acquire(DialClass::Decision))
+                    .await
+                    .is_err()
+            );
             let _session = tokio::time::timeout(limit, slots.acquire(DialClass::Session)).await??;
             assert_eq!(slots.total.available_permits(), 0);
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         let cancel = ConnectCancellation::new();
         let dial = |_| std::future::ready(Ok(TestConnection::default()));
-        let files = manager.acquire(key(ClientChannel::Files, network)?, deadline, &cancel, dial).await?;
-        let extra = manager.acquire(key(ClientChannel::SessionQuery, network)?, deadline, &cancel, dial).await;
+        let files = manager
+            .acquire(key(ClientChannel::Files, network)?, deadline, &cancel, dial)
+            .await?;
+        let extra = manager
+            .acquire(
+                key(ClientChannel::SessionQuery, network)?,
+                deadline,
+                &cancel,
+                dial,
+            )
+            .await;
         assert!(matches!(extra, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
-        let action = manager.acquire(key(ClientChannel::DodAction, network)?, deadline, &cancel, dial).await?;
-        let session = manager.acquire(key(ClientChannel::Session, network)?, deadline, &cancel, dial).await?;
+        let action = manager
+            .acquire(
+                key(ClientChannel::DodAction, network)?,
+                deadline,
+                &cancel,
+                dial,
+            )
+            .await?;
+        let session = manager
+            .acquire(
+                key(ClientChannel::Session, network)?,
+                deadline,
+                &cancel,
+                dial,
+            )
+            .await?;
         assert!(files.ended().is_none() && action.ended().is_none() && session.ended().is_none());
         Ok(())
     }
@@ -1195,16 +1286,26 @@ mod tests {
         let manager = ChannelManager::<TestConnection>::default();
         for cancelled in [false, true] {
             let cancel = ConnectCancellation::new();
-            if cancelled { cancel.cancel(); }
+            if cancelled {
+                cancel.cancel();
+            }
             let result = recover(
-                manager.0.slots.clone(), DialClass::Auxiliary, &cancel, Instant::now(), 0,
+                manager.0.slots.clone(),
+                DialClass::Auxiliary,
+                &cancel,
+                Instant::now(),
+                0,
                 |_| std::future::ready(Ok(TestConnection::default())),
-            ).await;
-            assert_eq!(result.unwrap_err().kind(), if cancelled {
-                ConnectFailureKind::Cancelled
-            } else {
-                ConnectFailureKind::Timeout
-            });
+            )
+            .await;
+            assert_eq!(
+                result.unwrap_err().kind(),
+                if cancelled {
+                    ConnectFailureKind::Cancelled
+                } else {
+                    ConnectFailureKind::Timeout
+                }
+            );
         }
         Ok(())
     }
@@ -1554,32 +1655,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unique_scope_drop_reclaims_failed_negotiations_without_releasing_another_key() -> TestResult {
-        let manager = ChannelManager::<TestConnection>::new(NonZeroU64::MIN, ChannelLimits {
-            channels: 2,
-            parallel_dials: 1,
-            ..ChannelLimits::default()
-        })?;
+    async fn unique_scope_drop_reclaims_failed_negotiations_without_releasing_another_key()
+    -> TestResult {
+        let manager = ChannelManager::<TestConnection>::new(
+            NonZeroU64::MIN,
+            ChannelLimits {
+                channels: 2,
+                parallel_dials: 1,
+                ..ChannelLimits::default()
+            },
+        )?;
         let generation = manager.network_generation();
         let lease = manager.lease_unique(key(ClientChannel::Dod, generation)?);
         let files = key(ClientChannel::Files, generation)?;
         let deadline = Instant::now() + Duration::from_secs(3);
         let cancel = ConnectCancellation::new();
-        let deny = |_| async { Err(ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::AuthorityDenied)) };
+        let deny = |_| async {
+            Err(ConnectFailure::new(
+                ConnectStage::Upgrade,
+                ConnectFailureKind::AuthorityDenied,
+            ))
+        };
 
         for channel in [lease.key().clone(), files.clone()] {
             let result = manager.acquire(channel, deadline, &cancel, deny).await;
-            assert_eq!(result.unwrap_err().kind(), ConnectFailureKind::AuthorityDenied);
+            assert_eq!(
+                result.unwrap_err().kind(),
+                ConnectFailureKind::AuthorityDenied
+            );
         }
         drop(lease);
         let session = key(ClientChannel::Session, generation)?;
-        assert!(manager.acquire(session, deadline, &cancel, |_| async {
-            Ok(TestConnection::default())
-        }).await.is_ok());
-        let retained = manager.acquire(files, deadline, &cancel, |_| async {
-            panic!("a different terminal scope must survive this scope's drop")
-        }).await;
-        assert_eq!(retained.unwrap_err().kind(), ConnectFailureKind::AuthorityDenied);
+        assert!(
+            manager
+                .acquire(session, deadline, &cancel, |_| async {
+                    Ok(TestConnection::default())
+                })
+                .await
+                .is_ok()
+        );
+        let retained = manager
+            .acquire(files, deadline, &cancel, |_| async {
+                panic!("a different terminal scope must survive this scope's drop")
+            })
+            .await;
+        assert_eq!(
+            retained.unwrap_err().kind(),
+            ConnectFailureKind::AuthorityDenied
+        );
         Ok(())
     }
 

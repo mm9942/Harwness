@@ -116,13 +116,30 @@ fn fleet() -> Fleet {
 fn candidate_authority_view_keeps_the_exact_original_binding_during_fencing() {
     let mut setup = fleet();
     let arbitrary = peer("different-candidate", 9);
-    assert_eq!(setup.old.candidate_authority_origin(&arbitrary), Ok(&setup.request.expected));
-    assert_eq!(setup.candidate.candidate_authority_origin(&setup.candidate_peer), Err(FleetError::Denied));
+    assert_eq!(
+        setup.old.candidate_authority_origin(&arbitrary),
+        Ok(&setup.request.expected)
+    );
+    assert_eq!(
+        setup
+            .candidate
+            .candidate_authority_origin(&setup.candidate_peer),
+        Err(FleetError::Denied)
+    );
     assert!(!setup.candidate.all_worker_adoptions_recorded());
     assert!(setup.old.all_worker_adoptions_recorded());
-    setup.old.reserve(&admin("tenant"), setup.request.clone()).unwrap();
-    assert_eq!(setup.old.candidate_authority_origin(&setup.candidate_peer), Ok(&setup.request.expected));
-    assert_eq!(setup.old.candidate_authority_origin(&arbitrary), Err(FleetError::Denied));
+    setup
+        .old
+        .reserve(&admin("tenant"), setup.request.clone())
+        .unwrap();
+    assert_eq!(
+        setup.old.candidate_authority_origin(&setup.candidate_peer),
+        Ok(&setup.request.expected)
+    );
+    assert_eq!(
+        setup.old.candidate_authority_origin(&arbitrary),
+        Err(FleetError::Denied)
+    );
     assert!(!setup.old.all_worker_adoptions_recorded());
 }
 
@@ -207,12 +224,26 @@ fn hosted_turn_placement_and_acceptance_survive_replay_without_new_execution() {
     );
 
     let receipt = commit_prepared(&mut fleet);
-    assert_eq!(fleet.worker.hosted_turn_result(&owner, &original.id, digest), Err(FleetError::Frozen));
-    assert_eq!(fleet.worker.read_hosted_turn_result(&owner, &original.id, digest),
-        Ok(Some(FleetTurnReceipt::Recorded(result.clone()))));
+    assert_eq!(
+        fleet
+            .worker
+            .hosted_turn_result(&owner, &original.id, digest),
+        Err(FleetError::Frozen)
+    );
+    assert_eq!(
+        fleet
+            .worker
+            .read_hosted_turn_result(&owner, &original.id, digest),
+        Ok(Some(FleetTurnReceipt::Recorded(result.clone())))
+    );
     let mut other_key = owner.clone();
     other_key.fingerprint[0] ^= 1;
-    assert_eq!(fleet.worker.read_hosted_turn_result(&other_key, &original.id, digest), Ok(None));
+    assert_eq!(
+        fleet
+            .worker
+            .read_hosted_turn_result(&other_key, &original.id, digest),
+        Ok(None)
+    );
     assert_eq!(
         fleet
             .old
@@ -396,31 +427,81 @@ fn fixed_process_reservation_preserves_input_receipt_and_expiry_through_handover
     let mut fleet = fleet();
     let caller = admin("tenant");
     let placement = ProcessPlacement {
-        fleet: "fleet".into(), tenant: "tenant".into(),
-        worker: FleetWorkerPeer { node: fleet.worker_peer.node.clone(), fingerprint: fleet.worker_peer.fingerprint, onion: fleet.worker_peer.onion.clone() },
-        worker_epoch: epoch(), owner_epoch: NonZeroU64::MIN, owner_instance: "process-owner".into(),
-        owner_onion: "command.onion:443".into(), profile: "fixed".into(), account: "nonroot".into(),
+        fleet: "fleet".into(),
+        tenant: "tenant".into(),
+        worker: FleetWorkerPeer {
+            node: fleet.worker_peer.node.clone(),
+            fingerprint: fleet.worker_peer.fingerprint,
+            onion: fleet.worker_peer.onion.clone(),
+        },
+        worker_epoch: epoch(),
+        owner_epoch: NonZeroU64::MIN,
+        owner_instance: "process-owner".into(),
+        owner_onion: "command.onion:443".into(),
+        profile: "fixed".into(),
+        account: "nonroot".into(),
         profile_fingerprint: [21; 32],
-        receipt: Receipt { request_id: "00000000000000000000000000000001".into(), digest: [22; 32] },
+        receipt: Receipt {
+            request_id: "00000000000000000000000000000001".into(),
+            digest: [22; 32],
+        },
     };
     let original = fleet.old.reserve_process(&caller, &placement, 100).unwrap();
     let old_hub = original.control.hub.endpoint.clone();
-    assert_eq!(fleet.worker.accept(&old_hub, &original.control, true), Ok(Admission::New));
-    assert_eq!(fleet.worker.accept(&old_hub, &original.control, true), Ok(Admission::Existing));
+    assert_eq!(
+        fleet.worker.accept(&old_hub, &original.control, true),
+        Ok(Admission::New)
+    );
+    assert_eq!(
+        fleet.worker.accept(&old_hub, &original.control, true),
+        Ok(Admission::Existing)
+    );
     let mut changed = placement.clone();
     changed.account = "other-nonroot".into();
-    assert_eq!(fleet.old.reserve_process(&caller, &changed, 101), Err(FleetError::Conflict));
-    assert_eq!(fleet.old.reserve_process(&caller, &placement, 120), Ok(original.clone()));
+    assert_eq!(
+        fleet.old.reserve_process(&caller, &changed, 101),
+        Err(FleetError::Conflict)
+    );
+    assert_eq!(
+        fleet.old.reserve_process(&caller, &placement, 120),
+        Ok(original.clone())
+    );
 
     let committed = commit_prepared(&mut fleet);
-    let ack = fleet.worker.adopt(&fleet.candidate_peer, &committed,
-        &assignment(&fleet.worker_peer), |_| Ok([8; 32])).unwrap();
-    fleet.candidate.record_adoption(&fleet.worker_peer, &ack).unwrap();
-    let current = fleet.candidate.lookup_process(&fleet.worker_peer, &caller, &placement, 121).unwrap();
+    let ack = fleet
+        .worker
+        .adopt(
+            &fleet.candidate_peer,
+            &committed,
+            &assignment(&fleet.worker_peer),
+            |_| Ok([8; 32]),
+        )
+        .unwrap();
+    fleet
+        .candidate
+        .record_adoption(&fleet.worker_peer, &ack)
+        .unwrap();
+    let current = fleet
+        .candidate
+        .lookup_process(&fleet.worker_peer, &caller, &placement, 121)
+        .unwrap();
     assert_eq!(current.expires_at, original.expires_at);
-    assert_eq!(fleet.worker.accept(&old_hub, &original.control, true), Err(FleetError::Stale));
-    assert_eq!(fleet.worker.accept(&fleet.candidate_peer, &current.control, true), Ok(Admission::Existing));
-    assert_eq!(fleet.candidate.lookup_process(&fleet.worker_peer, &caller, &placement, current.expires_at), Err(FleetError::Stale));
+    assert_eq!(
+        fleet.worker.accept(&old_hub, &original.control, true),
+        Err(FleetError::Stale)
+    );
+    assert_eq!(
+        fleet
+            .worker
+            .accept(&fleet.candidate_peer, &current.control, true),
+        Ok(Admission::Existing)
+    );
+    assert_eq!(
+        fleet
+            .candidate
+            .lookup_process(&fleet.worker_peer, &caller, &placement, current.expires_at),
+        Err(FleetError::Stale)
+    );
 }
 
 #[test]

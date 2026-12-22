@@ -153,7 +153,8 @@ pub const MAX_FINDINGS_LIMIT: usize = 200;
 pub const MAX_FIELD_CHARS: usize = 256;
 /// A health report older than this is reported as stale (the sentinel
 /// writes it every poll cycle, by default every 5 s).
-pub const HEALTH_MAX_AGE: Duration = Duration::from_secs(harw_types::dod_health::MAX_HEALTH_AGE_SECS);
+pub const HEALTH_MAX_AGE: Duration =
+    Duration::from_secs(harw_types::dod_health::MAX_HEALTH_AGE_SECS);
 /// Most findings one `dod.related` call lists.
 pub const MAX_RELATED_FINDINGS: usize = 50;
 /// Default window of `dod.related`, in hours.
@@ -1036,7 +1037,10 @@ pub fn status_text(snapshot: &DodSnapshot) -> String {
         bounded_path(install_dir(&status.install))
     ));
     lines.push(format!("config     {}", config_text(&status.config)));
-    lines.push(format!("warden     {} (activation only, policy effect and residual holds unknown)", warden_label(status.warden)));
+    lines.push(format!(
+        "warden     {} (activation only, policy effect and residual holds unknown)",
+        warden_label(status.warden)
+    ));
     lines.push("units".to_owned());
     lines.extend(status.units.iter().map(unit_text));
     lines.push(format!(
@@ -1253,13 +1257,17 @@ impl JobFilter {
     #[must_use]
     pub fn matches(&self, line: &FindingLine) -> bool {
         if line.requires_scope_identity()
-            && !line.scope_identity().is_some_and(|id| self.observation == Some(id))
+            && !line
+                .scope_identity()
+                .is_some_and(|id| self.observation == Some(id))
         {
             return false;
         }
         match (&self.cgroup, &line.scope) {
-            (Some(cgroup), Some(scope)) => scope_within(cgroup, scope)
-                && (!line.requires_scope_identity() || scope_within(scope, cgroup)),
+            (Some(cgroup), Some(scope)) => {
+                scope_within(cgroup, scope)
+                    && (!line.requires_scope_identity() || scope_within(scope, cgroup))
+            }
             _ => false,
         }
     }
@@ -2465,12 +2473,17 @@ pub fn sensors_text(snapshot: &DodSnapshot) -> String {
 
 fn sensor_inventory(snapshot: &DodSnapshot) -> Option<(&[String], Vec<&str>)> {
     let report = snapshot.status.health.as_ref()?;
-    if !snapshot.status.export_verified() || report.written_at > snapshot.as_of
-        || report.written_at.unix_timestamp() <= 0 || report.is_stale(snapshot.as_of, HEALTH_MAX_AGE)
+    if !snapshot.status.export_verified()
+        || report.written_at > snapshot.as_of
+        || report.written_at.unix_timestamp() <= 0
+        || report.is_stale(snapshot.as_of, HEALTH_MAX_AGE)
     {
         return None;
     }
-    Some((report.expected_sensors.as_deref()?, report.missing_sensors()?))
+    Some((
+        report.expected_sensors.as_deref()?,
+        report.missing_sensors()?,
+    ))
 }
 
 fn sensors_body_text(snapshot: &DodSnapshot) -> String {
@@ -2497,7 +2510,11 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
         lines.push("Sensor list incomplete; some rows were omitted.".to_owned());
     }
     if let Some((expected, missing)) = sensor_inventory(snapshot) {
-        lines.push(format!("{} sensors expected, {} missing", expected.len(), missing.len()));
+        lines.push(format!(
+            "{} sensors expected, {} missing",
+            expected.len(),
+            missing.len()
+        ));
         for id in missing {
             lines.push(format!("Missing sensor · {id}"));
         }
@@ -2509,7 +2526,8 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
         "{:<20} {:<9} {:>10} {:>8}  {:<20}  reason",
         "sensor", "health", "readings", "errors", "last ok"
     ));
-    let count = |value: Option<u64>| value.map_or_else(|| "unknown".to_owned(), |value| value.to_string());
+    let count =
+        |value: Option<u64>| value.map_or_else(|| "unknown".to_owned(), |value| value.to_string());
     for sensor in &report.sensors {
         lines.push(format!(
             "{:<20} {:<9} {:>10} {:>8}  {:<20}  {}",
@@ -2531,7 +2549,9 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
     if let Some(ipc) = &report.ipc {
         lines.push(format!(
             "ipc: {} probes connected, {} events, {} dropped",
-            count(ipc.probes_connected), count(ipc.events_total), count(ipc.dropped_total)
+            count(ipc.probes_connected),
+            count(ipc.events_total),
+            count(ipc.dropped_total)
         ));
     }
     lines.join("\n")

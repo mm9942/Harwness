@@ -452,19 +452,18 @@ impl AgentIdentity {
         // zeichengleich zur Fassung vor dieser Erweiterung. Der Text ist
         // rein statisch (keine Daten, keine Zeitstempel), damit er
         // innerhalb des cachebaren Prompt-Präfixes bleibt.
-        let efficient_tool_use_section =
-            if tools.iter().any(|t| t.starts_with("fs.")) {
-                "\n\n## Efficient tool use\n\
+        let efficient_tool_use_section = if tools.iter().any(|t| t.starts_with("fs.")) {
+            "\n\n## Efficient tool use\n\
 - Read files with fs.read/fs.grep/fs.search/fs.glob, not shell.exec (cat, sed, python).\n\
 - Locate first with fs.grep/fs.search, then read only the targeted range via offset/max_bytes.\n\
 - Pass numeric arguments as JSON numbers, not strings.\n\
 - Do not re-read a file you already read unless it changed.\n\
 - Avoid probe reads like max_bytes:1.\n\
 - Keep tool output small."
-                    .to_owned()
-            } else {
-                String::new()
-            };
+                .to_owned()
+        } else {
+            String::new()
+        };
 
         // PL-97 B2: Familienübersicht der beworbenen Werkzeuge. Nur Familie und
         // Anzahl, sortiert — keine Daten pro Turn, damit der Block im
@@ -703,14 +702,21 @@ impl BaselineInstructionsProvider {
     /// Preserve existing free-form instructions and their original indices.
     /// Additional typed entries keep provenance independent of list order.
     #[must_use]
-    pub fn with_named_context(mut state: AgentIdentity, entries: Vec<crate::NamedInstruction>) -> Self {
+    pub fn with_named_context(
+        mut state: AgentIdentity,
+        entries: Vec<crate::NamedInstruction>,
+    ) -> Self {
         let legacy_count = state.extra_context.len();
         let mut sources = Vec::with_capacity(entries.len());
         for entry in entries {
             sources.push(entry.source);
             state.extra_context.push(entry.body);
         }
-        Self { state, sources, legacy_count }
+        Self {
+            state,
+            sources,
+            legacy_count,
+        }
     }
 
     #[must_use]

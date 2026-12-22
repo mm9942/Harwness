@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    ConfirmationEffect, FACT_DESCRIPTION, MAX_STDIN_BYTES, MemoryAction, MemoryRecord, confirmation_token,
-    fact_text_projection_digest, observation_processor, read_fact_body, storage, valid_fact_name,
+    ConfirmationEffect, FACT_DESCRIPTION, MAX_STDIN_BYTES, MemoryAction, MemoryRecord,
+    confirmation_token, fact_text_projection_digest, observation_processor, read_fact_body,
+    storage, valid_fact_name,
 };
 #[cfg(test)]
 use super::{GrantInput, ObservationArgs, SignedDuration};
@@ -335,14 +336,7 @@ fn review_current(
         storage::verify_current_fact(directory, &target.instance_dir(), &current)?;
     }
     if let Some(next) = &next {
-        let token = confirmation_token(
-            target,
-            record,
-            Some(&current),
-            next,
-            effect,
-            false,
-        )?;
+        let token = confirmation_token(target, record, Some(&current), next, effect, false)?;
         let (state, confirm) = match confirmation {
             None => ("preview", Some(token)),
             Some(confirmed) if confirmed == token => {
@@ -354,12 +348,9 @@ fn review_current(
                         next,
                         body,
                     ),
-                    Change::Feedback(..) => storage::publish_feedback(
-                        directory,
-                        &target.instance_dir(),
-                        &current,
-                        next,
-                    ),
+                    Change::Feedback(..) => {
+                        storage::publish_feedback(directory, &target.instance_dir(), &current, next)
+                    }
                 }?;
                 let state = if next.revision == current.revision {
                     "observed"

@@ -77,9 +77,9 @@ pub mod plan;
 #[cfg(target_os = "linux")]
 pub mod report;
 #[cfg(target_os = "linux")]
-mod trampoline;
-#[cfg(target_os = "linux")]
 mod terminal;
+#[cfg(target_os = "linux")]
+mod trampoline;
 #[cfg(target_os = "linux")]
 pub use terminal::{
     OWNER_HOST_CWD, OperatorCommandSetup, OwnerHostSetup, OwnerHostStdio, TERMINAL_CGROUP_LIMITS,

@@ -441,7 +441,7 @@ pub(crate) fn map_turn_event(source: EventSource, event: TurnEvent) -> Option<Sd
                     BackgroundResultOrigin::OperatorShell {
                         request: request.as_str().to_owned(),
                     }
-                },
+                }
             };
             Some(SdkEvent::BackgroundResult {
                 source,

@@ -72,7 +72,8 @@ impl Mailbox {
         owned_directory(&directory)?;
         let key_pin = ConfigPin::open(&directory.join("storage.key"))?;
         let key = Zeroizing::new(read_exact::<STORAGE_KEY_BYTES>(
-            &key_pin, "internal broker storage key unavailable",
+            &key_pin,
+            "internal broker storage key unavailable",
         )?);
         let (sender_pin, sender_signing_key) = self
             .sender
@@ -111,7 +112,9 @@ impl Mailbox {
 pub(super) fn mount(mut prepared: Prepared, path: &Path) -> Result<Prepared, String> {
     let pin = Arc::new(ConfigPin::open(path)?);
     let mut wire = Vec::new();
-    (&pin.file).take(MAX_CONFIG_BYTES as u64 + 1).read_to_end(&mut wire)
+    (&pin.file)
+        .take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut wire)
         .map_err(|_| "internal broker configuration unavailable")?;
     if wire.len() > MAX_CONFIG_BYTES || !pin.current() {
         return Err("internal broker configuration changed or exceeded its limit".into());
@@ -158,7 +161,10 @@ pub(super) fn mount(mut prepared: Prepared, path: &Path) -> Result<Prepared, Str
 
 fn read_exact<const N: usize>(pin: &ConfigPin, error: &str) -> Result<[u8; N], String> {
     let mut bytes = Zeroizing::new(Vec::new());
-    (&pin.file).take(N as u64 + 1).read_to_end(&mut bytes).map_err(|_| error)?;
+    (&pin.file)
+        .take(N as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| error)?;
     if !pin.current() {
         return Err("internal broker pin changed during admission".into());
     }

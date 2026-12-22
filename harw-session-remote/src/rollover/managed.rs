@@ -154,7 +154,8 @@ impl MountedRollover {
             None => return Err(RolloverError::Checkpoint),
         };
         let store = Arc::new(store);
-        let (carrier, snapshot) = carrier.manage(store.clone(), mode == PinMount::ReconcileExisting)?;
+        let (carrier, snapshot) =
+            carrier.manage(store.clone(), mode == PinMount::ReconcileExisting)?;
         let retained = snapshot.checkpoint();
         retain(&scope, checkpoints.as_ref(), prior, retained)?;
         Ok(MountedRollover {
@@ -306,15 +307,15 @@ impl MountedRollover {
         &'a self,
         deadline: Instant,
         cancellation: &'a ConnectCancellation,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<RolloverStatus>> + Send + 'a>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RolloverStatus>> + Send + 'a>>
+    {
         Box::pin(async move {
             let workflow = by_deadline(deadline, cancellation, async {
                 Ok(self.workflow.lock().await)
             })
             .await?;
-            self.synchronize_guarded(workflow, cancellation, Some(deadline)).await
+            self.synchronize_guarded(workflow, cancellation, Some(deadline))
+                .await
         })
     }
 
@@ -379,11 +380,8 @@ impl MountedRollover {
                 });
             }
         } else if let Err(error) = &result {
-            fence.armed = fence_after_synchronization_error(
-                fence.armed,
-                error,
-                cancellation.is_cancelled(),
-            );
+            fence.armed =
+                fence_after_synchronization_error(fence.armed, error, cancellation.is_cancelled());
         }
         result
     }
@@ -560,12 +558,14 @@ impl MountedRollover {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Arc<RemoteConnection>>> + Send + 'a>,
     > {
-        Box::pin(self.acquire_verified(
-            deadline,
-            cancellation,
-            self.carrier
-                .acquire_channel(channel, purpose, options, deadline, cancellation),
-        ))
+        Box::pin(
+            self.acquire_verified(
+                deadline,
+                cancellation,
+                self.carrier
+                    .acquire_channel(channel, purpose, options, deadline, cancellation),
+            ),
+        )
     }
 
     /// One caller-owned visit. Dropping its lease closes precisely this
@@ -607,7 +607,12 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::AssistantPresentationConnection> {
-        self.connect_assistant(crate::assistant_presentation::connect_options(), deadline, cancellation).await
+        self.connect_assistant(
+            crate::assistant_presentation::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
     }
 
     /// Connect the independently negotiated history lane with a unique visit on
@@ -617,9 +622,13 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::AssistantHistoryConnection> {
-        self.connect_assistant(crate::assistant_history::connect_options(), deadline, cancellation)
-            .await
-            .map(crate::AssistantHistoryConnection::new)
+        self.connect_assistant(
+            crate::assistant_history::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantHistoryConnection::new)
     }
 
     /// Explicitly require the Assistant history and submit grant on this
@@ -629,10 +638,14 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::AssistantConversationConnection> {
-        self.connect_assistant(crate::assistant_conversation::connect_options(), deadline, cancellation)
-            .await
-            .map(crate::AssistantHistoryConnection::new)
-            .map(crate::AssistantConversationConnection::new)
+        self.connect_assistant(
+            crate::assistant_conversation::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantHistoryConnection::new)
+        .map(crate::AssistantConversationConnection::new)
     }
 
     /// Read one submit status on the current publication of this exact
@@ -642,9 +655,13 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::AssistantSubmitStatusConnection> {
-        self.connect_assistant(crate::assistant_submit_receipt::connect_options(), deadline, cancellation)
-            .await
-            .map(crate::AssistantSubmitStatusConnection::new)
+        self.connect_assistant(
+            crate::assistant_submit_receipt::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantSubmitStatusConnection::new)
     }
 
     /// Acquire a unique Assistant visit for an explicit cycle preview and start.
@@ -702,13 +719,9 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::EndpointConnection> {
-        self.connect_assistant(
-            crate::endpoint::connect_options(),
-            deadline,
-            cancellation,
-        )
-        .await
-        .map(crate::EndpointConnection::new)
+        self.connect_assistant(crate::endpoint::connect_options(), deadline, cancellation)
+            .await
+            .map(crate::EndpointConnection::new)
     }
 
     /// Open one observation-only request for an explicitly granted creator session.
@@ -717,13 +730,9 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::SessionContextConnection> {
-        self.connect_assistant(
-            crate::endpoint::context_options(),
-            deadline,
-            cancellation,
-        )
-        .await
-        .map(crate::SessionContextConnection::new)
+        self.connect_assistant(crate::endpoint::context_options(), deadline, cancellation)
+            .await
+            .map(crate::SessionContextConnection::new)
     }
 
     /// Open a unique dedicated visit for one lifecycle request
@@ -924,7 +933,8 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::AssistantPresentationConnection> {
-        self.synchronize_channel_before(deadline, cancellation).await?;
+        self.synchronize_channel_before(deadline, cancellation)
+            .await?;
         let purpose = harw_types::SessionId::new();
         let mut lease = None;
         let channel = if crate::endpoint::endpoint_features(&options.features) {
@@ -932,14 +942,16 @@ impl MountedRollover {
         } else {
             ClientChannel::Assistant
         };
-        let connection = self.acquire_visit(
-            channel,
-            purpose.as_str().as_bytes(),
-            options,
-            deadline,
-            cancellation,
-            &mut lease,
-        ).await?;
+        let connection = self
+            .acquire_visit(
+                channel,
+                purpose.as_str().as_bytes(),
+                options,
+                deadline,
+                cancellation,
+                &mut lease,
+            )
+            .await?;
         let lease = lease.ok_or(RolloverError::Stale)?;
         let enrollment = self.store.enrollment();
         let source = crate::assistant_submit_receipt::AssistantReceiptSource::managed(
@@ -979,7 +991,9 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::operator_command::Connection> {
-        let mut connection = self.connect_operator_command(deadline, cancellation).await?;
+        let mut connection = self
+            .connect_operator_command(deadline, cancellation)
+            .await?;
         connection.monitor_rollover(Arc::clone(self));
         if connection.route_retired() {
             return Err(RolloverError::Stale);
@@ -993,7 +1007,8 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::terminal::TerminalConnection> {
-        self.connect_monitored_terminal(deadline, cancellation).await
+        self.connect_monitored_terminal(deadline, cancellation)
+            .await
     }
 
     /// Connect a dedicated Terminal socket and retain its signed handover watcher.
@@ -1003,7 +1018,8 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::terminal::TerminalConnection> {
-        self.connect_monitored_terminal_at(deadline, cancellation, None).await
+        self.connect_monitored_terminal_at(deadline, cancellation, None)
+            .await
     }
 
     /// Connect only on the requested signed active locator record, if supplied.
@@ -1015,7 +1031,12 @@ impl MountedRollover {
         expected_record: Option<Digest>,
     ) -> Result<crate::terminal::TerminalConnection> {
         let mut connection = self
-            .acquire_verified(deadline, cancellation, self.carrier.terminal(deadline, cancellation, expected_record))
+            .acquire_verified(
+                deadline,
+                cancellation,
+                self.carrier
+                    .terminal(deadline, cancellation, expected_record),
+            )
             .await?;
         connection.monitor_rollover(Arc::clone(self));
         if connection.route_retired() {
@@ -1683,7 +1704,9 @@ mod deadline_tests {
 
     #[test]
     fn watcher_retries_a_durable_recovery_plan_and_pre_request_failures() {
-        assert!(retry_background_synchronization(&RolloverError::RecoveryPending));
+        assert!(retry_background_synchronization(
+            &RolloverError::RecoveryPending
+        ));
         let unreachable = ConnectFailure::new(ConnectStage::Dial, ConnectFailureKind::Timeout);
         assert!(retry_background_synchronization(&unreachable.into()));
         let cancelled = ConnectFailure::new(ConnectStage::Dial, ConnectFailureKind::Cancelled);
@@ -1705,22 +1728,49 @@ mod deadline_tests {
         for stage in [ConnectStage::Dial, ConnectStage::NodeHandshake] {
             for kind in [ConnectFailureKind::Unavailable, ConnectFailureKind::Timeout] {
                 let error = ConnectFailure::new(stage, kind).into();
-                assert!(can_defer_staged_probe(HandoverSource::Active, &error, false));
-                assert!(!can_defer_staged_probe(HandoverSource::StagedCandidate, &error, false));
+                assert!(can_defer_staged_probe(
+                    HandoverSource::Active,
+                    &error,
+                    false
+                ));
+                assert!(!can_defer_staged_probe(
+                    HandoverSource::StagedCandidate,
+                    &error,
+                    false
+                ));
             }
         }
         for (stage, kind) in [
             (ConnectStage::RolloverProbe, ConnectFailureKind::Timeout),
             (ConnectStage::NodeHandshake, ConnectFailureKind::PinMismatch),
-            (ConnectStage::NodeHandshake, ConnectFailureKind::AuthorityDenied),
+            (
+                ConnectStage::NodeHandshake,
+                ConnectFailureKind::AuthorityDenied,
+            ),
             (ConnectStage::Dial, ConnectFailureKind::Cancelled),
         ] {
             let error = ConnectFailure::new(stage, kind).into();
-            assert!(!can_defer_staged_probe(HandoverSource::Active, &error, false));
+            assert!(!can_defer_staged_probe(
+                HandoverSource::Active,
+                &error,
+                false
+            ));
         }
-        assert!(!can_defer_staged_probe(HandoverSource::Active, &RolloverError::Probe, true));
-        assert!(!can_defer_staged_probe(HandoverSource::Active, &RolloverError::Expired, false));
-        assert!(can_defer_staged_probe(HandoverSource::Active, &RolloverError::Expired, true));
+        assert!(!can_defer_staged_probe(
+            HandoverSource::Active,
+            &RolloverError::Probe,
+            true
+        ));
+        assert!(!can_defer_staged_probe(
+            HandoverSource::Active,
+            &RolloverError::Expired,
+            false
+        ));
+        assert!(can_defer_staged_probe(
+            HandoverSource::Active,
+            &RolloverError::Expired,
+            true
+        ));
         assert!(!can_defer_staged_probe(
             HandoverSource::StagedCandidate,
             &RolloverError::Expired,
@@ -1730,16 +1780,23 @@ mod deadline_tests {
 
     #[test]
     fn active_poll_defers_only_before_request_and_with_confirmed_authority() {
-        let unreachable = ConnectFailure::new(ConnectStage::Dial, ConnectFailureKind::Timeout).into();
+        let unreachable =
+            ConnectFailure::new(ConnectStage::Dial, ConnectFailureKind::Timeout).into();
         assert!(can_defer_active_read(&unreachable, true));
         assert!(!can_defer_active_read(&unreachable, false));
         for (stage, kind) in [
             (ConnectStage::RolloverProbe, ConnectFailureKind::Timeout),
             (ConnectStage::NodeHandshake, ConnectFailureKind::PinMismatch),
-            (ConnectStage::NodeHandshake, ConnectFailureKind::AuthorityDenied),
+            (
+                ConnectStage::NodeHandshake,
+                ConnectFailureKind::AuthorityDenied,
+            ),
             (ConnectStage::Dial, ConnectFailureKind::Cancelled),
         ] {
-            assert!(!can_defer_active_read(&ConnectFailure::new(stage, kind).into(), true));
+            assert!(!can_defer_active_read(
+                &ConnectFailure::new(stage, kind).into(),
+                true
+            ));
         }
         assert!(!can_defer_active_read(&RolloverError::Signature, true));
     }
@@ -1755,9 +1812,13 @@ mod deadline_tests {
                 HandoverSource::StagedCandidate => Err(RolloverError::Signature),
                 HandoverSource::Active => Ok(None),
             })
-        }).await;
+        })
+        .await;
         assert!(matches!(result, Err(RolloverError::Signature)));
-        assert!(matches!(routes.as_slice(), [HandoverSource::StagedCandidate]));
+        assert!(matches!(
+            routes.as_slice(),
+            [HandoverSource::StagedCandidate]
+        ));
 
         for (stage, kind) in [
             (ConnectStage::Dial, ConnectFailureKind::Timeout),
@@ -1772,11 +1833,18 @@ mod deadline_tests {
                     } else {
                         Ok(None)
                     })
-                }).await;
+                })
+                .await;
                 assert!(matches!(result, Ok(None)));
                 assert!(match predecessor_unconfirmed {
-                    true => matches!(routes.as_slice(), [HandoverSource::StagedCandidate, HandoverSource::Active]),
-                    false => matches!(routes.as_slice(), [HandoverSource::Active, HandoverSource::StagedCandidate]),
+                    true => matches!(
+                        routes.as_slice(),
+                        [HandoverSource::StagedCandidate, HandoverSource::Active]
+                    ),
+                    false => matches!(
+                        routes.as_slice(),
+                        [HandoverSource::Active, HandoverSource::StagedCandidate]
+                    ),
                 });
             }
         }

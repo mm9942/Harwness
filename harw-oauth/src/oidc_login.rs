@@ -180,7 +180,10 @@ pub async fn start_device_flow(
         verification_uri: body.verification_uri,
         verification_uri_complete: body.verification_uri_complete,
         expires_in: body.expires_in.min(MAX_FLOW_SECS),
-        interval: body.interval.unwrap_or(MIN_INTERVAL_SECS).max(MIN_INTERVAL_SECS),
+        interval: body
+            .interval
+            .unwrap_or(MIN_INTERVAL_SECS)
+            .max(MIN_INTERVAL_SECS),
     })
 }
 

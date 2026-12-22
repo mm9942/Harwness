@@ -36,6 +36,8 @@ mod lens;
 mod mcp;
 mod models;
 mod node;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+mod operator_command;
 mod pr_review;
 mod project;
 mod provider;
@@ -45,11 +47,9 @@ mod session;
 mod sessions_backfill;
 mod settings;
 mod skill;
-mod tool;
 #[cfg(all(unix, feature = "onion-terminal-client"))]
 mod terminal;
-#[cfg(all(unix, feature = "onion-operator-command-client"))]
-mod operator_command;
+mod tool;
 mod uia;
 pub mod values;
 
@@ -74,6 +74,8 @@ pub use lens::*;
 pub use mcp::*;
 pub use models::*;
 pub use node::*;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+pub use operator_command::*;
 pub use pr_review::*;
 pub use project::*;
 pub use provider::*;
@@ -83,11 +85,9 @@ pub use session::*;
 pub use sessions_backfill::*;
 pub use settings::*;
 pub use skill::*;
-pub use tool::*;
 #[cfg(all(unix, feature = "onion-terminal-client"))]
 pub use terminal::*;
-#[cfg(all(unix, feature = "onion-operator-command-client"))]
-pub use operator_command::*;
+pub use tool::*;
 pub use uia::*;
 pub use values::*;
 

@@ -9,7 +9,9 @@ use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_node_transport::{ClientOptions, TranscriptWrappedSigner, TranscriptWrappedVerifier};
 use harw_onion::{OnionClient, OnionClientConfig, OnionPublisherStatus};
 use harw_protocol::session_wire::{AttachParams, CreateParams, ToolCallParams, ToolListParams};
-use harw_protocol::{HostedState, ResultTrust, SessionPort, ToolCallResult, ToolPlacement, ToolPort};
+use harw_protocol::{
+    HostedState, ResultTrust, SessionPort, ToolCallResult, ToolPlacement, ToolPort,
+};
 use harw_session_host::record::HostedSessionRecord;
 use harw_session_remote::{
     AgentToolTarget, ConnectCancellation, ConnectFailure, ConnectOptions, ConnectStage,
@@ -31,7 +33,8 @@ const READ_TEXT: &str = "R1 disposable workspace content";
 fn ephemeral_node(name: &str) -> TestResult<LocalNode> {
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut seed[..]).map_err(|_| "test node entropy unavailable")?;
-    let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed[..]).map_err(|_| "test node key")?;
+    let key =
+        PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed[..]).map_err(|_| "test node key")?;
     let identity = NodeIdentity {
         node_id: NodeId::try_from_str(name)?,
         public_key: key.public_key().as_ref().to_vec(),
@@ -65,7 +68,11 @@ fn configure(
     let tenant = TenantId::try_from_str("fixture")?;
     let session = SessionId::try_from_str("fixture-session")?;
     let workspace = WorkspaceId::try_from_str("docs")?;
-    let pins = format!("{}|{}\n", phone.node_id(), HEXLOWER.encode(&phone.identity.public_key));
+    let pins = format!(
+        "{}|{}\n",
+        phone.node_id(),
+        HEXLOWER.encode(&phone.identity.public_key)
+    );
     fixture_key(&remote.join(session_listener::PEERS_FILE), pins.as_bytes())?;
     config.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
     DeviceRegistry::new(&remote).enroll(&DeviceRecord {
@@ -132,7 +139,8 @@ tools = ["fs.read"]
         scope: ReadOnlyWorkspaceToolScope {
             agent_id: policy.agent_id,
             node: policy.agent_node,
-            key_fingerprint: node_key_fingerprint(&agent.identity.public_key).ok_or("bad agent key")?,
+            key_fingerprint: node_key_fingerprint(&agent.identity.public_key)
+                .ok_or("bad agent key")?,
             tenant: policy.tenant,
             session: policy.session,
             workspace: policy.workspace,
@@ -159,8 +167,10 @@ where
             match connect().await {
                 Ok(value) => return Ok(value),
                 Err(error)
-                    if matches!(error.stage(), ConnectStage::TorBootstrap | ConnectStage::Dial)
-                        && error.is_retryable() =>
+                    if matches!(
+                        error.stage(),
+                        ConnectStage::TorBootstrap | ConnectStage::Dial
+                    ) && error.is_retryable() =>
                 {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
@@ -177,9 +187,9 @@ where
 // Fail closed on any other cause, even another ErrorKind::Other.
 fn dropped_by_handler(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::Other
-        && error.get_ref().is_some_and(|cause| {
-            format!("{cause:?}") == "EndReceived(EndReason(MISC))"
-        })
+        && error
+            .get_ref()
+            .is_some_and(|cause| format!("{cause:?}") == "EndReceived(EndReason(MISC))")
 }
 
 // Only inspect an already established, untouched stream. A dial failure
@@ -221,7 +231,11 @@ async fn exercise(root: &Path) -> TestResult {
         let mut workspace_status = ingress
             .guards
             .iter()
-            .find_map(|guard| guard.downcast_ref::<AgentToolsPublication>()?.initial_status())
+            .find_map(|guard| {
+                guard
+                    .downcast_ref::<AgentToolsPublication>()?
+                    .initial_status()
+            })
             .ok_or("workspace publisher missing")?;
         let OnionPublisherStatus::Published(work) = workspace_status.borrow().clone() else {
             return Err("workspace publisher not ready".into());
@@ -236,7 +250,11 @@ async fn exercise(root: &Path) -> TestResult {
         assert!(!config.remote_dir().join(LEGACY_PUBLICATION).exists());
 
         // The first service alone must not release the real shared gate.
-        assert!(ingress.release_additional_publishers(release.clone()).is_err());
+        assert!(
+            ingress
+                .release_additional_publishers(release.clone())
+                .is_err()
+        );
         assert!(!gate.is_open());
         let chat_dir = root.join(session_listener::ONION_DIR);
         let supervisor = session_listener::start_static_chat_for_workspace_test(
@@ -263,17 +281,26 @@ async fn exercise(root: &Path) -> TestResult {
         tokio::try_join!(
             async {
                 let io = wait_for_publication("pre-release Chat dial", || async {
-                    client.dial_with_retry(human.locator(), Duration::from_secs(25))
-                        .await.map_err(ConnectFailure::from_onion)
-                }).await?;
+                    client
+                        .dial_with_retry(human.locator(), Duration::from_secs(25))
+                        .await
+                        .map_err(ConnectFailure::from_onion)
+                })
+                .await?;
                 expect_closed("Chat", io).await
             },
             async {
                 let io = wait_for_publication("pre-release workspace dial", || async {
-                    client.dial_agent_tools_retaining_client(
-                        work.locator(), Duration::from_secs(25), Duration::from_secs(25),
-                    ).await.map_err(ConnectFailure::from_onion)
-                }).await?;
+                    client
+                        .dial_agent_tools_retaining_client(
+                            work.locator(),
+                            Duration::from_secs(25),
+                            Duration::from_secs(25),
+                        )
+                        .await
+                        .map_err(ConnectFailure::from_onion)
+                })
+                .await?;
                 expect_closed("workspace", io).await
             },
         )?;
@@ -297,18 +324,30 @@ async fn exercise(root: &Path) -> TestResult {
         let (chat_connection, tools) = tokio::try_join!(
             async {
                 let io = wait_for_publication("released Chat dial", || async {
-                    client.dial_with_retry(human.locator(), Duration::from_secs(25))
-                        .await.map_err(ConnectFailure::from_onion)
-                }).await?;
+                    client
+                        .dial_with_retry(human.locator(), Duration::from_secs(25))
+                        .await
+                        .map_err(ConnectFailure::from_onion)
+                })
+                .await?;
                 harw_session_remote::conn::connect_node_over(
-                    io, chat.node_id(), &phone, &verifier, options, &transport,
+                    io,
+                    chat.node_id(),
+                    &phone,
+                    &verifier,
+                    options,
+                    &transport,
                 )
                 .await
                 .map_err(|error| format!("Chat node authentication or hello failed ({error})"))
             },
             wait_for_publication("released workspace connection", || {
                 connect_agent_tools(
-                    &target, &agent, &client, OnionConnectBudgets::default(), &cancellation,
+                    &target,
+                    &agent,
+                    &client,
+                    OnionConnectBudgets::default(),
+                    &cancellation,
                 )
             }),
         )?;
@@ -378,7 +417,8 @@ async fn exercise(root: &Path) -> TestResult {
         assert!(!workspace_config.policy.current());
         // Even a captured Published snapshot must lose the ability to open
         // a gate once this exact launch stops. Chat remains live throughout.
-        let stopped = workspace_status.wait_for(|status| matches!(status, OnionPublisherStatus::Stopped));
+        let stopped =
+            workspace_status.wait_for(|status| matches!(status, OnionPublisherStatus::Stopped));
         drop(tokio::time::timeout(Duration::from_secs(60), stopped).await??);
         assert!(human.is_live() && !work.is_live());
         drop(tools);
@@ -417,7 +457,10 @@ fn live_workspace_backup_and_static_chat_share_initial_dispatch() -> TestResult 
                 .thread_stack_size(8 * 1024 * 1024)
                 .enable_all()
                 .build()?;
-            assert!(session_listener::onion_locator().is_none(), "run this test alone");
+            assert!(
+                session_listener::onion_locator().is_none(),
+                "run this test alone"
+            );
             struct ClearLocator;
             impl Drop for ClearLocator {
                 fn drop(&mut self) {

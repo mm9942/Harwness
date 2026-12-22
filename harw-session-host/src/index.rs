@@ -114,7 +114,9 @@ impl ProfileSessionSelection {
     pub fn from_page(params: &PageParams) -> Result<Self, HostError> {
         if params.include_system {
             if params.project_key.is_some() || params.include_dreams {
-                return Err(HostError::Protocol("invalid System session page scope".to_owned()));
+                return Err(HostError::Protocol(
+                    "invalid System session page scope".to_owned(),
+                ));
             }
             return Ok(Self::SystemOnly);
         }
@@ -270,7 +272,10 @@ pub trait ProfileIndex: Send + Sync {
     ///
     /// # Errors
     /// Index/storage failures may be returned instead of a destination.
-    fn resolve_existing_project(&self, _project_key: &str) -> Result<Option<ResolvedProject>, HostError> {
+    fn resolve_existing_project(
+        &self,
+        _project_key: &str,
+    ) -> Result<Option<ResolvedProject>, HostError> {
         Ok(None)
     }
     /// Geprueft Arbeitsordner einer Session: `project_root` aus der Meta, sonst `cwd`; muss

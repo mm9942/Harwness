@@ -195,10 +195,13 @@ pub fn refusal_message(tool: &str, error: &PortError) -> String {
         PortError::Busy(_) => "busy",
     };
     let outcome = match error {
-        PortError::Transport(_) | PortError::Protocol(_) | PortError::Revoked =>
-            "The call outcome is unknown. Do not retry automatically",
-        PortError::ToolRefused { refusal: ToolRefusal::DuplicateCall, .. } =>
-            "An earlier call with this ID may still be running",
+        PortError::Transport(_) | PortError::Protocol(_) | PortError::Revoked => {
+            "The call outcome is unknown. Do not retry automatically"
+        }
+        PortError::ToolRefused {
+            refusal: ToolRefusal::DuplicateCall,
+            ..
+        } => "An earlier call with this ID may still be running",
         _ => "The call did not run",
     };
     format!(

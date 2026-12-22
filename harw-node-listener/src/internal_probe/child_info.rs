@@ -184,11 +184,16 @@ impl Service {
     }
 
     pub(super) fn matches(path: &str) -> bool {
-        matches!(path, INTERNAL_SEALED_CHILD_INFO_PATH | INTERNAL_CHILD_INFO_RECEIPT_PATH)
-            || runtime::Route::from_path(path).is_some()
+        matches!(
+            path,
+            INTERNAL_SEALED_CHILD_INFO_PATH | INTERNAL_CHILD_INFO_RECEIPT_PATH
+        ) || runtime::Route::from_path(path).is_some()
     }
 
-    pub(super) fn authenticate(&self, request: &Request<Incoming>) -> Option<InternalPeerAdmission> {
+    pub(super) fn authenticate(
+        &self,
+        request: &Request<Incoming>,
+    ) -> Option<InternalPeerAdmission> {
         let peer = peer_of(request).ok()?;
         let channel = owner_process_channel_binding_of(request)?;
         let key = channel.verified_peer_key_fingerprint()?;
@@ -238,7 +243,10 @@ impl Service {
         {
             return child_info_reply(StatusCode::BAD_REQUEST);
         }
-        if !self.probed.get().is_some_and(|peer| Arc::ptr_eq(peer, &admission.attempt))
+        if !self
+            .probed
+            .get()
+            .is_some_and(|peer| Arc::ptr_eq(peer, &admission.attempt))
             || self.used_application_route.swap(true, Ordering::AcqRel)
         {
             return child_info_reply(StatusCode::FORBIDDEN);
@@ -255,9 +263,9 @@ impl Service {
             return child_info_reply(StatusCode::BAD_REQUEST);
         }
         let bytes = collected.to_bytes();
-        if !SealedControlFrame::decode(&bytes).is_ok_and(|frame| {
-            admission.attempt.admits_context(frame.header())
-        }) {
+        if !SealedControlFrame::decode(&bytes)
+            .is_ok_and(|frame| admission.attempt.admits_context(frame.header()))
+        {
             return child_info_reply(StatusCode::BAD_REQUEST);
         }
         if !admission.is_live() {
@@ -271,7 +279,9 @@ impl Service {
                 result = handler.receipt(&admission, bytes) => result,
             };
             return match result {
-                Found(receipt) if admission.is_live() && SignedChildInfoReceipt::decode(&receipt).is_ok() => {
+                Found(receipt)
+                    if admission.is_live() && SignedChildInfoReceipt::decode(&receipt).is_ok() =>
+                {
                     let mut response = child_info_reply(StatusCode::OK);
                     *response.body_mut() = harw_node_transport::full_body(receipt);
                     response.headers_mut().insert(
@@ -296,7 +306,6 @@ impl Service {
             _ => StatusCode::SERVICE_UNAVAILABLE,
         })
     }
-
 }
 
 fn child_info_reply(status_code: StatusCode) -> Response<NodeBody> {

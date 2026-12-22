@@ -67,7 +67,8 @@ impl OperatorCommandReceipt {
     #[must_use]
     pub fn token(&self) -> String {
         let version = self.source.enrollment.map_or_else(
-            || VERSION.to_owned(), |digest| format!("{MANAGED_VERSION}:{digest}"),
+            || VERSION.to_owned(),
+            |digest| format!("{MANAGED_VERSION}:{digest}"),
         );
         format!(
             "{version}:{}:{}:{}:{}:{}",

@@ -179,7 +179,10 @@ impl<L: ActiveOwnerLifecycle> HubOwnerRoutes<L> {
             return Err(OwnerReportError::Expired);
         }
         let node_id = peer.node_id.as_str();
-        let epoch = self.lifecycle.active_epoch(node_id).ok_or(OwnerReportError::Inactive)?;
+        let epoch = self
+            .lifecycle
+            .active_epoch(node_id)
+            .ok_or(OwnerReportError::Inactive)?;
         let activation = OwnerReportActivation {
             node_id: node_id.to_owned(),
             epoch,
@@ -233,7 +236,10 @@ impl<L: ActiveOwnerLifecycle> HubOwnerRoutes<L> {
             return Err(OwnerReportError::Inactive);
         }
         let scope = (current.tenant.clone(), current.session_id.clone());
-        let mut live = self.live.lock().map_err(|_| OwnerReportError::Unavailable)?;
+        let mut live = self
+            .live
+            .lock()
+            .map_err(|_| OwnerReportError::Unavailable)?;
         activation.check_deadline()?;
         // The fixed network listener's sealed accepted-channel pin and
         // lifetime must still hold at cache admission, not just before body
@@ -253,7 +259,9 @@ impl<L: ActiveOwnerLifecycle> HubOwnerRoutes<L> {
         }
         live.retain(|_, old| old.is_fresh(now));
         if let Some(old) = live.get(&scope) {
-            if old.fence.generation > observation.fence.generation || old.active_epoch > active_epoch {
+            if old.fence.generation > observation.fence.generation
+                || old.active_epoch > active_epoch
+            {
                 // An in-flight report may have read the former fence while
                 // a newer owner/activation was already reported.
                 return Err(OwnerReportError::FenceMismatch);
@@ -293,7 +301,13 @@ impl<L: ActiveOwnerLifecycle> HubOwnerRoutes<L> {
             reported_fence: fence.clone(),
             eligible: true,
         };
-        let route = admit_route(session_id, kind, Some(grant), Some(&fence), Some(&observation))?;
+        let route = admit_route(
+            session_id,
+            kind,
+            Some(grant),
+            Some(&fence),
+            Some(&observation),
+        )?;
         Ok(LiveRouteAdmission {
             route,
             authority: Arc::clone(&self.authority),
@@ -334,10 +348,13 @@ impl<L: ActiveOwnerLifecycle> HubOwnerRoutes<L> {
 
     #[cfg(feature = "hub-owner-placement-listener")]
     pub(crate) fn confirm_presign_fence(
-        &self, expected: &OwnerFence, expected_activation: NonZeroU64,
+        &self,
+        expected: &OwnerFence,
+        expected_activation: NonZeroU64,
     ) -> Result<(), RouteRefusal> {
         let current = self.current_fence(&expected.tenant, &expected.session_id)?;
-        if &current != expected || self.live_epoch(&current)? != expected_activation
+        if &current != expected
+            || self.live_epoch(&current)? != expected_activation
             || &self.current_fence(&expected.tenant, &expected.session_id)? != expected
         {
             return Err(RouteRefusal::FenceMismatch);
@@ -359,7 +376,10 @@ impl<L: ActiveOwnerLifecycle> HubOwnerRoutes<L> {
             .ok_or(RouteRefusal::OwnerUnavailable)?;
         let scope = (fence.tenant.clone(), fence.session_id.clone());
         let heard_at = {
-            let live = self.live.lock().map_err(|_| RouteRefusal::OwnerUnavailable)?;
+            let live = self
+                .live
+                .lock()
+                .map_err(|_| RouteRefusal::OwnerUnavailable)?;
             let observation = live.get(&scope).ok_or(RouteRefusal::OwnerUnavailable)?;
             if &observation.fence != fence {
                 return Err(RouteRefusal::FenceMismatch);

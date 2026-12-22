@@ -343,10 +343,15 @@ fn inbox_text(snapshot: &dod::Snapshot, receipt_requested: bool) -> String {
     if let Some(window) = &snapshot.application {
         lines.push(format!(
             "Lokale Anwendungsereignisse · Host-Epoche {} · {} sichtbar · {} verworfen",
-            window.host_epoch, window.rows.len(), window.dropped
+            window.host_epoch,
+            window.rows.len(),
+            window.dropped
         ));
         for row in window.rows.iter().rev().take(6) {
-            lines.push(format!("  #{} · {} UTC (Unix) · {:?}", row.sequence, row.observed_unix, row.event));
+            lines.push(format!(
+                "  #{} · {} UTC (Unix) · {:?}",
+                row.sequence, row.observed_unix, row.event
+            ));
         }
     } else {
         lines.push("Lokale Anwendungsereignisse nicht verfügbar.".to_owned());

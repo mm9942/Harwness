@@ -311,7 +311,10 @@ impl ActionLedger {
             file.set_len(u64::try_from(verified.valid_len).unwrap_or(u64::MAX))?;
             file.sync_all()?;
         }
-        let mut receipt_evidence: VecDeque<_> = verified.records.into_iter().rev()
+        let mut receipt_evidence: VecDeque<_> = verified
+            .records
+            .into_iter()
+            .rev()
             .map(|record| record.entry)
             .filter(is_receipt_evidence)
             .take(MAX_RECEIPT_EVIDENCE)
@@ -422,7 +425,9 @@ impl ActionLedger {
                     && nonce == freeze_nonce && hold_secs.is_some_and(|secs| secs != 0)
                     && thaw_binding::freeze_requester(id) == Some(requester))
         });
-        if original.next().is_none_or(|row| row.event != LedgerEvent::Executed)
+        if original
+            .next()
+            .is_none_or(|row| row.event != LedgerEvent::Executed)
             || original.next().is_some()
         {
             return Ok(false);
@@ -436,7 +441,10 @@ impl ActionLedger {
                         finding_id == finding && nonce == freeze_nonce
                     }
                     LedgerOrigin::Authorization {
-                        finding_id, key_id, approver: ApprovalActor::Operator { id }, ..
+                        finding_id,
+                        key_id,
+                        approver: ApprovalActor::Operator { id },
+                        ..
                     } => {
                         entry.event == LedgerEvent::Executed
                             && finding_id == finding
@@ -460,7 +468,11 @@ impl ActionLedger {
         let nonce = hex::encode(&expected.nonce);
         let mut attempt = false;
         let mut terminal = None;
-        for entry in state.receipt_evidence.iter().filter(|row| exact_receipt(row, expected, &nonce)) {
+        for entry in state
+            .receipt_evidence
+            .iter()
+            .filter(|row| exact_receipt(row, expected, &nonce))
+        {
             if entry.event == LedgerEvent::Attempt {
                 if attempt || terminal.is_some() {
                     return Ok(FreezeReceipt::Unknown);
@@ -501,8 +513,10 @@ impl ActionLedger {
                     && nonce == freeze_nonce && hold_secs.is_some_and(|secs| secs != 0))
         }));
         let original_requester = original.and_then(|entry| match &entry.origin {
-            LedgerOrigin::Authorization { approver: ApprovalActor::Operator { id }, .. }
-                if entry.event == LedgerEvent::Executed => thaw_binding::freeze_requester(id),
+            LedgerOrigin::Authorization {
+                approver: ApprovalActor::Operator { id },
+                ..
+            } if entry.event == LedgerEvent::Executed => thaw_binding::freeze_requester(id),
             _ => None,
         });
         let mut evidence = HoldReleaseEvidence::Unrecorded;
@@ -663,9 +677,17 @@ fn entry_matches_displaced_hold(
 fn is_receipt_evidence(entry: &LedgerEntry) -> bool {
     matches!(&entry.origin, LedgerOrigin::Authorization { key_id, .. }
         if key_id.as_str() == ESCALATOR_PROOF_KEY)
-        && matches!(entry.action, WardenAction::FreezeCgroup { .. } | WardenAction::ThawCgroup { .. })
-        && matches!(entry.event, LedgerEvent::Attempt | LedgerEvent::Executed
-            | LedgerEvent::Failed | LedgerEvent::StaleContainmentCleared)
+        && matches!(
+            entry.action,
+            WardenAction::FreezeCgroup { .. } | WardenAction::ThawCgroup { .. }
+        )
+        && matches!(
+            entry.event,
+            LedgerEvent::Attempt
+                | LedgerEvent::Executed
+                | LedgerEvent::Failed
+                | LedgerEvent::StaleContainmentCleared
+        )
 }
 
 fn containment_terminal(entry: &LedgerEntry) -> bool {
@@ -830,9 +852,7 @@ mod tests {
 
     #[test]
     fn test_exact_freeze_receipt_survives_warden_restart_without_admitting_a_write() -> TestResult {
-        use harw_dod_warden_proto::{
-            AuthorizationBody, EscalationStage, FreezeReceipt, KeyId,
-        };
+        use harw_dod_warden_proto::{AuthorizationBody, EscalationStage, FreezeReceipt, KeyId};
         use harw_types::ApprovalActor;
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let initial = ActionLedger::open(dir.path()).map_err(ctx("open"))?;

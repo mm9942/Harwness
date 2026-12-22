@@ -32,10 +32,10 @@ use harw_types::{ItemId, NodeId, SessionId};
 use super::*;
 use crate::session_serve_remote::{RemoteIngress, RemoteServeConfig, start_remote_ingress};
 
-#[path = "supervised_client_tests.rs"]
-mod supervised;
 #[path = "interrupted_admission_tests.rs"]
 mod interrupted_admission;
+#[path = "supervised_client_tests.rs"]
+mod supervised;
 
 const TOR_BOOTSTRAP: Duration = Duration::from_secs(240);
 const TOR_STEP: Duration = Duration::from_secs(60);
@@ -1117,8 +1117,7 @@ impl LiveHost {
         let mut messages = earlier.history.messages;
         messages.extend(b.history.messages);
         assert!(a.history.messages == messages);
-        let [source, welcome, overlap, recovered, question, answer] = messages.as_slice()
-        else {
+        let [source, welcome, overlap, recovered, question, answer] = messages.as_slice() else {
             return Err("missing one of three canonical turns".into());
         };
         assert_eq!(source.text, OBJECTIVE);

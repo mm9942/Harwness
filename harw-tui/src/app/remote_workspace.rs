@@ -41,7 +41,10 @@ pub struct RemoteWorkspaceRequest {
 
 /// The local composition root executes the request through the pinned client.
 pub type RemoteWorkspaceRunner = Arc<
-    dyn Fn(RemoteWorkspaceRequest, CancelToken) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+    dyn Fn(
+            RemoteWorkspaceRequest,
+            CancelToken,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -56,9 +59,15 @@ fn parse(raw: &str) -> Option<Result<Command, String>> {
     let raw = raw.trim_start();
     let args = match classify_input(raw) {
         Ok(Invocation::Command { name, raw_args }) if name == NAME => raw_args,
-        Err(error) if raw.strip_prefix("/remote-workspace").is_some_and(|suffix| {
-            suffix.is_empty() || suffix.starts_with(':') || suffix.starts_with(char::is_whitespace)
-        }) => return Some(Err(error.to_string())),
+        Err(error)
+            if raw.strip_prefix("/remote-workspace").is_some_and(|suffix| {
+                suffix.is_empty()
+                    || suffix.starts_with(':')
+                    || suffix.starts_with(char::is_whitespace)
+            }) =>
+        {
+            return Some(Err(error.to_string()));
+        }
         _ => return None,
     };
     let (target, action) = match args.as_slice() {
@@ -108,29 +117,50 @@ impl ChatApp {
         let Some(runner) = runner else { return };
         self.remote_workspace.runner = Some(runner);
         if let Ok(spec) = crate::CommandSpec::new(
-            NAME, Vec::<String>::new(), crate::CommandScope::TuiOnly,
-            PermissionTier::Operator, crate::OutputSurface::Inline, crate::CommandDomain::Execution,
+            NAME,
+            Vec::<String>::new(),
+            crate::CommandScope::TuiOnly,
+            PermissionTier::Operator,
+            crate::OutputSurface::Inline,
+            crate::CommandDomain::Execution,
         ) {
-            self.command_registry = std::mem::take(&mut self.command_registry).with_local_specs(vec![
-                spec.with_help("Read an explicitly selected remote workspace", USAGE, &[]).local(),
-            ]);
+            self.command_registry =
+                std::mem::take(&mut self.command_registry).with_local_specs(vec![
+                    spec.with_help("Read an explicitly selected remote workspace", USAGE, &[])
+                        .local(),
+                ]);
         }
     }
 }
 
 pub(super) fn intercept(app: &mut ChatApp, raw: &str) -> bool {
-    let Some(command) = parse(raw) else { return false };
+    let Some(command) = parse(raw) else {
+        return false;
+    };
     let admitted = app.runtime().is_some_and(|runtime| {
         let principal = runtime.principal();
-        principal.kind() == PrincipalKind::Human && principal.surface() == IngressSurface::Tui
+        principal.kind() == PrincipalKind::Human
+            && principal.surface() == IngressSurface::Tui
             && principal.tier() >= PermissionTier::Operator
-            && app.sandbox.as_ref().is_some_and(|sandbox| {
-                sandbox.permissions().contains(Permission::ReadWorkspace)
-            })
-    }) && !app.hidden_commands.iter().any(|name| name.eq_ignore_ascii_case(NAME));
-    let Some((runner, waker)) = app.remote_workspace.runner.clone().zip(app.remote_workspace.waker.clone())
-        .filter(|_| admitted) else {
-        show(app, "Remote workspace commands are unavailable in this session.");
+            && app
+                .sandbox
+                .as_ref()
+                .is_some_and(|sandbox| sandbox.permissions().contains(Permission::ReadWorkspace))
+    }) && !app
+        .hidden_commands
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(NAME));
+    let Some((runner, waker)) = app
+        .remote_workspace
+        .runner
+        .clone()
+        .zip(app.remote_workspace.waker.clone())
+        .filter(|_| admitted)
+    else {
+        show(
+            app,
+            "Remote workspace commands are unavailable in this session.",
+        );
         return true;
     };
     match command {
@@ -164,7 +194,9 @@ pub(super) fn intercept(app: &mut ChatApp, raw: &str) -> bool {
 pub(super) fn poll(app: &mut ChatApp) -> bool {
     use oneshot::error::TryRecvError;
 
-    let Some(pending) = &mut app.remote_workspace.pending else { return false };
+    let Some(pending) = &mut app.remote_workspace.pending else {
+        return false;
+    };
     let result = match pending.response.try_recv() {
         Ok(result) => result,
         Err(TryRecvError::Empty) => return false,
@@ -187,7 +219,10 @@ fn show(app: &mut ChatApp, text: &str) {
     let mut chars = text.chars();
     let limited: String = chars.by_ref().take(MAX_DISPLAY_CHARS).collect();
     let sanitized = crate::sanitize::sanitize_display(&limited);
-    let mut lines: Vec<Line<'static>> = sanitized.lines().map(|line| Line::from(line.to_owned())).collect();
+    let mut lines: Vec<Line<'static>> = sanitized
+        .lines()
+        .map(|line| Line::from(line.to_owned()))
+        .collect();
     if chars.next().is_some() {
         lines.push(Line::from("Remote output truncated."));
     }
@@ -214,8 +249,14 @@ mod tests {
                 action: RemoteWorkspaceAction::Read("docs/My Notes.md".into()),
             }))),
         );
-        assert!(matches!(parse("/remote-workspace read docs/notes.md"), Some(Err(_))));
-        assert!(matches!(parse("/remote-workspace read target.toml a b"), Some(Err(_))));
+        assert!(matches!(
+            parse("/remote-workspace read docs/notes.md"),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse("/remote-workspace read target.toml a b"),
+            Some(Err(_))
+        ));
         assert!(matches!(parse("/remote-workspace list ''"), Some(Err(_))));
     }
 
@@ -225,14 +266,20 @@ mod tests {
         assert_eq!(parse(r"\/remote-workspace list target.toml"), None);
         assert_eq!(parse("/remote-workspaces list target.toml"), None);
         assert_eq!(parse("/remote-workspace cancel"), Some(Ok(Command::Cancel)));
-        assert!(matches!(parse("/remote-workspace write target.toml a"), Some(Err(_))));
+        assert!(matches!(
+            parse("/remote-workspace write target.toml a"),
+            Some(Err(_))
+        ));
     }
 
     #[test]
     fn replacing_the_view_cancels_its_local_workspace_request() {
         let cancel = CancelToken::new();
         let (_send, response) = tokio::sync::oneshot::channel();
-        drop(Pending { cancel: cancel.clone(), response });
+        drop(Pending {
+            cancel: cancel.clone(),
+            response,
+        });
         assert!(cancel.is_cancelled());
     }
 
@@ -313,7 +360,10 @@ mod tests {
         let mut app = test_chat_app()?;
         let cells = app.cells_len();
         let exported = app.export_entries.len();
-        show(&mut app, "Remote workspace fixture [untrusted]\nexample contents");
+        show(
+            &mut app,
+            "Remote workspace fixture [untrusted]\nexample contents",
+        );
         assert_eq!(app.cells_len(), cells + 1);
         assert_eq!(app.export_entries.len(), exported);
         Ok(())

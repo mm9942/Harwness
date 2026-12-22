@@ -97,7 +97,10 @@ fn run_catalog(format: OutputFormat, printer: Printer) -> Result<(), String> {
     match format {
         OutputFormat::Text => {
             let rows = catalog_rows(&providers);
-            printer.table(&["ID", "NAME", "ADRESSE", "ANMELDUNG", "STANDARDNAME"], &rows)
+            printer.table(
+                &["ID", "NAME", "ADRESSE", "ANMELDUNG", "STANDARDNAME"],
+                &rows,
+            )
         }
         OutputFormat::Json => printer.value("", serde_json::json!({ "providers": providers })),
     }
@@ -216,8 +219,8 @@ fn read_piped_key() -> Result<SecretString, String> {
 /// # Errors
 /// Kein UTF-8, leer, zu kurz, zu lang oder Zeichen außerhalb `0x21..=0x7E`.
 fn parse_piped_key(bytes: &[u8]) -> Result<SecretString, String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| "Schluessel ist kein gueltiges UTF-8".to_owned())?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| "Schluessel ist kein gueltiges UTF-8".to_owned())?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Schluessel ist leer".to_owned());
@@ -304,9 +307,8 @@ impl StagedSecretPort for LocalSecretPort {
         let Some(value) = guard.as_ref() else {
             return Err("Schluessel bereits verbraucht".to_owned());
         };
-        let probe = secrecy_08::SecretString::new(
-            secrecy::ExposeSecret::expose_secret(value).to_owned(),
-        );
+        let probe =
+            secrecy_08::SecretString::new(secrecy::ExposeSecret::expose_secret(value).to_owned());
         let shape = map_shape(harw_secrets::write_only::classify_key(&probe));
         drop(probe);
         Ok(StagedKeyInfo {
@@ -326,7 +328,11 @@ impl StagedSecretPort for LocalSecretPort {
             .ok_or_else(|| "Schluessel bereits verbraucht".to_owned())?;
         let mut writer =
             crate::secret_store::open_secret_store_for_writing(&self.home, &self.config)?;
-        writer.store(&self.key_name(for_provider), PROVIDER_SECRET_PURPOSE, &value)
+        writer.store(
+            &self.key_name(for_provider),
+            PROVIDER_SECRET_PURPOSE,
+            &value,
+        )
     }
 
     fn rollback(&self, reference: &harw_config::SecretRef) {
@@ -374,8 +380,7 @@ mod tests {
     #[test]
     fn parse_piped_key_trims_newline() -> TestResult {
         let input = format!("{FAKE_KEY}\r\n");
-        let parsed = parse_piped_key(input.as_bytes())
-            .map_err(TestError::Unexpected)?;
+        let parsed = parse_piped_key(input.as_bytes()).map_err(TestError::Unexpected)?;
         ensure(
             secrecy::ExposeSecret::expose_secret(&parsed) == FAKE_KEY,
             "Zeilenende sollte entfernt werden",
@@ -395,14 +400,21 @@ mod tests {
         ];
         for case in cases {
             match parse_piped_key(case) {
-                Ok(_) => return Err(TestError::Unexpected("Eingabe haette abgelehnt werden sollen".to_owned())),
+                Ok(_) => {
+                    return Err(TestError::Unexpected(
+                        "Eingabe haette abgelehnt werden sollen".to_owned(),
+                    ));
+                }
                 Err(message) => ensure(
                     !message.contains("FAKE"),
                     "Fehlertext darf den Wert nicht enthalten",
                 )?,
             }
         }
-        ensure(parse_piped_key(&[0xFF, 0xFE, 0x41]).is_err(), "kein UTF-8 sollte scheitern")
+        ensure(
+            parse_piped_key(&[0xFF, 0xFE, 0x41]).is_err(),
+            "kein UTF-8 sollte scheitern",
+        )
     }
 
     #[test]
@@ -415,8 +427,14 @@ mod tests {
             info.shape == StagedKeyShape::AnthropicOAuthToken,
             "Form sollte AnthropicOAuthToken sein",
         )?;
-        ensure(info.for_provider == "claude-sub", "Provider-Name unveraendert")?;
-        ensure(info.key_name == "claude-sub-oauth-token", "Schluesselname fuer OAuth")?;
+        ensure(
+            info.for_provider == "claude-sub",
+            "Provider-Name unveraendert",
+        )?;
+        ensure(
+            info.key_name == "claude-sub-oauth-token",
+            "Schluesselname fuer OAuth",
+        )?;
         // describe verbraucht nicht.
         let again = port
             .describe(LOCAL_KEY_HANDLE, "claude-sub")
@@ -424,7 +442,10 @@ mod tests {
         ensure(again == info, "describe darf den Wert nicht verbrauchen")?;
 
         let api = port_api_key_name();
-        ensure(api == "anthropic-key-api-key", "Schluesselname fuer API-Key")
+        ensure(
+            api == "anthropic-key-api-key",
+            "Schluesselname fuer API-Key",
+        )
     }
 
     fn port_api_key_name() -> String {
@@ -434,8 +455,14 @@ mod tests {
     #[test]
     fn local_port_rejects_foreign_handle() -> TestResult {
         let port = port(ProviderAuthKind::ApiKey, Some(FAKE_KEY));
-        ensure(port.describe("fremd", "x").is_err(), "describe mit fremdem Griff")?;
-        ensure(port.commit("fremd", "x").is_err(), "commit mit fremdem Griff")?;
+        ensure(
+            port.describe("fremd", "x").is_err(),
+            "describe mit fremdem Griff",
+        )?;
+        ensure(
+            port.commit("fremd", "x").is_err(),
+            "commit mit fremdem Griff",
+        )?;
         // Der Wert bleibt nach abgelehntem commit erhalten.
         ensure(
             port.describe(LOCAL_KEY_HANDLE, "x").is_ok(),
@@ -452,8 +479,13 @@ mod tests {
         )?;
         let result = port.commit(LOCAL_KEY_HANDLE, "x");
         match result {
-            Ok(_) => Err(TestError::Unexpected("commit ohne Wert sollte scheitern".to_owned())),
-            Err(message) => ensure(message.contains("verbraucht"), "Fehler vor dem Store-Zugriff"),
+            Ok(_) => Err(TestError::Unexpected(
+                "commit ohne Wert sollte scheitern".to_owned(),
+            )),
+            Err(message) => ensure(
+                message.contains("verbraucht"),
+                "Fehler vor dem Store-Zugriff",
+            ),
         }
     }
 

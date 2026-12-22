@@ -154,22 +154,39 @@ impl<'a> DodAssignmentOverview<'a> {
     /// Returns an error on duplicate or excessive sources. Multi-host
     /// correlation requires assignment-only summaries from the same
     /// currently authenticated issuer via [`super::DodOverviewSource`].
-    pub fn from_sources(visits: impl IntoIterator<Item = &'a DodSnapshot>) -> Result<Self, DodError> {
+    pub fn from_sources(
+        visits: impl IntoIterator<Item = &'a DodSnapshot>,
+    ) -> Result<Self, DodError> {
         let mut selected = Vec::new();
         let mut checked: Vec<&DodSnapshot> = Vec::new();
         let mut sources = std::collections::BTreeSet::new();
         for (index, snapshot) in visits.into_iter().enumerate() {
-            if index >= 8 { return Err(DodError::Invalid); }
-            if snapshot.inbox.as_ref().is_some_and(|page| page.questions.iter().any(|q| q.recipient.is_some()))
-                || snapshot.overview.as_ref().is_some_and(|proof| !proof.live(snapshot))
-                || checked.iter().any(|prior| !prior.overview.as_ref().zip(snapshot.overview.as_ref())
-                    .is_some_and(|(a,b)| a.distinct_sibling(b)))
+            if index >= 8 {
+                return Err(DodError::Invalid);
+            }
+            if snapshot
+                .inbox
+                .as_ref()
+                .is_some_and(|page| page.questions.iter().any(|q| q.recipient.is_some()))
+                || snapshot
+                    .overview
+                    .as_ref()
+                    .is_some_and(|proof| !proof.live(snapshot))
+                || checked.iter().any(|prior| {
+                    !prior
+                        .overview
+                        .as_ref()
+                        .zip(snapshot.overview.as_ref())
+                        .is_some_and(|(a, b)| a.distinct_sibling(b))
+                })
             {
                 return Err(DodError::Denied);
             }
             checked.push(snapshot);
             if let Some(first) = snapshot.current_assignments().next() {
-                if !sources.insert(&first.source) { return Err(DodError::Invalid); }
+                if !sources.insert(&first.source) {
+                    return Err(DodError::Invalid);
+                }
                 selected.push(snapshot);
             }
         }
@@ -178,9 +195,13 @@ impl<'a> DodAssignmentOverview<'a> {
 
     /// Preserve source-qualified occurrence IDs and the exact original
     /// question. A matching rule alone never combines two tickets.
-    pub fn incidents(&self) -> impl Iterator<Item = (&'a AssignedIncident, Option<&'a DodQuestion>)> + '_ {
+    pub fn incidents(
+        &self,
+    ) -> impl Iterator<Item = (&'a AssignedIncident, Option<&'a DodQuestion>)> + '_ {
         self.visits.iter().copied().flat_map(|visit| {
-            visit.current_assignments().map(move |incident| (incident, visit.assigned_question(incident)))
+            visit
+                .current_assignments()
+                .map(move |incident| (incident, visit.assigned_question(incident)))
         })
     }
 
@@ -188,7 +209,10 @@ impl<'a> DodAssignmentOverview<'a> {
     /// This is a correlation hint and makes no attribution.
     #[must_use]
     pub fn sources_for_rule(&self, rule: &str) -> usize {
-        self.visits.iter().filter(|visit| visit.current_assignments().any(|row| row.rule == rule)).count()
+        self.visits
+            .iter()
+            .filter(|visit| visit.current_assignments().any(|row| row.rule == rule))
+            .count()
     }
 }
 
@@ -265,8 +289,11 @@ impl DodSnapshot {
     #[must_use]
     pub fn assignment_observation_deadline(&self) -> Option<Instant> {
         let until = self.assignment_start.checked_add(super::MAX_VIEW_AGE)?;
-        (self.assignments_supported && !self.visit_retired() && Instant::now() < until
-            && self.overview.as_ref().is_none_or(|proof| proof.live(self))).then_some(until)
+        (self.assignments_supported
+            && !self.visit_retired()
+            && Instant::now() < until
+            && self.overview.as_ref().is_none_or(|proof| proof.live(self)))
+        .then_some(until)
     }
 
     /// Suppress retired visits, stale observations and expired grants even
@@ -274,7 +301,8 @@ impl DodSnapshot {
     pub fn current_assignments(&self) -> impl Iterator<Item = &AssignedIncident> {
         self.assignments.iter().filter(|row| {
             let age = self.assignment_start.elapsed();
-            self.assignment_observation_deadline().is_some() && self.current_health_stale() == Some(false)
+            self.assignment_observation_deadline().is_some()
+                && self.current_health_stale() == Some(false)
                 && row.expires_unix > self.as_of_unix
                 && age.as_secs() < row.expires_unix.abs_diff(self.as_of_unix)
         })
@@ -285,10 +313,16 @@ impl DodSnapshot {
     #[must_use]
     pub fn assigned_question(&self, row: &AssignedIncident) -> Option<&DodQuestion> {
         let ticket = row.ticket.as_ref()?;
-        if !self.current_assignments().any(|current| current == row) { return None; }
-        let inbox = self.inbox.as_ref().filter(|page| page.current && !page.coverage_gap)?;
+        if !self.current_assignments().any(|current| current == row) {
+            return None;
+        }
+        let inbox = self
+            .inbox
+            .as_ref()
+            .filter(|page| page.current && !page.coverage_gap)?;
         inbox.questions.iter().find(|question| {
-            question.visit == self.source && question.row.ticket == *ticket
+            question.visit == self.source
+                && question.row.ticket == *ticket
                 && question.row.expires_unix >= row.expires_unix
         })
     }
@@ -307,8 +341,13 @@ impl DodSnapshot {
         let inbox = view.inbox.map(|inbox| {
             let current = inbox.source_current && !inbox.question_gap;
             let recipient = caller
-                .filter(|_| verified_source && view.installed && view.health == wire::ReadState::Readable
-                    && view.health_stale == Some(false) && current)
+                .filter(|_| {
+                    verified_source
+                        && view.installed
+                        && view.health == wire::ReadState::Readable
+                        && view.health_stale == Some(false)
+                        && current
+                })
                 .and_then(|caller| {
                     if paged {
                         inbox.answer_scope
@@ -337,7 +376,10 @@ impl DodSnapshot {
                         visit: visit.clone(),
                         received: started,
                         lifetime: super::question_lifetime(
-                            view.as_of_unix, inbox.as_of_unix, view.health_written_unix, row.expires_unix,
+                            view.as_of_unix,
+                            inbox.as_of_unix,
+                            view.health_written_unix,
+                            row.expires_unix,
                         ),
                         retirement: retirement.clone(),
                         recipient: recipient
@@ -537,7 +579,9 @@ impl DodQuestion {
     /// Whether the observed page included answer authority.
     #[must_use]
     pub fn answer_available(&self) -> bool {
-        self.recipient.is_some() && self.received.elapsed() < self.lifetime && !self.retirement.is_cancelled()
+        self.recipient.is_some()
+            && self.received.elapsed() < self.lifetime
+            && !self.retirement.is_cancelled()
     }
 }
 
@@ -643,7 +687,9 @@ impl DodRecovery {
             (Some(1), 6) => None,
             (Some(2), 7) => {
                 let caller = string("caller")?;
-                caller.parse::<harw_types::ContentDigest>().map_err(|_| DodError::Invalid)?;
+                caller
+                    .parse::<harw_types::ContentDigest>()
+                    .map_err(|_| DodError::Invalid)?;
                 Some(caller)
             }
             _ => return Err(DodError::Invalid),

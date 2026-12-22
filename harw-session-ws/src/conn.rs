@@ -116,7 +116,8 @@ where
     serve_connection_until(ws, ports, limits, async move {
         let _ = shutdown.wait_for(|requested| *requested).await;
         CloseReason::Draining
-    }).await
+    })
+    .await
 }
 
 /// Mount only the tool lifecycle methods on a separately authenticated agent socket.
@@ -134,8 +135,12 @@ where
     let mut ports = Ports::session_only(port.clone());
     ports.tools = Some(port);
     serve_admitted_connection_until(
-        ws, ports, limits, Arc::new(AgentToolAdmission { shutdown, current }),
-    ).await
+        ws,
+        ports,
+        limits,
+        Arc::new(AgentToolAdmission { shutdown, current }),
+    )
+    .await
 }
 
 struct AgentToolAdmission<F> {
@@ -175,7 +180,11 @@ impl<F: Fn() -> bool + Send + Sync + 'static> ConnectionAdmission for AgentToolA
     }
 
     fn method_allowed(&self, method: &str) -> bool {
-        is_hello(method) || matches!(method, METHOD_TOOL_LIST | METHOD_TOOL_CALL | METHOD_TOOL_CANCEL)
+        is_hello(method)
+            || matches!(
+                method,
+                METHOD_TOOL_LIST | METHOD_TOOL_CALL | METHOD_TOOL_CANCEL
+            )
     }
 }
 
@@ -320,10 +329,14 @@ where
     let mut next_epoch: u64 = 0;
     let mut hello_done = false;
     let mut hello_pending: Option<PendingHello> = None;
-    let domain = admission.as_ref().and_then(|authority| authority.isolated_domain());
+    let domain = admission
+        .as_ref()
+        .and_then(|authority| authority.isolated_domain());
     let wake_available = cfg!(feature = "private-payload-logs")
         && domain.is_none()
-        && admission.as_ref().is_some_and(|scope| scope.authenticated_dod())
+        && admission
+            .as_ref()
+            .is_some_and(|scope| scope.authenticated_dod())
         && ports.dod_carrier.is_some()
         && ports.tools.is_none()
         && ports.gateway.is_none()
@@ -361,7 +374,9 @@ where
         };
         match ready {
             Ready::Inbound(inbound) => {
-                let Some(inbound) = inbound else { break ConnectionEnd::PeerClosed };
+                let Some(inbound) = inbound else {
+                    break ConnectionEnd::PeerClosed;
+                };
                 let message = match inbound {
                     Ok(message) => message,
                     Err(error) => break ConnectionEnd::Transport(error.to_string()),
@@ -370,16 +385,19 @@ where
                 match decode(message, &limits) {
                     Ok(Inbound::Request(request)) => {
                         if let Err(reason) = admit_carrier(&denial_tx, || {
-                            admission.as_ref().map_or(Ok(()), |scope| scope.admit_request())
-                        })
-                        {
+                            admission
+                                .as_ref()
+                                .map_or(Ok(()), |scope| scope.admit_request())
+                        }) {
                             break close(&mut ws, reason, &denial_tx).await;
                         }
                         // Keep echoed IDs shorter than any bearer, including
                         // on malformed, premature or wrong-channel requests.
                         let wake_visit = wake_active || wake::handles(&request);
                         if ((domain.is_some() || wake_visit) && !domain::valid_id(&request.id))
-                            || (wake_visit && request.id.len() >= harw_protocol::dod::WakeRequest::MIN_TOKEN_BYTES)
+                            || (wake_visit
+                                && request.id.len()
+                                    >= harw_protocol::dod::WakeRequest::MIN_TOKEN_BYTES)
                         {
                             break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
                         }
@@ -387,34 +405,103 @@ where
                             || !method_allowed(&request.method)
                             || domain.is_some_and(|channel| {
                                 !channel.session_method_allowed(&request.method)
-                                    || (hello_done && !negotiated.as_ref().is_some_and(|ack|
-                                        channel.negotiated_domain_method(&request.method, ack)))
+                                    || (hello_done
+                                        && !negotiated.as_ref().is_some_and(|ack| {
+                                            channel.negotiated_domain_method(&request.method, ack)
+                                        }))
                             })
-                            || admission.as_ref().is_some_and(|scope| !scope.method_allowed(&request.method))
+                            || admission
+                                .as_ref()
+                                .is_some_and(|scope| !scope.method_allowed(&request.method))
                         {
-                            let error = error_response(request.id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel");
-                            if let Err(end) = send(&mut ws, encode_response(&error), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await { break end; }
+                            let error = error_response(
+                                request.id,
+                                error_codes::METHOD_NOT_FOUND,
+                                "method not admitted on this channel",
+                            );
+                            if let Err(end) = send(
+                                &mut ws,
+                                encode_response(&error),
+                                WRITE_TIMEOUT,
+                                admission.as_deref(),
+                                &denial_tx,
+                                shutdown.as_mut(),
+                            )
+                            .await
+                            {
+                                break end;
+                            }
                             continue;
                         }
                         if wake_active && !in_flight_ids.is_empty() {
-                            let busy = error_response(request.id, error_codes::BUSY, "DoD wake request pending");
-                            if let Err(end) = send(&mut ws, encode_response(&busy), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await { break end; }
+                            let busy = error_response(
+                                request.id,
+                                error_codes::BUSY,
+                                "DoD wake request pending",
+                            );
+                            if let Err(end) = send(
+                                &mut ws,
+                                encode_response(&busy),
+                                WRITE_TIMEOUT,
+                                admission.as_deref(),
+                                &denial_tx,
+                                shutdown.as_mut(),
+                            )
+                            .await
+                            {
+                                break end;
+                            }
                             continue;
                         }
-                        let is_file_pull = request.method == harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK;
-                        if hello_done && !cloud_files &&
-                            (is_file_pull || request.method == harw_protocol::methods::METHOD_CLOUD_FILES) {
-                            let denied = error_response(request.id, error_codes::DENIED, "Cloud Files unavailable");
-                            if let Err(end) = send(&mut ws, encode_response(&denied), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await { break end; }
+                        let is_file_pull =
+                            request.method == harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK;
+                        if hello_done
+                            && !cloud_files
+                            && (is_file_pull
+                                || request.method == harw_protocol::methods::METHOD_CLOUD_FILES)
+                        {
+                            let denied = error_response(
+                                request.id,
+                                error_codes::DENIED,
+                                "Cloud Files unavailable",
+                            );
+                            if let Err(end) = send(
+                                &mut ws,
+                                encode_response(&denied),
+                                WRITE_TIMEOUT,
+                                admission.as_deref(),
+                                &denial_tx,
+                                shutdown.as_mut(),
+                            )
+                            .await
+                            {
+                                break end;
+                            }
                             continue;
                         }
                         if is_file_pull && pending_file_pull.is_some() {
-                            let busy = error_response(request.id, error_codes::BUSY, "another file pull is pending");
-                            if let Err(end) = send(&mut ws, encode_response(&busy), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await { break end; }
+                            let busy = error_response(
+                                request.id,
+                                error_codes::BUSY,
+                                "another file pull is pending",
+                            );
+                            if let Err(end) = send(
+                                &mut ws,
+                                encode_response(&busy),
+                                WRITE_TIMEOUT,
+                                admission.as_deref(),
+                                &denial_tx,
+                                shutdown.as_mut(),
+                            )
+                            .await
+                            {
+                                break end;
+                            }
                             continue;
                         }
                         let pull_id = is_file_pull.then(|| request.id.clone());
-                        let attach_id = (request.method == harw_protocol::methods::METHOD_SESSION_ATTACH)
+                        let attach_id = (request.method
+                            == harw_protocol::methods::METHOD_SESSION_ATTACH)
                             .then(|| request.id.clone());
                         let outcome = admit_request(
                             request,
@@ -431,14 +518,24 @@ where
                             attachments.len().saturating_add(pending_attachments.len()),
                             admission.as_ref(),
                         );
-                        if outcome.is_none() && let Some(id) = attach_id {
+                        if outcome.is_none()
+                            && let Some(id) = attach_id
+                        {
                             pending_attachments.insert(id);
                         }
                         if outcome.is_none() && pull_id.is_some() {
                             pending_file_pull = pull_id;
                         }
                         if let Some(response) = outcome
-                            && let Err(end) = send(&mut ws, encode_response(&response), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await
+                            && let Err(end) = send(
+                                &mut ws,
+                                encode_response(&response),
+                                WRITE_TIMEOUT,
+                                admission.as_deref(),
+                                &denial_tx,
+                                shutdown.as_mut(),
+                            )
+                            .await
                         {
                             break end;
                         }
@@ -456,14 +553,18 @@ where
             }
 
             Ready::Reply(finished) => {
-                let Some(finished) = finished else { break ConnectionEnd::Transport("dispatch channel closed".into()) };
+                let Some(finished) = finished else {
+                    break ConnectionEnd::Transport("dispatch channel closed".into());
+                };
                 in_flight_ids.remove(&finished.request_id);
                 pending_attachments.remove(&finished.request_id);
                 if pending_file_pull.as_ref() == Some(&finished.request_id) {
                     pending_file_pull = None;
                 }
                 let mut failed_wake_hello = false;
-                if hello_pending.as_ref().is_some_and(|pending| pending.id == finished.request_id)
+                if hello_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == finished.request_id)
                     && let Some(pending) = hello_pending.take()
                     && let Dispatched::Response(response) = &finished.dispatched
                 {
@@ -483,9 +584,14 @@ where
                         }
                         granted = ack.granted;
                         cloud_files = ack.wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
-                            && ack.features.iter().any(|f| f == harw_protocol::session_wire::features::CLOUD_FILES_V1);
-                        background_results = pending.background_results && ack.granted.observe
-                            && ack.features.iter().any(|f| f == harw_protocol::session_wire::features::BACKGROUND_RESULTS_V1);
+                            && ack.features.iter().any(|f| {
+                                f == harw_protocol::session_wire::features::CLOUD_FILES_V1
+                            });
+                        background_results = pending.background_results
+                            && ack.granted.observe
+                            && ack.features.iter().any(|f| {
+                                f == harw_protocol::session_wire::features::BACKGROUND_RESULTS_V1
+                            });
                         if domain.is_some() {
                             negotiated = Some(ack);
                         }
@@ -495,27 +601,69 @@ where
                 }
                 let result = match finished.dispatched {
                     Dispatched::FileChunk(chunk) => {
-                        let Ok(message) = crate::file_chunk::encode(&finished.request_id, &chunk) else {
+                        let Ok(message) = crate::file_chunk::encode(&finished.request_id, &chunk)
+                        else {
                             break close(&mut ws, CloseReason::Internal, &denial_tx).await;
                         };
-                        send(&mut ws, Ok(message), limits.idle_timeout.min(FILE_WRITE_TIMEOUT), admission.as_deref(), &denial_tx, shutdown.as_mut()).await
+                        send(
+                            &mut ws,
+                            Ok(message),
+                            limits.idle_timeout.min(FILE_WRITE_TIMEOUT),
+                            admission.as_deref(),
+                            &denial_tx,
+                            shutdown.as_mut(),
+                        )
+                        .await
                     }
-                    Dispatched::Response(response) => send(&mut ws, encode_response(&response), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await,
+                    Dispatched::Response(response) => {
+                        send(
+                            &mut ws,
+                            encode_response(&response),
+                            WRITE_TIMEOUT,
+                            admission.as_deref(),
+                            &denial_tx,
+                            shutdown.as_mut(),
+                        )
+                        .await
+                    }
                     Dispatched::GuardedResponse { response, guard } => {
                         send_with_guard(
-                            &mut ws, encode_response(&response), WRITE_TIMEOUT,
-                            admission.as_deref(), &denial_tx, shutdown.as_mut(), Some(&guard),
-                        ).await
+                            &mut ws,
+                            encode_response(&response),
+                            WRITE_TIMEOUT,
+                            admission.as_deref(),
+                            &denial_tx,
+                            shutdown.as_mut(),
+                            Some(&guard),
+                        )
+                        .await
                     }
-                    Dispatched::Attached { response, session_id, source } => {
-                        let sent = send(&mut ws, encode_response(&response), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await;
+                    Dispatched::Attached {
+                        response,
+                        session_id,
+                        source,
+                    } => {
+                        let sent = send(
+                            &mut ws,
+                            encode_response(&response),
+                            WRITE_TIMEOUT,
+                            admission.as_deref(),
+                            &denial_tx,
+                            shutdown.as_mut(),
+                        )
+                        .await;
                         if sent.is_ok() {
                             next_epoch += 1;
                             if let Some(old) = attachments.insert(
                                 session_id.clone(),
                                 Attachment {
                                     epoch: next_epoch,
-                                    pump: frames.spawn(session_id, next_epoch, source, background_results),
+                                    pump: frames.spawn(
+                                        session_id,
+                                        next_epoch,
+                                        source,
+                                        background_results,
+                                    ),
                                 },
                             ) {
                                 old.pump.abort();
@@ -523,11 +671,22 @@ where
                         }
                         sent
                     }
-                    Dispatched::Detached { response, session_id } => {
+                    Dispatched::Detached {
+                        response,
+                        session_id,
+                    } => {
                         if let Some(old) = attachments.remove(&session_id) {
                             old.pump.abort();
                         }
-                        send(&mut ws, encode_response(&response), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await
+                        send(
+                            &mut ws,
+                            encode_response(&response),
+                            WRITE_TIMEOUT,
+                            admission.as_deref(),
+                            &denial_tx,
+                            shutdown.as_mut(),
+                        )
+                        .await
                     }
                 };
                 if let Err(end) = result {
@@ -541,7 +700,9 @@ where
 
             Ready::Frame(frame) => {
                 let Some(outbound) = frame else { continue };
-                let current = attachments.get(&outbound.session).map(|attachment| attachment.epoch);
+                let current = attachments
+                    .get(&outbound.session)
+                    .map(|attachment| attachment.epoch);
                 if current != Some(outbound.epoch) {
                     // Frame of a detached or replaced attachment.
                     continue;
@@ -550,7 +711,16 @@ where
                     Ok(message) => message,
                     Err(reason) => break close(&mut ws, reason, &denial_tx).await,
                 };
-                if let Err(end) = send(&mut ws, Ok(message), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await {
+                if let Err(end) = send(
+                    &mut ws,
+                    Ok(message),
+                    WRITE_TIMEOUT,
+                    admission.as_deref(),
+                    &denial_tx,
+                    shutdown.as_mut(),
+                )
+                .await
+                {
                     break end;
                 }
                 if let Some(reason) = outbound.terminal {
@@ -559,7 +729,16 @@ where
             }
 
             Ready::Ping => {
-                if let Err(end) = send(&mut ws, Ok(Message::Ping(Default::default())), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await {
+                if let Err(end) = send(
+                    &mut ws,
+                    Ok(Message::Ping(Default::default())),
+                    WRITE_TIMEOUT,
+                    admission.as_deref(),
+                    &denial_tx,
+                    shutdown.as_mut(),
+                )
+                .await
+                {
                     break end;
                 }
             }
@@ -683,7 +862,8 @@ fn admit_request(
     let budget = if wake_request {
         Some(harw_protocol::dod::MAX_WAKE_MESSAGE_BYTES.min(limits.max_message_bytes))
     } else {
-        admission.as_ref()
+        admission
+            .as_ref()
             .and_then(|authority| authority.isolated_domain())
             .and_then(|channel| channel.domain_limits())
             .map(|(bytes, _)| bytes.min(limits.max_message_bytes))
@@ -705,7 +885,8 @@ fn admit_request(
             let dispatched = if wake_request {
                 wake::execute(ports.session, request).await
             } else {
-                dispatch_ports_with_background_results(&ports, granted, background_results, request).await
+                dispatch_ports_with_background_results(&ports, granted, background_results, request)
+                    .await
             };
             let delivery = done_tx.reserve_owned().await.ok()?;
             Some((dispatched, delivery))
@@ -851,9 +1032,9 @@ where
                     return Poll::Ready(Err(timed_out()));
                 }
                 send_polled = true;
-                send.as_mut()
-                    .poll(cx)
-                    .map(|result| result.map_err(|error| ConnectionEnd::Transport(error.to_string())))
+                send.as_mut().poll(cx).map(|result| {
+                    result.map_err(|error| ConnectionEnd::Transport(error.to_string()))
+                })
             };
             let Some(guard) = guard else {
                 return poll_send();
@@ -890,7 +1071,8 @@ where
     };
     // A revocation racing an unstarted ordinary write can still report
     // 4004. Once a send has been polled, closing could flush staged data.
-    if !send_polled && guard.is_none()
+    if !send_polled
+        && guard.is_none()
         && matches!(result, Err(ConnectionEnd::Closed(CloseReason::Revoked)))
     {
         return Err(close(ws, CloseReason::Revoked, retirement).await);

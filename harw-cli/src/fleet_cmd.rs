@@ -25,9 +25,7 @@ use serde::Deserialize;
 
 use crate::admin::membership::Registry;
 use crate::cli::CloudFleetAction;
-use crate::owner_hub::{
-    fixed_pin, plain_absolute, private_directory, read_exact_peers,
-};
+use crate::owner_hub::{fixed_pin, plain_absolute, private_directory, read_exact_peers};
 use crate::session_listener::{HubSign, NODE_IDENTITY_NAMESPACE, PEERS_FILE, decode_hex};
 
 const CONFIG_LIMIT: u64 = 256 * 1024;
@@ -178,10 +176,12 @@ impl FleetTrust for Trust {
         if !self.role_is_current() || witness.is_dialer() || !witness.is_live() {
             return None;
         }
-        self.registry.fleet_owner(
-            &witness.peer().node_id,
-            witness.verified_peer_key_fingerprint()?,
-        ).filter(|_| self.role_is_current() && witness.is_live())
+        self.registry
+            .fleet_owner(
+                &witness.peer().node_id,
+                witness.verified_peer_key_fingerprint()?,
+            )
+            .filter(|_| self.role_is_current() && witness.is_live())
     }
 
     fn owner_is_current(&self, member: &Member) -> bool {
@@ -189,14 +189,16 @@ impl FleetTrust for Trust {
             .ok()
             .and_then(|node| self.registry.fleet_owner(&node, member.fingerprint))
             .as_ref()
-            == Some(member) && self.role_is_current()
+            == Some(member)
+            && self.role_is_current()
     }
 
     fn command_owner(&self, origin: &harw_protocol::fleet_process::C1Origin) -> Option<Member> {
         self.registry
             .fleet_owner(&origin.node, origin.fingerprint)
             .filter(|member| {
-                member.tenant == origin.tenant.as_str() && member.device == origin.device.as_str()
+                member.tenant == origin.tenant.as_str()
+                    && member.device == origin.device.as_str()
                     && self.role_is_current()
             })
     }
@@ -233,7 +235,9 @@ impl FleetTrust for Trust {
     }
 
     fn service_identity(&self, binding: &PeerBinding, role: Role) -> Option<NodeIdentity> {
-        if !self.role_is_current() { return None; }
+        if !self.role_is_current() {
+            return None;
+        }
         if binding == &self.local_binding && role == self.local_role {
             return Some(self.local.clone());
         }
@@ -248,7 +252,8 @@ impl FleetTrust for Trust {
         )
         .ok()?;
         let public_key = keys.remove(&binding.node)?;
-        if node_key_fingerprint(&public_key) != Some(binding.fingerprint) || !self.role_is_current() {
+        if node_key_fingerprint(&public_key) != Some(binding.fingerprint) || !self.role_is_current()
+        {
             return None;
         }
         Some(NodeIdentity {
@@ -260,11 +265,15 @@ impl FleetTrust for Trust {
 
     fn worker_epoch(&self, binding: &PeerBinding) -> Option<NonZeroU64> {
         self.service_identity(binding, Role::Worker)?;
-        self.netsec.active_epoch(&binding.node).filter(|_| self.role_is_current())
+        self.netsec
+            .active_epoch(&binding.node)
+            .filter(|_| self.role_is_current())
     }
 
     fn surrender_verifier(&self, binding: &PeerBinding) -> Option<SurrenderVerifier> {
-        if !self.role_is_current() { return None; }
+        if !self.role_is_current() {
+            return None;
+        }
         if binding == &self.local_binding {
             return self.local_surrender.clone();
         }
@@ -284,6 +293,9 @@ enum Mode {
     CompileReview(Option<String>),
 }
 
+#[cfg(feature = "onion-fleet-compile")]
+#[path = "fleet_cmd/compile.rs"]
+mod compile;
 #[path = "fleet_cmd/control_identity.rs"]
 mod control_identity;
 #[path = "fleet_cmd/hosted_turn.rs"]
@@ -291,9 +303,6 @@ mod hosted_turn;
 #[cfg(feature = "onion-fleet-process")]
 #[path = "fleet_cmd/process.rs"]
 mod process;
-#[cfg(feature = "onion-fleet-compile")]
-#[path = "fleet_cmd/compile.rs"]
-mod compile;
 #[cfg(feature = "onion-fleet-compile")]
 pub use compile::owner::{mount_local_fleet_compile, review_local_fleet_compile};
 
@@ -315,14 +324,42 @@ pub(crate) fn run(
         CloudFleetAction::Prepare { config, id } => (config, Mode::Prepare(id)),
         CloudFleetAction::Serve { config } => (config, Mode::Serve),
         #[cfg(feature = "onion-fleet-compile")]
-        CloudFleetAction::CompileReview { config, approve } => (config, Mode::CompileReview(approve)),
-        #[cfg(feature = "onion-fleet-compile")]
-        CloudFleetAction::Compile { hub_profile, worker_profile, worker_control, registration, approval } => {
-            return compile::run(home, compile::Action::Start { hub_profile, worker_profile, worker_control, registration, approval });
+        CloudFleetAction::CompileReview { config, approve } => {
+            (config, Mode::CompileReview(approve))
         }
         #[cfg(feature = "onion-fleet-compile")]
-        CloudFleetAction::CompileStatus { worker_profile, worker_control, receipt } => {
-            return compile::run(home, compile::Action::Lookup { worker_profile, worker_control, receipt });
+        CloudFleetAction::Compile {
+            hub_profile,
+            worker_profile,
+            worker_control,
+            registration,
+            approval,
+        } => {
+            return compile::run(
+                home,
+                compile::Action::Start {
+                    hub_profile,
+                    worker_profile,
+                    worker_control,
+                    registration,
+                    approval,
+                },
+            );
+        }
+        #[cfg(feature = "onion-fleet-compile")]
+        CloudFleetAction::CompileStatus {
+            worker_profile,
+            worker_control,
+            receipt,
+        } => {
+            return compile::run(
+                home,
+                compile::Action::Lookup {
+                    worker_profile,
+                    worker_control,
+                    receipt,
+                },
+            );
         }
         CloudFleetAction::HostedTurn {
             hub_profile,
@@ -538,9 +575,11 @@ fn parse_service(
         return Err("invalid fleet configuration scope or paths".into());
     }
     #[cfg(feature = "onion-fleet-compile")]
-    if config.compile_registration.as_ref().is_some_and(|path| {
-        config.local.role != Role::Worker || !plain_absolute(path)
-    }) {
+    if config
+        .compile_registration
+        .as_ref()
+        .is_some_and(|path| config.local.role != Role::Worker || !plain_absolute(path))
+    {
         return Err("compile registration must be an absolute fixed Worker-local file".into());
     }
     let service_paths = [
@@ -786,7 +825,8 @@ pub(crate) async fn mount_hosted_worker(
 ) -> Result<MountedFleetWorker, String> {
     let prepared = prepare(home, config, !managed_rollover).await?;
     let role = prepared.trust.clone();
-    let live: harw_session_host::FleetTurnCurrent = Arc::new(move || live() && role.role_is_current());
+    let live: harw_session_host::FleetTurnCurrent =
+        Arc::new(move || live() && role.role_is_current());
     let expected = prepared
         .service_config
         .expected_locator

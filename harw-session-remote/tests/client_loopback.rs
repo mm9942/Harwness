@@ -152,16 +152,12 @@ fn session_upgrade(
     shutdown: watch::Receiver<bool>,
 ) -> http::Response<Full<Bytes>> {
     let limits = WsLimits::default();
-    match upgrade::upgrade_server(
-        request,
-        limits.tungstenite_config(),
-        move |ws| async move {
-            let Ok(port) = host.connect(identity()) else {
-                return;
-            };
-            let _ = serve_connection(ws, Arc::new(port), limits, shutdown).await;
-        },
-    ) {
+    match upgrade::upgrade_server(request, limits.tungstenite_config(), move |ws| async move {
+        let Ok(port) = host.connect(identity()) else {
+            return;
+        };
+        let _ = serve_connection(ws, Arc::new(port), limits, shutdown).await;
+    }) {
         Ok(response) => response.map(|_| Full::new(Bytes::new())),
         Err(rejection) => upgrade::rejection_response(&rejection),
     }
@@ -550,7 +546,9 @@ mod authenticated_connector {
         fn sign<'a>(&'a self, transcript: &'a [u8]) -> SignFuture<'a> {
             Box::pin(async move {
                 let mut signature = vec![0; ML_DSA_65_SIGNATURE_LEN];
-                let written = self.0.sign(transcript, &mut signature)
+                let written = self
+                    .0
+                    .sign(transcript, &mut signature)
                     .map_err(|_| SignerError::new("fixture signer failed"))?;
                 signature.truncate(written);
                 Ok(signature)
@@ -579,7 +577,11 @@ mod authenticated_connector {
         Ok(TranscriptWrappedVerifier::new(pins))
     }
 
-    fn profile(node: &LocalNode, direct: Option<SocketAddr>, onion: Option<&str>) -> TestResult<ConnectionProfile> {
+    fn profile(
+        node: &LocalNode,
+        direct: Option<SocketAddr>,
+        onion: Option<&str>,
+    ) -> TestResult<ConnectionProfile> {
         let json = serde_json::json!({
             "version": 1,
             "label": "loopback worker",
@@ -856,9 +858,11 @@ mod authenticated_connector {
             let gate = self.gate.clone();
             let mut shutdown = self.gate.shutdown.clone();
             tokio::spawn(async move {
-                let _ = transport.serve_upgradable(tcp, gate, async move {
-                    let _ = shutdown.changed().await;
-                }).await;
+                let _ = transport
+                    .serve_upgradable(tcp, gate, async move {
+                        let _ = shutdown.changed().await;
+                    })
+                    .await;
             });
             Ok(addr)
         }
@@ -875,23 +879,41 @@ mod authenticated_connector {
         let profile_b = profile(&b, Some(server_b.listen().await?), None)?;
         let connector = DirectConnector::new(device, Arc::new(pinned(&[&a, &b])?));
         let cancellation = ConnectCancellation::new();
-        let connect = |p| connector.connect(
-            p, RoutePolicy::DirectOptIn, ConnectOptions::new("fleet test"), &cancellation,
-        );
+        let connect = |p| {
+            connector.connect(
+                p,
+                RoutePolicy::DirectOptIn,
+                ConnectOptions::new("fleet test"),
+                &cancellation,
+            )
+        };
         let (one, two) = tokio::try_join!(connect(&profile_a), connect(&profile_b))?;
         assert_eq!(one.authenticated_node(), Some(a.node_id()));
         assert_eq!(two.authenticated_node(), Some(b.node_id()));
-        let witness = server_a.witnesses.recv().await.ok_or("missing HTTP witness")?;
+        let witness = server_a
+            .witnesses
+            .recv()
+            .await
+            .ok_or("missing HTTP witness")?;
         tokio::time::timeout(WAIT, witness.retired()).await?;
-        assert!(!witness.is_live(), "old HTTP proof witness survived upgrade");
+        assert!(
+            !witness.is_live(),
+            "old HTTP proof witness survived upgrade"
+        );
         let one = RemotePort::new(one);
         let two = RemotePort::new(two);
         assert!(one.connection().hello_ack().granted.observe);
         assert!(two.connection().hello_ack().granted.observe);
         one.create(titled("only on worker A")).await?;
         two.create(titled("only on worker B")).await?;
-        assert_eq!(one.list().await?[0].title.as_deref(), Some("only on worker A"));
-        assert_eq!(two.list().await?[0].title.as_deref(), Some("only on worker B"));
+        assert_eq!(
+            one.list().await?[0].title.as_deref(),
+            Some("only on worker A")
+        );
+        assert_eq!(
+            two.list().await?[0].title.as_deref(),
+            Some("only on worker B")
+        );
         Ok(())
     }
 
@@ -907,13 +929,34 @@ mod authenticated_connector {
         let untrusted = DirectConnector::new(device, Arc::new(pinned(&[])?));
 
         for (connector, target, stage, kind) in [
-            (&trusted, profile(&expected, locator, None)?, ConnectStage::NodeHandshake, ConnectFailureKind::PinMismatch),
-            (&trusted, profile(&replacement, locator, None)?, ConnectStage::Trust, ConnectFailureKind::PinMismatch),
-            (&untrusted, profile(&replacement, locator, None)?, ConnectStage::Trust, ConnectFailureKind::UnknownPeer),
+            (
+                &trusted,
+                profile(&expected, locator, None)?,
+                ConnectStage::NodeHandshake,
+                ConnectFailureKind::PinMismatch,
+            ),
+            (
+                &trusted,
+                profile(&replacement, locator, None)?,
+                ConnectStage::Trust,
+                ConnectFailureKind::PinMismatch,
+            ),
+            (
+                &untrusted,
+                profile(&replacement, locator, None)?,
+                ConnectStage::Trust,
+                ConnectFailureKind::UnknownPeer,
+            ),
         ] {
-            let error = connector.connect(
-                &target, RoutePolicy::DirectOptIn, ConnectOptions::new("pin test"), &cancellation,
-            ).await.expect_err("the selected store and peer must agree on the exact pin");
+            let error = connector
+                .connect(
+                    &target,
+                    RoutePolicy::DirectOptIn,
+                    ConnectOptions::new("pin test"),
+                    &cancellation,
+                )
+                .await
+                .expect_err("the selected store and peer must agree on the exact pin");
             assert_eq!(error.stage(), stage);
             assert_eq!(error.kind(), kind);
             assert!(!error.is_retryable());
@@ -934,18 +977,42 @@ mod authenticated_connector {
         cancelled.cancel();
         let active = ConnectCancellation::new();
         for (route, target, token, requested_kind) in [
-            (RoutePolicy::OnionOnly, dual.clone(), &active, ConnectFailureKind::UnsupportedRoute),
-            (RoutePolicy::DirectOptIn, profile(&worker, None, Some(ONION))?, &active, ConnectFailureKind::MissingRoute),
-            (RoutePolicy::DirectOptIn, dual.clone(), &cancelled, ConnectFailureKind::Cancelled),
+            (
+                RoutePolicy::OnionOnly,
+                dual.clone(),
+                &active,
+                ConnectFailureKind::UnsupportedRoute,
+            ),
+            (
+                RoutePolicy::DirectOptIn,
+                profile(&worker, None, Some(ONION))?,
+                &active,
+                ConnectFailureKind::MissingRoute,
+            ),
+            (
+                RoutePolicy::DirectOptIn,
+                dual.clone(),
+                &cancelled,
+                ConnectFailureKind::Cancelled,
+            ),
         ] {
-            let error = connector.connect(&target, route, ConnectOptions::new("route test"), token)
-                .await.expect_err("route must be refused before dial");
+            let error = connector
+                .connect(&target, route, ConnectOptions::new("route test"), token)
+                .await
+                .expect_err("route must be refused before dial");
             assert_eq!(error.kind(), requested_kind);
         }
-        assert!(tokio::time::timeout(Duration::from_millis(20), idle_listener.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), idle_listener.accept())
+                .await
+                .is_err()
+        );
 
         let connecting = connector.connect(
-            &dual, RoutePolicy::DirectOptIn, ConnectOptions::new("cancel test"), &active,
+            &dual,
+            RoutePolicy::DirectOptIn,
+            ConnectOptions::new("cancel test"),
+            &active,
         );
         let interrupt = async {
             let (mut connection, _) = idle_listener.accept().await?;
@@ -956,7 +1023,8 @@ mod authenticated_connector {
             connection.read_to_end(&mut Vec::new()).await?;
             Ok::<_, std::io::Error>(())
         };
-        let (result, interrupted) = tokio::time::timeout(WAIT, async { tokio::join!(connecting, interrupt) }).await?;
+        let (result, interrupted) =
+            tokio::time::timeout(WAIT, async { tokio::join!(connecting, interrupt) }).await?;
         interrupted?;
         let error = result.expect_err("in-flight handshake should be cancelled");
         assert_eq!(error.kind(), ConnectFailureKind::Cancelled);
@@ -973,9 +1041,15 @@ mod authenticated_connector {
         server.gate.deny = true;
         let target = profile(&worker, Some(server.listen().await?), None)?;
         let connector = DirectConnector::new(device, Arc::new(pinned(&[&worker])?));
-        let error = connector.connect(
-            &target, RoutePolicy::DirectOptIn, ConnectOptions::new("refused"), &ConnectCancellation::new(),
-        ).await.expect_err("authenticated transport alone does not grant sessions");
+        let error = connector
+            .connect(
+                &target,
+                RoutePolicy::DirectOptIn,
+                ConnectOptions::new("refused"),
+                &ConnectCancellation::new(),
+            )
+            .await
+            .expect_err("authenticated transport alone does not grant sessions");
         assert_eq!(error.stage(), ConnectStage::Upgrade);
         assert_eq!(error.kind(), ConnectFailureKind::AuthorityDenied);
         assert!(!error.is_retryable());
@@ -984,8 +1058,14 @@ mod authenticated_connector {
     #[tokio::test]
     async fn hello_close_frames_preserve_terminal_revocation_and_protocol_errors() -> TestResult {
         for (termination, expected) in [
-            (SocketEnd::Close(CloseReason::Revoked), ConnectFailureKind::AuthorityRevoked),
-            (SocketEnd::Close(CloseReason::ProtocolError), ConnectFailureKind::Protocol),
+            (
+                SocketEnd::Close(CloseReason::Revoked),
+                ConnectFailureKind::AuthorityRevoked,
+            ),
+            (
+                SocketEnd::Close(CloseReason::ProtocolError),
+                ConnectFailureKind::Protocol,
+            ),
             (SocketEnd::OversizedFrame, ConnectFailureKind::Protocol),
         ] {
             let failure = failed_hello(termination).await?;
@@ -1005,7 +1085,9 @@ mod authenticated_connector {
         Ok(())
     }
 
-    async fn failed_hello(termination: SocketEnd) -> TestResult<harw_session_remote::ConnectFailure> {
+    async fn failed_hello(
+        termination: SocketEnd,
+    ) -> TestResult<harw_session_remote::ConnectFailure> {
         let device = node("device", 1)?;
         let worker = node("worker", 2)?;
         let mut server = Fixture::new(&worker, &device)?;
@@ -1014,9 +1096,15 @@ mod authenticated_connector {
         let connector = DirectConnector::new(device, Arc::new(pinned(&[&worker])?));
         let mut options = ConnectOptions::new("hello termination");
         options.limits.max_frame_bytes = 4096;
-        let failure = connector.connect(
-            &target, RoutePolicy::DirectOptIn, options, &ConnectCancellation::new(),
-        ).await.expect_err("the fixture terminates before hello succeeds");
+        let failure = connector
+            .connect(
+                &target,
+                RoutePolicy::DirectOptIn,
+                options,
+                &ConnectCancellation::new(),
+            )
+            .await
+            .expect_err("the fixture terminates before hello succeeds");
         Ok(failure)
     }
 

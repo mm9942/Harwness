@@ -57,15 +57,16 @@ impl Source {
         };
         let previous_binding = None;
         #[cfg(all(target_os = "linux", feature = "onion"))]
-        let (binding, previous_binding) = if let Some(owner) = pinned.rollover().await.map_err(display)? {
-            let current = journal::Binding {
-                route: owner.enrollment_digest().to_string(),
-                ..binding.clone()
+        let (binding, previous_binding) =
+            if let Some(owner) = pinned.rollover().await.map_err(display)? {
+                let current = journal::Binding {
+                    route: owner.enrollment_digest().to_string(),
+                    ..binding.clone()
+                };
+                (current, Some(binding))
+            } else {
+                (binding, previous_binding)
             };
-            (current, Some(binding))
-        } else {
-            (binding, previous_binding)
-        };
         Ok(Self {
             pinned,
             profile,

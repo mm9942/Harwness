@@ -131,7 +131,10 @@ impl Submission {
 
 pub(crate) fn fingerprint(public_key: &[u8]) -> String {
     let hash = blake3::hash(public_key);
-    let hex: String = hash.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = hash.as_bytes()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     format!("blake3:{hex}")
 }
 
@@ -242,31 +245,42 @@ impl PendingStore {
         }
         let mut data = Vec::new();
         File::open(&self.path)
-            .and_then(|file| file.take(MAX_PENDING_BYTES as u64 + 1).read_to_end(&mut data))
+            .and_then(|file| {
+                file.take(MAX_PENDING_BYTES as u64 + 1)
+                    .read_to_end(&mut data)
+            })
             .map_err(|error| format!("Enrollment-Speicher nicht lesbar: {error}"))?;
         if data.len() > MAX_PENDING_BYTES {
             return Err(invalid());
         }
         let snapshot: PendingSnapshot = serde_json::from_slice(&data).map_err(|_| invalid())?;
-        if snapshot.version != PENDING_VERSION || snapshot.binding != self.binding ||
-            snapshot.pending.len() > MAX_PENDING
+        if snapshot.version != PENDING_VERSION
+            || snapshot.binding != self.binding
+            || snapshot.pending.len() > MAX_PENDING
         {
             return Err(invalid());
         }
-        let now = unix_ms().ok_or_else(|| "Systemzeit für Enrollment nicht verfügbar.".to_owned())?;
+        let now =
+            unix_ms().ok_or_else(|| "Systemzeit für Enrollment nicht verfügbar.".to_owned())?;
         let monotonic = Instant::now();
         let mut ids = HashSet::new();
         let mut nodes = HashSet::new();
         let mut ips = HashMap::<IpAddr, usize>::new();
         let mut pending = Vec::new();
         for record in snapshot.pending {
-            if record.id.len() != 32 ||
-                !record.id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) ||
-                !ids.insert(record.id.clone()) || !nodes.insert(record.node_id.clone()) ||
-                NodeId::try_from_str(&record.node_id).is_err() ||
-                clean_label(&record.label).as_deref() != Some(record.label.as_str()) ||
-                record.created_ms == 0 ||
-                record.approval.is_some_and(|approval| approval.tier == PermissionTier::Owner)
+            if record.id.len() != 32
+                || !record
+                    .id
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                || !ids.insert(record.id.clone())
+                || !nodes.insert(record.node_id.clone())
+                || NodeId::try_from_str(&record.node_id).is_err()
+                || clean_label(&record.label).as_deref() != Some(record.label.as_str())
+                || record.created_ms == 0
+                || record
+                    .approval
+                    .is_some_and(|approval| approval.tier == PermissionTier::Owner)
             {
                 return Err(invalid());
             }
@@ -285,7 +299,9 @@ impl PendingStore {
             }
             // Never recreate the original 10-minute budget after a restart.
             // A future creation time (clock rollback) is not eligible either.
-            let Some(elapsed_ms) = now.checked_sub(record.created_ms) else { continue };
+            let Some(elapsed_ms) = now.checked_sub(record.created_ms) else {
+                continue;
+            };
             if elapsed_ms >= REQUEST_TTL_MS {
                 continue;
             }
@@ -319,8 +335,11 @@ impl PendingStore {
         write_private_atomic(&self.path, &data)?;
         #[cfg(unix)]
         if let Some(dir) = self.path.parent() {
-            File::open(dir).and_then(|file| file.sync_all())
-                .map_err(|error| format!("Enrollment-Verzeichnis nicht synchronisierbar: {error}"))?;
+            File::open(dir)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| {
+                    format!("Enrollment-Verzeichnis nicht synchronisierbar: {error}")
+                })?;
         }
         Ok(())
     }
@@ -392,7 +411,8 @@ impl EnrollState {
 
     fn prune(&mut self) {
         self.nonces.retain(|_, issued| issued.elapsed() < NONCE_TTL);
-        self.pending.retain(|pending| !pending.remaining().is_zero());
+        self.pending
+            .retain(|pending| !pending.remaining().is_zero());
     }
 
     /// Stellt ein einmaliges Nonce aus (Hex).
@@ -437,15 +457,18 @@ impl EnrollState {
         let label = clean_label(label).ok_or(Rejected)?;
         let node = NodeId::try_from_str(node_id).map_err(|_| Rejected)?;
         let mut pins = PinnedPeers::new();
-        pins.pin(node.clone(), public_key.clone()).map_err(|_| Rejected)?;
+        pins.pin(node.clone(), public_key.clone())
+            .map_err(|_| Rejected)?;
         let message = enrollment_proof_message(&nonce, node_id, &public_key, &label);
-        pins.verify(&node, &message, &signature).map_err(|_| Rejected)?;
+        pins.verify(&node, &message, &signature)
+            .map_err(|_| Rejected)?;
 
         // A second browser tab (or a lost API response) must not invalidate
         // the first authenticated review link. Leave its signed fields,
         // original source, and deadline unchanged; never remove it on refusal.
         // The proof can take time; expire entries again before deciding.
-        self.pending.retain(|pending| !pending.remaining().is_zero());
+        self.pending
+            .retain(|pending| !pending.remaining().is_zero());
         if let Some(pending) = self.pending.iter().find(|p| p.node_id == node_id) {
             if pending.public_key != public_key || pending.label != label {
                 return Err(Rejected.into());
@@ -486,7 +509,11 @@ impl EnrollState {
 
     pub(crate) fn list(&mut self) -> Vec<Pending> {
         self.prune();
-        self.pending.iter().filter(|request| request.approval.is_none()).cloned().collect()
+        self.pending
+            .iter()
+            .filter(|request| request.approval.is_none())
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn get(&mut self, id: &str) -> Option<Pending> {
@@ -507,11 +534,13 @@ impl EnrollState {
             return Ok(ApprovalStart::Missing);
         };
         if let Some(approval) = self.pending[index].approval {
-            return Ok(if approval.tier == tier && approval.approve_optin == approve_optin {
-                ApprovalStart::Recorded(self.pending[index].clone())
-            } else {
-                ApprovalStart::DifferentDecision
-            });
+            return Ok(
+                if approval.tier == tier && approval.approve_optin == approve_optin {
+                    ApprovalStart::Recorded(self.pending[index].clone())
+                } else {
+                    ApprovalStart::DifferentDecision
+                },
+            );
         }
         if tier == PermissionTier::Owner {
             return Ok(ApprovalStart::DifferentDecision);
@@ -535,10 +564,16 @@ impl EnrollState {
     /// Only callers that just verified both authoritative stores may call this.
     pub(crate) fn record_completion(&mut self, id: &str) -> Result<(), String> {
         // Even if the request expired during the write, never reset its deadline.
-        let Some(index) = self.pending.iter().position(|p| p.id == id && p.approval.is_some()) else {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|p| p.id == id && p.approval.is_some())
+        else {
             return Ok(());
         };
-        let Some(mut approval) = self.pending[index].approval else { return Ok(()) };
+        let Some(mut approval) = self.pending[index].approval else {
+            return Ok(());
+        };
         if approval.phase == ApprovalPhase::Completed {
             return Ok(());
         }
@@ -553,7 +588,11 @@ impl EnrollState {
     /// Rejection consumes a pending request, not an already recorded decision.
     pub(crate) fn take(&mut self, id: &str) -> Result<Option<Pending>, String> {
         self.prune();
-        let Some(index) = self.pending.iter().position(|p| p.id == id && p.approval.is_none()) else {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|p| p.id == id && p.approval.is_none())
+        else {
             return Ok(None);
         };
         let mut next = self.pending.clone();
@@ -572,7 +611,8 @@ fn approved_record(
     tier: PermissionTier,
     approve_optin: bool,
 ) -> Result<DeviceRecord, String> {
-    let node_id = NodeId::try_from_str(&pending.node_id).map_err(|_| "Node-ID ungültig".to_owned())?;
+    let node_id =
+        NodeId::try_from_str(&pending.node_id).map_err(|_| "Node-ID ungültig".to_owned())?;
     let device =
         DeviceId::try_from_str(&pending.node_id).map_err(|_| "Geräte-ID ungültig".to_owned())?;
     let tenant = TenantId::try_from_str(tenant)
@@ -590,18 +630,24 @@ fn approved_record(
 
 fn require_exact_pin(text: &str, pending: &Pending) -> Result<bool, String> {
     let expected = hex_of(&pending.public_key);
-    let invalid = || "Die Peer-Datei hat eine ungültige oder mehrdeutige Schlüsselbindung.".to_owned();
+    let invalid =
+        || "Die Peer-Datei hat eine ungültige oder mehrdeutige Schlüsselbindung.".to_owned();
     if text.len() > MAX_APPROVAL_STORE_BYTES || crate::session_listener::parse_peers(text).1 != 0 {
         return Err(invalid());
     }
     let mut nodes = HashSet::new();
     let mut keys = HashSet::new();
     let mut found = false;
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
         let (node, key) = line.split_once('|').ok_or_else(invalid)?;
         let (node, key) = (node.trim(), key.trim().to_ascii_lowercase());
         if (node == pending.node_id) != (key == expected)
-            || !nodes.insert(node) || !keys.insert(key)
+            || !nodes.insert(node)
+            || !keys.insert(key)
         {
             return Err(invalid());
         }
@@ -626,9 +672,13 @@ fn approval_peers_text(path: &Path) -> Result<String, String> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(String::new()),
         Err(error) => return Err(format!("{PEERS_FILE} nicht lesbar: {error}")),
     };
-    let metadata = file.metadata().map_err(|error| format!("{PEERS_FILE} nicht prüfbar: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("{PEERS_FILE} nicht prüfbar: {error}"))?;
     if !metadata.is_file() || metadata.len() > MAX_APPROVAL_STORE_BYTES as u64 {
-        return Err(format!("{PEERS_FILE} ist keine reguläre Datei oder zu groß."));
+        return Err(format!(
+            "{PEERS_FILE} ist keine reguläre Datei oder zu groß."
+        ));
     }
     let mut text = String::new();
     file.take(MAX_APPROVAL_STORE_BYTES as u64 + 1)
@@ -647,13 +697,15 @@ pub(crate) fn verify_approval(
     tenant: &str,
     pending: &Pending,
 ) -> Result<bool, String> {
-    let approval = pending.approval.ok_or_else(|| "Keine gespeicherte Freigabe.".to_owned())?;
+    let approval = pending
+        .approval
+        .ok_or_else(|| "Keine gespeicherte Freigabe.".to_owned())?;
     let expected = approved_record(tenant, pending, approval.tier, approval.approve_optin)?;
     let registry = DeviceRegistry::new(remote_dir);
     let records = approval_registry_records(&registry)?;
-    let mut matches = records.iter().filter(|record| {
-        record.node_id == expected.node_id || record.device == expected.device
-    });
+    let mut matches = records
+        .iter()
+        .filter(|record| record.node_id == expected.node_id || record.device == expected.device);
     if matches.next() != Some(&expected) || matches.next().is_some() {
         return Ok(false);
     }
@@ -687,15 +739,22 @@ pub(crate) fn preflight_approval(
 
 /// Apply only the freshly journaled in-process decision. Never call this from
 /// restart/readback code or from a recorded POST.
-pub(crate) fn apply_approval(remote_dir: &Path, tenant: &str, pending: &Pending) -> Result<(), String> {
-    let approval = pending.approval.ok_or_else(|| "Keine gespeicherte Freigabe.".to_owned())?;
+pub(crate) fn apply_approval(
+    remote_dir: &Path,
+    tenant: &str,
+    pending: &Pending,
+) -> Result<(), String> {
+    let approval = pending
+        .approval
+        .ok_or_else(|| "Keine gespeicherte Freigabe.".to_owned())?;
     let record = approved_record(tenant, pending, approval.tier, approval.approve_optin)?;
     std::fs::create_dir_all(remote_dir)
         .map_err(|error| format!("{} nicht anlegbar: {error}", remote_dir.display()))?;
     let registry = DeviceRegistry::new(remote_dir);
     {
         #[cfg(target_os = "linux")]
-        let _policy = registry.lock_policy_for_write()
+        let _policy = registry
+            .lock_policy_for_write()
             .map_err(|error| format!("Geräte-Policy nicht sperrbar: {error}"))?;
         require_absent_record(&registry, &record)?;
         let peers_path = remote_dir.join(PEERS_FILE);
@@ -704,7 +763,11 @@ pub(crate) fn apply_approval(remote_dir: &Path, tenant: &str, pending: &Pending)
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str(&format!("{}|{}\n", pending.node_id, hex_of(&pending.public_key)));
+            text.push_str(&format!(
+                "{}|{}\n",
+                pending.node_id,
+                hex_of(&pending.public_key)
+            ));
             if !require_exact_pin(&text, pending)? {
                 return Err("Der neue Peer-Pin wurde nicht eindeutig gebunden.".to_owned());
             }
@@ -714,18 +777,23 @@ pub(crate) fn apply_approval(remote_dir: &Path, tenant: &str, pending: &Pending)
     registry
         .enroll(&record)
         .map_err(|error| format!("Geräte-Registry nicht schreibbar: {error}"))?;
-    let registry_file = harw_fsutil::open_nofollow(registry.path(), harw_fsutil::OpenMode::read_write())
-        .map_err(|error| format!("Geräte-Registry nicht zur Synchronisierung lesbar: {error}"))?;
+    let registry_file =
+        harw_fsutil::open_nofollow(registry.path(), harw_fsutil::OpenMode::read_write()).map_err(
+            |error| format!("Geräte-Registry nicht zur Synchronisierung lesbar: {error}"),
+        )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        registry_file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        registry_file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|error| format!("Geräte-Registry nicht privat setzbar: {error}"))?;
     }
-    registry_file.sync_all()
+    registry_file
+        .sync_all()
         .map_err(|error| format!("Geräte-Registry nicht synchronisierbar: {error}"))?;
     #[cfg(unix)]
-    File::open(remote_dir).and_then(|file| file.sync_all())
+    File::open(remote_dir)
+        .and_then(|file| file.sync_all())
         .map_err(|error| format!("Geräte-Verzeichnis nicht synchronisierbar: {error}"))?;
     Ok(())
 }

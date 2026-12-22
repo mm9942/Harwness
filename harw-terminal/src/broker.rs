@@ -93,7 +93,8 @@ impl GrantPolicy {
                 || grant.expires_unix_secs == 0
                 || !state::valid_profile(&grant.profile)
                 || is_owner_host_profile(&grant.profile) != owner_host
-                || owner_host && self.capability == GrantCapability::Terminal
+                || owner_host
+                    && self.capability == GrantCapability::Terminal
                     && grant.profile != OWNER_HOST_PROFILE
                 || self.grants[..index]
                     .iter()
@@ -184,8 +185,8 @@ pub struct TerminalGrantTable {
     policy: Mutex<GrantPublication>,
 }
 
-type LocalDecision = dyn Fn(&mut dyn FnMut() -> Result<(), Refusal>) -> Result<(), Refusal>
-    + Send + Sync;
+type LocalDecision =
+    dyn Fn(&mut dyn FnMut() -> Result<(), Refusal>) -> Result<(), Refusal> + Send + Sync;
 
 /// Ordered local authority for releasing a staged Owner host process.
 /// Authorization encloses the grant refresh. The final gate encloses the
@@ -198,11 +199,18 @@ pub struct OwnerExecutionGate {
 impl OwnerExecutionGate {
     pub fn new(
         authorize: impl Fn(&mut dyn FnMut() -> Result<(), Refusal>) -> Result<(), Refusal>
-            + Send + Sync + 'static,
+        + Send
+        + Sync
+        + 'static,
         release: impl Fn(&mut dyn FnMut() -> Result<(), Refusal>) -> Result<(), Refusal>
-            + Send + Sync + 'static,
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
-        Self { authorize: Box::new(authorize), release: Box::new(release) }
+        Self {
+            authorize: Box::new(authorize),
+            release: Box::new(release),
+        }
     }
 }
 
@@ -233,7 +241,11 @@ impl TerminalGrantTable {
         Self::from_capability_file(path, GrantCapability::OperatorCommand, scope)
     }
 
-    fn from_capability_file(path: PathBuf, capability: GrantCapability, scope: ExecutionScope) -> io::Result<Self> {
+    fn from_capability_file(
+        path: PathBuf,
+        capability: GrantCapability,
+        scope: ExecutionScope,
+    ) -> io::Result<Self> {
         let (policy, watch) = GrantPublication::observe(&path)?;
         if policy.policy.capability != capability
             || policy.policy.execution_scope != scope
@@ -321,7 +333,9 @@ impl TerminalGrantTable {
         // without blocking immediately before its nonblocking release write.
         commit(&|| {
             policy.policy.revision_for(identity, profile) == Some(expected)
-                && watch.as_ref().is_none_or(state::PublicationWatch::unchanged)
+                && watch
+                    .as_ref()
+                    .is_none_or(state::PublicationWatch::unchanged)
         })
     }
 
@@ -553,8 +567,8 @@ impl Session {
         if self.live()
             && (self.snapshot().state != TerminalState::Closing || reason == TerminalState::Revoked)
         {
-            let changed = self.snapshot().state != TerminalState::Closing
-                || self.close_state != reason;
+            let changed =
+                self.snapshot().state != TerminalState::Closing || self.close_state != reason;
             self.snapshot_mut().state = TerminalState::Closing;
             self.close_state = reason;
             if reason == TerminalState::Revoked {
@@ -672,7 +686,8 @@ impl TerminalService {
     /// A root-owned, bounded startup file referencing an independent root-owned grant file.
     pub fn from_file(path: &Path) -> io::Result<Arc<Self>> {
         let config: FileConfig = load_trusted(path)?;
-        let grants = TerminalGrantTable::from_terminal_file(config.grant_file, config.execution_scope)?;
+        let grants =
+            TerminalGrantTable::from_terminal_file(config.grant_file, config.execution_scope)?;
         Self::start_scoped(
             TerminalServiceConfig {
                 node: config.node,
@@ -689,7 +704,10 @@ impl TerminalService {
         Self::start_scoped(config, ExecutionScope::Isolated)
     }
 
-    fn start_scoped(config: TerminalServiceConfig, execution_scope: ExecutionScope) -> io::Result<Arc<Self>> {
+    fn start_scoped(
+        config: TerminalServiceConfig,
+        execution_scope: ExecutionScope,
+    ) -> io::Result<Arc<Self>> {
         let local_uid = rustix::process::geteuid().as_raw();
         let owner_host = execution_scope == ExecutionScope::OwnerHost;
         if owner_host != (local_uid == 0)
@@ -703,7 +721,9 @@ impl TerminalService {
         }
         if owner_host {
             if config.state_dir == Path::new(harw_job_exec::OWNER_HOST_CWD) {
-                return Err(io::Error::other("owner terminal requires a separate journal directory"));
+                return Err(io::Error::other(
+                    "owner terminal requires a separate journal directory",
+                ));
             }
             state::root_private_dir(&config.state_dir)?;
         }
@@ -942,7 +962,10 @@ fn read_cpu_usage(file: &mut std::fs::File) -> Option<u64> {
     file.seek(SeekFrom::Start(0)).ok()?;
     let mut text = String::new();
     file.take(1024).read_to_string(&mut text).ok()?;
-    text.lines().find_map(|line| line.strip_prefix("usage_usec "))?.parse().ok()
+    text.lines()
+        .find_map(|line| line.strip_prefix("usage_usec "))?
+        .parse()
+        .ok()
 }
 
 fn tick(session: &mut Session) -> bool {
@@ -1061,9 +1084,8 @@ impl TerminalAccess {
         let retained = Arc::clone(&authorized);
         let decision = revoked.clone();
         self.detached_current = Arc::new(move || !*decision.borrow() && retained());
-        self.current = Arc::new(move || {
-            !*revoked.borrow() && revoked.has_changed().is_ok() && authorized()
-        });
+        self.current =
+            Arc::new(move || !*revoked.borrow() && revoked.has_changed().is_ok() && authorized());
         Arc::clone(&self.current)
     }
 
@@ -1134,7 +1156,12 @@ impl TerminalAccess {
         for profile in self.broker.profiles.values() {
             if self.revision(&profile.id).is_ok() {
                 admitted = true;
-                if local::probe(&profile.socket, profile.launcher_uid, self.broker.execution_scope).is_ok()
+                if local::probe(
+                    &profile.socket,
+                    profile.launcher_uid,
+                    self.broker.execution_scope,
+                )
+                .is_ok()
                     && self.revision(&profile.id).is_ok()
                 {
                     ready.push(TerminalProfileInfo {
@@ -1258,10 +1285,16 @@ impl TerminalAccess {
         sessions.insert(reserved.clone(), session);
         drop(sessions);
         let scope = self.broker.execution_scope;
-        let prepared = local::probe(&profile.socket, profile.launcher_uid, scope)
-            .and_then(|authority| {
-                local::PreparedLease::prepare(&profile.socket, profile.launcher_uid, scope, &authority, size)
-                    .map(|prepared| (authority, prepared))
+        let prepared =
+            local::probe(&profile.socket, profile.launcher_uid, scope).and_then(|authority| {
+                local::PreparedLease::prepare(
+                    &profile.socket,
+                    profile.launcher_uid,
+                    scope,
+                    &authority,
+                    size,
+                )
+                .map(|prepared| (authority, prepared))
             });
         let mut sessions = self
             .broker
@@ -1284,7 +1317,8 @@ impl TerminalAccess {
             .map_err(|_| Refusal::Unavailable)?;
         sessions.insert(id.clone(), session);
         drop(sessions);
-        let current = || (self.current)() && self.broker.state.check_path().is_ok() && ingress_current();
+        let current =
+            || (self.current)() && self.broker.state.check_path().is_ok() && ingress_current();
         let result = self.broker.grants.commit_at_revision(
             &self.identity,
             &profile.id,
@@ -1313,7 +1347,14 @@ impl TerminalAccess {
             }
         };
         let activity_file = started.as_ref().ok().and_then(|_| {
-            local::activity_file(&profile.socket, profile.launcher_uid, scope, &authority, &id).ok()
+            local::activity_file(
+                &profile.socket,
+                profile.launcher_uid,
+                scope,
+                &authority,
+                &id,
+            )
+            .ok()
         });
         let mut sessions = self
             .broker
@@ -1380,7 +1421,10 @@ impl TerminalAccess {
             .is_some_and(|current| Arc::ptr_eq(current, &self.current));
         if (!session.recovery_pending && !checked_session && !session.admission_current())
             || self.broker.state.check_path().is_err()
-            || self.broker.grants.revision(&self.identity, &session.snapshot().profile)
+            || self
+                .broker
+                .grants
+                .revision(&self.identity, &session.snapshot().profile)
                 != Some(session.record.revision)
         {
             session.start_close(TerminalState::Revoked);
@@ -1558,7 +1602,10 @@ impl TerminalAttachment {
         let terminal = Arc::clone(self);
         let (pty, buffered) = tokio::task::spawn_blocking(move || {
             terminal.with_session(|session| {
-                let pty = session.lease.as_ref().and_then(|lease| lease.master.try_clone().ok());
+                let pty = session
+                    .lease
+                    .as_ref()
+                    .and_then(|lease| lease.master.try_clone().ok());
                 Ok((pty, session.output_changes.subscribe()))
             })
         })
@@ -1604,7 +1651,10 @@ impl TerminalAttachment {
     }
 
     /// Apply a grid or read back the unchanged previous grid on the exact PTY.
-    pub fn resize_with_outcome(&self, size: TerminalSize) -> Result<TerminalResizeOutcome, Refusal> {
+    pub fn resize_with_outcome(
+        &self,
+        size: TerminalSize,
+    ) -> Result<TerminalResizeOutcome, Refusal> {
         let size = size.validate().map_err(|_| Refusal::Invalid)?;
         self.with_session(|session| {
             if session.snapshot().state != TerminalState::Attached {

@@ -50,7 +50,10 @@ pub(super) fn run(g: &GlobalArgs, action: &RemoteToolAction) -> Result<(), Strin
             (workspace, RemoteWorkspaceAction::ListDir(path.clone()))
         }
     };
-    let request = RemoteWorkspaceRequest { target: workspace.target.clone(), action };
+    let request = RemoteWorkspaceRequest {
+        target: workspace.target.clone(),
+        action,
+    };
     let home = crate::home::resolve_home(g.home.clone())?;
     let name = g
         .profile
@@ -65,7 +68,13 @@ pub(super) fn run(g: &GlobalArgs, action: &RemoteToolAction) -> Result<(), Strin
     runtime.block_on(async {
         let connection_cancel = ConnectCancellation::new();
         let tool_cancel = CancelToken::new();
-        let command = request_workspace(&home, &name, &request, tool_cancel.clone(), &connection_cancel);
+        let command = request_workspace(
+            &home,
+            &name,
+            &request,
+            tool_cancel.clone(),
+            &connection_cancel,
+        );
         tokio::pin!(command);
         tokio::select! {
             biased;
@@ -99,7 +108,11 @@ pub(crate) fn tui_runner(home: PathBuf) -> RemoteWorkspaceRunner {
                 runtime.block_on(async {
                     let connection_cancel = ConnectCancellation::new();
                     let operation = request_workspace(
-                        &home, &name, &request, tool_cancel.clone(), &connection_cancel,
+                        &home,
+                        &name,
+                        &request,
+                        tool_cancel.clone(),
+                        &connection_cancel,
                     );
                     tokio::pin!(operation);
                     tokio::select! {
@@ -143,11 +156,19 @@ async fn request_workspace(
     };
     let (target, agent_node, fingerprint, client_state) = load_target(home, name, &request.target)?;
     let (_connection, provider) = connect_target(
-        home, name, &client_state, &target, agent_node, fingerprint, connection_cancel,
+        home,
+        name,
+        &client_state,
+        &target,
+        agent_node,
+        fingerprint,
+        connection_cancel,
     )
     .await?;
     let (text, data) = match operation {
-        Some((tool, path)) => execute(&provider, &target, &client_state, tool, path, tool_cancel).await?,
+        Some((tool, path)) => {
+            execute(&provider, &target, &client_state, tool, path, tool_cancel).await?
+        }
         None => (
             provider.tool_names().join("\n"),
             json!({
@@ -157,7 +178,12 @@ async fn request_workspace(
             }),
         ),
     };
-    Ok(WorkspaceResult { node: target.node().clone(), session: target.session().clone(), text, data })
+    Ok(WorkspaceResult {
+        node: target.node().clone(),
+        session: target.session().clone(),
+        text,
+        data,
+    })
 }
 
 /// Select the same owner-private target and connection used by the direct CLI.
@@ -280,52 +306,68 @@ async fn execute(
     cancel: CancelToken,
 ) -> Result<(String, serde_json::Value), String> {
     let name = ToolName::new(tool);
-    let executor = provider.executor(&name)
+    let executor = provider
+        .executor(&name)
         .ok_or_else(|| format!("{tool} ist für diese Remote-Sitzung nicht freigegeben"))?;
     // ToolExecutionContext needs a workspace binding even for the proxy.
     // Its empty local permissions confer neither local file nor process access.
     let tenant = TenantId::new();
     let workspace = WorkspaceId::new();
-    let registry = WorkspaceRegistry::build(client_state, [WorkspaceRegistration {
-        tenant: tenant.clone(),
-        workspace: workspace.clone(),
-        root: PathBuf::from("."),
-    }]).map_err(|error| error.to_string())?;
-    let binding = registry.resolve(&tenant, &workspace).map_err(|error| error.to_string())?;
+    let registry = WorkspaceRegistry::build(
+        client_state,
+        [WorkspaceRegistration {
+            tenant: tenant.clone(),
+            workspace: workspace.clone(),
+            root: PathBuf::from("."),
+        }],
+    )
+    .map_err(|error| error.to_string())?;
+    let binding = registry
+        .resolve(&tenant, &workspace)
+        .map_err(|error| error.to_string())?;
     let context = ToolExecutionContext::new(
         target.session().clone(),
         TurnId::new(),
         SandboxSpec::from_resolved(binding, PermissionSet::empty()),
-    ).with_cancel(cancel);
+    )
+    .with_cancel(cancel);
     let call = ToolCall {
         id: ToolCallId::new(),
         name,
         arguments: json!({"path": path}),
     };
     let result = executor.execute_placed(&context, &call).await;
-    let output = result.output.map_err(|error| terminal_text(&error.to_string()))?;
+    let output = result
+        .output
+        .map_err(|error| terminal_text(&error.to_string()))?;
     let text = match &output {
         ToolOutput::Text { content } => terminal_text(content),
-        ToolOutput::Json { content } => serde_json::to_string_pretty(content)
-            .map_err(|error| error.to_string())?,
+        ToolOutput::Json { content } => {
+            serde_json::to_string_pretty(content).map_err(|error| error.to_string())?
+        }
         ToolOutput::Error { message } => return Err(terminal_text(message)),
     };
     if !matches!(result.placement, Some(ExecutionPlacement::Gateway { .. })) {
         return Err("Gateway-Platzierung der Tool-Antwort fehlt".into());
     }
-    Ok((text, json!({
-        "gateway": target.node().as_str(),
-        "session": target.session().as_str(),
-        "tool": tool,
-        "trust": "untrusted",
-        "result": output,
-    })))
+    Ok((
+        text,
+        json!({
+            "gateway": target.node().as_str(),
+            "session": target.session().as_str(),
+            "tool": tool,
+            "trust": "untrusted",
+            "result": output,
+        }),
+    ))
 }
 
 fn workspace_path(path: &str) -> Result<&str, String> {
-    if path.is_empty() || path.contains('\0')
-        || !Path::new(path).components().all(|part|
-            matches!(part, Component::Normal(_) | Component::CurDir))
+    if path.is_empty()
+        || path.contains('\0')
+        || !Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
     {
         return Err("Pfad muss relativ zum gewählten Workspace sein".into());
     }
@@ -359,8 +401,11 @@ fn private_directory(path: &Path) -> Result<File, String> {
 }
 
 fn read_private_target(path: &Path) -> Result<String, String> {
-    let unavailable = || "Remote-Workspace-Profil muss eine private, reguläre TOML-Datei sein".to_owned();
-    let directory = path.parent().filter(|part| !part.as_os_str().is_empty())
+    let unavailable =
+        || "Remote-Workspace-Profil muss eine private, reguläre TOML-Datei sein".to_owned();
+    let directory = path
+        .parent()
+        .filter(|part| !part.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let filename = Path::new(path.file_name().ok_or_else(unavailable)?);
     let dir = private_directory(directory)?;
@@ -372,10 +417,16 @@ fn read_private_target(path: &Path) -> Result<String, String> {
         return Err(unavailable());
     }
     let mut text = String::new();
-    (&file).take(PROFILE_MAX_BYTES + 1).read_to_string(&mut text).map_err(|_| unavailable())?;
+    (&file)
+        .take(PROFILE_MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| unavailable())?;
     let after = file.metadata().map_err(|_| unavailable())?;
-    if text.len() as u64 != before.len() || before.len() != after.len() || after.nlink() != 1
-        || before.ctime() != after.ctime() || before.ctime_nsec() != after.ctime_nsec()
+    if text.len() as u64 != before.len()
+        || before.len() != after.len()
+        || after.nlink() != 1
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
         || !harw_fsutil::same_file_at(dir.as_fd(), filename, &file).map_err(|_| unavailable())?
     {
         return Err(unavailable());

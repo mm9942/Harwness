@@ -625,7 +625,11 @@ pub(super) fn scroll_claims_key(app: &ChatApp, key: &KeyEvent) -> bool {
     }
 }
 
-pub(super) fn scroll_and_composer_key(app: &mut ChatApp, key: KeyEvent, bus: &HarwEventSender) -> bool {
+pub(super) fn scroll_and_composer_key(
+    app: &mut ChatApp,
+    key: KeyEvent,
+    bus: &HarwEventSender,
+) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     // ── Globale Steuer-Keys (unabhängig von Popup/Editor-Zustand) ────────

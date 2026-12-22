@@ -2,7 +2,9 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use harw_dod_client::paths::FINDINGS_FILE;
-use harw_protocol::uia::{AssistantInstanceId, AssistantInstanceKey, AssistantScope, CoordinatorRef};
+use harw_protocol::uia::{
+    AssistantInstanceId, AssistantInstanceKey, AssistantScope, CoordinatorRef,
+};
 use harw_types::TenantId;
 use serde_json::json;
 use tempfile::TempDir;
@@ -24,8 +26,11 @@ struct TestExport {
 impl TestExport {
     fn new() -> TestResult<Self> {
         let directory = tempfile::tempdir().map_err(ctx("export directory"))?;
-        let uid = fs::metadata(directory.path()).map_err(ctx("metadata"))?.uid();
-        let export = VerifiedFindingsExport::open(directory.path(), uid).map_err(ctx("pin export"))?;
+        let uid = fs::metadata(directory.path())
+            .map_err(ctx("metadata"))?
+            .uid();
+        let export =
+            VerifiedFindingsExport::open(directory.path(), uid).map_err(ctx("pin export"))?;
         let node = |name| NodeId::try_from_str(name).map_err(ctx("node ID"));
         let scope = DodAssignmentScope {
             assistant: AssistantInstanceRef {
@@ -36,7 +41,8 @@ impl TestExport {
                         tenant: TenantId::try_from_str("tenant").map_err(ctx("tenant ID"))?,
                         user_id: "owner".to_owned(),
                     },
-                    instance_id: AssistantInstanceId::parse("assistant-a").map_err(ctx("instance"))?,
+                    instance_id: AssistantInstanceId::parse("assistant-a")
+                        .map_err(ctx("instance"))?,
                 },
                 coordinator: CoordinatorRef {
                     node: node("coordinator")?,
@@ -138,12 +144,23 @@ fn disabled_and_wrong_scope_read_nothing() -> TestResult {
                 grant.take()
             },
         );
-        assert_eq!(calls, 1, "invalid authorization must be rejected before the read");
+        assert_eq!(
+            calls, 1,
+            "invalid authorization must be rejected before the read"
+        );
         Ok(result)
     };
     assert!(matches!(read(None)?, Err(DodAssignmentReadError::Denied)));
     for mismatch in [
-        "owner", "assistant", "node", "epoch", "assignment", "grant", "duty", "rule", "descriptor",
+        "owner",
+        "assistant",
+        "node",
+        "epoch",
+        "assignment",
+        "grant",
+        "duty",
+        "rule",
+        "descriptor",
         "expiry",
     ] {
         let mut grant = fixture.grant();
@@ -154,7 +171,8 @@ fn disabled_and_wrong_scope_read_nothing() -> TestResult {
                     AssistantInstanceId::parse("assistant-b").map_err(ctx("other assistant"))?;
             }
             "node" => {
-                grant.scope.source.node = NodeId::try_from_str("node-b").map_err(ctx("other node"))?;
+                grant.scope.source.node =
+                    NodeId::try_from_str("node-b").map_err(ctx("other node"))?;
             }
             "epoch" => grant.scope.source.epoch = NonZeroU64::MIN.saturating_add(1),
             "assignment" => grant.scope.assignment_revision = NonZeroU64::MIN.saturating_add(1),
@@ -178,20 +196,33 @@ fn only_current_grant_and_exact_verified_occurrence_produce_observation() -> Tes
     fixture.write_rows(1)?;
     let policy = fixture.policy();
     let read = |incident| {
-        policy.read_incident(incident, &fixture.export, || fixture.now, |_| Some(fixture.grant()))
+        policy.read_incident(
+            incident,
+            &fixture.export,
+            || fixture.now,
+            |_| Some(fixture.grant()),
+        )
     };
     let result = read(fixture.incident()?).map_err(ctx("read verified row"))?;
     assert_eq!(result.severity, ImpactSeverity::High);
     assert_eq!(result.summary, "synthetic finding");
     let mut wrong = fixture.incident()?;
     wrong.record_digest = ContentDigest::of(b"another revision");
-    assert!(matches!(read(wrong), Err(DodAssignmentReadError::FindingUnavailable)));
+    assert!(matches!(
+        read(wrong),
+        Err(DodAssignmentReadError::FindingUnavailable)
+    ));
 
     let mut checks = 0;
-    let result = policy.read_incident(fixture.incident()?, &fixture.export, || fixture.now, |_| {
-        checks += 1;
-        (checks == 1).then(|| fixture.grant())
-    });
+    let result = policy.read_incident(
+        fixture.incident()?,
+        &fixture.export,
+        || fixture.now,
+        |_| {
+            checks += 1;
+            (checks == 1).then(|| fixture.grant())
+        },
+    );
     assert!(matches!(result, Err(DodAssignmentReadError::Denied)));
     assert_eq!(checks, 2);
 

@@ -101,7 +101,9 @@ use harw_plan::error::PlanError;
 use harw_plan::goal::{GoalStatus, GoalStore};
 use harw_plan::store::PlanStore;
 use harw_plan::tenant_scope::{ScopedGoalStore, ScopedPlanStore};
-use harw_plan::{PathOrSymbol, Plan, PlanNode, PlanNodeKind, PlanNodeStatus, TaskId, VerificationStep};
+use harw_plan::{
+    PathOrSymbol, Plan, PlanNode, PlanNodeKind, PlanNodeStatus, TaskId, VerificationStep,
+};
 use harw_plan_bridge::{
     JudgeVerdict, OpContextPlanExt, VerificationState, WorkDriveLimits, WorkerState,
 };
@@ -688,9 +690,13 @@ impl WorkDriverRunInput {
         }
         let input: WorkDriverPlanJobInput = serde_json::from_value(driver_payload(record)?)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        input.validate_descriptor()
+        input
+            .validate_descriptor()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if input.tenant.as_ref().is_some_and(|tenant| tenant != record.scope.tenant())
+        if input
+            .tenant
+            .as_ref()
+            .is_some_and(|tenant| tenant != record.scope.tenant())
             || !matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == &input.requested_by)
         {
             return Err(io::Error::new(
@@ -1545,7 +1551,10 @@ async fn work_driver_enqueue(
     }
     if let Some(expected) = args.expected_goal_revision {
         if goal.revision != expected
-            || goal.tenant.as_ref().is_some_and(|tenant| tenant != ctx.sandbox().workspace().tenant())
+            || goal
+                .tenant
+                .as_ref()
+                .is_some_and(|tenant| tenant != ctx.sandbox().workspace().tenant())
         {
             return Err(OpError::InvalidArguments(
                 "goal revision changed after approval; review the current goal".to_owned(),
@@ -1792,7 +1801,9 @@ fn admit_plan_only(
     let current = plans
         .current()
         .map_err(|error| OpError::Execution(format!("plan store: {error}")))?;
-    input.validate_snapshot(&current).map_err(OpError::InvalidArguments)?;
+    input
+        .validate_snapshot(&current)
+        .map_err(OpError::InvalidArguments)?;
     if !plan_is_unbound(ctx, &current)? {
         return Err(OpError::InvalidArguments(
             "plan was bound to a goal before admission".to_owned(),
@@ -1824,7 +1835,9 @@ fn plan_is_unbound(ctx: &OpContext, plan: &Plan) -> Result<bool, OpError> {
     let goals = harw_operations::require_service!(ctx.goal_store(), "Goal-Store");
     let goals = ScopedGoalStore::new(goals.as_ref(), ctx.tenant().cloned());
     match goals.current() {
-        Ok(goal) => Ok(goal.status != GoalStatus::Active || goal.plan_id.as_ref() != Some(&plan.id)),
+        Ok(goal) => {
+            Ok(goal.status != GoalStatus::Active || goal.plan_id.as_ref() != Some(&plan.id))
+        }
         Err(PlanError::GoalNotFound) => Ok(true),
         Err(error) => Err(OpError::Execution(format!("goal store: {error}"))),
     }
@@ -1846,9 +1859,15 @@ pub fn work_driver_plan_only_ready_nodes(plan: &Plan) -> Vec<&PlanNode> {
 pub fn work_driver_plan_only_node_supported(node: &PlanNode) -> bool {
     node.status == PlanNodeStatus::Ready
         && node.assignment.is_none()
-        && matches!(node.kind, PlanNodeKind::Coding | PlanNodeKind::Integration | PlanNodeKind::Docs)
+        && matches!(
+            node.kind,
+            PlanNodeKind::Coding | PlanNodeKind::Integration | PlanNodeKind::Docs
+        )
         && !node.write_scope.is_empty()
-        && node.write_scope.iter().all(|scope| matches!(scope, PathOrSymbol::Path(_)))
+        && node
+            .write_scope
+            .iter()
+            .all(|scope| matches!(scope, PathOrSymbol::Path(_)))
         && node_write_scope(node).is_some()
 }
 
@@ -1859,9 +1878,12 @@ fn node_write_scope(node: &PlanNode) -> Option<FileWriteScope> {
 fn plan_has_authorized_work(ctx: &OpContext, plan: &Plan) -> bool {
     let sandbox = ctx.sandbox();
     sandbox.permissions().contains(Permission::WriteWorkspace)
-        && work_driver_plan_only_ready_nodes(plan).into_iter().any(|node| {
-            node_write_scope(node).is_some_and(|scope| scope.is_subset_of(sandbox.write_scope()))
-        })
+        && work_driver_plan_only_ready_nodes(plan)
+            .into_iter()
+            .any(|node| {
+                node_write_scope(node)
+                    .is_some_and(|scope| scope.is_subset_of(sandbox.write_scope()))
+            })
 }
 
 fn plan_proposal_id(
@@ -1869,9 +1891,15 @@ fn plan_proposal_id(
     target: &WorkDriverPlanTarget,
 ) -> Result<WorkId, OpError> {
     let mut bytes = b"harw/work-driver/approved-plan-proposal/v1\0".to_vec();
-    serde_json::to_writer(&mut bytes, &(workspace.tenant(), workspace.workspace(), target))
-        .map_err(|error| OpError::Execution(error.to_string()))?;
-    Ok(WorkId::from_str(format!("work-driver-{}", harw_types::ContentDigest::of(&bytes))))
+    serde_json::to_writer(
+        &mut bytes,
+        &(workspace.tenant(), workspace.workspace(), target),
+    )
+    .map_err(|error| OpError::Execution(error.to_string()))?;
+    Ok(WorkId::from_str(format!(
+        "work-driver-{}",
+        harw_types::ContentDigest::of(&bytes)
+    )))
 }
 
 /// Read-only snapshot for an operator approval request. The executor checks
@@ -1888,24 +1916,38 @@ pub struct WorkDriverProposal {
 /// # Errors
 /// Returns storage failures and invalid context errors.
 pub fn proposed_starts(ctx: &OpContext) -> Result<Vec<WorkDriverProposal>, OpError> {
-    if !ctx.plan_config().is_some_and(|config| config.require_enabled().is_ok())
+    if !ctx
+        .plan_config()
+        .is_some_and(|config| config.require_enabled().is_ok())
         || ctx.service::<Arc<WorkDriverCaller>>().is_none()
     {
         return Ok(Vec::new());
     }
     let principal = crate::plan::require_principal(ctx)?;
-    if principal.kind() != PrincipalKind::Human || principal.tier() < harw_types::PermissionTier::Operator {
+    if principal.kind() != PrincipalKind::Human
+        || principal.tier() < harw_types::PermissionTier::Operator
+    {
         return Ok(Vec::new());
     }
-    let Some(jobs) = ctx.service::<Arc<JobStore>>() else { return Ok(Vec::new()) };
-    Ok([proposed_goal_start(ctx, jobs)?, proposed_plan_start(ctx, jobs)?]
-        .into_iter()
-        .flatten()
-        .collect())
+    let Some(jobs) = ctx.service::<Arc<JobStore>>() else {
+        return Ok(Vec::new());
+    };
+    Ok([
+        proposed_goal_start(ctx, jobs)?,
+        proposed_plan_start(ctx, jobs)?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect())
 }
 
-fn proposed_goal_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDriverProposal>, OpError> {
-    let Some(goals) = ctx.goal_store() else { return Ok(None) };
+fn proposed_goal_start(
+    ctx: &OpContext,
+    jobs: &JobStore,
+) -> Result<Option<WorkDriverProposal>, OpError> {
+    let Some(goals) = ctx.goal_store() else {
+        return Ok(None);
+    };
     let goals = ScopedGoalStore::new(goals.as_ref(), ctx.tenant().cloned());
     let goal = match goals.current() {
         Ok(goal) if goal.status == GoalStatus::Active => goal,
@@ -1913,14 +1955,20 @@ fn proposed_goal_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDr
         Err(error) => return Err(OpError::Execution(error.to_string())),
     };
     let workspace = ctx.sandbox().workspace();
-    if goal.tenant.as_ref().is_some_and(|tenant| tenant != workspace.tenant()) {
+    if goal
+        .tenant
+        .as_ref()
+        .is_some_and(|tenant| tenant != workspace.tenant())
+    {
         return Ok(None);
     }
     let selected = match &goal.plan_id {
         None if goal.acceptance_criteria.is_empty() => return Ok(None),
         None => None,
         Some(id) => {
-            let Some(plans) = ctx.plan_store() else { return Ok(None) };
+            let Some(plans) = ctx.plan_store() else {
+                return Ok(None);
+            };
             let plans = ScopedPlanStore::new(plans.as_ref(), ctx.tenant().cloned());
             let plan = match plans.current() {
                 Ok(plan) => plan,
@@ -1928,9 +1976,15 @@ fn proposed_goal_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDr
                 Err(error) => return Err(OpError::Execution(error.to_string())),
             };
             if plan.id != *id
-                || plan.tenant.as_ref().is_some_and(|tenant| tenant != workspace.tenant())
+                || plan
+                    .tenant
+                    .as_ref()
+                    .is_some_and(|tenant| tenant != workspace.tenant())
                 || goal.plan_revision != Some(plan.revision)
-                || plan.goal_id.as_deref().is_some_and(|id| id != goal.id.as_str())
+                || plan
+                    .goal_id
+                    .as_deref()
+                    .is_some_and(|id| id != goal.id.as_str())
                 || harw_plan::graph::ready_nodes(&plan).is_empty()
                 || active_run_for_plan(ctx, jobs, id.as_str(), true)?.is_some()
             {
@@ -2226,7 +2280,10 @@ pub fn review_plan_start(
     let Some(caller) = ctx.service::<Arc<WorkDriverCaller>>() else {
         return Ok(None);
     };
-    if !ctx.plan_config().is_some_and(|config| config.require_enabled().is_ok()) {
+    if !ctx
+        .plan_config()
+        .is_some_and(|config| config.require_enabled().is_ok())
+    {
         return Ok(None);
     }
     let principal = crate::plan::require_principal(ctx)?;
@@ -2258,17 +2315,29 @@ pub fn review_plan_start(
     }
     for node in &plan.nodes {
         if !node.forbidden_scope.is_empty() {
-            let paths = node.forbidden_scope.iter().map(PathOrSymbol::as_str).collect::<Vec<_>>();
-            graph_review.push_str(&format!("\n- {} · Forbidden: {}\n", node.id, paths.join(", ")));
+            let paths = node
+                .forbidden_scope
+                .iter()
+                .map(PathOrSymbol::as_str)
+                .collect::<Vec<_>>();
+            graph_review.push_str(&format!(
+                "\n- {} · Forbidden: {}\n",
+                node.id,
+                paths.join(", ")
+            ));
         }
         for criterion in &node.acceptance_criteria {
             for step in &criterion.verification {
                 match step {
                     VerificationStep::Command { cmd, expect_exit } => {
-                        graph_review.push_str(&format!("\n- {} · Run {cmd} (exit {expect_exit})\n", node.id));
+                        graph_review.push_str(&format!(
+                            "\n- {} · Run {cmd} (exit {expect_exit})\n",
+                            node.id
+                        ));
                     }
                     VerificationStep::Artifact { path } => {
-                        graph_review.push_str(&format!("\n- {} · Verify artifact {path}\n", node.id));
+                        graph_review
+                            .push_str(&format!("\n- {} · Verify artifact {path}\n", node.id));
                     }
                     _ => {}
                 }
@@ -2323,7 +2392,8 @@ fn admission_record(
     let now = Timestamp::now();
     let budget = Budget {
         max_tokens: spec.token_budget,
-        max_wall: spec.wall_budget_secs
+        max_wall: spec
+            .wall_budget_secs
             .map(|secs| SignedDuration::from_secs(i64::try_from(secs).unwrap_or(i64::MAX))),
         max_tool_calls: None,
     };
@@ -2378,7 +2448,11 @@ fn active_run_for_goal(
     goal_id: &str,
 ) -> Result<Option<WorkId>, OpError> {
     active_work_driver(ctx, jobs, |record| {
-        record.input.get("goal_id").and_then(serde_json::Value::as_str) == Some(goal_id)
+        record
+            .input
+            .get("goal_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(goal_id)
     })
 }
 
@@ -2392,10 +2466,16 @@ fn active_run_for_plan(
     active_work_driver(ctx, jobs, |record| {
         record.scope.tenant() == workspace.tenant()
             && record.scope.workspace() == workspace.workspace()
-            && (record.input.pointer("/target/plan_id").and_then(serde_json::Value::as_str)
+            && (record
+                .input
+                .pointer("/target/plan_id")
+                .and_then(serde_json::Value::as_str)
                 == Some(plan_id)
                 || (!independent_only
-                    && record.input.get("plan_id").and_then(serde_json::Value::as_str)
+                    && record
+                        .input
+                        .get("plan_id")
+                        .and_then(serde_json::Value::as_str)
                         == Some(plan_id)))
     })
 }
@@ -2535,18 +2615,23 @@ pub fn latest_owned_activity_matching(
             {
                 continue;
             }
-            if selected.as_ref().is_none_or(|current| {
-                activity_sort_key(&record) > activity_sort_key(current)
-            }) && matches_launch(&record.job.id)
+            if selected
+                .as_ref()
+                .is_none_or(|current| activity_sort_key(&record) > activity_sort_key(current))
+                && matches_launch(&record.job.id)
                 && launch_pin_current(jobs, &record)
             {
                 selected = Some(record);
             }
         }
-        let Some(cursor) = page.next_cursor else { break };
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
         query.cursor = Some(cursor);
     }
-    Ok(selected.as_ref().map(|record| project_activity(jobs, record)))
+    Ok(selected
+        .as_ref()
+        .map(|record| project_activity(jobs, record)))
 }
 
 fn activity_sort_key(record: &StoredJob) -> (bool, Timestamp) {
@@ -2585,14 +2670,17 @@ fn project_activity(jobs: &JobStore, record: &StoredJob) -> WorkDriverActivity {
         work_id: record.job.id.clone(),
         state,
         round: checkpoint.as_ref().map(|checkpoint| checkpoint.iteration),
-        effective_parallel: checkpoint.as_ref()
+        effective_parallel: checkpoint
+            .as_ref()
             .and_then(|checkpoint| checkpoint.effective_parallel)
             .and_then(NonZeroU32::new),
-        verification: checkpoint.as_ref().map(|checkpoint| match &checkpoint.verification {
-            VerificationState::NotRun => "verification pending",
-            VerificationState::Passed => "verification passed",
-            VerificationState::Failed { .. } => "verification failed",
-        }),
+        verification: checkpoint
+            .as_ref()
+            .map(|checkpoint| match &checkpoint.verification {
+                VerificationState::NotRun => "verification pending",
+                VerificationState::Passed => "verification passed",
+                VerificationState::Failed { .. } => "verification failed",
+            }),
         work_scope: checkpoint.as_ref().and_then(|checkpoint| {
             checkpoint
                 .workers
@@ -2788,14 +2876,23 @@ fn render_status(
     if let Some(input) = input {
         let (target, role, spec) = match input {
             WorkDriverRunInput::Goal(input) => (
-                format!("goal `{}`{}", input.goal_id, input.plan_id.as_deref()
-                    .map(|plan| format!(" (plan `{plan}`)"))
-                    .unwrap_or_default()),
+                format!(
+                    "goal `{}`{}",
+                    input.goal_id,
+                    input
+                        .plan_id
+                        .as_deref()
+                        .map(|plan| format!(" (plan `{plan}`)"))
+                        .unwrap_or_default()
+                ),
                 &input.orchestrator_role,
                 &input.spec,
             ),
             WorkDriverRunInput::Plan(input) => (
-                format!("plan `{}` revision {}", input.target.plan_id, input.target.plan_revision),
+                format!(
+                    "plan `{}` revision {}",
+                    input.target.plan_id, input.target.plan_revision
+                ),
                 &input.orchestrator_role,
                 &input.spec,
             ),
@@ -2818,7 +2915,10 @@ fn render_status(
         Some(state) => {
             lines.push(format!("iteration {}", state.iteration));
             if let Some(progress) = &state.plan_progress {
-                lines.push(format!("verified plan nodes: {}", progress.verified_nodes.len()));
+                lines.push(format!(
+                    "verified plan nodes: {}",
+                    progress.verified_nodes.len()
+                ));
             }
             lines.push(format!("workers ({}):", state.workers.len()));
             for worker in &state.workers {
@@ -4566,14 +4666,17 @@ judge_role = "critic"
         assert_eq!(data["lifecycle"]["lease_state"], "none");
         assert_eq!(data["lifecycle"]["startup_recovery"], "ineligible");
 
-        let claim = fx.jobs.claim(
-            &work_id,
-            &harw_session_store::ClaimRequest {
-                worker_id: "sidecar-test".to_owned(),
-                lease_ttl: SignedDuration::from_secs(60),
-                now: Timestamp::now(),
-            },
-        ).map_err(ctx("claim sidecar writer"))?;
+        let claim = fx
+            .jobs
+            .claim(
+                &work_id,
+                &harw_session_store::ClaimRequest {
+                    worker_id: "sidecar-test".to_owned(),
+                    lease_ttl: SignedDuration::from_secs(60),
+                    now: Timestamp::now(),
+                },
+            )
+            .map_err(ctx("claim sidecar writer"))?;
         let state = WorkDriverState {
             schema_version: WORK_DRIVER_STATE_SCHEMA_VERSION,
             work_id: work_id.clone(),

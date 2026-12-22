@@ -155,11 +155,19 @@ mod tests {
             config
         );
 
-        std::fs::write(&config_path, "active_uia_definition = \"fixture.agent.worker@1\"\n")
-            .map_err(ctx("configure a missing UIA selection"))?;
+        std::fs::write(
+            &config_path,
+            "active_uia_definition = \"fixture.agent.worker@1\"\n",
+        )
+        .map_err(ctx("configure a missing UIA selection"))?;
         let report = inspect(home, "fixture").map_err(ctx("recover definition inventory"))?;
         assert!(report.profile_selection == ProfileSelection::Unavailable);
-        assert!(report.definitions.iter().all(|entry| !entry.selected_for_profile));
+        assert!(
+            report
+                .definitions
+                .iter()
+                .all(|entry| !entry.selected_for_profile)
+        );
         Ok(())
     }
 

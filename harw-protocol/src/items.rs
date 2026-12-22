@@ -307,14 +307,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn session_file_metadata_is_optional_for_old_user_message_readers() -> Result<(), serde_json::Error> {
+    fn session_file_metadata_is_optional_for_old_user_message_readers()
+    -> Result<(), serde_json::Error> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]
-        enum OldTurnItem { UserMessage(OldUserMessage) }
+        enum OldTurnItem {
+            UserMessage(OldUserMessage),
+        }
         #[derive(serde::Deserialize)]
-        struct OldUserMessage { id: harw_types::ItemId, content: Vec<super::ContentPart> }
+        struct OldUserMessage {
+            id: harw_types::ItemId,
+            content: Vec<super::ContentPart>,
+        }
 
-        let old = json!({"type":"user_message", "id":"u", "content":[{"type":"text","text":"hello"}]});
+        let old =
+            json!({"type":"user_message", "id":"u", "content":[{"type":"text","text":"hello"}]});
         let new: TurnItem = serde_json::from_value(old.clone())?;
         assert_eq!(serde_json::to_value(&new)?, old);
         let mut attached = old;

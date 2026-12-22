@@ -63,9 +63,13 @@ impl IsolatedOnionPlan {
         let internal = &mut internal_spec.publisher;
         validate_service(client)?;
         validate_service(internal)?;
-        let client_pin = client.expected_locator.as_ref()
+        let client_pin = client
+            .expected_locator
+            .as_ref()
             .ok_or_else(|| invalid("client publisher requires a pin"))?;
-        let internal_pin = internal.expected_locator.as_ref()
+        let internal_pin = internal
+            .expected_locator
+            .as_ref()
             .ok_or_else(|| invalid("internal publisher requires a pin"))?;
         if client_pin.host() == internal_pin.host() || client.nickname == internal.nickname {
             return Err(invalid("publisher identity or nickname overlap"));
@@ -73,9 +77,15 @@ impl IsolatedOnionPlan {
         let fits = |a: usize, b: usize, ceiling: usize| {
             a.checked_add(b).is_some_and(|total| total <= ceiling)
         };
-        if !fits(client.limits.max_circuits, internal.limits.max_circuits, budget.circuits)
-            || !fits(client.limits.max_streams, internal.limits.max_streams, budget.streams)
-        {
+        if !fits(
+            client.limits.max_circuits,
+            internal.limits.max_circuits,
+            budget.circuits,
+        ) || !fits(
+            client.limits.max_streams,
+            internal.limits.max_streams,
+            budget.streams,
+        ) {
             return Err(invalid("publisher admission exceeds aggregate budget"));
         }
 
@@ -96,7 +106,10 @@ impl IsolatedOnionPlan {
                 return Err(invalid("publisher directories overlap"));
             }
         }
-        Ok(Self { client: client_spec, internal: internal_spec })
+        Ok(Self {
+            client: client_spec,
+            internal: internal_spec,
+        })
     }
 
     /// Starts both independent publishers, then enables handler dispatch.
@@ -124,18 +137,34 @@ impl IsolatedOnionPlan {
         let internal = gated(internal, accepting.clone());
         let (client_server, internal_server) = tokio::try_join!(
             OnionServer::launch_for(
-                self.client.publisher.clone(), progress.clone(), self.client.id.clone(),
-                OnionPlane::Client, self.client.locator_generation, client.clone(),
+                self.client.publisher.clone(),
+                progress.clone(),
+                self.client.id.clone(),
+                OnionPlane::Client,
+                self.client.locator_generation,
+                client.clone(),
             ),
             OnionServer::launch_for(
-                self.internal.publisher.clone(), progress.clone(), self.internal.id.clone(),
-                OnionPlane::Internal, self.internal.locator_generation, internal.clone(),
+                self.internal.publisher.clone(),
+                progress.clone(),
+                self.internal.id.clone(),
+                OnionPlane::Internal,
+                self.internal.locator_generation,
+                internal.clone(),
             ),
         )?;
-        let client =
-            OnionSupervisor::start_verified(client_server, self.client.publisher, progress.clone(), client);
-        let internal =
-            OnionSupervisor::start_verified(internal_server, self.internal.publisher, progress, internal);
+        let client = OnionSupervisor::start_verified(
+            client_server,
+            self.client.publisher,
+            progress.clone(),
+            client,
+        );
+        let internal = OnionSupervisor::start_verified(
+            internal_server,
+            self.internal.publisher,
+            progress,
+            internal,
+        );
         accepting.store(true, Ordering::Release);
         Ok(IsolatedOnionPair {
             accepting,
@@ -167,7 +196,9 @@ pub struct IsolatedOnionPair {
 impl IsolatedOnionPair {
     /// Read-only watches for owners which must fence work to both launches.
     #[must_use]
-    pub fn initial_statuses(&self) -> (
+    pub fn initial_statuses(
+        &self,
+    ) -> (
         tokio::sync::watch::Receiver<super::OnionPublisherStatus>,
         tokio::sync::watch::Receiver<super::OnionPublisherStatus>,
     ) {
@@ -206,7 +237,10 @@ fn validate_service(config: &OnionServerConfig) -> Result<(), OnionError> {
     let per_circuit = usize::try_from(limits.max_streams_per_circuit)
         .map_err(|_| invalid("publisher stream limit is not representable"))?;
     if config.virtual_port == 0
-        || config.expected_locator.as_ref().is_some_and(|pin| pin.port() != config.virtual_port)
+        || config
+            .expected_locator
+            .as_ref()
+            .is_some_and(|pin| pin.port() != config.virtual_port)
         || config.bootstrap_timeout.is_zero()
         || limits.circuit_idle.is_zero()
         || limits.rendezvous_timeout.is_zero()
@@ -216,7 +250,9 @@ fn validate_service(config: &OnionServerConfig) -> Result<(), OnionError> {
         || limits.max_streams > tokio::sync::Semaphore::MAX_PERMITS
         || !(1..=limits.max_streams).contains(&per_circuit)
     {
-        return Err(invalid("invalid publisher port, deadline or admission limit"));
+        return Err(invalid(
+            "invalid publisher port, deadline or admission limit",
+        ));
     }
     service_config(config)?;
     Ok(())

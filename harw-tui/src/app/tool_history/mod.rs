@@ -31,7 +31,12 @@ impl ChatApp {
     /// - `turn` (`Option<&str>`): Turn-Kennung eines Live-Aufrufs, `None`
     ///   für den Freigabe- und den Resume-Pfad.
     /// - `cell` ([`SharedToolCell`]): die neu erzeugte, geteilte Zelle.
-    pub(super) fn append_tool_cell(&mut self, call: &ToolCall, turn: Option<&str>, cell: SharedToolCell) {
+    pub(super) fn append_tool_cell(
+        &mut self,
+        call: &ToolCall,
+        turn: Option<&str>,
+        cell: SharedToolCell,
+    ) {
         activity_glue::append_tool_cell(self, call, turn, cell);
     }
 

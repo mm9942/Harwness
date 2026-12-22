@@ -159,7 +159,10 @@ impl OnionClient {
             Some(dial_timeout),
         )
         .await
-        .map(|io| crate::DialedOnionStream { io, locator: locator.clone() })
+        .map(|io| crate::DialedOnionStream {
+            io,
+            locator: locator.clone(),
+        })
     }
 
     /// Dials a Session-purpose stream which retains this client until the
@@ -194,12 +197,19 @@ impl OnionClient {
     /// Return the actual local isolation group and pinned locator alongside
     /// the upgraded I/O lifetime, without accepting caller-provided I/O.
     pub async fn dial_sealed_retaining_client(
-        self: &Arc<Self>, locator: &OnionLocator, scope: IsolationScope,
-        bootstrap_timeout: Duration, dial_timeout: Duration,
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        scope: IsolationScope,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
     ) -> Result<crate::DialedIsolatedOnionStream, OnionError> {
-        let io = self.dial_inner(locator, scope, bootstrap_timeout, true, Some(dial_timeout)).await?;
+        let io = self
+            .dial_inner(locator, scope, bootstrap_timeout, true, Some(dial_timeout))
+            .await?;
         Ok(crate::DialedIsolatedOnionStream {
-            io: self.retain_stream(io), locator: locator.clone(), scope,
+            io: self.retain_stream(io),
+            locator: locator.clone(),
+            scope,
         })
     }
 

@@ -1299,7 +1299,11 @@ mod tests {
                     MetricValue::Count(0),
                     vec![(PARTITION_LABEL, FieldValue::Str("sensor"))]
                 ),
-                ("breaker_trips_total", MetricValue::Count(0), vec![(PARTITION_LABEL, FieldValue::Str("combined"))]),
+                (
+                    "breaker_trips_total",
+                    MetricValue::Count(0),
+                    vec![(PARTITION_LABEL, FieldValue::Str("combined"))]
+                ),
                 ("untriaged_backlog", MetricValue::Gauge(9.0), vec![]),
             ]
         );

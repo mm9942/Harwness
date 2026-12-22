@@ -531,14 +531,18 @@ pub fn build_named_backend(
 /// Visible effective base for the isolated one-shot route. Legacy Codex login
 /// has no stable account-consent proof in this path; the distinct ChatGPT
 /// Account API is instead supported with its registration scope.
-pub fn one_shot_effective_endpoint(provider: &harw_config::ProviderToml) -> HttpProviderResult<String> {
+pub fn one_shot_effective_endpoint(
+    provider: &harw_config::ProviderToml,
+) -> HttpProviderResult<String> {
     validate_endpoint_with(&provider.base_url, provider.allow_insecure_lan)?;
     supported_one_shot_endpoint(provider)
 }
 
 fn supported_one_shot_endpoint(provider: &harw_config::ProviderToml) -> HttpProviderResult<String> {
     if codex::CodexRoute::from_provider(provider)?.is_some() {
-        return Err(HttpProviderError::Decode("legacy Codex login cannot authorize this one-shot task".into()));
+        return Err(HttpProviderError::Decode(
+            "legacy Codex login cannot authorize this one-shot task".into(),
+        ));
     }
     Ok(provider.base_url.trim_end_matches('/').to_owned())
 }
@@ -619,10 +623,11 @@ impl ExactRequestAdmission {
         check: impl Fn() -> bool + Send + Sync + 'static,
         future: F,
     ) -> F::Output {
-        let effective: ExactRequestCheck = match SCOPED_EXACT_REQUEST_CHECK.try_with(std::sync::Arc::clone) {
-            Ok(outer) => std::sync::Arc::new(move || outer() && check()),
-            Err(_) => std::sync::Arc::new(check),
-        };
+        let effective: ExactRequestCheck =
+            match SCOPED_EXACT_REQUEST_CHECK.try_with(std::sync::Arc::clone) {
+                Ok(outer) => std::sync::Arc::new(move || outer() && check()),
+                Err(_) => std::sync::Arc::new(check),
+            };
         SCOPED_EXACT_REQUEST_CHECK.scope(effective, future).await
     }
 
@@ -634,7 +639,9 @@ impl ExactRequestAdmission {
 
     async fn check_for_request(admission: Option<&Self>) -> Result<(), ModelError> {
         let denied = || ModelError::RequestFailed(Self::DENIED.into());
-        let scoped = SCOPED_EXACT_REQUEST_CHECK.try_with(std::sync::Arc::clone).ok();
+        let scoped = SCOPED_EXACT_REQUEST_CHECK
+            .try_with(std::sync::Arc::clone)
+            .ok();
         let local = match admission.map(|admission| &admission.0) {
             Some(ExactAdmissionSource::Local(check)) => Some(std::sync::Arc::clone(check)),
             Some(ExactAdmissionSource::RequireScope) if scoped.is_none() => return Err(denied()),
@@ -645,7 +652,10 @@ impl ExactRequestAdmission {
         }
         if tokio::task::spawn_blocking(move || {
             local.is_none_or(|check| check()) && scoped.is_none_or(|check| check())
-        }).await.unwrap_or(false) {
+        })
+        .await
+        .unwrap_or(false)
+        {
             Ok(())
         } else {
             Err(denied())
@@ -663,10 +673,17 @@ pub fn build_exact_backend_with_admission(
     admission: Option<ExactRequestAdmission>,
 ) -> HttpProviderResult<Box<dyn ModelProvider>> {
     let model = config.harness.default_model.as_deref().ok_or_else(|| {
-        HttpProviderError::MissingDefault { what: "default_model".to_owned() }
+        HttpProviderError::MissingDefault {
+            what: "default_model".to_owned(),
+        }
     })?;
-    let provider = config.providers.get(provider_name).filter(|provider| provider.enabled)
-        .ok_or_else(|| HttpProviderError::DefaultProviderNotFound { name: provider_name.to_owned() })?;
+    let provider = config
+        .providers
+        .get(provider_name)
+        .filter(|provider| provider.enabled)
+        .ok_or_else(|| HttpProviderError::DefaultProviderNotFound {
+            name: provider_name.to_owned(),
+        })?;
     // Check the route before either adapter resolves a credential or header.
     if admission.is_some() {
         ExactRequestAdmission::effective_endpoint(provider)?;
@@ -674,11 +691,18 @@ pub fn build_exact_backend_with_admission(
         one_shot_effective_endpoint(provider)?;
     }
     if (provider.api == CHATGPT_PLAN_API) != account_scope.is_some() {
-        return Err(HttpProviderError::Decode("one-shot ChatGPT account scope does not match the selected route".into()));
+        return Err(HttpProviderError::Decode(
+            "one-shot ChatGPT account scope does not match the selected route".into(),
+        ));
     }
     let mut scoped = config.clone();
     scoped.auth.credential_pool.clear();
-    let sources = SecretSources { env_layer: &scoped.env_layer, resolver, home: Some(home), endpoint: None };
+    let sources = SecretSources {
+        env_layer: &scoped.env_layer,
+        resolver,
+        home: Some(home),
+        endpoint: None,
+    };
     let (backend, _) = build_named_provider(
         provider_name,
         provider,
@@ -686,7 +710,10 @@ pub fn build_exact_backend_with_admission(
         model,
         sources,
         &budget::ProviderBudgetRegistry::global(),
-        BackendDispatch::OneShot { account_scope, admission: admission.as_ref() },
+        BackendDispatch::OneShot {
+            account_scope,
+            admission: admission.as_ref(),
+        },
     )?;
     Ok(backend)
 }
@@ -1021,7 +1048,11 @@ fn build_named_provider(
             rate_limiter: http_provider.rate_limiter_handle(),
             budgets: http_provider.budgets(),
         });
-    if let BackendDispatch::OneShot { account_scope, admission } = dispatch {
+    if let BackendDispatch::OneShot {
+        account_scope,
+        admission,
+    } = dispatch
+    {
         http_provider.exact_once = true;
         http_provider.exact_admission = admission.cloned();
         http_provider.one_shot_account_scope = account_scope.map(str::to_owned);
@@ -1289,11 +1320,14 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 
 /// Keep provider credentials and model inputs on the configured transport.
 /// A generic HTTP proxy cannot mediate a local development exception.
-fn http_client(endpoint: &str, redirects: reqwest::redirect::Policy) -> HttpProviderResult<reqwest::Client> {
+fn http_client(
+    endpoint: &str,
+    redirects: reqwest::redirect::Policy,
+) -> HttpProviderResult<reqwest::Client> {
     let endpoint = EgressUrl::parse(endpoint)
         .map_err(|_| HttpProviderError::Decode("invalid provider endpoint".into()))?;
-    let local_transport = endpoint.host().is_loopback()
-        || harw_config::host_is_private_lan(&endpoint.host_str());
+    let local_transport =
+        endpoint.host().is_loopback() || harw_config::host_is_private_lan(&endpoint.host_str());
     let mut builder = reqwest::Client::builder()
         .https_only(endpoint.is_https() || !local_transport)
         .no_proxy()
@@ -1313,7 +1347,6 @@ fn http_client(endpoint: &str, redirects: reqwest::redirect::Policy) -> HttpProv
     }
     builder.build().map_err(HttpProviderError::ClientBuild)
 }
-
 
 fn one_shot_http_client(endpoint: &str) -> HttpProviderResult<reqwest::Client> {
     http_client(endpoint, reqwest::redirect::Policy::none())
@@ -2492,9 +2525,13 @@ pub fn validate_endpoint_with(value: &str, allow_insecure_lan: bool) -> HttpProv
         .map_err(|_| HttpProviderError::Decode("invalid provider endpoint".into()))?;
     let url = endpoint.as_url();
     if value.contains(['<', '>', '\\', '@'])
-        || value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
         || url.port_or_known_default().is_none_or(|port| port == 0)
-        || url.query().is_some() || url.fragment().is_some() {
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err(HttpProviderError::Decode("provider endpoint must be an HTTPS base URL (HTTP only for loopback hosts) without placeholders, credentials or query parameters".into()));
     }
     if endpoint.is_https() || endpoint.host().is_loopback() {
@@ -2534,10 +2571,13 @@ fn configured_headers(
                 ))
             })?;
         if transport_header(&name) {
-            return Err(HttpProviderError::Decode("provider header changes transport authority or framing".into()));
+            return Err(HttpProviderError::Decode(
+                "provider header changes transport authority or framing".into(),
+            ));
         }
         let value = if harw_config::ProviderToml::is_sensitive_header_name(raw_name)
-            || name.as_str().contains("secret") || name.as_str().contains("cookie")
+            || name.as_str().contains("secret")
+            || name.as_str().contains("cookie")
         {
             let reference = value.parse::<harw_config::SecretRef>().map_err(|_| {
                 HttpProviderError::Decode(format!(
@@ -2563,9 +2603,17 @@ fn configured_headers(
 }
 
 fn transport_header(name: &reqwest::header::HeaderName) -> bool {
-    matches!(name.as_str(),
-        "host" | "connection" | "content-length" | "transfer-encoding"
-        | "proxy-authorization" | "proxy-connection" | "upgrade" | "te" | "trailer"
+    matches!(
+        name.as_str(),
+        "host"
+            | "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "upgrade"
+            | "te"
+            | "trailer"
     )
 }
 
@@ -2882,15 +2930,23 @@ pub fn resolve_local_credential_file(
     home: Option<&Path>,
     reference: &harw_config::SecretRef,
 ) -> HttpProviderResult<SecretString> {
-    if !matches!(reference, harw_config::SecretRef::File(_) | harw_config::SecretRef::FileJson { .. }) {
-        return Err(HttpProviderError::Decode("expected a local credential file".into()));
+    if !matches!(
+        reference,
+        harw_config::SecretRef::File(_) | harw_config::SecretRef::FileJson { .. }
+    ) {
+        return Err(HttpProviderError::Decode(
+            "expected a local credential file".into(),
+        ));
     }
-    resolve_secret(reference, SecretSources {
-        env_layer: &BTreeMap::new(),
-        resolver: None,
-        home,
-        endpoint: None,
-    })
+    resolve_secret(
+        reference,
+        SecretSources {
+            env_layer: &BTreeMap::new(),
+            resolver: None,
+            home,
+            endpoint: None,
+        },
+    )
 }
 
 /// Referenz-Form für Fehlertexte: Dateireferenzen ohne Pfad (kein Orakel für
@@ -2940,7 +2996,12 @@ fn read_private_secret_file(
         harw_fsutil::open_beneath(root.as_fd(), &relative, harw_fsutil::OpenMode::read_only())
             .map_err(|_| FILE_CREDENTIAL_OPEN_REASON)?;
     harw_fsutil::ensure_private_regular(&file).map_err(|_| FILE_CREDENTIAL_NOT_PRIVATE_REASON)?;
-    if file.metadata().map_err(|_| FILE_CREDENTIAL_READ_REASON)?.nlink() != 1 {
+    if file
+        .metadata()
+        .map_err(|_| FILE_CREDENTIAL_READ_REASON)?
+        .nlink()
+        != 1
+    {
         return Err(FILE_CREDENTIAL_NOT_PRIVATE_REASON);
     }
     let mut contents = String::new();
@@ -3363,9 +3424,12 @@ fn build_responses_body(
 /// provider prose (which can include prompt content) into a plausible code.
 fn bounded_reason(reason: &str) -> Option<&str> {
     let reason = reason.trim();
-    (!reason.is_empty() && reason.len() <= MAX_STOP_REASON_CHARS
-        && reason.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')))
-        .then_some(reason)
+    (!reason.is_empty()
+        && reason.len() <= MAX_STOP_REASON_CHARS
+        && reason
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')))
+    .then_some(reason)
 }
 
 /// Sammelt `refusal`-Parts der `message`-Items einer Responses-Antwort.
@@ -3413,10 +3477,15 @@ fn interpret_responses(
     let non_success = status != "completed";
     let stop_code = match status {
         "completed" => None,
-        "incomplete" => body.pointer("/incomplete_details/reason")
-            .and_then(Value::as_str).and_then(bounded_reason),
-        "failed" | "cancelled" => body.pointer("/error/code")
-            .and_then(Value::as_str).and_then(bounded_reason).or(Some(status)),
+        "incomplete" => body
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+            .and_then(bounded_reason),
+        "failed" | "cancelled" => body
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .and_then(bounded_reason)
+            .or(Some(status)),
         _ => bounded_reason(status),
     };
     let output = body
@@ -3482,12 +3551,11 @@ fn interpret_responses(
                 blocks: replayable,
             }
         });
-    let reasoning =
-        (!blocks.is_empty() && !non_success).then(|| OpaqueReasoning {
-            provider: provider.to_owned(),
-            model: model.to_owned(),
-            blocks,
-        });
+    let reasoning = (!blocks.is_empty() && !non_success).then(|| OpaqueReasoning {
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        blocks,
+    });
 
     Ok((
         ModelResponse {
@@ -3558,7 +3626,10 @@ fn interpret_chat(
         .and_then(Value::as_str)
         .filter(|refusal| !refusal.trim().is_empty());
     let nonstandard_stop = finish.is_some_and(|reason| {
-        !matches!(reason, "stop" | "length" | "tool_calls" | "function_call" | "content_filter")
+        !matches!(
+            reason,
+            "stop" | "length" | "tool_calls" | "function_call" | "content_filter"
+        )
     });
     let suppress_tools = refusal.is_some()
         || nonstandard_stop
@@ -4502,7 +4573,8 @@ impl OpenAiResponsesProvider {
             let token = match self.one_shot_account_scope.as_deref() {
                 Some(scope) => store.access_token_for_registration(scope).await,
                 None => store.access_token().await,
-            }.map_err(chatgpt_plan::model_auth_error)?;
+            }
+            .map_err(chatgpt_plan::model_auth_error)?;
             return Ok(builder.bearer_auth(token.expose_secret()));
         }
         let mut builder = match self.auth_header.as_str() {
@@ -5019,7 +5091,11 @@ mod exact_request_admission_tests {
         eligible.store(false, Ordering::Release);
         released.send(()).map_err(|_| "queued request dropped")?;
         dispatch.await??;
-        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -5029,8 +5105,10 @@ mod exact_request_admission_tests {
         let nested = ExactRequestAdmission::with_scope(|| false, async {
             ExactRequestAdmission::with_scope(|| true, async {
                 ExactRequestAdmission::check_for_request(Some(&required)).await
-            }).await
-        }).await;
+            })
+            .await
+        })
+        .await;
         assert!(matches!(nested, Err(ref error) if ExactRequestAdmission::is_denied(error)));
 
         let origin = TcpListener::bind("127.0.0.1:0").await?;
@@ -5057,10 +5135,15 @@ mod exact_request_admission_tests {
                 }),
                 serve,
             )
-        }).await?;
+        })
+        .await?;
         serviced?;
         assert_eq!(result?.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
-        assert!(tokio::time::timeout(Duration::from_millis(50), alternate.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), alternate.accept())
+                .await
+                .is_err()
+        );
         Ok(())
     }
 }
@@ -5178,7 +5261,9 @@ async fn read_native_stream(
                 }),
                 // Do not retry a response already visible to the user. Decoder
                 // errors and explicit provider failure keep their own category.
-                Err(ModelError::Truncated { .. } | ModelError::Timeout { .. }) if partial.has_text() => {
+                Err(ModelError::Truncated { .. } | ModelError::Timeout { .. })
+                    if partial.has_text() =>
+                {
                     Ok(partial.into_interrupted(true))
                 }
                 Err(error) => Err(error),
@@ -5317,8 +5402,10 @@ mod tests {
         }));
         let request = ModelRequest::new(Default::default(), vec![], history, vec![]);
         let messages = request.history.to_model_messages();
-        let [ModelMessage::User { .. }, ModelMessage::BackgroundData { text: guarded }] =
-            messages.as_slice()
+        let [
+            ModelMessage::User { .. },
+            ModelMessage::BackgroundData { text: guarded },
+        ] = messages.as_slice()
         else {
             return Err(TestError::Missing("separate model messages"));
         };
@@ -5329,13 +5416,22 @@ mod tests {
         let anthropic = build_messages_body("claude-sonnet-5-5", 1024, &request);
         for wire in [&chat, &anthropic] {
             assert_eq!(wire["messages"][0]["content"].as_str(), Some(USER));
-            assert_eq!(wire["messages"][1]["content"].as_str(), Some(guarded.as_str()));
+            assert_eq!(
+                wire["messages"][1]["content"].as_str(),
+                Some(guarded.as_str())
+            );
             assert_eq!(wire["messages"].as_array().map(Vec::len), Some(2));
         }
         let responses = serde_json::to_value(build_request("gpt-test", &request))
             .map_err(ctx("serialize responses fixture"))?;
-        assert_eq!(responses["input"][0]["content"][0]["text"].as_str(), Some(USER));
-        assert_eq!(responses["input"][1]["content"][0]["text"].as_str(), Some(guarded.as_str()));
+        assert_eq!(
+            responses["input"][0]["content"][0]["text"].as_str(),
+            Some(USER)
+        );
+        assert_eq!(
+            responses["input"][1]["content"][0]["text"].as_str(),
+            Some(guarded.as_str())
+        );
         assert_eq!(responses["input"].as_array().map(Vec::len), Some(2));
         Ok(())
     }
@@ -9333,13 +9429,22 @@ mod tests {
     #[test]
     fn public_constructors_reject_plaintext_lan_without_profile_opt_in() {
         for endpoint in ["http://10.0.0.2/v1", "http://example.test/v1"] {
-            assert!(OpenAiResponsesProvider::new(
-                endpoint, "fixture", SecretString::new("fixture-token".into()),
-            ).is_err());
-            assert!(AnthropicMessagesProvider::from_base(
-                endpoint, "fixture",
-                AnthropicCredential::ApiKey(SecretString::new("fixture-token".into())),
-            ).is_err());
+            assert!(
+                OpenAiResponsesProvider::new(
+                    endpoint,
+                    "fixture",
+                    SecretString::new("fixture-token".into()),
+                )
+                .is_err()
+            );
+            assert!(
+                AnthropicMessagesProvider::from_base(
+                    endpoint,
+                    "fixture",
+                    AnthropicCredential::ApiKey(SecretString::new("fixture-token".into())),
+                )
+                .is_err()
+            );
         }
     }
 
@@ -9351,10 +9456,15 @@ mod tests {
         };
         for api in ["openai-chat", "anthropic-messages"] {
             let mut config = secrets_config(api);
-            let provider = config.providers.get_mut("secrets-provider")
+            let provider = config
+                .providers
+                .get_mut("secrets-provider")
                 .ok_or(TestError::Missing("fixture provider"))?;
             provider.base_url = "https://primary.example/v1".into();
-            let token = provider.auth.clone().ok_or(TestError::Missing("fixture token"))?;
+            let token = provider
+                .auth
+                .clone()
+                .ok_or(TestError::Missing("fixture token"))?;
             let alternate = harw_config::SecretRef::Secrets("distinct".into());
             for (url, secret, with_headers) in [
                 ("http://private.example/v1", alternate.clone(), false),
@@ -9364,17 +9474,25 @@ mod tests {
             ] {
                 let mut denied = config.clone();
                 if with_headers {
-                    denied.providers.get_mut("secrets-provider")
-                        .ok_or(TestError::Missing("fixture provider"))?.headers.insert(
-                            "cf-aig-authorization".into(), "secrets:gateway".into(),
-                        );
+                    denied
+                        .providers
+                        .get_mut("secrets-provider")
+                        .ok_or(TestError::Missing("fixture provider"))?
+                        .headers
+                        .insert("cf-aig-authorization".into(), "secrets:gateway".into());
                 }
-                denied.auth.credential_pool.insert("secrets-provider".into(), vec![
-                    harw_config::CredentialEntry {
-                        secret, base_url: Some(url.into()), priority: 0, label: None,
-                    }
-                ]);
-                assert!(build_provider_with_home(&denied, Path::new("."), Some(&resolver)).is_err());
+                denied.auth.credential_pool.insert(
+                    "secrets-provider".into(),
+                    vec![harw_config::CredentialEntry {
+                        secret,
+                        base_url: Some(url.into()),
+                        priority: 0,
+                        label: None,
+                    }],
+                );
+                assert!(
+                    build_provider_with_home(&denied, Path::new("."), Some(&resolver)).is_err()
+                );
                 assert!(resolver.seen.borrow().is_empty());
             }
         }
@@ -9793,7 +9911,14 @@ mod tests {
             "Bearer resolved-gateway-token".to_owned(),
         );
         let sources = test_sources(&env_layer, None, None);
-        for header in ["Host", "proxy-authorization", "Cookie", "X-Secret", "TE", "Content-Length"] {
+        for header in [
+            "Host",
+            "proxy-authorization",
+            "Cookie",
+            "X-Secret",
+            "TE",
+            "Content-Length",
+        ] {
             let headers = HashMap::from([(header.to_owned(), "unapproved-value".to_owned())]);
             assert!(configured_headers("gateway", &headers, sources).is_err());
         }

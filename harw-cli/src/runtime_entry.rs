@@ -64,7 +64,10 @@ use tokio::sync::mpsc::UnboundedSender;
 /// Artefakt (das schon einmal verifiziert wurde) sich unerwartet nicht noch
 /// einmal als Bundle lesen lässt.
 fn embedded_uia_agent() -> Option<Arc<EmbeddedAgent>> {
-    #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+    ))]
     if crate::embedded_uia::gateway_selected() {
         return crate::embedded_uia::profiled::gateway_agent();
     }

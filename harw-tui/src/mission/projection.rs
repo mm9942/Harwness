@@ -100,7 +100,11 @@ const RECENT_FINISHED_JOB_ROWS: usize = 3;
 pub(crate) fn job_window_rows(jobs: &[JobRow]) -> Vec<&JobRow> {
     let mut rows = Vec::new();
     let mut recent: Vec<&JobRow> = Vec::with_capacity(RECENT_FINISHED_JOB_ROWS);
-    for row in jobs.iter().rev().filter(|row| !row.active && row.is_listed()) {
+    for row in jobs
+        .iter()
+        .rev()
+        .filter(|row| !row.active && row.is_listed())
+    {
         let index = recent.partition_point(|previous| previous.ended_at >= row.ended_at);
         if index < RECENT_FINISHED_JOB_ROWS {
             if recent.len() == RECENT_FINISHED_JOB_ROWS {

@@ -5,18 +5,20 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use harw_protocol::{channel::ClientChannel, dod as wire};
 use harw_protocol::session_wire::features;
 use harw_protocol::{ClientCaps, PortError, PortFuture, SessionPort};
+use harw_protocol::{channel::ClientChannel, dod as wire};
 #[cfg(feature = "dod-shared-carrier")]
 use harw_session_remote::OnionConnector;
-use harw_session_remote::{ConnectCancellation, ConnectOptions, RemotePort, rollover::MountedRollover};
+use harw_session_remote::{
+    ConnectCancellation, ConnectOptions, RemotePort, rollover::MountedRollover,
+};
 use tokio::sync::Mutex;
 
 use crate::{ConnectionProfile, NodeContext, RolloverError};
 
-mod types;
 mod overview;
+mod types;
 mod wake;
 pub use overview::DodOverviewSource;
 pub use types::*;
@@ -183,14 +185,8 @@ impl DodClient {
         let caller = (supports(features::DOD_ANSWER_V1)
             && supports(features::DOD_INBOX_V1)
             && (paged || supports(features::DOD_ANSWER_RECEIPT_V1)))
-            .then_some(self.caller.as_str());
-        let mut snapshot = DodSnapshot::from_wire(
-            reply,
-            &self.visit,
-            cursor,
-            caller,
-            paged,
-        );
+        .then_some(self.caller.as_str());
+        let mut snapshot = DodSnapshot::from_wire(reply, &self.visit, cursor, caller, paged);
         snapshot.assignments_supported = supports(features::DOD_ASSIGNED_V1);
         snapshot.bind_observation(started, self.stop.clone());
         Ok(snapshot)
@@ -300,8 +296,10 @@ impl DodClient {
             )
             .await?;
         let saved = intent.recovery;
-        let current = || intent.received.elapsed() < intent.lifetime
-            && eligible_at(&fresh, &saved, paged, started.elapsed());
+        let current = || {
+            intent.received.elapsed() < intent.lifetime
+                && eligible_at(&fresh, &saved, paged, started.elapsed())
+        };
         if !current() {
             return Err(DodError::Stale);
         }
@@ -443,8 +441,11 @@ impl DodClient {
         self.connect_with_options(channel, options).await
     }
 
-    async fn connect_with_options(&self, channel: ClientChannel, options: ConnectOptions)
-        -> Result<DodSocket, DodError> {
+    async fn connect_with_options(
+        &self,
+        channel: ClientChannel,
+        options: ConnectOptions,
+    ) -> Result<DodSocket, DodError> {
         let acquire = async {
             match &self.carrier {
                 Carrier::Context(context) => {
@@ -455,7 +456,9 @@ impl DodClient {
                     self.connect_pinned(connector, channel, options).await
                 }
                 #[cfg(feature = "dod-shared-carrier")]
-                Carrier::Pinned(connector) => self.connect_pinned(connector, channel, options).await,
+                Carrier::Pinned(connector) => {
+                    self.connect_pinned(connector, channel, options).await
+                }
                 Carrier::Managed(owner) => {
                     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
                     owner
@@ -463,13 +466,7 @@ impl DodClient {
                         .await
                         .map_err(rollover_failure)?;
                     let connection = owner
-                        .acquire_channel(
-                            channel,
-                            self.purpose(),
-                            options,
-                            deadline,
-                            &self.stop,
-                        )
+                        .acquire_channel(channel, self.purpose(), options, deadline, &self.stop)
                         .await
                         .map_err(rollover_failure)?;
                     Ok(RemotePort::from_rollover(connection, owner.clone()))
@@ -503,13 +500,15 @@ impl DodClient {
         options: ConnectOptions,
     ) -> Result<RemotePort, DodError> {
         let connected = match channel {
-            ClientChannel::Dod => Box::pin(connector.connect_dod(&self.profile.0, options, &self.stop)).await,
-            ClientChannel::DodAction => Box::pin(connector.connect_dod_action(&self.profile.0, options, &self.stop)).await,
+            ClientChannel::Dod => {
+                Box::pin(connector.connect_dod(&self.profile.0, options, &self.stop)).await
+            }
+            ClientChannel::DodAction => {
+                Box::pin(connector.connect_dod_action(&self.profile.0, options, &self.stop)).await
+            }
             _ => return Err(DodError::Denied),
         };
-        connected
-            .map(RemotePort::new)
-            .map_err(connect_failure)
+        connected.map(RemotePort::new).map_err(connect_failure)
     }
 
     async fn rpc<T>(&self, port: &RemotePort, request: PortFuture<'_, T>) -> Result<T, DodError> {
@@ -544,15 +543,21 @@ impl Drop for DodClient {
 fn dod_options() -> ConnectOptions {
     let mut options = ConnectOptions::new("Harwness DoD");
     options.requested_caps = Some(ClientCaps::OBSERVE);
-    options.features = FEATURES.iter().map(|feature| (*feature).to_owned()).collect();
+    options.features = FEATURES
+        .iter()
+        .map(|feature| (*feature).to_owned())
+        .collect();
     options
 }
 
 fn action_options() -> ConnectOptions {
     let mut options = ConnectOptions::new("Harwness DoD decision");
     options.requested_caps = Some(ClientCaps::OBSERVE);
-    options.features = ClientChannel::DodAction.domain_features().iter()
-        .map(|name| (*name).to_owned()).collect();
+    options.features = ClientChannel::DodAction
+        .domain_features()
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
     options
 }
 
@@ -630,7 +635,9 @@ fn question_lifetime(as_of: i64, inbox_at: i64, published: Option<i64>, expires:
     if as_of <= 0 || inbox_at <= 0 || expires <= latest {
         return Duration::ZERO;
     }
-    let seconds = MAX_VIEW_AGE.as_secs().saturating_sub(as_of.abs_diff(inbox_at))
+    let seconds = MAX_VIEW_AGE
+        .as_secs()
+        .saturating_sub(as_of.abs_diff(inbox_at))
         .min(harw_types::dod_health::MAX_HEALTH_AGE_SECS.saturating_sub(latest.abs_diff(written)))
         .min(latest.abs_diff(expires));
     Duration::from_secs(seconds)
@@ -643,7 +650,8 @@ fn eligible(view: &wire::Snapshot, saved: &DodRecovery, paged: bool) -> bool {
 
 fn eligible_at(view: &wire::Snapshot, saved: &DodRecovery, paged: bool, elapsed: Duration) -> bool {
     view.source == wire::ExportSource::System
-        && view.installed && view.health == wire::ReadState::Readable
+        && view.installed
+        && view.health == wire::ReadState::Readable
         && view.health_stale == Some(false)
         && view.inbox.as_ref().is_some_and(|inbox| {
             inbox.source_current
@@ -657,12 +665,13 @@ fn eligible_at(view: &wire::Snapshot, saved: &DodRecovery, paged: bool, elapsed:
                 && inbox.owner_epoch == saved.request.ticket.owner_epoch
                 && inbox.questions.iter().any(|row| {
                     row.ticket == saved.request.ticket
-                        && elapsed < question_lifetime(
-                            view.as_of_unix,
-                            inbox.as_of_unix,
-                            view.health_written_unix,
-                            row.expires_unix,
-                        )
+                        && elapsed
+                            < question_lifetime(
+                                view.as_of_unix,
+                                inbox.as_of_unix,
+                                view.health_written_unix,
+                                row.expires_unix,
+                            )
                 })
         })
 }
@@ -713,9 +722,9 @@ impl fmt::Display for DodError {
             Self::Storage(detail) => {
                 write!(f, "Could not durably save the triage answer. {detail}")
             }
-            Self::WakeOutcomeUnknown => {
-                f.write_str("DoD wake outcome unknown. Inspect the registration before changing it.")
-            }
+            Self::WakeOutcomeUnknown => f.write_str(
+                "DoD wake outcome unknown. Inspect the registration before changing it.",
+            ),
             Self::OutcomeUnknown {
                 request_id,
                 peer_revoked,
@@ -909,10 +918,7 @@ mod tests {
         let page = read.inbox.ok_or("missing inbox projection")?;
         let after = page.next.ok_or("missing cursor")?;
         assert_eq!(after.visit, scoped);
-        assert_ne!(
-            after.visit,
-            DodSourceIdentity(harw_types::SessionId::new())
-        );
+        assert_ne!(after.visit, DodSourceIdentity(harw_types::SessionId::new()));
         assert!(page.questions[0].answer_available());
         assert_eq!(page.questions[0].visit, scoped);
         Ok(())

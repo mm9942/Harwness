@@ -1,16 +1,16 @@
 //! Explicit persistent UIA presentation and history for the Client Onion inlet.
 
 mod activity;
-mod work_driver_activity;
+mod assigned;
+mod events;
+mod follow;
 mod profile;
 mod submission;
-mod follow;
-mod events;
-mod assigned;
+mod work_driver_activity;
 pub(super) use assigned::AssignedRead;
 
-pub(super) use follow::RunningWatch;
 pub(super) use events::EventDrivers;
+pub(super) use follow::RunningWatch;
 pub(crate) use profile::{FLEET_FILE, StoreSlot, load_profile};
 
 use std::{
@@ -33,15 +33,15 @@ use harw_node_transport::node_key_fingerprint;
 use harw_protocol::{
     PortError, PortFuture,
     uia::{
-        AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceRef,
-        AssistantCycleOffer, AssistantCycleStartReply, AssistantOwnerWorkReference,
-        AssistantScope, AssistantSubmitOutcome, AssistantSubmitRequest, CoordinatorRef,
+        AssistantAvailability, AssistantCapability, AssistantCycleOffer, AssistantCycleStartReply,
+        AssistantInstanceId, AssistantInstanceRef, AssistantOwnerWorkReference, AssistantScope,
+        AssistantSubmitOutcome, AssistantSubmitRequest, CoordinatorRef,
     },
 };
 use harw_registry_defaults::ConfigAgents;
 use harw_session_host::{
-    AssistantDeliveryGuard, AssistantDeviceGrant, AssistantGrantAuthority, AssistantSubmitHorizon, AssistantTrust,
-    HostConnection, HostError, SessionHost,
+    AssistantDeliveryGuard, AssistantDeviceGrant, AssistantGrantAuthority, AssistantSubmitHorizon,
+    AssistantTrust, HostConnection, HostError, SessionHost,
     membership::VerifiedUserMembership,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
     uia_grants::PersonalUiaGrantStore,
@@ -196,7 +196,11 @@ pub(super) fn mount_services(
     if instances.is_empty() {
         // A volume in transit can have only released or retired entries.
         // Leave the gateway available for the next local Owner transition.
-        return if missing_record { Err(unavailable()) } else { Ok(None) };
+        return if missing_record {
+            Err(unavailable())
+        } else {
+            Ok(None)
+        };
     }
     let grants: Arc<dyn AssistantGrantAuthority> = Arc::new(FleetGrants(grants));
     host.install_persistent_uia_admission(
@@ -226,9 +230,9 @@ pub(super) fn mount_services(
             remote_dir,
             &remote,
             &profile_name,
-            instances.iter().map(|mount| {
-                (mount.instance.clone(), Arc::clone(&mount.instance_state))
-            }),
+            instances
+                .iter()
+                .map(|mount| (mount.instance.clone(), Arc::clone(&mount.instance_state))),
         )
         .is_err()
     {
@@ -236,29 +240,53 @@ pub(super) fn mount_services(
     }
     if history_available
         && crate::personal_uia_memory::install_memory(
-            host, home, remote_dir, &remote, &profile_name,
-            instances.iter().map(|mount| (mount.instance.clone(), Arc::clone(&mount.instance_state))),
-        ).is_err()
+            host,
+            home,
+            remote_dir,
+            &remote,
+            &profile_name,
+            instances
+                .iter()
+                .map(|mount| (mount.instance.clone(), Arc::clone(&mount.instance_state))),
+        )
+        .is_err()
     {
         tracing::warn!("Personal UIA memory administration could not be mounted");
     }
 
     if history_available
         && crate::personal_uia_persona::learning::remote::install(
-            host, home, remote_dir, &remote, &profile_name, &catalog,
+            host,
+            home,
+            remote_dir,
+            &remote,
+            &profile_name,
+            &catalog,
             instances.iter().map(|mount| {
-                (mount.instance.clone(), Arc::clone(&mount.instance_state), mount.directory.clone())
+                (
+                    mount.instance.clone(),
+                    Arc::clone(&mount.instance_state),
+                    mount.directory.clone(),
+                )
             }),
-        ).is_err()
+        )
+        .is_err()
     {
         tracing::warn!("Personal UIA learning review could not be mounted");
     }
 
     if history_available
         && crate::personal_uia_outreach::install(
-            host, home, remote_dir, &remote, &profile_name,
-            instances.iter().map(|mount| (mount.instance.clone(), Arc::clone(&mount.instance_state))),
-        ).is_err()
+            host,
+            home,
+            remote_dir,
+            &remote,
+            &profile_name,
+            instances
+                .iter()
+                .map(|mount| (mount.instance.clone(), Arc::clone(&mount.instance_state))),
+        )
+        .is_err()
     {
         tracing::warn!("Personal UIA contact preferences could not be mounted");
     }
@@ -269,7 +297,12 @@ pub(super) fn mount_services(
         tracing::warn!("Personal UIA WorkDriver activity could not be mounted");
     }
 
-    let submissions = Arc::new(FleetSubmissions::new(&instances, history_available, home, remote_dir));
+    let submissions = Arc::new(FleetSubmissions::new(
+        &instances,
+        history_available,
+        home,
+        remote_dir,
+    ));
     let follow = if history_available {
         let routes = Arc::downgrade(&submissions);
         catalog.install_profile_route_guard(move |record| {
@@ -310,13 +343,21 @@ pub(super) fn mount_services(
         None
     };
     let available = Arc::clone(&submissions);
-    let directories: HashMap<_, _> = instances.iter().map(|mounted| (
-        mounted.instance.clone(),
-        crate::personal_uia_memory::RecallDirectory::new(mounted.directory.clone(), Arc::clone(&mounted.instance_state)),
-    )).collect();
-    let events = history_available.then(|| events::EventMount::new(
-        home, remote_dir, remote, &instances, Arc::clone(&catalog),
-    ));
+    let directories: HashMap<_, _> = instances
+        .iter()
+        .map(|mounted| {
+            (
+                mounted.instance.clone(),
+                crate::personal_uia_memory::RecallDirectory::new(
+                    mounted.directory.clone(),
+                    Arc::clone(&mounted.instance_state),
+                ),
+            )
+        })
+        .collect();
+    let events = history_available.then(|| {
+        events::EventMount::new(home, remote_dir, remote, &instances, Arc::clone(&catalog))
+    });
     let presentation = Arc::new(
         CatalogPersonalUiaPresentation::new(
             Arc::clone(&catalog),
@@ -340,9 +381,15 @@ pub(super) fn mount_services(
         }),
     );
     host.install_persistent_uia_presentation(presentation.clone())?;
-    let assigned = events.as_ref().map(|mount| AssignedRead::new(
-        mount.clone(), remote_dir, catalog, grants.clone(), presentation.clone(),
-    ));
+    let assigned = events.as_ref().map(|mount| {
+        AssignedRead::new(
+            mount.clone(),
+            remote_dir,
+            catalog,
+            grants.clone(),
+            presentation.clone(),
+        )
+    });
     Ok(Some(MountedServices {
         assigned,
         submit: (follow.is_some() || submissions.has_active()).then_some(submissions as _),
@@ -452,17 +499,29 @@ struct FleetSubmissions {
 
 impl FleetSubmissions {
     fn new(instances: &[MountedInstance], history: bool, home: &Path, remote_dir: &Path) -> Self {
-        let slots = instances.iter().filter(|_| history)
-            .map(|entry| (entry.instance.clone(), Arc::new(Slot {
-                publication: std::sync::RwLock::default(),
-                instance_state: Arc::clone(&entry.instance_state),
-            })))
+        let slots = instances
+            .iter()
+            .filter(|_| history)
+            .map(|entry| {
+                (
+                    entry.instance.clone(),
+                    Arc::new(Slot {
+                        publication: std::sync::RwLock::default(),
+                        instance_state: Arc::clone(&entry.instance_state),
+                    }),
+                )
+            })
             .collect();
-        Self { slots, home: home.to_owned(), remote_dir: remote_dir.to_owned() }
+        Self {
+            slots,
+            home: home.to_owned(),
+            remote_dir: remote_dir.to_owned(),
+        }
     }
 
     fn cycle_mount(
-        &self, source: &AssistantOwnerWorkReference,
+        &self,
+        source: &AssistantOwnerWorkReference,
     ) -> Result<crate::personal_uia_cycle::device::Mount, PortError> {
         let slot = Arc::clone(self.slots.get(&source.instance).ok_or(PortError::Revoked)?);
         let selected = self.get(&source.instance).ok_or(PortError::Revoked)?;
@@ -474,9 +533,12 @@ impl FleetSubmissions {
             remote_dir: self.remote_dir.clone(),
             instance_state: Arc::clone(&slot.instance_state),
             current: Box::new(move |record| {
-                selected.current(record) && selected.destination_current()
+                selected.current(record)
+                    && selected.destination_current()
                     && slot.publication.read().is_ok_and(|value| {
-                        value.as_ref().is_some_and(|now| Arc::ptr_eq(now, &selected))
+                        value
+                            .as_ref()
+                            .is_some_and(|now| Arc::ptr_eq(now, &selected))
                     })
             }),
         })
@@ -527,9 +589,7 @@ impl PersonalUiaSubmitPort for FleetSubmissions {
         connection: Arc<HostConnection>,
         source: AssistantOwnerWorkReference,
     ) -> PortFuture<'_, (AssistantCycleOffer, AssistantDeliveryGuard)> {
-        Box::pin(async move {
-            self.cycle_mount(&source)?.preview(connection, source).await
-        })
+        Box::pin(async move { self.cycle_mount(&source)?.preview(connection, source).await })
     }
 
     fn cycle_start(
@@ -538,7 +598,9 @@ impl PersonalUiaSubmitPort for FleetSubmissions {
         offer: AssistantCycleOffer,
     ) -> PortFuture<'_, (AssistantCycleStartReply, AssistantDeliveryGuard)> {
         Box::pin(async move {
-            self.cycle_mount(&offer.source)?.start(connection, offer).await
+            self.cycle_mount(&offer.source)?
+                .start(connection, offer)
+                .await
         })
     }
 

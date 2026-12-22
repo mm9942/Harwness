@@ -31,7 +31,11 @@ impl Details {
         status: &Grant,
         delegate_owner: bool,
     ) -> Self {
-        let model_binding = if record.profile_policy.as_ref().is_some_and(|p| p.device_choices.is_some()) {
+        let model_binding = if record
+            .profile_policy
+            .as_ref()
+            .is_some_and(|p| p.device_choices.is_some())
+        {
             ModelBinding::DeviceChoices
         } else if record.profile_policy.is_some() {
             ModelBinding::FollowProfile
@@ -84,13 +88,17 @@ impl GrantDetails {
         {
             permissions.push(AssistantCapability::DelegateTasks);
         }
-        if delegate_owner && matches!(status, Grant::Messages)
+        if delegate_owner
+            && matches!(status, Grant::Messages)
             && row.capabilities.contains(&AssistantCapability::Configure)
         {
             permissions.push(AssistantCapability::Configure);
         }
-        if delegate_owner && permissions.contains(&Discover)
-            && row.capabilities.contains(&AssistantCapability::ManageLifecycle)
+        if delegate_owner
+            && permissions.contains(&Discover)
+            && row
+                .capabilities
+                .contains(&AssistantCapability::ManageLifecycle)
         {
             permissions.push(AssistantCapability::ManageLifecycle);
         }

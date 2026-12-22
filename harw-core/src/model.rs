@@ -236,7 +236,9 @@ impl ModelRequest {
         let offered = context.len();
         let read = ContextRead::from_v1(context, ContextSourceRevision::Unversioned);
         if read.fragments.len() != offered {
-            return Err(ModelError::RequestFailed("invalid legacy context label".to_owned()));
+            return Err(ModelError::RequestFailed(
+                "invalid legacy context label".to_owned(),
+            ));
         }
         Self::with_context_program(
             instructions,
@@ -266,7 +268,13 @@ impl ModelRequest {
         ceiling: Option<&ContextCeiling>,
     ) -> Result<Self, ModelError> {
         Self::with_context_program_and_remaining(
-            instructions, fragments, history, tools, budget, program, ceiling,
+            instructions,
+            fragments,
+            history,
+            tools,
+            budget,
+            program,
+            ceiling,
         )
         .map(|(request, _)| request)
     }
@@ -283,7 +291,14 @@ impl ModelRequest {
         ceiling: Option<&ContextCeiling>,
     ) -> Result<(Self, Option<harw_context::ContextBudgetSpec>), ModelError> {
         let assembled = Self::with_context_program_parts(
-            instructions, fragments, &[], history, tools, budget, program, ceiling,
+            instructions,
+            fragments,
+            &[],
+            history,
+            tools,
+            budget,
+            program,
+            ceiling,
         )?;
         Ok((assembled.request, assembled.remaining))
     }
@@ -319,10 +334,8 @@ impl ModelRequest {
                     .admit(program, ceiling)?
                     .budget(&effective_budget)?
                     .render_with_omitted_facts();
-                let remaining = effective_budget.remaining_after(
-                    assembled.spent.0,
-                    &assembled.spent_per_section(),
-                );
+                let remaining = effective_budget
+                    .remaining_after(assembled.spent.0, &assembled.spent_per_section());
 
                 let is_skill = |fragment: &ContextFragmentV2| {
                     skills.iter().any(|skill| {
@@ -337,11 +350,12 @@ impl ModelRequest {
                 };
                 let detail_by_section = section_detail_map(program);
                 let blocks = assembled.render_nonempty_trust_blocks(
-                    &NullSink, &detail_by_section, |fragment| !is_skill(fragment),
+                    &NullSink,
+                    &detail_by_section,
+                    |fragment| !is_skill(fragment),
                 );
-                let skill_blocks = assembled.render_nonempty_trust_blocks(
-                    &NullSink, &detail_by_section, is_skill,
-                );
+                let skill_blocks =
+                    assembled.render_nonempty_trust_blocks(&NullSink, &detail_by_section, is_skill);
                 let rendered_context_bytes = blocks
                     .instruction_block
                     .len()
@@ -411,28 +425,28 @@ impl ModelRequest {
 
                 Ok(AssembledContextRequest {
                     request: Self {
-                    system_prompt,
-                    instruction_fragments,
-                    context: Vec::new(),
-                    history: bounded_history,
-                    tools,
-                    context_assembly: ContextAssembly {
-                        included_fragment_labels,
-                        omitted_fragment_labels,
-                        omission_reasons,
-                        history_items_dropped,
-                        estimated_context_bytes: rendered_context_bytes,
-                        estimated_history_bytes: history_bytes,
-                    },
-                    reasoning_effort: None,
-                    model_id: None,
-                    provider_id: None,
-                    data_block,
-                    max_output_tokens: None,
-                    tool_result_max_bytes: None,
-                    cancel: None,
-                    identity: None,
-                    stream: None,
+                        system_prompt,
+                        instruction_fragments,
+                        context: Vec::new(),
+                        history: bounded_history,
+                        tools,
+                        context_assembly: ContextAssembly {
+                            included_fragment_labels,
+                            omitted_fragment_labels,
+                            omission_reasons,
+                            history_items_dropped,
+                            estimated_context_bytes: rendered_context_bytes,
+                            estimated_history_bytes: history_bytes,
+                        },
+                        reasoning_effort: None,
+                        model_id: None,
+                        provider_id: None,
+                        data_block,
+                        max_output_tokens: None,
+                        tool_result_max_bytes: None,
+                        cancel: None,
+                        identity: None,
+                        stream: None,
                     },
                     admitted_cost: Some(harw_types::AdmittedContextCost {
                         spent: assembled.spent.0,
@@ -448,7 +462,13 @@ impl ModelRequest {
             None => {
                 let legacy = fragments.into_iter().map(fragment_to_v1).collect();
                 Ok(AssembledContextRequest {
-                    request: Self::with_context_budget(instructions, legacy, history, tools, budget),
+                    request: Self::with_context_budget(
+                        instructions,
+                        legacy,
+                        history,
+                        tools,
+                        budget,
+                    ),
                     admitted_cost: None,
                     remaining: None,
                     included_skill_labels: Vec::new(),
@@ -1248,21 +1268,53 @@ mod tests {
             },
         };
         let mut ordinary = v2_fragment(
-            "skill:duplicate", "skills.triggered", TrustClass::Data, "ordinary marker",
+            "skill:duplicate",
+            "skills.triggered",
+            TrustClass::Data,
+            "ordinary marker",
         )?;
         ordinary.stability = harw_context::Stability::Pinned;
         let skill = v2_fragment(
-            "skill:duplicate", "skills.triggered", TrustClass::Evidence, "skill marker",
+            "skill:duplicate",
+            "skills.triggered",
+            TrustClass::Evidence,
+            "skill marker",
         )?;
         let result = ModelRequest::with_context_program_parts(
-            LoadedInstructions { system_prompt: "base".to_owned(), fragments: Vec::new() },
-            vec![ordinary], &[skill], ConversationHistory::new(), Vec::new(),
-            ContextBudget::conservative(), None, Some(&ceiling),
+            LoadedInstructions {
+                system_prompt: "base".to_owned(),
+                fragments: Vec::new(),
+            },
+            vec![ordinary],
+            &[skill],
+            ConversationHistory::new(),
+            Vec::new(),
+            ContextBudget::conservative(),
+            None,
+            Some(&ceiling),
         )?;
         assert!(result.included_skill_labels.is_empty());
-        assert_eq!(result.request.context_assembly.included_fragment_labels.len(), 1);
-        assert_eq!(result.request.context_assembly.omitted_fragment_labels.len(), 1);
-        let data = result.request.data_block.as_deref().ok_or(TestError::Missing("data"))?;
+        assert_eq!(
+            result
+                .request
+                .context_assembly
+                .included_fragment_labels
+                .len(),
+            1
+        );
+        assert_eq!(
+            result
+                .request
+                .context_assembly
+                .omitted_fragment_labels
+                .len(),
+            1
+        );
+        let data = result
+            .request
+            .data_block
+            .as_deref()
+            .ok_or(TestError::Missing("data"))?;
         assert!(data.contains("ordinary marker"));
         assert!(!data.contains("skill marker"));
         assert_eq!(result.request.system_prompt, "base");
@@ -1286,7 +1338,12 @@ mod tests {
         let fragments = || -> TestResult<Vec<ContextFragmentV2>> {
             Ok(vec![
                 v2_fragment("allowed", "history.tail", TrustClass::Data, "DATA MARKER")?,
-                v2_fragment("forbidden", "history.tail", TrustClass::Instruction, "BAD RULE")?,
+                v2_fragment(
+                    "forbidden",
+                    "history.tail",
+                    TrustClass::Instruction,
+                    "BAD RULE",
+                )?,
                 v2_fragment("outside", "secret.values", TrustClass::Data, "OUTSIDE")?,
             ])
         };
@@ -1295,17 +1352,31 @@ mod tests {
             fragments: Vec::new(),
         };
         let (request, remaining) = ModelRequest::with_context_program_and_remaining(
-            instructions(), fragments()?, ConversationHistory::new(), Vec::new(),
-            ContextBudget::conservative(), None, Some(&ceiling),
+            instructions(),
+            fragments()?,
+            ConversationHistory::new(),
+            Vec::new(),
+            ContextBudget::conservative(),
+            None,
+            Some(&ceiling),
         )?;
-        let block = request.data_block.as_deref().ok_or(TestError::Missing("data block"))?;
+        let block = request
+            .data_block
+            .as_deref()
+            .ok_or(TestError::Missing("data block"))?;
         assert!(block.contains("DATA MARKER"));
         assert!(!block.contains("OUTSIDE"));
         assert!(!request.system_prompt.contains("BAD RULE"));
         assert!(request.context.is_empty());
         assert_eq!(request.system_prompt, "base");
-        assert_eq!(request.context_assembly.estimated_context_bytes, block.len());
-        assert_eq!(request.context_assembly.included_fragment_labels, vec!["allowed"]);
+        assert_eq!(
+            request.context_assembly.estimated_context_bytes,
+            block.len()
+        );
+        assert_eq!(
+            request.context_assembly.included_fragment_labels,
+            vec!["allowed"]
+        );
         let remaining = remaining.ok_or(TestError::Missing("remaining budget"))?;
         assert!(remaining.section_budget(&section) < 400);
 
@@ -1318,8 +1389,13 @@ mod tests {
             },
         };
         let request = ModelRequest::with_context_program(
-            instructions(), fragments()?, ConversationHistory::new(), Vec::new(),
-            ContextBudget::conservative(), None, Some(&closed),
+            instructions(),
+            fragments()?,
+            ConversationHistory::new(),
+            Vec::new(),
+            ContextBudget::conservative(),
+            None,
+            Some(&closed),
         )?;
         assert!(request.context.is_empty());
         assert!(request.data_block.is_none());

@@ -29,8 +29,7 @@ use harw_authority::SandboxSpec;
 use harw_operations::adapter::CommandAdapter;
 use harw_operations::context::ServiceMap;
 use harw_operations::operation::{
-    RemoteCap, RemoteEffect, RemoteGrant, RemoteInvocation, RemoteRefusal, RemoteSlice,
-    RemoteVerb,
+    RemoteCap, RemoteEffect, RemoteGrant, RemoteInvocation, RemoteRefusal, RemoteSlice, RemoteVerb,
 };
 use harw_operations::registry::OperationRegistry;
 use harw_operations::{OpContext, OpError, OpOutput};
@@ -504,8 +503,7 @@ impl HostedOps {
         now: Timestamp,
     ) -> CommandRunResult {
         let ctx = self.op_context(caller, None, None, None);
-        match harw_ops::settings::plan_config_change(&ctx, key, value, &ceiling_for(caller.tier))
-        {
+        match harw_ops::settings::plan_config_change(&ctx, key, value, &ceiling_for(caller.tier)) {
             Ok(change) => {
                 let action = if value.is_some() {
                     "config.set"
@@ -615,9 +613,9 @@ impl HostedOps {
         if !allow_global && !caller.uia_stepup {
             return Err(HostError::Denied(refusal_codes::STEPUP_DISABLED.to_owned()));
         }
-        let staged = self
-            .stepups
-            .confirm(&caller.identity, &params.stepup_id, &params.hash, now)?;
+        let staged =
+            self.stepups
+                .confirm(&caller.identity, &params.stepup_id, &params.hash, now)?;
         Ok(match staged {
             StagedOp::ProfileUia { node, key, change } => {
                 return self.commit_profile_uia(caller, &node, key, &change);
@@ -820,7 +818,9 @@ impl OpsPort for HostedOps {
             let mut keys = params.keys;
             let mut onion_entry = None;
             if let Some(list) = keys.as_mut()
-                && list.iter().any(|key| key == crate::session_listener::ONION_LOCATOR_KEY)
+                && list
+                    .iter()
+                    .any(|key| key == crate::session_listener::ONION_LOCATOR_KEY)
             {
                 list.retain(|key| key != crate::session_listener::ONION_LOCATOR_KEY);
                 onion_entry = Some(ConfigEntry {
@@ -900,11 +900,7 @@ impl OpsPort for HostedOps {
         })
     }
 
-    fn stepup_cancel(
-        &self,
-        caller: OpsCaller,
-        params: StepUpCancelParams,
-    ) -> DriverFuture<'_, ()> {
+    fn stepup_cancel(&self, caller: OpsCaller, params: StepUpCancelParams) -> DriverFuture<'_, ()> {
         Box::pin(async move {
             if !(self.stepup_enabled() || caller.uia_stepup && self.uia_stepup_enabled(&caller)) {
                 return Err(HostError::Denied(refusal_codes::STEPUP_DISABLED.to_owned()));
@@ -1258,8 +1254,8 @@ mod tests {
     use harw_session_host::ops::tier_for_caps;
     use harw_session_host::{caps_for_tier, gateway_caps_for_tier};
     use harw_types::{
-        ApprovalActor, AuthStrength, DeviceId, IngressSurface, Principal, PrincipalKind,
-        TenantId, TrustZone,
+        ApprovalActor, AuthStrength, DeviceId, IngressSurface, Principal, PrincipalKind, TenantId,
+        TrustZone,
     };
     use jiff::SignedDuration;
     use std::path::Path;
@@ -2073,7 +2069,11 @@ mod tests {
 
     #[test]
     fn mode_ceiling_is_fail_closed() {
-        assert!(ceiling_for(PermissionTier::Observer).allowed_modes.is_empty());
+        assert!(
+            ceiling_for(PermissionTier::Observer)
+                .allowed_modes
+                .is_empty()
+        );
         let operator = ceiling_for(PermissionTier::Operator).allowed_modes;
         assert!(!operator.iter().any(|m| m == "work" || m == "shell"));
         let owner = ceiling_for(PermissionTier::Owner).allowed_modes;

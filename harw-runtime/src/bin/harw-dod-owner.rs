@@ -17,7 +17,8 @@ fn main() -> std::process::ExitCode {
         && mode_flag == "--mode"
         && mode == "notify"
     {
-        return match harw_runtime::dod_watch::serve_notify_owner(Path::new(socket), Path::new(dir)) {
+        return match harw_runtime::dod_watch::serve_notify_owner(Path::new(socket), Path::new(dir))
+        {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("harw-dod-owner: {error}");

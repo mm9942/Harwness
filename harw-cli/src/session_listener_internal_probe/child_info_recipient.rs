@@ -36,13 +36,13 @@ pub(super) use direct::{DirectKeys, register as register_direct};
 #[cfg(test)]
 #[path = "child_info_recipient/authorized_read.rs"]
 mod authorized_read;
+#[cfg(feature = "onion-child-info-broker")]
+#[path = "child_info_recipient/broker.rs"]
+pub(super) mod broker;
 #[path = "child_info_recipient/deadline.rs"]
 mod deadline;
 #[path = "child_info_recipient/ingress.rs"]
 mod ingress;
-#[cfg(feature = "onion-child-info-broker")]
-#[path = "child_info_recipient/broker.rs"]
-pub(super) mod broker;
 use deadline::GrantDeadline;
 use ingress::{
     SealedChildInfoDeliveryError, SealedChildInfoIngress, SealedChildInfoIntake,
@@ -106,19 +106,26 @@ pub(super) fn register<O: ChildInfoOwner>(
     receipt_only: Option<ContentDigest>,
 ) -> Result<ChildInfoAttemptRegistration, String> {
     let access = DirectAccess::new(receipt_only)?;
-    if owner.channels().is_some() || grant.journal.as_os_str().is_empty()
+    if owner.channels().is_some()
+        || grant.journal.as_os_str().is_empty()
         || grant.checkpoint_floor.as_os_str().is_empty()
     {
         return Err("sealed receipt custody is unavailable".into());
     }
     validate_grant(intake, &grant, &sender_transport_key)?;
-    let context = grant.context().commitment()
+    let context = grant
+        .context()
+        .commitment()
         .map_err(|_| "invalid child information context")?;
     let ledger = SealedDeliveryLedger::reopen(&grant.journal, &grant.checkpoint_floor, context)
         .map_err(|error| error.to_string())?;
     let receiver = Arc::new(Recipient {
         deadline: GrantDeadline::observe(grant.valid_until_ms.get()),
-        grant, keys, ledger, owner, io: Mutex::new(()),
+        grant,
+        keys,
+        ledger,
+        owner,
+        io: Mutex::new(()),
     });
     let time = receiver.time().ok_or("child information grant expired")?;
     let _ = receiver.resolve_credentials(time)?;
@@ -129,9 +136,11 @@ pub(super) fn register<O: ChildInfoOwner>(
             sender_transport_key,
             context,
             Arc::new(Handler { receiver, access }),
-            move || owner.upgrade().is_some_and(|receiver| {
-                receiver.time().is_some() && receiver.owner.is_current(&receiver.grant)
-            }),
+            move || {
+                owner.upgrade().is_some_and(|receiver| {
+                    receiver.time().is_some() && receiver.owner.is_current(&receiver.grant)
+                })
+            },
         )
         .map_err(|error| error.to_string())
 }
@@ -140,8 +149,21 @@ fn resolve_credentials<'a>(
     grant: &Grant,
     keys: &'a RecipientKeys,
     time: u64,
-) -> Result<(VerifiedEndpointCredential<'a>, VerifiedEndpointCredential<'a>), String> {
-    credentials_for(grant, &keys.issuer, &keys.sender_credential, &keys.recipient_credential, time, EndpointUse::SealedControl)
+) -> Result<
+    (
+        VerifiedEndpointCredential<'a>,
+        VerifiedEndpointCredential<'a>,
+    ),
+    String,
+> {
+    credentials_for(
+        grant,
+        &keys.issuer,
+        &keys.sender_credential,
+        &keys.recipient_credential,
+        time,
+        EndpointUse::SealedControl,
+    )
 }
 
 pub(super) fn credentials_for<'a>(
@@ -151,12 +173,26 @@ pub(super) fn credentials_for<'a>(
     recipient_wire: &'a [u8],
     time: u64,
     purpose: EndpointUse,
-) -> Result<(VerifiedEndpointCredential<'a>, VerifiedEndpointCredential<'a>), String> {
+) -> Result<
+    (
+        VerifiedEndpointCredential<'a>,
+        VerifiedEndpointCredential<'a>,
+    ),
+    String,
+> {
     let issuer = EndpointIssuerPin::from_public_key(
-        grant.scope(), &grant.issuer, grant.issuer_version, public_key,
-    ).map_err(|error| error.to_string())?;
-    let sender = grant.sender.verify_for(grant, &issuer, sender_wire, time, purpose)?;
-    let recipient = grant.recipient.verify_for(grant, &issuer, recipient_wire, time, purpose)?;
+        grant.scope(),
+        &grant.issuer,
+        grant.issuer_version,
+        public_key,
+    )
+    .map_err(|error| error.to_string())?;
+    let sender = grant
+        .sender
+        .verify_for(grant, &issuer, sender_wire, time, purpose)?;
+    let recipient = grant
+        .recipient
+        .verify_for(grant, &issuer, recipient_wire, time, purpose)?;
     Ok((sender, recipient))
 }
 
@@ -168,7 +204,8 @@ fn validate_grant(
     if !grant.matches_work()
         || !matches!(&grant.sender.role, Role::Runtime { .. })
         || grant.sender.session == grant.recipient.session
-        || node_key_fingerprint(sender_transport_key) != Some(*grant.sender.transport_key.as_bytes())
+        || node_key_fingerprint(sender_transport_key)
+            != Some(*grant.sender.transport_key.as_bytes())
         || intake.local_node_id() != &grant.recipient.node
         || intake.local_key_fingerprint() != *grant.recipient.transport_key.as_bytes()
     {
@@ -179,7 +216,8 @@ fn validate_grant(
 
 impl<O: ChildInfoOwner, Keys, Ledger> Recipient<O, Keys, Ledger> {
     fn time(&self) -> Option<u64> {
-        self.deadline.effective_time()
+        self.deadline
+            .effective_time()
             .filter(|now| *now < self.grant.valid_until_ms.get() && self.deadline.is_live())
     }
 
@@ -190,14 +228,19 @@ impl<O: ChildInfoOwner, Keys, Ledger> Recipient<O, Keys, Ledger> {
             && peer.local_node_id() == &self.grant.recipient.node
             && peer.local_key_fingerprint() == *self.grant.recipient.transport_key.as_bytes()
     }
-
 }
 
 impl<O: ChildInfoOwner> Recipient<O> {
     fn resolve_credentials(
         &self,
         time: u64,
-    ) -> Result<(VerifiedEndpointCredential<'_>, VerifiedEndpointCredential<'_>), String> {
+    ) -> Result<
+        (
+            VerifiedEndpointCredential<'_>,
+            VerifiedEndpointCredential<'_>,
+        ),
+        String,
+    > {
         resolve_credentials(&self.grant, &self.keys, time)
     }
 
@@ -207,10 +250,16 @@ impl<O: ChildInfoOwner> Recipient<O> {
         wire: &[u8],
     ) -> SealedChildInfoIntakeOutcome {
         use SealedChildInfoIntakeOutcome::{Rejected, Uncertain};
-        let Ok(_io) = self.io.lock() else { return Uncertain; };
-        self.owner.with_live_attempt(&self.grant, || {
-            self.deliver(wire, SealedChildInfoIntake::New, || self.resolves_peer(peer))
-        }).unwrap_or(Rejected)
+        let Ok(_io) = self.io.lock() else {
+            return Uncertain;
+        };
+        self.owner
+            .with_live_attempt(&self.grant, || {
+                self.deliver(wire, SealedChildInfoIntake::New, || {
+                    self.resolves_peer(peer)
+                })
+            })
+            .unwrap_or(Rejected)
     }
 
     /// The caller holds the owner's durable attempt fence and recipient I/O lock.
@@ -221,7 +270,9 @@ impl<O: ChildInfoOwner> Recipient<O> {
         admitted: impl Fn() -> bool,
     ) -> SealedChildInfoIntakeOutcome {
         use SealedChildInfoIntakeOutcome::{Accepted, Rejected, Uncertain};
-        let Ok(frame) = SealedControlFrame::decode(wire) else { return Rejected; };
+        let Ok(frame) = SealedControlFrame::decode(wire) else {
+            return Rejected;
+        };
         let Some(time) = self.time().filter(|_| admitted()) else {
             return Rejected;
         };
@@ -236,10 +287,18 @@ impl<O: ChildInfoOwner> Recipient<O> {
             recipient: &recipient,
             context: &context,
         };
-        let retain_until = self.grant.valid_until_ms.get()
+        let retain_until = self
+            .grant
+            .valid_until_ms
+            .get()
             .min(sender.credential().not_after_ms)
             .min(recipient.credential().not_after_ms)
-            .min(frame.header().expires_at_ms.saturating_add(RECEIPT_GRACE_MS));
+            .min(
+                frame
+                    .header()
+                    .expires_at_ms
+                    .saturating_add(RECEIPT_GRACE_MS),
+            );
         let expires_at = frame.header().expires_at_ms.min(retain_until);
         let current = || admitted() && self.time().is_some_and(|now| now < expires_at);
         let result = receive_sealed_child_info(
@@ -259,7 +318,9 @@ impl<O: ChildInfoOwner> Recipient<O> {
         match result {
             Ok(()) if current() => Accepted,
             Ok(()) | Err(SealedChildInfoDeliveryError::Uncertain) => Uncertain,
-            Err(SealedChildInfoDeliveryError::Invalid | SealedChildInfoDeliveryError::NotAdmitted) => Rejected,
+            Err(
+                SealedChildInfoDeliveryError::Invalid | SealedChildInfoDeliveryError::NotAdmitted,
+            ) => Rejected,
         }
     }
 
@@ -272,7 +333,10 @@ impl<O: ChildInfoOwner> Recipient<O> {
         let Some(time) = self.time().filter(|_| admitted()) else {
             return Err(Rejected);
         };
-        self.ledger.child_info_evidence(wire, time).map_err(|_| Unavailable)?.ok_or(Pending)
+        self.ledger
+            .child_info_evidence(wire, time)
+            .map_err(|_| Unavailable)?
+            .ok_or(Pending)
     }
 
     fn sign_fenced(
@@ -283,53 +347,66 @@ impl<O: ChildInfoOwner> Recipient<O> {
         retire_ciphertext: bool,
     ) -> SealedChildInfoReceiptOutcome {
         use SealedChildInfoReceiptOutcome::{Found, Rejected, Unavailable};
-        let Ok(_io) = self.io.lock() else { return Unavailable; };
-        self.owner.with_live_attempt(&self.grant, || {
-            let Some(time) = self.time().filter(|_| admitted()) else {
-                return Rejected;
-            };
-            let evidence = match self.ledger_evidence(wire, &admitted) {
-                Ok(evidence) if matches_receipt_evidence(proven, &evidence) => evidence,
-                Ok(_) => return Unavailable,
-                Err(outcome) => return outcome,
-            };
-            let Ok((sender, recipient)) = self.resolve_credentials(time) else {
-                return Rejected;
-            };
-            let context = self.grant.context();
-            let destination = ChildInfoDestination {
-                child: &self.grant.sender.session,
-                parent: &self.grant.recipient.session,
-                sender: &sender,
-                recipient: &recipient,
-                context: &context,
-            };
-            let Ok(receipt) = self.ledger.retained_child_info_receipt(
-                wire, proven, &destination, &self.keys.signer, time,
-            ) else {
-                return Unavailable;
-            };
-            if retire_ciphertext && let ChildInfoEvidence::Transcript(reference) = &evidence {
-                let Some(now) = self.time().filter(|_| admitted()) else {
+        let Ok(_io) = self.io.lock() else {
+            return Unavailable;
+        };
+        self.owner
+            .with_live_attempt(&self.grant, || {
+                let Some(time) = self.time().filter(|_| admitted()) else {
+                    return Rejected;
+                };
+                let evidence = match self.ledger_evidence(wire, &admitted) {
+                    Ok(evidence) if matches_receipt_evidence(proven, &evidence) => evidence,
+                    Ok(_) => return Unavailable,
+                    Err(outcome) => return outcome,
+                };
+                let Ok((sender, recipient)) = self.resolve_credentials(time) else {
+                    return Rejected;
+                };
+                let context = self.grant.context();
+                let destination = ChildInfoDestination {
+                    child: &self.grant.sender.session,
+                    parent: &self.grant.recipient.session,
+                    sender: &sender,
+                    recipient: &recipient,
+                    context: &context,
+                };
+                let Ok(receipt) = self.ledger.retained_child_info_receipt(
+                    wire,
+                    proven,
+                    &destination,
+                    &self.keys.signer,
+                    time,
+                ) else {
                     return Unavailable;
                 };
-                if self.ledger.retire_child_info_ciphertext(reference, now).is_err() {
-                    return Unavailable;
+                if retire_ciphertext && let ChildInfoEvidence::Transcript(reference) = &evidence {
+                    let Some(now) = self.time().filter(|_| admitted()) else {
+                        return Unavailable;
+                    };
+                    if self
+                        .ledger
+                        .retire_child_info_ciphertext(reference, now)
+                        .is_err()
+                    {
+                        return Unavailable;
+                    }
                 }
-            }
-            // Publication and retirement can cross the evidence or enrollment deadline.
-            if self.ledger_evidence(wire, &admitted)
-                .is_ok_and(|current| matches_receipt_evidence(proven, &current))
-                && self.time().is_some_and(|now| {
-                    now < sender.valid_until_ms() && now < recipient.valid_until_ms()
-                })
-                && admitted()
-            {
-                Found(receipt.into())
-            } else {
-                Unavailable
-            }
-        }).unwrap_or(Unavailable)
+                // Publication and retirement can cross the evidence or enrollment deadline.
+                if self
+                    .ledger_evidence(wire, &admitted)
+                    .is_ok_and(|current| matches_receipt_evidence(proven, &current))
+                    && self.time().is_some_and(|now| {
+                        now < sender.valid_until_ms() && now < recipient.valid_until_ms()
+                    })
+                    && admitted()
+                {
+                    Found(receipt.into())
+                } else {
+                    Unavailable
+                }
+            })
+            .unwrap_or(Unavailable)
     }
 }
 
@@ -359,7 +436,9 @@ struct Handler<O> {
 
 impl<O: ChildInfoOwner> InternalSealedChildInfoHandler for Handler<O> {
     fn accept<'a>(
-        &'a self, peer: &'a InternalPeerAdmission, wire: bytes::Bytes,
+        &'a self,
+        peer: &'a InternalPeerAdmission,
+        wire: bytes::Bytes,
     ) -> Pin<Box<dyn Future<Output = SealedChildInfoIntakeOutcome> + Send + 'a>> {
         if !self.access.accepts_delivery() {
             return Box::pin(std::future::ready(SealedChildInfoIntakeOutcome::Rejected));
@@ -374,7 +453,9 @@ impl<O: ChildInfoOwner> InternalSealedChildInfoHandler for Handler<O> {
     }
 
     fn receipt<'a>(
-        &'a self, peer: &'a InternalPeerAdmission, wire: bytes::Bytes,
+        &'a self,
+        peer: &'a InternalPeerAdmission,
+        wire: bytes::Bytes,
     ) -> Pin<Box<dyn Future<Output = SealedChildInfoReceiptOutcome> + Send + 'a>> {
         use SealedChildInfoReceiptOutcome::{Pending, Rejected, Unavailable};
         if !self.access.allows_receipt(&wire) {
@@ -389,10 +470,14 @@ impl<O: ChildInfoOwner> InternalSealedChildInfoHandler for Handler<O> {
                 let receiver = receiver.clone();
                 tokio::task::spawn_blocking(move || {
                     let _io = receiver.io.lock().map_err(|_| Unavailable)?;
-                    receiver.owner.with_live_attempt(&receiver.grant, || {
-                        receiver.ledger_evidence(&wire, || receiver.resolves_peer(&peer))
-                    }).unwrap_or(Err(Rejected))
-                }).await
+                    receiver
+                        .owner
+                        .with_live_attempt(&receiver.grant, || {
+                            receiver.ledger_evidence(&wire, || receiver.resolves_peer(&peer))
+                        })
+                        .unwrap_or(Err(Rejected))
+                })
+                .await
             };
             let evidence = match lookup {
                 Ok(Ok(evidence)) => evidence,
@@ -400,7 +485,11 @@ impl<O: ChildInfoOwner> InternalSealedChildInfoHandler for Handler<O> {
                 Err(_) => return Unavailable,
             };
             if let ChildInfoEvidence::Transcript(reference) = &evidence {
-                match receiver.owner.has_committed(&receiver.grant, reference).await {
+                match receiver
+                    .owner
+                    .has_committed(&receiver.grant, reference)
+                    .await
+                {
                     Ok(true) => {}
                     Ok(false) => return Pending,
                     Err(()) => return Unavailable,
@@ -409,8 +498,8 @@ impl<O: ChildInfoOwner> InternalSealedChildInfoHandler for Handler<O> {
             tokio::task::spawn_blocking(move || {
                 receiver.sign_fenced(&wire, &evidence, || receiver.resolves_peer(&peer), false)
             })
-                .await
-                .unwrap_or(Unavailable)
+            .await
+            .unwrap_or(Unavailable)
         })
     }
 }
@@ -423,7 +512,9 @@ fn matches_receipt_evidence(proven: &ChildInfoEvidence, current: &ChildInfoEvide
             // without changing the exact archived result already checked.
             proven.item == current.item && proven.result_digest == current.result_digest
         }
-        (ChildInfoEvidence::Rejected(proven), ChildInfoEvidence::Rejected(current)) => proven == current,
+        (ChildInfoEvidence::Rejected(proven), ChildInfoEvidence::Rejected(current)) => {
+            proven == current
+        }
         _ => false,
     }
 }

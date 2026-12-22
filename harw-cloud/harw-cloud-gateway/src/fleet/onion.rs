@@ -205,7 +205,8 @@ async fn mount_protected_fleet(
         )?,
     );
     let id = OnionServiceId::new(runtime.local().node.clone())?;
-    let ingress = FleetOnionTransport::with_transport(runtime, &mut config, transport, OnionPlane::Client)?;
+    let ingress =
+        FleetOnionTransport::with_transport(runtime, &mut config, transport, OnionPlane::Client)?;
     role.launch(
         id,
         locator_generation,
@@ -284,7 +285,6 @@ impl FleetOnionTransport {
             transport,
             target,
             plane,
-
         })
     }
 

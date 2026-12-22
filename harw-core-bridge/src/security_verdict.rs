@@ -400,7 +400,11 @@ impl ObservedVerdictSink {
     /// Use the trusted host's verdict store and the active dispatch route.
     #[must_use]
     pub fn new(store: VerdictStore, metrics: Arc<DispatchMetrics>) -> Self {
-        Self { store, metrics, attempt: None }
+        Self {
+            store,
+            metrics,
+            attempt: None,
+        }
     }
 
     /// Scope the sink to the attempt recorded by the trusted dispatch owner.
@@ -409,7 +413,6 @@ impl ObservedVerdictSink {
         self.attempt = Some(attempt);
         self
     }
-
 }
 
 impl VerdictSink for ObservedVerdictSink {

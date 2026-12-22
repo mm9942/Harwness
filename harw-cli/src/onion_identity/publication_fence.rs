@@ -59,8 +59,8 @@ impl ClientPublicationFence {
         contains: impl FnOnce([u8; 32]) -> bool,
     ) -> Result<()> {
         self.require_owner()?;
-        let (file, mut marker) =
-            read_marker(&self.directory)?.ok_or("managed client Onion publication marker vanished")?;
+        let (file, mut marker) = read_marker(&self.directory)?
+            .ok_or("managed client Onion publication marker vanished")?;
         if self.anchor != Some(marker.anchor) {
             return Err("managed client Onion publication anchor changed");
         }
@@ -107,7 +107,13 @@ impl ClientPublicationFence {
                 }
                 sync_marker(&directory, &file)?;
             }
-            (Some(anchor), None) => write_marker(&directory, &Marker { anchor, active: anchor })?,
+            (Some(anchor), None) => write_marker(
+                &directory,
+                &Marker {
+                    anchor,
+                    active: anchor,
+                },
+            )?,
         }
         Ok(Self {
             _lease: lease,
@@ -123,7 +129,9 @@ impl ClientPublicationFence {
     #[cfg(feature = "onion")]
     fn require_owner(&self) -> Result<()> {
         let directory_error = "client Onion publication directory identity is unavailable";
-        let actual = open_directory(&self.path)?.metadata().map_err(|_| directory_error)?;
+        let actual = open_directory(&self.path)?
+            .metadata()
+            .map_err(|_| directory_error)?;
         let held = self.directory.metadata().map_err(|_| directory_error)?;
         if (actual.dev(), actual.ino()) != (held.dev(), held.ino())
             || !same_file_at(self.directory.as_fd(), Path::new(LEASE), &self._lease)
@@ -137,8 +145,8 @@ impl ClientPublicationFence {
 
 fn open_directory(remote: &Path) -> Result<File> {
     let root_path = Path::new("/");
-    let root = open_dir_nofollow(root_path)
-        .map_err(|_| "client Onion publication root is unavailable")?;
+    let root =
+        open_dir_nofollow(root_path).map_err(|_| "client Onion publication root is unavailable")?;
     let relative = remote
         .strip_prefix(root_path)
         .map_err(|_| "client Onion publication directory must be absolute")?;
@@ -166,8 +174,12 @@ fn read_marker(directory: &File) -> Result<Option<(File, Marker)>> {
         .map_err(|_| "client Onion publication marker is invalid")?;
     let (anchor, active) = bytes.split_at(32);
     let marker = Marker {
-        anchor: anchor.try_into().map_err(|_| "client Onion publication anchor is invalid")?,
-        active: active.try_into().map_err(|_| "client Onion active publication is invalid")?,
+        anchor: anchor
+            .try_into()
+            .map_err(|_| "client Onion publication anchor is invalid")?,
+        active: active
+            .try_into()
+            .map_err(|_| "client Onion active publication is invalid")?,
     };
     Ok(Some((file, marker)))
 }
@@ -211,7 +223,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn managed_profile_never_reopens_as_a_legacy_publisher() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn managed_profile_never_reopens_as_a_legacy_publisher()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let remote = directory.path().canonicalize()?;
         let legacy = ClientPublicationFence::legacy(&remote)?;

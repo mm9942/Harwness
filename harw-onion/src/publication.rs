@@ -1,9 +1,9 @@
 //! Metadata minted by the acceptor for an actual Onion publication.
 
 use std::fmt;
-use std::sync::{Arc, RwLock};
 #[cfg(feature = "service")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use tokio::sync::watch;
 
@@ -101,13 +101,21 @@ impl OnionPublication {
 
     #[cfg(feature = "service")]
     pub(crate) fn belongs_to(&self, permit: &Arc<()>) -> bool {
-        self.0.managed.as_ref().is_some_and(|managed| Arc::ptr_eq(managed, permit))
+        self.0
+            .managed
+            .as_ref()
+            .is_some_and(|managed| Arc::ptr_eq(managed, permit))
     }
 
     #[must_use]
     pub fn is_live(&self) -> bool {
         #[cfg(all(unix, feature = "protected-service"))]
-        if self.0.scope.as_ref().is_some_and(|scope| scope.is_cancelled()) {
+        if self
+            .0
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.is_cancelled())
+        {
             return false;
         }
         !*self.0.retired.borrow()
@@ -169,8 +177,9 @@ impl PublicationOwner {
         locator: OnionLocator,
         locator_generation: LocatorGeneration,
         managed: Option<Arc<()>>,
-        #[cfg(all(unix, feature = "protected-service"))]
-        scope: Option<tokio_util::sync::CancellationToken>,
+        #[cfg(all(unix, feature = "protected-service"))] scope: Option<
+            tokio_util::sync::CancellationToken,
+        >,
     ) -> Result<(Self, OnionPublication), OnionError> {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT_GENERATION
@@ -192,11 +201,20 @@ impl PublicationOwner {
             #[cfg(all(unix, feature = "protected-service"))]
             scope,
         }));
-        Ok((Self { retired: owner, retirement_order }, publication))
+        Ok((
+            Self {
+                retired: owner,
+                retirement_order,
+            },
+            publication,
+        ))
     }
 
     pub(crate) fn retire(&self) {
-        let _order = self.retirement_order.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _order = self
+            .retirement_order
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.retired.send_replace(true);
     }
 }

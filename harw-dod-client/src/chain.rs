@@ -537,9 +537,12 @@ impl ExecutionChainReport {
                     Ok,
                     "enabled (socket activation only, policy effect unknown)",
                 ),
-                WardenState::Disabled => {
-                    ChainItem::new("warden", Ready, Ok, "activation disabled, residual holds unknown")
-                }
+                WardenState::Disabled => ChainItem::new(
+                    "warden",
+                    Ready,
+                    Ok,
+                    "activation disabled, residual holds unknown",
+                ),
                 WardenState::Unknown => ChainItem::new("warden", Ready, Warn, "state unknown"),
             },
         };

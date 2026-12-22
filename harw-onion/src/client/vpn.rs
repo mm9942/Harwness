@@ -61,11 +61,14 @@ impl ProtectedOnionClient {
         config: &OnionClientConfig,
         protector: Arc<dyn RelaySocketProtector>,
     ) -> Result<Self, OnionError> {
-        let hub = create_with_protected_tcp(config, ProtectedTcp {
-            protector,
-            #[cfg(feature = "protected-service")]
-            retirement: None,
-        })?;
+        let hub = create_with_protected_tcp(
+            config,
+            ProtectedTcp {
+                protector,
+                #[cfg(feature = "protected-service")]
+                retirement: None,
+            },
+        )?;
         let apps = hub.isolated_client();
         Ok(Self { hub, apps })
     }
@@ -123,16 +126,27 @@ impl ProtectedOnionClient {
             timeout,
         )
         .await
-        .map(|io| crate::DialedOnionStream { io, locator: target.clone() })
+        .map(|io| crate::DialedOnionStream {
+            io,
+            locator: target.clone(),
+        })
     }
 
     /// Preserve the protected network owner, selected locator and isolation
     /// group through the authenticated application handshake.
     pub async fn dial_hub_sealed(
-        &self, target: &OnionLocator, scope: IsolationScope, timeout: Duration,
+        &self,
+        target: &OnionLocator,
+        scope: IsolationScope,
+        timeout: Duration,
     ) -> Result<crate::DialedIsolatedOnionStream, OnionError> {
-        self.dial_hub_isolated(target, scope, timeout).await
-            .map(|io| crate::DialedIsolatedOnionStream { io, locator: target.clone(), scope })
+        self.dial_hub_isolated(target, scope, timeout)
+            .await
+            .map(|io| crate::DialedIsolatedOnionStream {
+                io,
+                locator: target.clone(),
+                scope,
+            })
     }
 
     /// Dial the exact DoD locator in the protected Tor context.
@@ -143,7 +157,10 @@ impl ProtectedOnionClient {
     ) -> Result<crate::DialedDodOnionStream, OnionError> {
         self.dial_hub_isolated(target, IsolationScope::DOD, timeout)
             .await
-            .map(|io| crate::DialedDodOnionStream { io, locator: target.clone() })
+            .map(|io| crate::DialedDodOnionStream {
+                io,
+                locator: target.clone(),
+            })
     }
 
     /// Dial the exact Assistant locator using the protected relay sockets.
@@ -359,7 +376,13 @@ pub(crate) fn protected_publisher_client(
     protector: Arc<dyn RelaySocketProtector>,
     retirement: tokio_util::sync::CancellationToken,
 ) -> Result<Arc<ArtiProtectedClient>, OnionError> {
-    create_with_protected_tcp(config, ProtectedTcp { protector, retirement: Some(retirement) })
+    create_with_protected_tcp(
+        config,
+        ProtectedTcp {
+            protector,
+            retirement: Some(retirement),
+        },
+    )
 }
 
 fn create_with_protected_tcp(
@@ -367,8 +390,8 @@ fn create_with_protected_tcp(
     tcp: ProtectedTcp,
 ) -> Result<Arc<ArtiProtectedClient>, OnionError> {
     install_crypto_provider()?;
-    let runtime = TokioRustlsRuntime::current()
-        .map_err(|error| OnionError::Runtime(error.to_string()))?;
+    let runtime =
+        TokioRustlsRuntime::current().map_err(|error| OnionError::Runtime(error.to_string()))?;
     let runtime = runtime.with_tcp_provider(tcp);
     let mut config = client_config_builder(&config.state_dir, &config.cache_dir);
     // Arti's approximate tracked-memory quota is separate from application buffering.
@@ -510,7 +533,10 @@ mod tests {
         impl RelaySocketProtector for GatingProtection {
             fn protect(&self, socket: BorrowedFd<'_>) -> io::Result<()> {
                 let dup = std::net::TcpStream::from(socket.try_clone_to_owned()?);
-                assert!(dup.peer_addr().is_err(), "relay FD must not be connected at protection");
+                assert!(
+                    dup.peer_addr().is_err(),
+                    "relay FD must not be connected at protection"
+                );
                 self.count.fetch_add(1, Ordering::Relaxed);
                 if let Some(retire) = &self.retire {
                     retire.cancel();
@@ -523,23 +549,39 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let role = CancellationToken::new();
         let old_protection = Arc::new(GatingProtection {
-            count: AtomicUsize::new(0), retire: Some(role.clone()),
+            count: AtomicUsize::new(0),
+            retire: Some(role.clone()),
         });
-        let old = ProtectedTcp { protector: old_protection.clone(), retirement: Some(role) };
+        let old = ProtectedTcp {
+            protector: old_protection.clone(),
+            retirement: Some(role),
+        };
         assert!(matches!(
             old.connect(&addr, &()).await,
             Err(error) if error.kind() == io::ErrorKind::NotConnected
         ));
         assert_eq!(old_protection.count.load(Ordering::Relaxed), 1);
-        assert!(tokio::time::timeout(Duration::from_millis(10), listener.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), listener.accept())
+                .await
+                .is_err()
+        );
 
         let current_protection = Arc::new(GatingProtection {
-            count: AtomicUsize::new(0), retire: None,
+            count: AtomicUsize::new(0),
+            retire: None,
         });
-        let current = ProtectedTcp { protector: current_protection.clone(), retirement: Some(CancellationToken::new()) };
+        let current = ProtectedTcp {
+            protector: current_protection.clone(),
+            retirement: Some(CancellationToken::new()),
+        };
         let _stream = current.connect(&addr, &()).await.unwrap();
         assert_eq!(current_protection.count.load(Ordering::Relaxed), 1);
-        assert!(tokio::time::timeout(Duration::from_secs(1), listener.accept()).await.is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .is_ok()
+        );
     }
 
     #[cfg(feature = "protected-service")]

@@ -32,7 +32,10 @@ pub fn build_personal_uia_composer(
     resolver: Option<Arc<dyn SecretResolver + Send + Sync>>,
 ) -> RuntimeResult<PersonalUiaComposer> {
     instance.validate().map_err(|_| invalid_binding())?;
-    record.definition.validate().map_err(|_| invalid_binding())?;
+    record
+        .definition
+        .validate()
+        .map_err(|_| invalid_binding())?;
     if instance.key != record.instance
         || instance.coordinator.node != record.coordinator_node
         || instance.coordinator.key_fingerprint != record.coordinator_key
@@ -251,13 +254,25 @@ mod tests {
         let mut other = record.clone();
         other.instance.scope.user_id = "other-user".to_owned();
         assert!(matches!(
-            build_personal_uia_composer(&instance, &other, spec.clone(), model_source(&route), None),
+            build_personal_uia_composer(
+                &instance,
+                &other,
+                spec.clone(),
+                model_source(&route),
+                None
+            ),
             Err(RuntimeError::Trust { .. })
         ));
         let mut other = record.clone();
         other.model_route = None;
         assert!(matches!(
-            build_personal_uia_composer(&instance, &other, spec.clone(), model_source(&route), None),
+            build_personal_uia_composer(
+                &instance,
+                &other,
+                spec.clone(),
+                model_source(&route),
+                None
+            ),
             Err(RuntimeError::Provider { .. })
         ));
         let mut other = record.clone();
@@ -267,18 +282,33 @@ mod tests {
         };
         other.model_route = Some(other_route.clone());
         assert!(matches!(
-            build_personal_uia_composer(&instance, &other, spec.clone(), model_source(&other_route), None),
+            build_personal_uia_composer(
+                &instance,
+                &other,
+                spec.clone(),
+                model_source(&other_route),
+                None
+            ),
             Err(RuntimeError::Provider { .. })
         ));
         let mut other = record.clone();
         other.definition.digest = ContentDigest::of(b"other definition");
         assert!(matches!(
-            build_personal_uia_composer(&instance, &other, spec.clone(), model_source(&route), None),
+            build_personal_uia_composer(
+                &instance,
+                &other,
+                spec.clone(),
+                model_source(&route),
+                None
+            ),
             Err(RuntimeError::Trust { .. })
         ));
         let composer =
             build_personal_uia_composer(&instance, &record, spec, ModelSource::Configured, None)?;
-        assert_eq!(composer.binding().canonical_session, record.canonical_session);
+        assert_eq!(
+            composer.binding().canonical_session,
+            record.canonical_session
+        );
         assert!(composer.binding().instance == instance);
         assert!(composer.binding().definition == record.definition);
         assert_eq!(composer.binding().config_revision, record.config_revision);

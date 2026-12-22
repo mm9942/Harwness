@@ -1073,8 +1073,11 @@ async fn revocation_before_the_first_send_poll_reports_the_close_code() -> TestR
 
 #[tokio::test]
 async fn stale_private_reply_never_flushes_retained_payload() -> TestResult {
-    use std::{future::{Future as _, poll_fn}, task::Poll};
     use super::PrivateResponseGuard;
+    use std::{
+        future::{Future as _, poll_fn},
+        task::Poll,
+    };
 
     for block_first_poll in [false, true] {
         let (server, client) = tokio::io::duplex(1);
@@ -1083,15 +1086,23 @@ async fn stale_private_reply_never_flushes_retained_payload() -> TestResult {
         let authority = Arc::new(std::sync::Mutex::new(block_first_poll));
         let current = authority.clone();
         let guard = PrivateResponseGuard::new(move |transmit| {
-            let allowed = current.try_lock().map_err(|_| harw_protocol::PortError::Revoked)?;
-            if *allowed { transmit() } else { Err(harw_protocol::PortError::Revoked) }
+            let allowed = current
+                .try_lock()
+                .map_err(|_| harw_protocol::PortError::Revoked)?;
+            if *allowed {
+                transmit()
+            } else {
+                Err(harw_protocol::PortError::Revoked)
+            }
         });
         let (retirement, retired) = watch::channel(None);
         let result = {
             let mut shutdown = std::pin::pin!(std::future::pending());
             let mut writing = std::pin::pin!(super::send_with_guard(
                 &mut server,
-                Ok(Message::Text("private Assistant history and receipt".into())),
+                Ok(Message::Text(
+                    "private Assistant history and receipt".into()
+                )),
                 Duration::from_secs(2),
                 None,
                 &retirement,
@@ -1102,13 +1113,17 @@ async fn stale_private_reply_never_flushes_retained_payload() -> TestResult {
                 poll_fn(|cx| {
                     assert!(writing.as_mut().poll(cx).is_pending());
                     Poll::Ready(())
-                }).await;
+                })
+                .await;
                 let mut live = authority.try_lock().expect("authority released on Pending");
                 *live = false;
             }
             writing.await
         };
-        assert!(matches!(result, Err(ConnectionEnd::Closed(CloseReason::Revoked))));
+        assert!(matches!(
+            result,
+            Err(ConnectionEnd::Closed(CloseReason::Revoked))
+        ));
         assert_eq!(*retired.borrow(), Some(CloseReason::Revoked));
         drop(server);
         assert!(!matches!(client.next().await, Some(Ok(Message::Text(_)))));
@@ -1454,8 +1469,16 @@ async fn dod_decision_gate_closes_when_websocket_peer_disconnects() -> TestResul
         let _ = gate_tx.send(gate);
     });
     let (_shutdown, shutdown) = watch::channel(false);
-    let task = tokio::spawn(serve_connection_with(server, ports, WsLimits::default(), shutdown));
-    let gate = gate_rx.recv().await.ok_or("carrier did not bind DoD gate")?;
+    let task = tokio::spawn(serve_connection_with(
+        server,
+        ports,
+        WsLimits::default(),
+        shutdown,
+    ));
+    let gate = gate_rx
+        .recv()
+        .await
+        .ok_or("carrier did not bind DoD gate")?;
     let mut decisions = 0;
     let mut decide = || {
         decisions += 1;
@@ -1465,7 +1488,10 @@ async fn dod_decision_gate_closes_when_websocket_peer_disconnects() -> TestResul
 
     drop(client);
     let end = tokio::time::timeout(std::time::Duration::from_secs(2), task).await??;
-    assert!(matches!(end, ConnectionEnd::PeerClosed | ConnectionEnd::Transport(_)));
+    assert!(matches!(
+        end,
+        ConnectionEnd::PeerClosed | ConnectionEnd::Transport(_)
+    ));
     assert!(matches!(gate(&mut decide), Err(PortError::Revoked)));
     assert_eq!(decisions, 1);
     Ok(())

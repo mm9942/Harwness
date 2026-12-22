@@ -1309,7 +1309,9 @@ async fn check_issued_agent_export() -> TestResult {
     let mut observer = attach(&owner, &session).await?;
     let mut unrelated = attach(&owner, &other).await?;
     for stream in [&mut observer, &mut unrelated] {
-        while let Ok(Ok(Some(_))) = tokio::time::timeout(Duration::from_millis(20), stream.next()).await {}
+        while let Ok(Ok(Some(_))) =
+            tokio::time::timeout(Duration::from_millis(20), stream.next()).await
+        {}
     }
     let port = Arc::new(enrollment.admit(&caller, *caller_key.as_bytes(), &proof)?);
     let hello = HelloParams {
@@ -1383,12 +1385,23 @@ async fn check_issued_agent_export() -> TestResult {
         result.result,
         ToolCallResult::success(json!({"text":"scoped file", "truncated": false}))
     );
-    assert!(tokio::time::timeout(Duration::from_millis(20), observer.next())
-        .await.is_err(), "standalone payload/IDs were published to an ordinary session");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), observer.next())
+            .await
+            .is_err(),
+        "standalone payload/IDs were published to an ordinary session"
+    );
     other_socket.retire();
-    assert!(tokio::time::timeout(Duration::from_millis(20), unrelated.next())
-        .await.is_err(), "standalone disconnect changed an unrelated session");
-    assert!(port.current(), "retirement affected another admitted connection");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), unrelated.next())
+            .await
+            .is_err(),
+        "standalone disconnect changed an unrelated session"
+    );
+    assert!(
+        port.current(),
+        "retirement affected another admitted connection"
+    );
     assert!(matches!(
         port.call_bound_tool(valid).await,
         Err(PortError::Denied(_))
@@ -1446,16 +1459,23 @@ async fn check_issued_agent_export() -> TestResult {
     release_worker.send(())?;
     worker.await?;
     assert!(matches!(queued.await?, Err(PortError::Revoked)));
-    assert!(worker_checked.load(Ordering::Acquire),
-        "the queued filesystem work started without checking its current authority");
-    assert!(matches!(port.list_scoped_tools().await, Err(PortError::Revoked)));
+    assert!(
+        worker_checked.load(Ordering::Acquire),
+        "the queued filesystem work started without checking its current authority"
+    );
+    assert!(matches!(
+        port.list_scoped_tools().await,
+        Err(PortError::Revoked)
+    ));
     let narrowed = enrollment.admit(&caller, *caller_key.as_bytes(), &proof)?;
-    narrowed.hello_agent_tools(HelloParams {
-        client_label: "runtime".into(),
-        wire_minor: 2,
-        features: vec![FEATURE.into()],
-        requested_caps: Some(ClientCaps::TOOL_CALL),
-    }).await?;
+    narrowed
+        .hello_agent_tools(HelloParams {
+            client_label: "runtime".into(),
+            wire_minor: 2,
+            features: vec![FEATURE.into()],
+            requested_caps: Some(ClientCaps::TOOL_CALL),
+        })
+        .await?;
     assert!(narrowed.list_scoped_tools().await?.tools.is_empty());
     active.store(false, Ordering::Release);
     assert!(matches!(

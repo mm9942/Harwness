@@ -16,8 +16,8 @@ use time::OffsetDateTime;
 
 use crate::authority::AuthorityCeiling;
 use crate::ids::{DefinitionId, Version};
-use crate::roles::AgentRoleId;
 use crate::persona::PersonaDefinition;
+use crate::roles::AgentRoleId;
 
 /// Vollständig aufgelöste Agentendefinition (§17 Compiler-Ergebnis).
 ///

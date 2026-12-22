@@ -1,8 +1,8 @@
 //! Opt-in desktop Session carrier acceptance through two real Arti publishers.
 
-use super::*;
 #[cfg(feature = "live-onion-terminal-rollover")]
 use super::live_desktop_terminal_cutover as terminal;
+use super::*;
 use aws_lc_rs::signature::ML_DSA_87_SIGNING;
 use harw_node_listener::rollover::{
     CommitReceiptAction, CommittedRoutes, RolloverAdmissionOwner, RolloverProbeOwner,
@@ -16,19 +16,19 @@ use harw_onion::{
 use harw_protocol::channel::{CLIENT_ONION_SERVICE, ClientChannel};
 use harw_protocol::onion_rollover::{
     CommittedAck, DecisionKind, HandoverProgress, HandoverState, ML_DSA_87_SIGNATURE_BYTES,
-    RolloverPlane, RouteDecision, RouteOffer, RouteScope, RouteVersion, SignedDecision, SignedOffer,
-    VERSION, digest,
+    RolloverPlane, RouteDecision, RouteOffer, RouteScope, RouteVersion, SignedDecision,
+    SignedOffer, VERSION, digest,
 };
 use harw_protocol::session_wire::{AttachParams, CreateParams, DEFAULT_TAIL_ITEMS, SessionSummary};
 use harw_protocol::{
-    ContentPart, Cursor, FrameSource, SessionFrame, SessionPort, StreamProfile, TurnEvent, TurnItem,
-    UserMessageItem,
+    ContentPart, Cursor, FrameSource, SessionFrame, SessionPort, StreamProfile, TurnEvent,
+    TurnItem, UserMessageItem,
 };
 use harw_session_host::ClientIdentity;
 use harw_session_host::membership::{UserMembershipResolver, VerifiedUserMembership};
 use harw_session_remote::rollover::{
-    CheckpointOwner, LocatorAuthority, MountedRollover, PinCheckpoint, PinMount, RolloverEnrollment,
-    RolloverError,
+    CheckpointOwner, LocatorAuthority, MountedRollover, PinCheckpoint, PinMount,
+    RolloverEnrollment, RolloverError,
 };
 use harw_session_remote::{
     ConnectCancellation, ConnectOptions, ConnectionProfile, OnionConnector, RemotePort,
@@ -63,7 +63,8 @@ impl IdentityMapper for MemberMapper {
     }
 
     fn dod_owner_current(&self, identity: &ClientIdentity) -> bool {
-        identity.principal.tier() == PermissionTier::Owner && self.client_domain_identity_current(identity)
+        identity.principal.tier() == PermissionTier::Owner
+            && self.client_domain_identity_current(identity)
     }
 
     #[cfg(feature = "live-onion-operator-rollover")]
@@ -103,12 +104,16 @@ impl IdentityMapper for MemberMapper {
 }
 
 impl UserMembershipResolver for MemberMapper {
-    fn binding_is_current(&self,binding:&VerifiedUserMembership)->Result<bool,harw_session_host::HostError>{
-        Ok(binding==&self.member)
+    fn binding_is_current(
+        &self,
+        binding: &VerifiedUserMembership,
+    ) -> Result<bool, harw_session_host::HostError> {
+        Ok(binding == &self.member)
     }
 
     fn with_endpoint_members(
-        &self, members: &[VerifiedUserMembership],
+        &self,
+        members: &[VerifiedUserMembership],
         write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
     ) -> Result<(), harw_protocol::PortError> {
         if members != std::slice::from_ref(&self.member) {
@@ -121,7 +126,10 @@ impl UserMembershipResolver for MemberMapper {
         &self,
         identity: &ClientIdentity,
     ) -> Result<Option<VerifiedUserMembership>, harw_session_host::HostError> {
-        Ok(self.registry.enrolled_human_identity(identity).then(|| self.member.clone()))
+        Ok(self
+            .registry
+            .enrolled_human_identity(identity)
+            .then(|| self.member.clone()))
     }
 
     fn resolve_rollover(
@@ -141,7 +149,10 @@ struct TestFloor(Mutex<Option<PinCheckpoint>>);
 
 impl CheckpointOwner for TestFloor {
     fn current(&self, _: &RouteScope) -> Result<Option<PinCheckpoint>, RolloverError> {
-        self.0.lock().map(|floor| *floor).map_err(|_| RolloverError::Checkpoint)
+        self.0
+            .lock()
+            .map(|floor| *floor)
+            .map_err(|_| RolloverError::Checkpoint)
     }
 
     fn compare_and_set(
@@ -160,7 +171,9 @@ impl CheckpointOwner for TestFloor {
 }
 
 fn now_ms() -> TestResult<u64> {
-    Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)
+    Ok(u64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+    )?)
 }
 
 fn sign(authority: &PqdsaKeyPair, transcript: &[u8]) -> TestResult<Vec<u8>> {
@@ -170,14 +183,26 @@ fn sign(authority: &PqdsaKeyPair, transcript: &[u8]) -> TestResult<Vec<u8>> {
     Ok(signature)
 }
 
-fn spec(base: &Path, tag: &str, generation: LocatorGeneration, budget: usize) -> TestResult<OnionServiceSpec> {
-    let mut config = OnionServerConfig::new(base.join(tag).join("state"), base.join(tag).join("cache"));
+fn spec(
+    base: &Path,
+    tag: &str,
+    generation: LocatorGeneration,
+    budget: usize,
+) -> TestResult<OnionServiceSpec> {
+    let mut config =
+        OnionServerConfig::new(base.join(tag).join("state"), base.join(tag).join("cache"));
     config.nickname = tag.into();
     config.limits = AcceptLimits {
-        max_circuits: budget, max_streams: budget, max_streams_per_circuit: 4, ..AcceptLimits::default()
+        max_circuits: budget,
+        max_streams: budget,
+        max_streams_per_circuit: 4,
+        ..AcceptLimits::default()
     };
     for path in [&config.state_dir, &config.cache_dir] {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
     }
     config.expected_locator = Some(OnionServer::provision_identity(&config)?);
     Ok(OnionServiceSpec {
@@ -234,21 +259,33 @@ async fn next_message(
     }).await?
 }
 
-async fn chat_port(owner: &Arc<MountedRollover>, cancel: &ConnectCancellation) -> TestResult<RemotePort> {
-    let connection = owner.acquire_channel(
-        ClientChannel::Session,
-        b"desktop-attach",
-        ConnectOptions::new("desktop"),
-        tokio::time::Instant::now() + NETWORK,
-        cancel,
-    ).await?;
-    Ok(RemotePort::from_rollover_session(connection, Arc::clone(owner)))
+async fn chat_port(
+    owner: &Arc<MountedRollover>,
+    cancel: &ConnectCancellation,
+) -> TestResult<RemotePort> {
+    let connection = owner
+        .acquire_channel(
+            ClientChannel::Session,
+            b"desktop-attach",
+            ConnectOptions::new("desktop"),
+            tokio::time::Instant::now() + NETWORK,
+            cancel,
+        )
+        .await?;
+    Ok(RemotePort::from_rollover_session(
+        connection,
+        Arc::clone(owner),
+    ))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Tor reachability and two temporary real Arti publishers"]
 async fn desktop_chat_replays_only_unseen_transcript_after_signed_cutover() -> TestResult {
-    exercise_signed_cutover(#[cfg(feature = "live-onion-terminal-rollover")] None).await
+    exercise_signed_cutover(
+        #[cfg(feature = "live-onion-terminal-rollover")]
+        None,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -271,13 +308,15 @@ async fn desktop_chat_renews_files_and_recovers_one_independent_dod_answer() -> 
         true,
         #[cfg(feature = "live-onion-terminal-rollover")]
         None,
-    ).await
+    )
+    .await
 }
 
 #[cfg(feature = "live-onion-operator-rollover")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires Tor and disposable non-root VM with Files admin, Terminal and fixed test command launchers"]
-async fn desktop_chat_isolates_files_answer_command_and_terminal_input_through_cutover() -> TestResult {
+async fn desktop_chat_isolates_files_answer_command_and_terminal_input_through_cutover()
+-> TestResult {
     run_cutover(true, true, Some(terminal::Launcher::from_env()?)).await
 }
 
@@ -299,8 +338,13 @@ async fn run_cutover(
     #[cfg(feature = "live-onion-terminal-rollover")] launcher: Option<terminal::Launcher>,
 ) -> TestResult {
     let base = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700)).tempdir()?;
-    let tier = if with_channels { PermissionTier::Owner } else { PermissionTier::Operator };
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let tier = if with_channels {
+        PermissionTier::Owner
+    } else {
+        PermissionTier::Operator
+    };
     let mut device = record("node-a", "dev-1", tier);
     device.approve_optin = with_approval;
     DeviceRegistry::new(base.path()).enroll(&device)?;
@@ -338,14 +382,25 @@ async fn run_cutover(
         )?
     });
     host.install_user_memberships(mapper.clone())?;
-    let channels = with_channels.then(|| {
-        channels::Installed::mount(&host, base.path(), &gateway.id, &member,
-            node_key_fingerprint(&gateway.identity.public_key).ok_or("publisher pin")?)
-    }).transpose()?;
+    let channels = with_channels
+        .then(|| {
+            channels::Installed::mount(
+                &host,
+                base.path(),
+                &gateway.id,
+                &member,
+                node_key_fingerprint(&gateway.identity.public_key).ok_or("publisher pin")?,
+            )
+        })
+        .transpose()?;
     let mut server_pins = PinnedPeers::new();
     server_pins.pin_identity(&desktop.identity)?;
     let listener = NodeListener::new(
-        NodeTransportServer::new(gateway.local.clone(), Arc::new(server_pins), ServerOptions::default())?,
+        NodeTransportServer::new(
+            gateway.local.clone(),
+            Arc::new(server_pins),
+            ServerOptions::default(),
+        )?,
         host,
         mapper,
         WsLimits::default(),
@@ -361,7 +416,10 @@ async fn run_cutover(
     let (listener, terminal_probe) = match launcher {
         Some(launcher) => {
             let (listener, probe) = launcher.mount(
-                listener, &base.path().join("terminal-broker"), gateway.id.clone(), &member,
+                listener,
+                &base.path().join("terminal-broker"),
+                gateway.id.clone(),
+                &member,
             )?;
             (listener, Some(probe))
         }
@@ -372,16 +430,34 @@ async fn run_cutover(
     // Two Chat streams, SessionQuery, the monitor, the signed probe and
     // independent application channels can all overlap in this variant.
     let per_publisher = if with_channels { 16 } else { 6 };
-    let previous_spec = spec(base.path(), "chat-primary", LocatorGeneration::FIRST, per_publisher)?;
-    let successor_spec = spec(base.path(), "chat-successor", successor_generation, per_publisher)?;
-    let genesis = previous_spec.config.expected_locator.clone().ok_or("primary locator")?;
-    let prior = RouteVersion { generation: 1, locator: genesis.to_string() };
+    let previous_spec = spec(
+        base.path(),
+        "chat-primary",
+        LocatorGeneration::FIRST,
+        per_publisher,
+    )?;
+    let successor_spec = spec(
+        base.path(),
+        "chat-successor",
+        successor_generation,
+        per_publisher,
+    )?;
+    let genesis = previous_spec
+        .config
+        .expected_locator
+        .clone()
+        .ok_or("primary locator")?;
+    let prior = RouteVersion {
+        generation: 1,
+        locator: genesis.to_string(),
+    };
     let scope = RouteScope {
         deployment: "desktop-fixture".into(),
         service: CLIENT_ONION_SERVICE.into(),
         plane: RolloverPlane::Client,
         node: gateway.id.to_string(),
-        transport_fingerprint: node_key_fingerprint(&gateway.identity.public_key).ok_or("server key")?,
+        transport_fingerprint: node_key_fingerprint(&gateway.identity.public_key)
+            .ok_or("server key")?,
         tenant: member.tenant.to_string(),
         recipient_node: member.node.to_string(),
         recipient_fingerprint: member.key_fingerprint,
@@ -403,7 +479,10 @@ async fn run_cutover(
         },
     )?;
     let inventory = OnionServiceManager::new(
-        OnionAggregateLimits { circuits: 2 * per_publisher, streams: 2 * per_publisher },
+        OnionAggregateLimits {
+            circuits: 2 * per_publisher,
+            streams: 2 * per_publisher,
+        },
         [previous_spec.clone()],
     )?;
     let primary = inventory.start(&previous_spec.id, |_| {}, {
@@ -418,7 +497,10 @@ async fn run_cutover(
             }
         }
     })?;
-    let primary_publication = primary.wait_published(NETWORK).await.ok_or("primary publication")?;
+    let primary_publication = primary
+        .wait_published(NETWORK)
+        .await
+        .ok_or("primary publication")?;
     let authority = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)?;
     // Distinct at enrollment, but the signed successor will share the
     // Hub's Onion identity. A different virtual port cannot isolate it.
@@ -440,36 +522,47 @@ async fn run_cutover(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     };
-    let profile = ConnectionProfile::from_json(&serde_json::json!({
-        "version": 1,
-        "label": "desktop",
-        "server_node_id": gateway.id.as_str(),
-        "server_public_key_hex": public(&gateway),
-        "onion": prior.locator,
-        "owner_status_hub": {
-            "node_id": hub.id.as_str(),
-            "public_key_hex": public(&hub),
-            "onion": format!("{}:{hub_port}", successor_locator.host()),
-        },
-    }).to_string())?;
+    let profile = ConnectionProfile::from_json(
+        &serde_json::json!({
+            "version": 1,
+            "label": "desktop",
+            "server_node_id": gateway.id.as_str(),
+            "server_public_key_hex": public(&gateway),
+            "onion": prior.locator,
+            "owner_status_hub": {
+                "node_id": hub.id.as_str(),
+                "public_key_hex": public(&hub),
+                "onion": format!("{}:{hub_port}", successor_locator.host()),
+            },
+        })
+        .to_string(),
+    )?;
     let enrolled_authority = LocatorAuthority::from_trusted_key(
         scope.authority_id.clone(),
         scope.authority_version,
         authority.public_key().as_ref().to_vec(),
     )?;
     let enrollment = RolloverEnrollment::from_trusted_profile(
-        scope.clone(), &profile, &desktop.identity, enrolled_authority, LocatorGeneration::FIRST,
+        scope.clone(),
+        &profile,
+        &desktop.identity,
+        enrolled_authority,
+        LocatorGeneration::FIRST,
     )?;
     let mut client_pins = PinnedPeers::new();
     client_pins.pin_identity(&gateway.identity)?;
     let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
-        base.path().join("dial/state"), base.path().join("dial/cache"),
+        base.path().join("dial/state"),
+        base.path().join("dial/cache"),
     ))?);
     let client_pins = Arc::new(client_pins);
     let connector =
         OnionConnector::with_client(desktop.local.clone(), client_pins.clone(), client.clone());
     let owner = Arc::new(connector.mount_rollover(
-        &base.path().join("client-pin"), enrollment, Arc::new(TestFloor::default()), PinMount::ProvisionIfAbsent,
+        &base.path().join("client-pin"),
+        enrollment,
+        Arc::new(TestFloor::default()),
+        PinMount::ProvisionIfAbsent,
     )?);
     let cancel = ConnectCancellation::new();
     let old = chat_port(&owner, &cancel)
@@ -489,9 +582,12 @@ async fn run_cutover(
         )
         .await?,
     );
-    let session = predecessor_wire.create(CreateParams {
-        title: Some("signed Chat fixture".into()), ..CreateParams::default()
-    }).await?;
+    let session = predecessor_wire
+        .create(CreateParams {
+            title: Some("signed Chat fixture".into()),
+            ..CreateParams::default()
+        })
+        .await?;
     append_message(&transcripts, &session, 0, "already displayed")?;
     let attachment = AttachParams {
         session_id: session.session_id.clone(),
@@ -549,16 +645,26 @@ async fn run_cutover(
         not_before_ms: timestamp,
         expires_at_ms: timestamp + 30 * 60 * 1000,
     };
-    let signed_offer = SignedOffer { signature: sign(&authority, &offer.transcript()?)?, offer };
+    let signed_offer = SignedOffer {
+        signature: sign(&authority, &offer.transcript()?)?,
+        offer,
+    };
     let offer_digest = signed_offer.offer.commitment()?;
     let candidate = signed_offer.offer.candidate.clone();
     let (probe, route) = RolloverProbeOwner::authorize(
-        &scope, authority.public_key().as_ref(), root, signed_offer.clone(),
+        &scope,
+        authority.public_key().as_ref(),
+        root,
+        signed_offer.clone(),
     )?;
     let mut handover = HandoverState {
         offer: signed_offer,
         decision: None,
-        progress: HandoverProgress { required: 1, staged: 0, committed: 0 },
+        progress: HandoverProgress {
+            required: 1,
+            staged: 0,
+            committed: 0,
+        },
     };
     admission.replace_durable_routes(CommittedRoutes {
         active: prior.clone(),
@@ -568,18 +674,30 @@ async fn run_cutover(
         handover: Some(handover.clone()),
         completed: Arc::from([]),
     });
-    let successor = inventory.start_candidate(&primary_publication, LocatorGeneration::FIRST, successor_spec, |_| {}, {
-        let intake = listener.intake();
-        move |stream| {
-            let (intake, gate, route) = (intake.clone(), gate.clone(), route.clone());
-            async move {
-                if let Err(error) = intake.serve_managed_rollover(stream, gate, Some(route), RPC).await {
-                    eprintln!("fixture successor stream: {error:?}");
+    let successor = inventory.start_candidate(
+        &primary_publication,
+        LocatorGeneration::FIRST,
+        successor_spec,
+        |_| {},
+        {
+            let intake = listener.intake();
+            move |stream| {
+                let (intake, gate, route) = (intake.clone(), gate.clone(), route.clone());
+                async move {
+                    if let Err(error) = intake
+                        .serve_managed_rollover(stream, gate, Some(route), RPC)
+                        .await
+                    {
+                        eprintln!("fixture successor stream: {error:?}");
+                    }
                 }
             }
-        }
-    })?;
-    let successor_publication = successor.wait_published(NETWORK).await.ok_or("successor publication")?;
+        },
+    )?;
+    let successor_publication = successor
+        .wait_published(NETWORK)
+        .await
+        .ok_or("successor publication")?;
     let deadline = tokio::time::Instant::now() + NETWORK;
     loop {
         let staged = owner
@@ -588,7 +706,10 @@ async fn run_cutover(
             .map_err(|e| format!("signed candidate staging: {e}"))?;
         assert_eq!(staged.active_generation, LocatorGeneration::FIRST);
         if let Some(observation) = probe.staged()
-            && observation.receipt(offer_digest, &successor_publication).await.is_some()
+            && observation
+                .receipt(offer_digest, &successor_publication)
+                .await
+                .is_some()
         {
             break;
         }
@@ -605,13 +726,18 @@ async fn run_cutover(
             let result = match action {
                 CommitReceiptAction::Confirm(evidence) => match evidence.verify().await {
                     Some(ack) => serde_json::to_vec(ack).map_err(|_| ()).and_then(|bytes| {
-                        harw_fsutil::write_atomic(&receipt_path, &bytes, harw_fsutil::AtomicWriteOptions::private())
-                            .map_err(|_| ())?;
+                        harw_fsutil::write_atomic(
+                            &receipt_path,
+                            &bytes,
+                            harw_fsutil::AtomicWriteOptions::private(),
+                        )
+                        .map_err(|_| ())?;
                         Ok(Some(ack.clone()))
                     }),
                     None => Err(()),
                 },
-                CommitReceiptAction::Read(id) => Ok(std::fs::read(&receipt_path).ok()
+                CommitReceiptAction::Read(id) => Ok(std::fs::read(&receipt_path)
+                    .ok()
                     .and_then(|bytes| CommittedAck::from_wire(&bytes).ok())
                     .filter(|ack| ack.commitment().ok() == Some(id))),
             };
@@ -645,9 +771,14 @@ async fn run_cutover(
     };
     // The raw interactive visit must still answer immediately before the
     // decision. Query the parked session separately on SessionQuery.
-    let (active, frames) = tokio::time::timeout(RPC, predecessor_wire.attach(AttachParams {
-        from: Some(shown), ..resume.clone()
-    })).await??;
+    let (active, frames) = tokio::time::timeout(
+        RPC,
+        predecessor_wire.attach(AttachParams {
+            from: Some(shown),
+            ..resume.clone()
+        }),
+    )
+    .await??;
     assert_eq!(active.head.generation, shown.generation);
     tokio::time::timeout(RPC, predecessor_wire.detach(session.session_id.clone())).await??;
     drop(frames);
@@ -684,7 +815,10 @@ async fn run_cutover(
         decision_epoch: 1,
         kind: DecisionKind::Commit { drain_until_ms },
     };
-    handover.decision = Some(SignedDecision { signature: sign(&authority, &decision.transcript()?)?, decision });
+    handover.decision = Some(SignedDecision {
+        signature: sign(&authority, &decision.transcript()?)?,
+        decision,
+    });
     handover.progress.staged = 1;
     admission.replace_durable_routes(CommittedRoutes {
         active: candidate,
@@ -700,9 +834,18 @@ async fn run_cutover(
         .map_err(|e| format!("signed Client commit and confirmation: {e}"))?;
     assert_eq!(committed.active_generation, successor_generation);
     assert!(committed.commit_confirmed);
-    assert!(primary_publication.is_live(), "the old publisher may still be draining");
-    assert!(old.connection().route_retired(), "the old route was not retired locally");
-    assert!(!old.connection().peer_revoked(), "locator retirement was misreported as device revocation");
+    assert!(
+        primary_publication.is_live(),
+        "the old publisher may still be draining"
+    );
+    assert!(
+        old.connection().route_retired(),
+        "the old route was not retired locally"
+    );
+    assert!(
+        !old.connection().peer_revoked(),
+        "locator retirement was misreported as device revocation"
+    );
     let retired = harw_protocol::PortError::Transport("channel route retired".into());
     assert_eq!(
         tokio::time::timeout(RPC, old_frames.next()).await?.err(),

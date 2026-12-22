@@ -23,7 +23,7 @@ pub(crate) struct Journal {
     writer: File,
     signer: LocatorSigner,
     genesis: RouteVersion,
-    genesis_high_water:u64,
+    genesis_high_water: u64,
     floor: Digest,
     uncertain: bool,
 }
@@ -125,26 +125,29 @@ impl Journal {
         floor: Digest,
         provision: bool,
     ) -> Result<Self> {
-        let initial=genesis.generation;
-        Self::open_recipient_at(path,signer,genesis,initial,floor,provision)
+        let initial = genesis.generation;
+        Self::open_recipient_at(path, signer, genesis, initial, floor, provision)
     }
 
     pub(super) fn open_recipient_at(
-        path:&Path,
-        signer:LocatorSigner,
-        genesis:RouteVersion,
-        genesis_high_water:u64,
-        floor:Digest,
-        provision:bool,
-    )->Result<Self> {
-        if genesis.generation==0 || genesis_high_water<genesis.generation {
+        path: &Path,
+        signer: LocatorSigner,
+        genesis: RouteVersion,
+        genesis_high_water: u64,
+        floor: Digest,
+        provision: bool,
+    ) -> Result<Self> {
+        if genesis.generation == 0 || genesis_high_water < genesis.generation {
             return Err("invalid rollover enrollment generation or floor");
         }
         let directory = PrivateDirectory::open(path)?;
         // A second journal cannot sign concurrently with the same authority.
         // Read-only checks by enrollment and independent recipients remain possible.
         signer.require_custody()?;
-        signer.custody.try_lock().map_err(|_| "locator signing authority already in use")?;
+        signer
+            .custody
+            .try_lock()
+            .map_err(|_| "locator signing authority already in use")?;
         if directory.file(WITHDRAWN)?.is_some() {
             return Err("this controller was withdrawn and requires independent re-enrollment");
         }
@@ -380,7 +383,10 @@ impl Journal {
         {
             return Err("rollover candidate publication changed");
         }
-        let commitment = offer.offer.commitment().map_err(|_| "invalid locator offer")?;
+        let commitment = offer
+            .offer
+            .commitment()
+            .map_err(|_| "invalid locator offer")?;
         let (challenge, checkpoint, observed_at_ms) = request
             .receipt(commitment, candidate)
             .ok_or("no current authenticated Agent candidate receipt")?;
@@ -394,7 +400,9 @@ impl Journal {
             };
         };
         let now = now_ms()?;
-        if now.checked_sub(observed_at_ms).is_none_or(|age| age > STAGE_FRESHNESS_MS)
+        if now
+            .checked_sub(observed_at_ms)
+            .is_none_or(|age| age > STAGE_FRESHNESS_MS)
             || !offer.offer.is_live(now)
         {
             return Err("rollover staging proof is stale");
@@ -488,15 +496,24 @@ impl Journal {
         let (doc, _, view) = self.editable(expected)?;
         let offer = doc.pending.ok_or("group reservation absent")?;
         if !matches_publication(self.scope(), &view.active, primary)
-            || offer.offer != pending || doc.staged.as_ref() != Some(&stage)
-            || !pending.is_live(decided_at_ms) || decided_at_ms > now_ms()?
+            || offer.offer != pending
+            || doc.staged.as_ref() != Some(&stage)
+            || !pending.is_live(decided_at_ms)
+            || decided_at_ms > now_ms()?
             || decided_at_ms < stage.observed_at_ms
-            || drain_until_ms.checked_sub(decided_at_ms).is_none_or(|ms| ms > MAX_OFFER_LIFETIME_MS)
+            || drain_until_ms
+                .checked_sub(decided_at_ms)
+                .is_none_or(|ms| ms > MAX_OFFER_LIFETIME_MS)
         {
             return Err("group commit lacks a current stage or matching deadline");
         }
         require_live_client_stage(staging, candidate, &pending, stage.observed_at_ms)?;
-        self.sign_decision(&offer, &view, decided_at_ms, DecisionKind::Commit { drain_until_ms })
+        self.sign_decision(
+            &offer,
+            &view,
+            decided_at_ms,
+            DecisionKind::Commit { drain_until_ms },
+        )
     }
 
     pub(super) fn finalize_group_commit(
@@ -540,8 +557,13 @@ impl Journal {
         {
             return Err("Agent rollover publication changed before commit");
         }
-        let commitment = offer.offer.commitment().map_err(|_| "invalid Agent locator offer")?;
-        let Some((challenge, checkpoint, Some(observed_at_ms))) = request.receipt(commitment, candidate) else {
+        let commitment = offer
+            .offer
+            .commitment()
+            .map_err(|_| "invalid Agent locator offer")?;
+        let Some((challenge, checkpoint, Some(observed_at_ms))) =
+            request.receipt(commitment, candidate)
+        else {
             return Err("Agent rollover needs a live authenticated stage submission");
         };
         let stage = StageReceipt {
@@ -554,12 +576,16 @@ impl Journal {
             return Err("Agent rollover lacks the original durable stage receipt");
         }
         let now = now_ms()?;
-        if now.checked_sub(observed_at_ms).is_none_or(|age| age > STAGE_FRESHNESS_MS)
+        if now
+            .checked_sub(observed_at_ms)
+            .is_none_or(|age| age > STAGE_FRESHNESS_MS)
             || !offer.offer.is_live(now)
         {
             return Err("Agent rollover stage receipt is stale");
         }
-        let drain_until_ms = now.checked_add(drain_ms).ok_or("Agent drain deadline exhausted")?;
+        let drain_until_ms = now
+            .checked_add(drain_ms)
+            .ok_or("Agent drain deadline exhausted")?;
         self.finish_checked(
             expected,
             now,
@@ -646,7 +672,13 @@ impl Journal {
         Ok(decision)
     }
 
-    fn sign_decision(&self, offer: &SignedOffer, view: &View, now: u64, kind: DecisionKind) -> Result<SignedDecision> {
+    fn sign_decision(
+        &self,
+        offer: &SignedOffer,
+        view: &View,
+        now: u64,
+        kind: DecisionKind,
+    ) -> Result<SignedDecision> {
         self.signer.decision(
             offer,
             RouteDecision {
@@ -706,12 +738,17 @@ impl Journal {
         if request.is_lookup() {
             return Err("Agent confirmation lookup cannot write a receipt");
         }
-        let ack = request.acknowledgement().ok_or("Agent confirmation authority retired")?;
+        let ack = request
+            .acknowledgement()
+            .ok_or("Agent confirmation authority retired")?;
         if ack.scope.plane != RolloverPlane::Internal {
             return Err("Agent confirmation is outside the Internal plane");
         }
         self.confirm_committed_checked(ack, || {
-            request.acknowledgement().map(|_| ()).ok_or("Agent confirmation authority retired")
+            request
+                .acknowledgement()
+                .map(|_| ())
+                .ok_or("Agent confirmation authority retired")
         })
     }
 
@@ -793,7 +830,8 @@ impl Journal {
         if encode(&doc)? != bytes || doc.anchor != self.anchor()? {
             return Err("rollover journal is noncanonical");
         }
-        std::mem::take(&mut doc.archive).restore(&self.directory.dir, doc.anchor, &mut doc.history)
+        std::mem::take(&mut doc.archive)
+            .restore(&self.directory.dir, doc.anchor, &mut doc.history)
             .map_err(|_| "signed decision archive is unavailable or inconsistent")?;
         let view = self.verify(&doc, digest(&bytes))?;
         Ok((doc, bytes, view))
@@ -857,7 +895,9 @@ impl Journal {
                 .collect::<Vec<_>>()
                 .into(),
             staged: doc.staged.is_some(),
-            stage_until_ms: doc.staged.as_ref()
+            stage_until_ms: doc
+                .staged
+                .as_ref()
                 .map(|stage| stage.observed_at_ms.saturating_add(STAGE_FRESHNESS_MS)),
         })
     }
@@ -865,7 +905,11 @@ impl Journal {
     pub(super) fn anchor(&self) -> Result<Digest> {
         locator(&self.genesis)?;
         self.genesis
-            .anchor_at_floor(&self.signer.scope, digest(self.signer.public_key()), self.genesis_high_water)
+            .anchor_at_floor(
+                &self.signer.scope,
+                digest(self.signer.public_key()),
+                self.genesis_high_water,
+            )
             .map_err(|_| "invalid rollover genesis")
     }
 
@@ -884,8 +928,9 @@ impl Journal {
     ) -> Result<()> {
         let view = self.verify(doc, [0; 32])?;
         let mut compact = doc.clone();
-        compact.archive = DecisionArchive::seal(&self.directory.dir, doc.anchor, &mut compact.history)
-            .map_err(|_| "signed decision archive could not be retained")?;
+        compact.archive =
+            DecisionArchive::seal(&self.directory.dir, doc.anchor, &mut compact.history)
+                .map_err(|_| "signed decision archive could not be retained")?;
         let after = encode(&compact)?;
         let marker = WriteAhead {
             anchor: doc.anchor,
@@ -947,7 +992,9 @@ fn require_live_client_stage(
     let now = now_ms()?;
     if !staging.is_live(candidate)
         || !offer.is_live(now)
-        || now.checked_sub(observed_at_ms).is_none_or(|age| age > STAGE_FRESHNESS_MS)
+        || now
+            .checked_sub(observed_at_ms)
+            .is_none_or(|age| age > STAGE_FRESHNESS_MS)
     {
         return Err("rollover staging proof is stale");
     }
@@ -1048,7 +1095,9 @@ impl Replay {
 
 impl StageReceipt {
     fn matches(&self, publication: u64, challenge: Digest, checkpoint: Digest) -> bool {
-        self.publication == publication && self.challenge == challenge && self.checkpoint == checkpoint
+        self.publication == publication
+            && self.challenge == challenge
+            && self.checkpoint == checkpoint
     }
 
     fn validate(&self, offer: &RouteOffer, anchor: Digest) -> Result<()> {
@@ -1185,65 +1234,90 @@ mod tests {
     #[test]
     fn archived_signed_decisions_preserve_aborts_receipts_and_floor_after_32() -> TestResult {
         use super::super::recovery_export::RecoveryExport;
-        use harw_session_remote::rollover::{MAX_RECOVERY_BUNDLE_BYTES,RecoveryBundle};
+        use harw_session_remote::rollover::{MAX_RECOVERY_BUNDLE_BYTES, RecoveryBundle};
 
         let fixture = Fixture::new()?;
-        let mut writer = fixture.open(fixture.root_checkpoint(),true)?;
+        let mut writer = fixture.open(fixture.root_checkpoint(), true)?;
         let mut expected = Vec::new();
         let mut first_ack = None;
         for generation in 2u8..=36 {
             // Distinct deterministic v3 test locators, no publisher or dial.
-            let mut address = vec![generation;32];
-            let material = [b".onion checksum".as_slice(),address.as_slice(),&[3]].concat();
-            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA3_256,&material);
+            let mut address = vec![generation; 32];
+            let material = [b".onion checksum".as_slice(), address.as_slice(), &[3]].concat();
+            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA3_256, &material);
             address.extend_from_slice(&hash.as_ref()[..2]);
             address.push(3);
-            let host = data_encoding::BASE32_NOPAD.encode(&address).to_ascii_lowercase();
-            let target = OnionLocator::new(&format!("{host}.onion"),443)?;
-            let now = u64::from(generation)*1000;
-            let offer = writer.reserve_at(writer.current()?.revision,&target,now,200,|_| Ok(()))?;
+            let host = data_encoding::BASE32_NOPAD
+                .encode(&address)
+                .to_ascii_lowercase();
+            let target = OnionLocator::new(&format!("{host}.onion"), 443)?;
+            let now = u64::from(generation) * 1000;
+            let offer =
+                writer.reserve_at(writer.current()?.revision, &target, now, 200, |_| Ok(()))?;
             let revision = writer.current()?.revision;
-            let decision = if matches!(generation,2|22|34) {
+            let decision = if matches!(generation, 2 | 22 | 34) {
                 let receipt = StageReceipt {
-                    publication:u64::from(generation),challenge:[generation;32],
-                    checkpoint:offer.offer.staged_checkpoint(fixture.anchor)?,observed_at_ms:now+5,
+                    publication: u64::from(generation),
+                    challenge: [generation; 32],
+                    checkpoint: offer.offer.staged_checkpoint(fixture.anchor)?,
+                    observed_at_ms: now + 5,
                 };
-                let revision = writer.retain_stage(revision,receipt.clone(),|| Ok(()))?;
-                let decision = writer.finish(revision,now+10,DecisionKind::Commit {drain_until_ms:now+20},Some(receipt),|| {})?;
-                let ack = CommittedAck::from_transition(&offer.offer,&decision.decision,fixture.anchor)?;
+                let revision = writer.retain_stage(revision, receipt.clone(), || Ok(()))?;
+                let decision = writer.finish(
+                    revision,
+                    now + 10,
+                    DecisionKind::Commit {
+                        drain_until_ms: now + 20,
+                    },
+                    Some(receipt),
+                    || {},
+                )?;
+                let ack = CommittedAck::from_transition(
+                    &offer.offer,
+                    &decision.decision,
+                    fixture.anchor,
+                )?;
                 writer.confirm_committed(&ack)?;
                 first_ack.get_or_insert(ack);
                 decision
             } else {
-                writer.finish(revision,now+220,DecisionKind::Abort,None,|| {})?
+                writer.finish(revision, now + 220, DecisionKind::Abort, None, || {})?
             };
-            expected.push((offer,decision));
+            expected.push((offer, decision));
         }
         let retained = writer.current()?.checkpoint;
         drop(writer);
-        let writer = fixture.open(retained,false)?;
+        let writer = fixture.open(retained, false)?;
         let current = writer.current()?;
-        assert_eq!(current.high_water,36);
-        assert_eq!(current.active.generation,34);
-        assert_eq!(current.completed.len(),35);
+        assert_eq!(current.high_water, 36);
+        assert_eq!(current.active.generation, 34);
+        assert_eq!(current.completed.len(), 35);
         let first = first_ack.ok_or("missing first confirmation")?;
         assert!(writer.read_confirmation(first.commitment()?)? == Some(first));
         let directory = fixture.directory.path();
-        let hot:State = serde_json::from_slice(&std::fs::read(directory.join(STATE))?)?;
+        let hot: State = serde_json::from_slice(&std::fs::read(directory.join(STATE))?)?;
         assert!(!hot.archive.is_empty() && hot.history.len() < 16);
         let exchange = tempfile::tempdir()?;
-        std::fs::set_permissions(exchange.path(),std::fs::Permissions::from_mode(0o700))?;
-        RecoveryExport::open(exchange.path(),&fixture.scope)?.publish(&current)?;
-        let name = format!("client-recovery-{}.json",blake3::Hash::from_bytes(fixture.scope.commitment()?));
+        std::fs::set_permissions(exchange.path(), std::fs::Permissions::from_mode(0o700))?;
+        RecoveryExport::open(exchange.path(), &fixture.scope)?.publish(&current)?;
+        let name = format!(
+            "client-recovery-{}.json",
+            blake3::Hash::from_bytes(fixture.scope.commitment()?)
+        );
         let bytes = std::fs::read(exchange.path().join(name))?;
         assert!(bytes.len() <= MAX_RECOVERY_BUNDLE_BYTES);
         assert!(RecoveryBundle::from_json(&bytes)?.transitions() == expected);
         drop(writer);
-        let page = std::fs::read_dir(directory)?.filter_map(std::result::Result::ok)
-            .find(|f| f.file_name().to_string_lossy().starts_with("signed-history-v1-"))
+        let page = std::fs::read_dir(directory)?
+            .filter_map(std::result::Result::ok)
+            .find(|f| {
+                f.file_name()
+                    .to_string_lossy()
+                    .starts_with("signed-history-v1-")
+            })
             .ok_or("missing signed page")?;
-        std::fs::write(page.path(),b"{}")?;
-        assert!(fixture.open(retained,false).is_err());
+        std::fs::write(page.path(), b"{}")?;
+        assert!(fixture.open(retained, false).is_err());
         Ok(())
     }
 
@@ -1263,15 +1337,24 @@ mod tests {
         let decision = writer.finish(
             revision,
             150,
-            DecisionKind::Commit { drain_until_ms: 210 },
+            DecisionKind::Commit {
+                drain_until_ms: 210,
+            },
             Some(stage),
             || {},
         )?;
         let ack = CommittedAck::from_transition(&offer.offer, &decision.decision, fixture.anchor)?;
         let before = writer.current()?.revision;
-        let wrong = CommittedAck { checkpoint: [9; 32], ..ack.clone() };
+        let wrong = CommittedAck {
+            checkpoint: [9; 32],
+            ..ack.clone()
+        };
         assert!(writer.confirm_committed(&wrong).is_err());
-        assert!(writer.confirm_committed_checked(&ack, || Err("authority retired")).is_err());
+        assert!(
+            writer
+                .confirm_committed_checked(&ack, || Err("authority retired"))
+                .is_err()
+        );
         assert!(writer.marker()?.is_none());
         assert!(writer.read_confirmation(ack.commitment()?)?.is_none());
         assert_eq!(writer.current()?.revision, before);
@@ -1300,40 +1383,76 @@ mod tests {
             checkpoint: offer.offer.staged_checkpoint(fixture.anchor)?,
             observed_at_ms: 150,
         };
-        assert!(writer.retain_stage(staged.revision, receipt.clone(), || Err("withdrawn")).is_err());
+        assert!(
+            writer
+                .retain_stage(staged.revision, receipt.clone(), || Err("withdrawn"))
+                .is_err()
+        );
         assert!(writer.marker()?.is_none());
         assert_eq!(writer.current()?.revision, staged.revision);
         assert!(!writer.current()?.staged);
         let revision = writer.retain_stage(staged.revision, receipt.clone(), || Ok(()))?;
         assert_ne!(revision, staged.revision);
-        assert_eq!(writer.retain_stage(revision, receipt.clone(), || Ok(()))?, revision);
+        assert_eq!(
+            writer.retain_stage(revision, receipt.clone(), || Ok(()))?,
+            revision
+        );
         let (doc, _, _) = writer.editable(revision)?;
         let retained = doc.staged.ok_or("missing receipt after staging")?;
         assert!(retained.matches(receipt.publication, receipt.challenge, receipt.checkpoint));
-        assert!(!retained.matches(receipt.publication + 1, receipt.challenge, receipt.checkpoint));
+        assert!(!retained.matches(
+            receipt.publication + 1,
+            receipt.challenge,
+            receipt.checkpoint
+        ));
         assert!(!retained.matches(receipt.publication, [8; 32], receipt.checkpoint));
         assert!(!retained.matches(receipt.publication, receipt.challenge, [0; 32]));
-        assert!(writer.retain_stage(staged.revision, receipt.clone(), || Ok(())).is_err());
-        assert!(writer.finish_checked(
-            revision,
-            175,
-            DecisionKind::Commit { drain_until_ms: 200 },
-            Some(receipt.clone()),
-            || Err("withdrawn"),
-        ).is_err());
+        assert!(
+            writer
+                .retain_stage(staged.revision, receipt.clone(), || Ok(()))
+                .is_err()
+        );
+        assert!(
+            writer
+                .finish_checked(
+                    revision,
+                    175,
+                    DecisionKind::Commit {
+                        drain_until_ms: 200
+                    },
+                    Some(receipt.clone()),
+                    || Err("withdrawn"),
+                )
+                .is_err()
+        );
         assert!(writer.marker()?.is_none());
         assert_eq!(writer.current()?.revision, revision);
-        assert!(writer.retain_stage(revision, StageReceipt {
-            challenge: [8; 32],
-            ..receipt
-        }, || Ok(())).is_err());
+        assert!(
+            writer
+                .retain_stage(
+                    revision,
+                    StageReceipt {
+                        challenge: [8; 32],
+                        ..receipt
+                    },
+                    || Ok(())
+                )
+                .is_err()
+        );
         writer.finish(revision, 250, DecisionKind::Abort, None, || {})?;
         let checkpoint = writer.current()?.checkpoint;
         drop(writer);
         let writer = fixture.open(checkpoint, false)?;
         let view = writer.current()?;
         assert!(view.active == fixture.genesis);
-        assert_eq!(view.completed.last().ok_or("missing abort")?.progress.staged, 1);
+        assert_eq!(
+            view.completed
+                .last()
+                .ok_or("missing abort")?
+                .progress
+                .staged,
+            1
+        );
         Ok(())
     }
 
@@ -1345,17 +1464,38 @@ mod tests {
         let exchange = tempfile::tempdir()?;
         let export = RecoveryExport::open(exchange.path(), &fixture.scope)?;
         let mut writer = fixture.open(fixture.root_checkpoint(), true)?;
-        let first = writer.reserve_at(writer.current()?.revision, &CANDIDATE.parse()?, 100, 100, |_| Ok(()))?;
+        let first = writer.reserve_at(
+            writer.current()?.revision,
+            &CANDIDATE.parse()?,
+            100,
+            100,
+            |_| Ok(()),
+        )?;
         export.publish(&writer.current()?)?;
         assert_eq!(std::fs::read_dir(exchange.path())?.count(), 0);
 
-        let abort = writer.finish(writer.current()?.revision, 250, DecisionKind::Abort, None, || {})?;
-        let next = writer.reserve_at(writer.current()?.revision, &NEXT.parse()?, 300, 100, |_| Ok(()))?;
+        let abort = writer.finish(
+            writer.current()?.revision,
+            250,
+            DecisionKind::Abort,
+            None,
+            || {},
+        )?;
+        let next =
+            writer.reserve_at(writer.current()?.revision, &NEXT.parse()?, 300, 100, |_| {
+                Ok(())
+            })?;
         export.publish(&writer.current()?)?;
-        let name = format!("client-recovery-{}.json", blake3::Hash::from_bytes(fixture.scope.commitment()?));
+        let name = format!(
+            "client-recovery-{}.json",
+            blake3::Hash::from_bytes(fixture.scope.commitment()?)
+        );
         let path = exchange.path().join(name);
         let bundle: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        assert_eq!(bundle["transitions"], serde_json::json!([{"offer": &first, "decision": &abort}]));
+        assert_eq!(
+            bundle["transitions"],
+            serde_json::json!([{"offer": &first, "decision": &abort}])
+        );
 
         let stage = StageReceipt {
             publication: 1,
@@ -1364,14 +1504,29 @@ mod tests {
             observed_at_ms: 325,
         };
         let revision = writer.retain_stage(writer.current()?.revision, stage.clone(), || Ok(()))?;
-        let commit = writer.finish(revision, 350, DecisionKind::Commit { drain_until_ms: 400 }, Some(stage), || {})?;
+        let commit = writer.finish(
+            revision,
+            350,
+            DecisionKind::Commit {
+                drain_until_ms: 400,
+            },
+            Some(stage),
+            || {},
+        )?;
         let view = writer.current()?;
         export.publish(&view)?;
         let bundle: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        assert_eq!(bundle["transitions"], serde_json::json!([{"offer": first, "decision": abort}, {"offer": next, "decision": commit}]));
+        assert_eq!(
+            bundle["transitions"],
+            serde_json::json!([{"offer": first, "decision": abort}, {"offer": next, "decision": commit}])
+        );
         let mut wrong = fixture.scope.clone();
         wrong.recipient_node = "different-recipient".into();
-        assert!(RecoveryExport::open(exchange.path(), &wrong)?.publish(&view).is_err());
+        assert!(
+            RecoveryExport::open(exchange.path(), &wrong)?
+                .publish(&view)
+                .is_err()
+        );
         assert_eq!(std::fs::read_dir(exchange.path())?.count(), 1);
         Ok(())
     }
@@ -1437,11 +1592,20 @@ mod tests {
         let dir = tempfile::tempdir()?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let signer = LocatorSigner::open(
-            fixture.directory.path(), fixture.scope.clone(), fixture.public.clone(),
+            fixture.directory.path(),
+            fixture.scope.clone(),
+            fixture.public.clone(),
         )?;
-        assert!(Journal::open(
-            dir.path(), signer, fixture.genesis.clone(), fixture.root_checkpoint(), true,
-        ).is_err());
+        assert!(
+            Journal::open(
+                dir.path(),
+                signer,
+                fixture.genesis.clone(),
+                fixture.root_checkpoint(),
+                true,
+            )
+            .is_err()
+        );
         assert!(!dir.path().join(STATE).exists());
         current.withdraw()?;
         drop(current);

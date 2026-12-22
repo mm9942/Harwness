@@ -6,11 +6,11 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::time::Duration;
 
+pub(super) use harw_dod_warden_proto::ReceiptResponse;
 use harw_dod_warden_proto::{
     AuthorizationBody, FreezeReceipt, FreezeReceiptQuery, MAX_RECEIPT_MESSAGE_BYTES,
     TimedFreezeStatus,
 };
-pub(super) use harw_dod_warden_proto::ReceiptResponse;
 use rustix::net::{
     AddressFamily, Protocol, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
     connect, recv, send, socket_with, sockopt,
@@ -24,12 +24,21 @@ pub(super) struct WardenReceipts {
 }
 
 impl WardenReceipts {
-    pub(super) fn receipt(&self, body: AuthorizationBody) -> io::Result<ReceiptResponse<FreezeReceipt>> {
+    pub(super) fn receipt(
+        &self,
+        body: AuthorizationBody,
+    ) -> io::Result<ReceiptResponse<FreezeReceipt>> {
         self.exchange(FreezeReceiptQuery::new(body), FreezeReceipt::decode_reply)
     }
 
-    pub(super) fn timed_status(&self, body: AuthorizationBody) -> io::Result<ReceiptResponse<TimedFreezeStatus>> {
-        self.exchange(FreezeReceiptQuery::timed_status(body), TimedFreezeStatus::decode_reply)
+    pub(super) fn timed_status(
+        &self,
+        body: AuthorizationBody,
+    ) -> io::Result<ReceiptResponse<TimedFreezeStatus>> {
+        self.exchange(
+            FreezeReceiptQuery::timed_status(body),
+            TimedFreezeStatus::decode_reply,
+        )
     }
 
     fn exchange<T>(
@@ -81,8 +90,12 @@ impl WardenReceipts {
         let after = fs::symlink_metadata(SOCKET)?;
         if peer.uid.as_raw() != 0
             || peer.pid.as_raw_pid() != 1
-            || (before.dev(), before.ino(), before.ctime(), before.ctime_nsec())
-                != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+            || (
+                before.dev(),
+                before.ino(),
+                before.ctime(),
+                before.ctime_nsec(),
+            ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
         {
             return Err(unavailable());
         }

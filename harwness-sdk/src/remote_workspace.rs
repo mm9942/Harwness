@@ -17,7 +17,9 @@ use harw_types::{NodeId, ToolCallId, TurnId};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
-use crate::{NodeCredentials, RemoteCallErrorKind, RemoteConnectError, Result, SdkError, SessionId};
+use crate::{
+    NodeCredentials, RemoteCallErrorKind, RemoteConnectError, Result, SdkError, SessionId,
+};
 
 /// A v3 Onion listener, its separately trusted key and one exact hosted session.
 #[derive(Clone)]
@@ -30,12 +32,23 @@ pub struct WorkspaceAgentTarget {
 impl WorkspaceAgentTarget {
     /// Selects one target from trusted configuration supplied out of band.
     /// `public_key` is the listener's raw ML-DSA-65 public key.
-    pub fn new(onion: &str, node_id: &str, public_key: Vec<u8>, session: SessionId) -> Result<Self> {
+    pub fn new(
+        onion: &str,
+        node_id: &str,
+        public_key: Vec<u8>,
+        session: SessionId,
+    ) -> Result<Self> {
         let locator: OnionLocator = onion.parse().map_err(|_| {
-            SdkError::invalid("onion", "expected the selected workspace agent's v3 Onion locator")
+            SdkError::invalid(
+                "onion",
+                "expected the selected workspace agent's v3 Onion locator",
+            )
         })?;
         let node = NodeId::try_from_str(node_id).map_err(|_| {
-            SdkError::invalid("node_id", "expected a valid workspace agent listener node ID")
+            SdkError::invalid(
+                "node_id",
+                "expected a valid workspace agent listener node ID",
+            )
         })?;
         let mut pins = PinnedPeers::new();
         pins.pin(node.clone(), public_key.clone())
@@ -70,7 +83,10 @@ impl WorkspaceAgentTarget {
 }
 
 fn invalid_peer_key() -> SdkError {
-    SdkError::invalid("public_key", "expected the listener's nonzero raw ML-DSA-65 public key")
+    SdkError::invalid(
+        "public_key",
+        "expected the listener's nonzero raw ML-DSA-65 public key",
+    )
 }
 
 /// Client identity and reusable embedded Tor state for one exact workspace grant.
@@ -109,12 +125,17 @@ impl WorkspaceAgentClient {
     /// Opens the authenticated workspace-agent connection and reads its grants.
     /// Each attempt uses the selected Onion route exclusively.
     pub async fn connect(&self) -> Result<WorkspaceAgentConnection> {
-        let connector = self.connector.get_or_try_init(|| async {
-            OnionConnector::launch(
-                self.agent.0.clone(), Arc::clone(&self.target.verifier), &self.onion,
-            )
-            .map_err(RemoteConnectError::from_remote)
-        }).await?;
+        let connector = self
+            .connector
+            .get_or_try_init(|| async {
+                OnionConnector::launch(
+                    self.agent.0.clone(),
+                    Arc::clone(&self.target.verifier),
+                    &self.onion,
+                )
+                .map_err(RemoteConnectError::from_remote)
+            })
+            .await?;
         let cancellation = ConnectCancellation::new();
         let connection = connector
             .connect_workspace_agent(&self.target.target, &cancellation)
@@ -135,18 +156,30 @@ impl WorkspaceAgentConnection {
         cancellation: &ConnectCancellation,
     ) -> Result<Self> {
         let connection = harw_session_remote::connect_agent_tools_over(
-            &target.target, local, stream, harw_session_remote::OnionConnectBudgets::default(),
+            &target.target,
+            local,
+            stream,
+            harw_session_remote::OnionConnectBudgets::default(),
             cancellation,
-        ).await.map_err(RemoteConnectError::from_remote)?;
+        )
+        .await
+        .map_err(RemoteConnectError::from_remote)?;
         Self::described(connection, target).await
     }
 
-    async fn described(connection: AgentToolConnection, target: &WorkspaceAgentTarget) -> Result<Self> {
+    async fn described(
+        connection: AgentToolConnection,
+        target: &WorkspaceAgentTarget,
+    ) -> Result<Self> {
         let described = connection
-            .list_tools(ToolListParams { session_id: connection.session().clone() })
+            .list_tools(ToolListParams {
+                session_id: connection.session().clone(),
+            })
             .await
             .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))?;
-        let tools = described.tools.into_iter()
+        let tools = described
+            .tools
+            .into_iter()
             .map(|descriptor| match descriptor.name.as_str() {
                 "fs.read" => Ok(WorkspaceAgentTool::Read),
                 "fs.list" => Ok(WorkspaceAgentTool::ListDirectory),
@@ -155,7 +188,11 @@ impl WorkspaceAgentConnection {
             .collect::<Result<Vec<_>>>()?;
         #[cfg(test)]
         let connection = tests::Connection::Wire(Box::new(connection));
-        Ok(Self { connection, target: target.clone(), tools })
+        Ok(Self {
+            connection,
+            target: target.clone(),
+            tools,
+        })
     }
 }
 
@@ -201,7 +238,10 @@ impl WorkspaceAgentConnection {
 
     /// List one relative directory on the exact selected workspace.
     /// Dropping the operation also drops its dedicated connection.
-    pub async fn list_dir(self, path: &str) -> Result<UntrustedWorkspaceResult, WorkspaceAgentError> {
+    pub async fn list_dir(
+        self,
+        path: &str,
+    ) -> Result<UntrustedWorkspaceResult, WorkspaceAgentError> {
         self.request(WorkspaceAgentTool::ListDirectory, path).await
     }
 
@@ -218,14 +258,18 @@ impl WorkspaceAgentConnection {
             WorkspaceAgentTool::Read => "fs.read",
             WorkspaceAgentTool::ListDirectory => "fs.list",
         };
-        let reply = self.connection.call_tool(ToolCallParams {
-            session_id: self.connection.session().clone(),
-            turn_id: TurnId::new(),
-            call_id: ToolCallId::new(),
-            tool_name: tool_name.to_owned(),
-            arguments: json!({"path": path}),
-            parent_call_id: None,
-        }).await.map_err(|error| WorkspaceAgentError::Remote(RemoteCallErrorKind::from_port(error)))?;
+        let reply = self
+            .connection
+            .call_tool(ToolCallParams {
+                session_id: self.connection.session().clone(),
+                turn_id: TurnId::new(),
+                call_id: ToolCallId::new(),
+                tool_name: tool_name.to_owned(),
+                arguments: json!({"path": path}),
+                parent_call_id: None,
+            })
+            .await
+            .map_err(|error| WorkspaceAgentError::Remote(RemoteCallErrorKind::from_port(error)))?;
         // AgentToolConnection already verifies the exact call, gateway placement
         // and untrusted provenance before returning any successful response.
         match reply.result {
@@ -236,9 +280,12 @@ impl WorkspaceAgentConnection {
 }
 
 fn validate_path(path: &str) -> Result<(), WorkspaceAgentError> {
-    if path.is_empty() || path.contains('\0') || !Path::new(path).components().all(|part| {
-        matches!(part, Component::Normal(_) | Component::CurDir)
-    }) {
+    if path.is_empty()
+        || path.contains('\0')
+        || !Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+    {
         return Err(WorkspaceAgentError::InvalidPath);
     }
     Ok(())
@@ -257,7 +304,8 @@ impl UntrustedWorkspaceResult {
 
 impl fmt::Debug for UntrustedWorkspaceResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UntrustedWorkspaceResult").finish_non_exhaustive()
+        f.debug_struct("UntrustedWorkspaceResult")
+            .finish_non_exhaustive()
     }
 }
 
@@ -410,15 +458,23 @@ mod tests {
 
     #[test]
     fn refuses_shared_agent_and_listener_keys_before_using_tor()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[17; 32])
             .map_err(|_| std::io::Error::other("workspace key fixture"))?;
         let public_key = key.public_key().as_ref().to_vec();
         let agent = NodeCredentials::new("fixture-agent", public_key.clone(), OfflineSigner)?;
         let session = SessionId::new("exact-session")?;
-        assert!(WorkspaceAgentTarget::new("127.0.0.1:443", "fixture-listener", public_key.clone(), session.clone()).is_err());
-        let target = WorkspaceAgentTarget::new(ONION, "fixture-listener", public_key, session.clone())?;
+        assert!(
+            WorkspaceAgentTarget::new(
+                "127.0.0.1:443",
+                "fixture-listener",
+                public_key.clone(),
+                session.clone()
+            )
+            .is_err()
+        );
+        let target =
+            WorkspaceAgentTarget::new(ONION, "fixture-listener", public_key, session.clone())?;
         assert_eq!(target.node_id(), "fixture-listener");
         assert_eq!(target.session_id(), &session);
         assert!(matches!(

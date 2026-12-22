@@ -4,7 +4,6 @@ use clap::Parser as _;
 use harw_session_store::ApprovalRecord;
 use harw_types::{ReviewDecision, SystemClock};
 
-use super::*;
 use super::super::{
     OwnerAdmission,
     device::recheck_preparation,
@@ -12,6 +11,7 @@ use super::super::{
     launch::{LaunchOutcome, start_with_spawner},
     read_source, require_device_approval, run_json_with_launcher,
 };
+use super::*;
 
 const DELEGATE: &[AssistantCapability] = &[
     AssistantCapability::Discover,
@@ -390,7 +390,9 @@ fn device_preparation_cannot_replace_a_prior_rejection() -> TestResult {
 fn prepared_device_work_rejects_an_earlier_submit_and_all_recovery_paths() -> TestResult {
     let root = tempfile::tempdir()?;
     let fixture = Fixture::open(root.path())?;
-    fixture.target.apply_fixture_grant(fixture.expiry, DELEGATE)?;
+    fixture
+        .target
+        .apply_fixture_grant(fixture.expiry, DELEGATE)?;
     let submit = fixture.run("submit", None)?;
     let device = fixture.run("prepare-for-device", None)?;
     fixture.run("prepare-for-device", Some(token(&device)?))?;
@@ -419,7 +421,13 @@ fn prepared_device_work_rejects_an_earlier_submit_and_all_recovery_paths() -> Te
     let home = &fixture.owner.home;
     let trigger = &reserved.schedule().key.trigger;
     for command in ["recover", "export"] {
-        let args = [command, "--trigger", trigger.as_str(), "--work", work.as_str()];
+        let args = [
+            command,
+            "--trigger",
+            trigger.as_str(),
+            "--work",
+            work.as_str(),
+        ];
         assert!(invoke(home, ORIGIN, &args).is_err());
     }
     let pending = [
@@ -513,10 +521,18 @@ fn delegated_execution_rechecks_approval_opt_in_with_an_unchanged_send_grant() -
     prepared.with_current(home, &cwd, &jobs, target, &job, || Ok(()))?;
     let mut launches = 0;
     let mut attempt = || {
-        start_with_spawner(home, target, &jobs, trigger, &work, true, |_, _, _, _, _| {
-            launches += 1;
-            Ok(())
-        })
+        start_with_spawner(
+            home,
+            target,
+            &jobs,
+            trigger,
+            &work,
+            true,
+            |_, _, _, _, _| {
+                launches += 1;
+                Ok(())
+            },
+        )
     };
     assert!(matches!(attempt(), Ok(LaunchOutcome::Requested)));
     set_approval_opt_in(&fixture.owner.remote, false)?;

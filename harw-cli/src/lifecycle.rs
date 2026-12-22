@@ -34,11 +34,11 @@ use std::path::{Path, PathBuf};
 
 use harw_extension_api::approval_mode::ApprovalMode;
 use harw_extension_api::contributors::ApprovalHandlerKind;
-use harw_job_runtime::detached::detach_command;
 use harw_install::{
     Platform, RenderPaths, ServiceKind, ServiceManager, ServiceSpec, UninstallScope,
     detect_service_manager,
 };
+use harw_job_runtime::detached::detach_command;
 
 use crate::cli::{GatewayAction, ServiceAction};
 use crate::home::resolve_home;
@@ -394,8 +394,10 @@ impl GatewayOp {
             #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
             GatewayAction::OwnerCreationReceipt { .. } => None,
             #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-            GatewayAction::OwnerPlacementHub { .. } | GatewayAction::OwnerHubPrepareSession { .. }
-            | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. } => None,
+            GatewayAction::OwnerPlacementHub { .. }
+            | GatewayAction::OwnerHubPrepareSession { .. }
+            | GatewayAction::VerifyOwnerCreationReceipt { .. }
+            | GatewayAction::VerifyOwnerCreationReadiness { .. } => None,
             #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
             GatewayAction::OwnerHubOnionIdentity { .. } => None,
         }
@@ -492,8 +494,13 @@ pub fn gateway_service(
     action: GatewayAction,
 ) -> Result<(), String> {
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-    if matches!(&action, GatewayAction::OwnerPlacementHub { .. } | GatewayAction::OwnerHubPrepareSession { .. }
-        | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. }) {
+    if matches!(
+        &action,
+        GatewayAction::OwnerPlacementHub { .. }
+            | GatewayAction::OwnerHubPrepareSession { .. }
+            | GatewayAction::VerifyOwnerCreationReceipt { .. }
+            | GatewayAction::VerifyOwnerCreationReadiness { .. }
+    ) {
         return Err("Owner placement and verification are not local service actions".into());
     }
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]

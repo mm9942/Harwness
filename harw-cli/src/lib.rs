@@ -30,24 +30,24 @@
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod admin;
+mod agent_cmd;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod agent_tool_policy;
+mod attach_cmd;
+mod auth;
+mod auth_migrate;
+mod device_cmd;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod diagnose;
 mod onion_identity;
 #[cfg(all(unix, feature = "onion"))]
 mod onion_internal;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod onion_rollover;
-mod agent_cmd;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod agent_tool_policy;
-mod attach_cmd;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod diagnose;
-#[cfg(all(unix, feature = "onion-terminal-client"))]
-mod terminal_cmd;
 #[cfg(all(unix, feature = "onion-operator-command-client"))]
 mod operator_command_cmd;
-mod auth;
-mod auth_migrate;
-mod device_cmd;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+mod terminal_cmd;
 // #22: automatischer Artefakt-Build der aktiven UIA im Hintergrund.
 mod auto_build;
 mod chat;
@@ -71,12 +71,6 @@ mod cleanup_cmd;
 pub mod embedded_uia;
 mod gateway;
 mod gateway_control_cmd;
-#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-mod owner_creation_readiness;
-#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-mod owner_creation_verify;
-#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-mod owner_hub;
 mod home;
 mod job_worker;
 mod jobs_cmd;
@@ -91,6 +85,42 @@ mod observe;
 mod onboarding;
 mod op_bridge;
 mod output;
+#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+mod owner_creation_readiness;
+#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+mod owner_creation_verify;
+#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+mod owner_hub;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_avatar;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_capabilities;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_cycle;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_defense;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_grant;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_lifecycle;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_memory;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_model;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_outreach;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_persona;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_provision;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_recall;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_result;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_team;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_workbench;
 mod pr_review;
 mod profile_index;
 mod project_trust;
@@ -117,36 +147,6 @@ mod test_support;
 mod tool_cmd;
 mod uia_bootstrap;
 mod uia_cmd;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_capabilities;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_cycle;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_defense;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_grant;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_avatar;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_lifecycle;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_memory;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_model;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_outreach;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_persona;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_provision;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_recall;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_result;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_team;
-#[cfg(all(target_os = "linux", feature = "onion"))]
-mod personal_uia_workbench;
 mod update_cmd;
 mod verify_sandbox;
 mod web;
@@ -592,7 +592,9 @@ fn parse_cli() -> (Cli, bool) {
     try_parse_cli_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
 }
 
-fn try_parse_cli_from(args: impl IntoIterator<Item = OsString>) -> Result<(Cli, bool), clap::Error> {
+fn try_parse_cli_from(
+    args: impl IntoIterator<Item = OsString>,
+) -> Result<(Cli, bool), clap::Error> {
     use clap::FromArgMatches;
     let mut command = cli::command();
     let args = cli::attach_ambiguous_global_values(&command, args);
@@ -711,7 +713,10 @@ pub(crate) fn main_entry_with_first_use(first_use: impl FnOnce()) -> ExitCode {
         };
     }
     let tui_active = starts_tui(&cli);
-    let logging = if matches!(&cli.command, Some(Command::Cloud { .. } | Command::Features)) {
+    let logging = if matches!(
+        &cli.command,
+        Some(Command::Cloud { .. } | Command::Features)
+    ) {
         // These commands do not need the home logging configuration.
         harw_config::LoggingSection::default()
     } else {
@@ -1180,10 +1185,12 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         #[cfg(all(unix, feature = "onion-terminal-client"))]
         Some(Command::Terminal(args)) => terminal_cmd::run(&args, home_override),
         #[cfg(all(unix, feature = "onion-operator-command-client"))]
-        Some(Command::OperatorCommand(args)) => match operator_command_cmd::run(&args, home_override)? {
-            0 => Ok(()),
-            code => Err(format!("operator command exited with status {code}")),
-        },
+        Some(Command::OperatorCommand(args)) => {
+            match operator_command_cmd::run(&args, home_override)? {
+                0 => Ok(()),
+                code => Err(format!("operator command exited with status {code}")),
+            }
+        }
         Some(Command::Init) => cmd_init(home_override),
         Some(Command::Onboard) => {
             let home = home::resolve_home(home_override)?;
@@ -1221,12 +1228,22 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         }
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
         Some(Command::Gateway {
-            action: Some(cli::GatewayAction::VerifyOwnerCreationReceipt { pin, tenant, session }),
+            action:
+                Some(cli::GatewayAction::VerifyOwnerCreationReceipt {
+                    pin,
+                    tenant,
+                    session,
+                }),
             ..
         }) => owner_creation_verify::run(&pin, &tenant, &session),
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
         Some(Command::Gateway {
-            action: Some(cli::GatewayAction::VerifyOwnerCreationReadiness { pin, tenant, session }),
+            action:
+                Some(cli::GatewayAction::VerifyOwnerCreationReadiness {
+                    pin,
+                    tenant,
+                    session,
+                }),
             ..
         }) => owner_creation_readiness::run(&pin, &tenant, &session),
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
@@ -1241,7 +1258,12 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         }) => owner_hub::prepare_session(home_override, &config),
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
         Some(Command::Gateway {
-            action: Some(cli::GatewayAction::OwnerHubOnionIdentity { service_state, service_cache, port }),
+            action:
+                Some(cli::GatewayAction::OwnerHubOnionIdentity {
+                    service_state,
+                    service_cache,
+                    port,
+                }),
             ..
         }) => owner_hub::print_onion_identity(&service_state, &service_cache, port),
         Some(Command::Gateway {
@@ -1336,11 +1358,13 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Tailscale { action }) => tailscale_cmd::run(action),
         Some(Command::Device { action }) => device_cmd::run(&global, action),
         Some(Command::Node { action }) => node_cmd::run(&global, action),
-        Some(Command::Cloud { action: cli::CloudAction::Policy { action } }) => cloud_policy_cmd::run(&global, action),
+        Some(Command::Cloud {
+            action: cli::CloudAction::Policy { action },
+        }) => cloud_policy_cmd::run(&global, action),
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
-        Some(Command::Cloud { action: cli::CloudAction::Fleet { action } }) => {
-            fleet_cmd::run(home_override, action, global.output())
-        }
+        Some(Command::Cloud {
+            action: cli::CloudAction::Fleet { action },
+        }) => fleet_cmd::run(home_override, action, global.output()),
         Some(Command::Admin { action }) => admin::run(&global, action),
         Some(Command::Update {
             check,
@@ -1408,9 +1432,12 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Chat(args) => attach_cmd::hosted::personal::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            cli::UiaAction::WebLogin { host, origin, step_up, context_session } => {
-                web::assistant::issue(&global, &host, &origin, step_up, context_session)
-            }
+            cli::UiaAction::WebLogin {
+                host,
+                origin,
+                step_up,
+                context_session,
+            } => web::assistant::issue(&global, &host, &origin, step_up, context_session),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Capabilities {
                 device,
@@ -1418,7 +1445,11 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 purpose,
                 allow_reviewed_stop,
             } => personal_uia_capabilities::list(
-                &global, &device, instance.as_deref(), purpose, allow_reviewed_stop,
+                &global,
+                &device,
+                instance.as_deref(),
+                purpose,
+                allow_reviewed_stop,
             ),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Work {
@@ -1435,7 +1466,12 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                         &work,
                     )
                 } else {
-                    personal_uia_capabilities::work(&global, &device, instance.as_deref(), allow_reviewed_stop)
+                    personal_uia_capabilities::work(
+                        &global,
+                        &device,
+                        instance.as_deref(),
+                        allow_reviewed_stop,
+                    )
                 }
             }
             #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -1463,9 +1499,16 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Team(args) => personal_uia_team::execute(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            cli::UiaAction::ProvisionPersonal { definition_id, owner_device, confirm } => {
-                personal_uia_provision::run(&global, &definition_id, &owner_device, confirm.as_deref())
-            }
+            cli::UiaAction::ProvisionPersonal {
+                definition_id,
+                owner_device,
+                confirm,
+            } => personal_uia_provision::run(
+                &global,
+                &definition_id,
+                &owner_device,
+                confirm.as_deref(),
+            ),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::GrantPersonal {
                 device,
@@ -1498,9 +1541,16 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 confirm.as_deref(),
             ),
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            cli::UiaAction::RevokePersonal { device, instance, confirm } => {
-                personal_uia_grant::revoke(&global, &device, instance.as_deref(), confirm.as_deref())
-            }
+            cli::UiaAction::RevokePersonal {
+                device,
+                instance,
+                confirm,
+            } => personal_uia_grant::revoke(
+                &global,
+                &device,
+                instance.as_deref(),
+                confirm.as_deref(),
+            ),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::ExportPersonalReference { device, instance } => {
                 personal_uia_grant::export_reference(&global, &device, instance.as_deref())
@@ -4135,12 +4185,17 @@ mod tests {
             .into_iter()
             .map(OsString::from),
         )
-        .map_err(ctx("implicit chat with global values that match subcommands"))?;
+        .map_err(ctx(
+            "implicit chat with global values that match subcommands",
+        ))?;
         assert!(cli.command.is_none());
         assert_eq!(cli.chat.prompt, None);
         assert_eq!(cli.global.cwd.as_deref(), Some(Path::new("/tmp/work tree")));
         assert_eq!(cli.global.mode.as_deref(), Some("chat"));
-        assert_eq!(cli.global.approval, Some(harw_extension_api::ApprovalMode::AlwaysAsk));
+        assert_eq!(
+            cli.global.approval,
+            Some(harw_extension_api::ApprovalMode::AlwaysAsk)
+        );
         assert_eq!(cli.global.agent.as_deref(), Some("uia"));
         assert_eq!(cli.global.goal.as_deref(), Some("help"));
         assert!(log_explicit);
@@ -4184,15 +4239,25 @@ mod tests {
     #[test]
     fn cli_args_explicit_chat_equals_and_separator_keep_existing_meanings() -> TestResult {
         let (explicit, _) = try_parse_cli_from(
-            ["harw", "chat", "--cwd=-tree", "--mode", "chat", "--approval=ask"]
-                .into_iter()
-                .map(OsString::from),
+            [
+                "harw",
+                "chat",
+                "--cwd=-tree",
+                "--mode",
+                "chat",
+                "--approval=ask",
+            ]
+            .into_iter()
+            .map(OsString::from),
         )
         .map_err(ctx("explicit chat with a dash-prefixed path"))?;
         assert!(matches!(explicit.command, Some(Command::Chat(_))));
         assert_eq!(explicit.global.cwd.as_deref(), Some(Path::new("-tree")));
         assert_eq!(explicit.global.mode.as_deref(), Some("chat"));
-        assert_eq!(explicit.global.approval, Some(harw_extension_api::ApprovalMode::AlwaysAsk));
+        assert_eq!(
+            explicit.global.approval,
+            Some(harw_extension_api::ApprovalMode::AlwaysAsk)
+        );
 
         let (implicit, _) = try_parse_cli_from(
             ["harw", "--mode=chat", "--goal=-draft", "--", "exec"]
@@ -4215,7 +4280,10 @@ mod tests {
             (&["harw", "help", "chat"][..], ErrorKind::DisplayHelp),
             (&["harw", "--help"][..], ErrorKind::DisplayHelp),
             (&["harw", "--version"][..], ErrorKind::DisplayVersion),
-            (&["harw", "--unknown-option"][..], ErrorKind::UnknownArgument),
+            (
+                &["harw", "--unknown-option"][..],
+                ErrorKind::UnknownArgument,
+            ),
             (&["harw", "--mode"][..], ErrorKind::InvalidValue),
         ] {
             let error = try_parse_cli_from(argv.iter().copied().map(OsString::from))
@@ -4224,7 +4292,9 @@ mod tests {
         }
 
         let (cli, _) = try_parse_cli_from(
-            ["harw", "--resume", "doctor"].into_iter().map(OsString::from),
+            ["harw", "--resume", "doctor"]
+                .into_iter()
+                .map(OsString::from),
         )
         .map_err(ctx("optional resume still allows a following subcommand"))?;
         assert_eq!(cli.chat.resume, Some(None));

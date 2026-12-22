@@ -6,19 +6,21 @@ use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::onion_rollover::internal::{AgentProbeRun, AgentProbeTrial, ProbePolicy};
 use harw_config::infrastructure_toml::InfrastructureSection;
-use harw_fsutil::{OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath, open_dir_nofollow};
+use harw_fsutil::{
+    OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath, open_dir_nofollow,
+};
 use harw_infra_client::KeyRef;
 use harw_node_listener::{StreamIntake, internal_probe::InternalProbeIntake};
 use harw_node_transport::{AuthHubNodeSigner, NodeIdentity};
 use harw_onion::rotation::{LocatorGeneration, LocatorVersion};
 use harw_onion::{
-    AcceptLimits, IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, OnionLocator, OnionPlane,
-    OnionServerConfig, OnionServiceId, PublisherBudget,
+    AcceptLimits, IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, OnionLocator,
+    OnionPlane, OnionServerConfig, OnionServiceId, PublisherBudget,
 };
 use harw_types::NodeId;
 use serde::{Deserialize, Serialize};
-use crate::onion_rollover::internal::{AgentProbeRun, AgentProbeTrial, ProbePolicy};
 
 use super::{HubSign, ONION_HANDSHAKE_TIMEOUT, project_onion_locator};
 
@@ -33,7 +35,8 @@ mod child_info_recipient;
 #[path = "session_listener_internal_probe/peer_work.rs"]
 mod peer_work;
 pub(crate) use peer_work::{
-    Pins as MemoryPins, Route as MemoryRoute, memory_source_pins, open_memory_route, open_peer_route,
+    Pins as MemoryPins, Route as MemoryRoute, memory_source_pins, open_memory_route,
+    open_peer_route,
 };
 
 const MAX_CONFIG: u64 = 320 * 1024;
@@ -158,10 +161,17 @@ struct ConfigPin {
 impl ConfigPin {
     fn open(path: &Path) -> Result<Self, String> {
         let file = open_config(path)?;
-        let revision = file_revision(&file.metadata()
-            .map_err(|_| "internal probe settings unavailable")?);
-        Ok(Self { path: path.to_owned(), file, revision,
-            retired: std::sync::atomic::AtomicBool::new(false) })
+        let revision = file_revision(
+            &file
+                .metadata()
+                .map_err(|_| "internal probe settings unavailable")?,
+        );
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            revision,
+            retired: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
     fn current(&self) -> bool {
@@ -177,33 +187,55 @@ impl ConfigPin {
     }
 
     fn same_revision(&self) -> bool {
-        #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+        #[cfg(all(
+            target_os = "linux",
+            any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+        ))]
         if !crate::embedded_uia::profiled::current() {
             return false;
         }
-        let Ok(current) = open_config(&self.path).and_then(|file| file.metadata()
-            .map_err(|_| "internal probe settings unavailable".to_owned()))
-        else { return false; };
+        let Ok(current) = open_config(&self.path).and_then(|file| {
+            file.metadata()
+                .map_err(|_| "internal probe settings unavailable".to_owned())
+        }) else {
+            return false;
+        };
         // Compare against the immutable startup revision, not another live
         // metadata read of the same inode, which would miss in-place edits.
         file_revision(&current) == self.revision
-            && self.file.metadata().is_ok_and(|meta| file_revision(&meta) == self.revision)
+            && self
+                .file
+                .metadata()
+                .is_ok_and(|meta| file_revision(&meta) == self.revision)
     }
 }
 
 type FileRevision = (u64, u64, u64, i64, i64, i64, i64);
 
 fn file_revision(m: &Metadata) -> FileRevision {
-    (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+    (
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    )
 }
 
 fn open_config(path: &Path) -> Result<File, String> {
-    let relative = path.strip_prefix("/").map_err(|_| "internal probe config must be absolute")?;
-    let root = open_dir_nofollow(Path::new("/")).map_err(|_| "internal probe settings unavailable")?;
+    let relative = path
+        .strip_prefix("/")
+        .map_err(|_| "internal probe config must be absolute")?;
+    let root =
+        open_dir_nofollow(Path::new("/")).map_err(|_| "internal probe settings unavailable")?;
     let file = open_beneath(root.as_fd(), relative, OpenMode::read_only())
         .map_err(|_| "internal probe settings unavailable")?;
     ensure_private_regular(&file).map_err(|_| "internal probe config must be owner-only")?;
-    let meta = file.metadata().map_err(|_| "internal probe settings unavailable")?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "internal probe settings unavailable")?;
     if meta.nlink() != 1 || meta.len() > MAX_CONFIG {
         return Err("internal probe config shape refused".into());
     }
@@ -211,12 +243,17 @@ fn open_config(path: &Path) -> Result<File, String> {
 }
 
 fn owned_directory(path: &Path) -> Result<(), String> {
-    let relative = path.strip_prefix("/").map_err(|_| "internal probe directory must be absolute")?;
-    let root = open_dir_nofollow(Path::new("/")).map_err(|_| "internal probe directory unavailable")?;
+    let relative = path
+        .strip_prefix("/")
+        .map_err(|_| "internal probe directory must be absolute")?;
+    let root =
+        open_dir_nofollow(Path::new("/")).map_err(|_| "internal probe directory unavailable")?;
     let dir = open_beneath(root.as_fd(), relative, OpenMode::read_only())
         .map_err(|_| "internal probe directory unavailable")?;
     ensure_owned_directory(&dir).map_err(|_| "internal probe directory owner refused")?;
-    let meta = dir.metadata().map_err(|_| "internal probe directory unavailable")?;
+    let meta = dir
+        .metadata()
+        .map_err(|_| "internal probe directory unavailable")?;
     if meta.mode() & 0o077 != 0 {
         return Err("internal probe directory must be private".into());
     }
@@ -246,11 +283,17 @@ pub(super) struct Prepared {
 
 impl Prepared {
     pub(super) fn register_live_attempts(
-        &self, directory: PathBuf, host: harw_session_host::SessionHost,
+        &self,
+        directory: PathBuf,
+        host: harw_session_host::SessionHost,
         core: Arc<harw_session_driver::HarwCoreRuntime>,
     ) -> Result<Box<dyn std::any::Any + Send + Sync>, String> {
         let task = child_info_local::live::start(
-            directory, self.intake.clone(), self.settings_pin.clone(), host, core,
+            directory,
+            self.intake.clone(),
+            self.settings_pin.clone(),
+            host,
+            core,
         )?;
         Ok(Box::new(task))
     }
@@ -266,9 +309,8 @@ impl Prepared {
             if private_writer {
                 return Err("Personal memory sharing requires the ordinary coordinator.".into());
             }
-            let handler = crate::personal_uia_memory::MemorySource::new(
-                home, remote, device, host.clone(),
-            );
+            let handler =
+                crate::personal_uia_memory::MemorySource::new(home, remote, device, host.clone());
             self.intake = self.intake.clone().with_memory(Arc::new(handler));
         }
         if let Some(device) = self.peer_work_device.take() {
@@ -320,14 +362,16 @@ async fn read_settings(path: PathBuf) -> Result<(ConfigPin, Settings), String> {
     tokio::task::spawn_blocking(move || {
         let pin = ConfigPin::open(&path)?;
         let mut raw = Vec::new();
-        (&pin.file).take(MAX_CONFIG + 1).read_to_end(&mut raw)
+        (&pin.file)
+            .take(MAX_CONFIG + 1)
+            .read_to_end(&mut raw)
             .map_err(|_| "internal probe config unavailable")?;
         if raw.len() as u64 > MAX_CONFIG || !pin.current() {
             return Err("internal probe config changed while reading".into());
         }
-        let settings: Settings = toml::from_str(std::str::from_utf8(&raw)
-            .map_err(|_| "invalid internal probe config")?)
-            .map_err(|_| "invalid internal probe config")?;
+        let settings: Settings =
+            toml::from_str(std::str::from_utf8(&raw).map_err(|_| "invalid internal probe config")?)
+                .map_err(|_| "invalid internal probe config")?;
         Ok::<_, String>((pin, settings))
     })
     .await
@@ -345,35 +389,48 @@ pub(super) async fn prepare(
     if settings.peers.is_empty() || settings.peers.len() > MAX_PEERS {
         return Err("internal probe peer list out of bounds".into());
     }
-    let peer_policy = serde_json::to_vec(&settings.peers).map_err(|_| "internal peer policy cannot be encoded")?;
+    let peer_policy = serde_json::to_vec(&settings.peers)
+        .map_err(|_| "internal peer policy cannot be encoded")?;
     let peer_registry = harw_protocol::onion_rollover::digest(&peer_policy);
     let (client_limits, internal_limits) = settings.capacity.resolve()?;
     let service = OnionServiceId::new(settings.service_id).map_err(|e| e.to_string())?;
-    let generation = LocatorGeneration::new(settings.locator_generation).map_err(|e| e.to_string())?;
-    let locator = settings.locator.parse::<OnionLocator>().map_err(|_| "invalid internal locator pin")?;
+    let generation =
+        LocatorGeneration::new(settings.locator_generation).map_err(|e| e.to_string())?;
+    let locator = settings
+        .locator
+        .parse::<OnionLocator>()
+        .map_err(|_| "invalid internal locator pin")?;
     let directory = settings.directory.clone();
-    let (state, cache) =
-        tokio::task::spawn_blocking(move || private_publisher_paths(&directory))
-            .await
-            .map_err(|_| "internal probe directory validation interrupted".to_owned())??;
+    let (state, cache) = tokio::task::spawn_blocking(move || private_publisher_paths(&directory))
+        .await
+        .map_err(|_| "internal probe directory validation interrupted".to_owned())??;
     let mut publisher = OnionServerConfig::new(state, cache);
     publisher.nickname = INTERNAL_NICKNAME.into();
     publisher.virtual_port = locator.port();
     publisher.expected_locator = Some(locator.clone());
     publisher.limits = internal_limits;
-    let pins = settings.peers.into_iter().map(|peer| {
-        if peer.public_key_hex.len() != 2 * harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN {
-            return Err("invalid internal pinned peer key");
-        }
-        let key = data_encoding::HEXLOWER_PERMISSIVE
-            .decode(peer.public_key_hex.as_bytes())
-            .map_err(|_| "invalid internal pinned peer key")?;
-        Ok((peer.node, key))
-    }).collect::<Result<Vec<_>, _>>()?;
+    let pins = settings
+        .peers
+        .into_iter()
+        .map(|peer| {
+            if peer.public_key_hex.len() != 2 * harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN {
+                return Err("invalid internal pinned peer key");
+            }
+            let key = data_encoding::HEXLOWER_PERMISSIVE
+                .decode(peer.public_key_hex.as_bytes())
+                .map_err(|_| "invalid internal pinned peer key")?;
+            Ok((peer.node, key))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let hub = crate::secret_store::authhub_client(infrastructure)?;
     let ns = AuthHubNodeSigner::service_key_namespace();
-    let key = KeyRef::latest(ns, settings.node.as_str()).map_err(|_| "invalid internal key reference")?;
-    let public_key = hub.public_key(&key).await.map_err(|_| "internal service key unavailable")?.into_vec();
+    let key =
+        KeyRef::latest(ns, settings.node.as_str()).map_err(|_| "invalid internal key reference")?;
+    let public_key = hub
+        .public_key(&key)
+        .await
+        .map_err(|_| "internal service key unavailable")?
+        .into_vec();
     let identity = NodeIdentity {
         key_ref: format!("{ns}/{}", settings.node.as_str()),
         node_id: settings.node,
@@ -398,10 +455,15 @@ pub(super) async fn prepare(
     let probe_pin = Arc::clone(&settings_pin);
     let (intake, trial) = tokio::task::spawn_blocking(move || {
         let intake = InternalProbeIntake::new(
-            trial_spec.id.clone(), LocatorVersion::new(generation, locator), identity,
-            hub, &client, pins,
+            trial_spec.id.clone(),
+            LocatorVersion::new(generation, locator),
+            identity,
+            hub,
+            &client,
+            pins,
             move |_, _| probe_pin.current() && crate::embedded_uia::gateway_mounted(),
-        ).map_err(|e| e.to_string())?;
+        )
+        .map_err(|e| e.to_string())?;
         let trial = AgentProbeTrial::load(
             settings.rollover_probe_policy.as_ref(),
             peer_registry,
@@ -414,7 +476,11 @@ pub(super) async fn prepare(
     .await
     .map_err(|_| "internal probe rollover setup interrupted".to_owned())??;
     Ok(Prepared {
-        spec: IsolatedOnionSpec { id: service, locator_generation: generation, publisher },
+        spec: IsolatedOnionSpec {
+            id: service,
+            locator_generation: generation,
+            publisher,
+        },
         intake,
         peer_work_device,
         memory_device,
@@ -434,26 +500,43 @@ pub(super) async fn launch_pair(
     // The existing client must already have an independently pinned identity.
     // Opting in cannot provision a replacement or silently fall back.
     let mut client = pin.config.clone();
-    let locator = client.expected_locator.clone().ok_or("missing verified Client identity")?;
+    let locator = client
+        .expected_locator
+        .clone()
+        .ok_or("missing verified Client identity")?;
     client.limits = probe.client_limits;
     let client = IsolatedOnionSpec {
         id: OnionServiceId::new("harw-session").map_err(|e| e.to_string())?,
         locator_generation: pin.generation,
         publisher: client,
     };
-    let pair = IsolatedOnionPlan::prepare(client, probe.spec, PublisherBudget { circuits: PAIR_LIMIT, streams: PAIR_LIMIT })
-        .map_err(|e| e.to_string())?;
-    let pair = pair.launch(
-        |_| {},
-        move |stream| {
-            let intake = intake.clone();
-            async move { let _ = intake.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await; }
+    let pair = IsolatedOnionPlan::prepare(
+        client,
+        probe.spec,
+        PublisherBudget {
+            circuits: PAIR_LIMIT,
+            streams: PAIR_LIMIT,
         },
-        move |stream| {
-            let probe = probe.intake.clone();
-            async move { let _ = probe.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await; }
-        },
-    ).await.map_err(|_| "isolated Onion pair did not start".to_owned())?;
+    )
+    .map_err(|e| e.to_string())?;
+    let pair = pair
+        .launch(
+            |_| {},
+            move |stream| {
+                let intake = intake.clone();
+                async move {
+                    let _ = intake.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await;
+                }
+            },
+            move |stream| {
+                let probe = probe.intake.clone();
+                async move {
+                    let _ = probe.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await;
+                }
+            },
+        )
+        .await
+        .map_err(|_| "isolated Onion pair did not start".to_owned())?;
     project_onion_locator(Some(&locator));
     Ok(pair)
 }
@@ -503,7 +586,9 @@ impl ManagedProbePair {
     }
 
     #[cfg(feature = "onion-fleet")]
-    pub(crate) fn fleet_binding(&self) -> Option<(OnionLocator, harw_session_host::FleetTurnCurrent, bool)> {
+    pub(crate) fn fleet_binding(
+        &self,
+    ) -> Option<(OnionLocator, harw_session_host::FleetTurnCurrent, bool)> {
         match &self.client {
             PairedClient::Managed(rollover) => {
                 let (logical, current) = rollover.fleet_binding();
@@ -519,10 +604,12 @@ impl ManagedProbePair {
                     _ => return None,
                 };
                 let expected = locator.clone();
-                let current = Arc::new(move || matches!(&*status.borrow(),
-                    OnionPublisherStatus::Published(publication)
-                        if publication.is_live() && publication.locator() == &expected
-                ));
+                let current = Arc::new(move || {
+                    matches!(&*status.borrow(),
+                        OnionPublisherStatus::Published(publication)
+                            if publication.is_live() && publication.locator() == &expected
+                    )
+                });
                 Some((locator, current, false))
             }
         }
@@ -588,17 +675,29 @@ impl Prepared {
         gate: super::InitialOnionDispatch,
     ) -> Result<PairedInternal, String> {
         if let Some(trial) = self.trial {
-            return Ok(PairedInternal::Managed(trial.launch(manager.clone(), internal, self.intake, (), gate)?));
+            return Ok(PairedInternal::Managed(trial.launch(
+                manager.clone(),
+                internal,
+                self.intake,
+                (),
+                gate,
+            )?));
         }
-        let publisher = manager.start(&internal.id, |_| {}, move |stream| {
-            let intake = self.intake.clone();
-            let admitted = gate.is_open();
-            async move {
-                if admitted {
-                    let _ = intake.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await;
-                }
-            }
-        }).map_err(|_| "Internal publisher could not start")?;
+        let publisher = manager
+            .start(
+                &internal.id,
+                |_| {},
+                move |stream| {
+                    let intake = self.intake.clone();
+                    let admitted = gate.is_open();
+                    async move {
+                        if admitted {
+                            let _ = intake.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await;
+                        }
+                    }
+                },
+            )
+            .map_err(|_| "Internal publisher could not start")?;
         Ok(PairedInternal::Probe(publisher))
     }
 }
@@ -607,9 +706,12 @@ fn split_capacity(mut limits: AcceptLimits, lane: &str) -> Result<AcceptLimits, 
     limits.max_circuits /= 2;
     limits.max_streams /= 2;
     if limits.max_circuits == 0 || limits.max_streams == 0 {
-        return Err(format!("{lane} capacity cannot accommodate two rollover publishers"));
+        return Err(format!(
+            "{lane} capacity cannot accommodate two rollover publishers"
+        ));
     }
-    let streams = u32::try_from(limits.max_streams).map_err(|_| "publisher capacity exceeds its limit")?;
+    let streams =
+        u32::try_from(limits.max_streams).map_err(|_| "publisher capacity exceeds its limit")?;
     limits.max_streams_per_circuit = limits.max_streams_per_circuit.min(streams);
     Ok(limits)
 }
@@ -619,9 +721,13 @@ fn paired_inventory(
     internal: harw_onion::OnionServiceSpec,
 ) -> Result<harw_onion::OnionServiceManager, String> {
     harw_onion::OnionServiceManager::new(
-        harw_onion::OnionAggregateLimits { circuits: PAIR_LIMIT, streams: PAIR_LIMIT },
+        harw_onion::OnionAggregateLimits {
+            circuits: PAIR_LIMIT,
+            streams: PAIR_LIMIT,
+        },
         [client, internal],
-    ).map_err(|_| "Client and Internal publication inventory is invalid".into())
+    )
+    .map_err(|_| "Client and Internal publication inventory is invalid".into())
 }
 
 pub(super) async fn launch_managed_pair(
@@ -631,7 +737,9 @@ pub(super) async fn launch_managed_pair(
     remote_dir: &Path,
     startup: super::InitialOnionDispatch,
 ) -> Result<ManagedProbePair, String> {
-    use super::{ONION_STARTUP_TIMEOUT, wait_for_initial_onion_pair, start_client_with_initial_peer};
+    use super::{
+        ONION_STARTUP_TIMEOUT, start_client_with_initial_peer, wait_for_initial_onion_pair,
+    };
 
     let limits = if controller.has_candidate_proposal()? {
         split_capacity(probe.client_limits, "Client")?
@@ -650,7 +758,9 @@ pub(super) async fn launch_managed_pair(
         controller.launch(manager, intake, active, remote_dir, gate),
         Some(&internal_status),
         deadline,
-    ).await {
+    )
+    .await
+    {
         Ok(client) => client,
         Err(error) => {
             internal.stop_and_join().await;
@@ -664,7 +774,10 @@ pub(super) async fn launch_managed_pair(
         tokio::join!(client.stop_and_join(), internal.stop_and_join());
         return Err(error);
     }
-    Ok(ManagedProbePair { client: PairedClient::Managed(client), internal })
+    Ok(ManagedProbePair {
+        client: PairedClient::Managed(client),
+        internal,
+    })
 }
 
 pub(super) async fn launch_managed_internal_pair(
@@ -678,7 +791,8 @@ pub(super) async fn launch_managed_internal_pair(
     let mut config = pin.config.clone();
     config.limits = probe.client_limits;
     let client = harw_onion::OnionServiceSpec {
-        id: OnionServiceId::new(harw_protocol::channel::CLIENT_ONION_SERVICE).map_err(|error| error.to_string())?,
+        id: OnionServiceId::new(harw_protocol::channel::CLIENT_ONION_SERVICE)
+            .map_err(|error| error.to_string())?,
         plane: OnionPlane::Client,
         locator_generation: pin.generation,
         config,
@@ -687,15 +801,19 @@ pub(super) async fn launch_managed_internal_pair(
     let manager = paired_inventory(client.clone(), internal.clone())?;
     let (release, gate) = startup.for_probe_pair();
     let internal = probe.launch_scoped(&manager, internal, gate.clone())?;
-    let client = match manager.start(&client.id, |_| {}, move |stream| {
-        let intake = intake.clone();
-        let admitted = gate.is_open();
-        async move {
-            if admitted {
-                let _ = intake.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await;
+    let client = match manager.start(
+        &client.id,
+        |_| {},
+        move |stream| {
+            let intake = intake.clone();
+            let admitted = gate.is_open();
+            async move {
+                if admitted {
+                    let _ = intake.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await;
+                }
             }
-        }
-    }) {
+        },
+    ) {
         Ok(client) => client,
         Err(_) => {
             internal.stop_and_join().await;
@@ -714,7 +832,10 @@ pub(super) async fn launch_managed_internal_pair(
         tokio::join!(client.stop_and_join(), internal.stop_and_join());
         return Err(error);
     }
-    Ok(ManagedProbePair { client: PairedClient::Legacy(client), internal })
+    Ok(ManagedProbePair {
+        client: PairedClient::Legacy(client),
+        internal,
+    })
 }
 
 #[cfg(test)]

@@ -156,10 +156,14 @@ impl LiveConnections {
         };
         // Account for this new visit before reserving any missing interactive
         // capacity. Bulk readers cannot lock out control or decision receipts.
-        let remaining = 2usize.saturating_sub(sessions + usize::from(channel == ClientChannel::Session))
+        let remaining = 2usize
+            .saturating_sub(sessions + usize::from(channel == ClientChannel::Session))
             + usize::from(!job_control && channel != ClientChannel::JobControl)
             + usize::from(!decision && channel != ClientChannel::DodAction);
-        if total + 1 + remaining > 12 || selected >= channel_limit || table.contains_key(&connection) {
+        if total + 1 + remaining > 12
+            || selected >= channel_limit
+            || table.contains_key(&connection)
+        {
             return None;
         }
         let (tx, rx) = watch::channel(false);
@@ -182,13 +186,22 @@ impl LiveConnections {
         device: DeviceId,
     ) -> Option<watch::Receiver<bool>> {
         let mut table = self.table();
-        if table.contains_key(&connection) || table.values().any(|entry| {
-            entry.device == device && entry.lane == LiveLane::ManagedOwnerStatus
-        }) {
+        if table.contains_key(&connection)
+            || table
+                .values()
+                .any(|entry| entry.device == device && entry.lane == LiveLane::ManagedOwnerStatus)
+        {
             return None;
         }
         let (sender, receiver) = watch::channel(false);
-        table.insert(connection, Live { device, lane: LiveLane::ManagedOwnerStatus, close: Arc::new(sender) });
+        table.insert(
+            connection,
+            Live {
+                device,
+                lane: LiveLane::ManagedOwnerStatus,
+                close: Arc::new(sender),
+            },
+        );
         Some(receiver)
     }
 

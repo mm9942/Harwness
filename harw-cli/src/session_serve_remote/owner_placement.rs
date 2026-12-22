@@ -12,7 +12,10 @@ use std::{
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,7 +23,9 @@ use harw_cloud_gateway::{
     owner_ingress::HubIngressError,
     owner_placement::OwnerPlacementLookupClient,
     owner_process_proof::{DestinationProcessKeyPin, OwnerProcessCustody},
-    owner_proof_exchange::{PinnedReservedObserveSigner, ReservedObserveSigner, owner_observe_proof_response},
+    owner_proof_exchange::{
+        PinnedReservedObserveSigner, ReservedObserveSigner, owner_observe_proof_response,
+    },
     route_admission::OwnerFence,
 };
 use harw_node_listener::{OwnerObserveProofHandler, OwnerProofIngress};
@@ -29,7 +34,9 @@ use harw_node_transport::{
     OwnerProcessChannelBinding, node_key_fingerprint,
 };
 use harw_protocol::{PortError, PortFuture, owner_placement::OwnerPlacementLookupId};
-use harw_session_host::{CurrentOwnerPlacement, DirectOwnerPlacementAuthority, OwnerProcessPin, SessionHost};
+use harw_session_host::{
+    CurrentOwnerPlacement, DirectOwnerPlacementAuthority, OwnerProcessPin, SessionHost,
+};
 use harw_types::{NodeId, SessionId, TenantId};
 use http::{Request, Response};
 use hyper::body::Incoming;
@@ -92,30 +99,34 @@ fn configured_assignments(
         return Err(invalid());
     }
     let mut seen = BTreeSet::new();
-    rows.into_iter().map(|row| {
-        let valid = |value: &str| !value.is_empty() && value.len() <= 255 && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
-        });
-        if !valid(&row.tenant) || !valid(&row.session)
-            || !seen.insert(row.session.clone())
-        {
-            return Err(invalid());
-        }
-        let tenant: TenantId = row.tenant.clone().try_into().map_err(|_| invalid())?;
-        let session: SessionId = row.session.clone().try_into().map_err(|_| invalid())?;
-        Ok(ReportAssignment {
-            fence: OwnerFence {
-                tenant: row.tenant,
-                session_id: row.session,
-                node_id: node.as_str().to_owned(),
-                host_instance: instance.to_owned(),
-                generation: row.generation,
-                owner_epoch: epoch.get(),
-            },
-            tenant,
-            session,
+    rows.into_iter()
+        .map(|row| {
+            let valid = |value: &str| {
+                !value.is_empty()
+                    && value.len() <= 255
+                    && value.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+                    })
+            };
+            if !valid(&row.tenant) || !valid(&row.session) || !seen.insert(row.session.clone()) {
+                return Err(invalid());
+            }
+            let tenant: TenantId = row.tenant.clone().try_into().map_err(|_| invalid())?;
+            let session: SessionId = row.session.clone().try_into().map_err(|_| invalid())?;
+            Ok(ReportAssignment {
+                fence: OwnerFence {
+                    tenant: row.tenant,
+                    session_id: row.session,
+                    node_id: node.as_str().to_owned(),
+                    host_instance: instance.to_owned(),
+                    generation: row.generation,
+                    owner_epoch: epoch.get(),
+                },
+                tenant,
+                session,
+            })
         })
-    }).collect()
+        .collect()
 }
 
 fn unavailable() -> PortError {
@@ -134,7 +145,8 @@ impl HubPinGate {
         if !path.is_absolute() {
             return Err(unavailable());
         }
-        let directory = File::from(harw_fsutil::open_dir_nofollow(path).map_err(|_| unavailable())?);
+        let directory =
+            File::from(harw_fsutil::open_dir_nofollow(path).map_err(|_| unavailable())?);
         harw_fsutil::ensure_owned_directory(&directory).map_err(|_| unavailable())?;
         if directory.metadata().map_err(|_| unavailable())?.mode() & 0o077 != 0 {
             return Err(unavailable());
@@ -144,15 +156,21 @@ impl HubPinGate {
 
     fn read(directory: &File) -> Result<String, PortError> {
         let file = harw_fsutil::open_beneath(
-            directory.as_fd(), Path::new(PIN_FILE), harw_fsutil::OpenMode::read_only(),
-        ).map_err(|_| unavailable())?;
+            directory.as_fd(),
+            Path::new(PIN_FILE),
+            harw_fsutil::OpenMode::read_only(),
+        )
+        .map_err(|_| unavailable())?;
         harw_fsutil::ensure_private_regular(&file).map_err(|_| unavailable())?;
         let metadata = file.metadata().map_err(|_| unavailable())?;
         if metadata.nlink() != 1 || metadata.len() > MAX_PIN_BYTES {
             return Err(unavailable());
         }
         let mut text = String::new();
-        (&file).take(MAX_PIN_BYTES + 1).read_to_string(&mut text).map_err(|_| unavailable())?;
+        (&file)
+            .take(MAX_PIN_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| unavailable())?;
         if text.len() as u64 > MAX_PIN_BYTES
             || !harw_fsutil::same_file_at(directory.as_fd(), Path::new(PIN_FILE), &file)
                 .map_err(|_| unavailable())?
@@ -311,8 +329,9 @@ impl ConfiguredPlacementAuthority {
         instance: &str,
         node_bind: Option<SocketAddr>,
         onion_ingress: bool,
-        #[cfg(all(target_os = "linux", feature = "onion"))]
-        observer_client_authority: Option<[u8; 32]>,
+        #[cfg(all(target_os = "linux", feature = "onion"))] observer_client_authority: Option<
+            [u8; 32],
+        >,
     ) -> Result<(Self, OwnerProcessCustody), String> {
         let error = || format!("direct owner placement requires a valid private {PIN_FILE}");
         let dir = HubPinGate::open_directory(directory).map_err(|_| error())?;
@@ -321,7 +340,8 @@ impl ConfiguredPlacementAuthority {
         let hub_id = NodeId::try_from_str(&pin.node_id).map_err(|_| error())?;
         let public_key = decode_public_key(&pin.public_key_hex).ok_or_else(error)?;
         let hub_key = node_key_fingerprint(&public_key).ok_or_else(error)?;
-        let process_public_key = decode_public_key(&pin.process_public_key_hex).ok_or_else(error)?;
+        let process_public_key =
+            decode_public_key(&pin.process_public_key_hex).ok_or_else(error)?;
         // The process credential is not the authenticated Hub or the owner
         // node key, even when the wrong credential is valid ML-DSA-65.
         if process_public_key == public_key || process_public_key == local.identity.public_key {
@@ -343,7 +363,8 @@ impl ConfiguredPlacementAuthority {
             hub: hub_id,
             hub_key,
         });
-        gate.current().map_err(|_| "the independent Hub pin is not current in both owner trust files")?;
+        gate.current()
+            .map_err(|_| "the independent Hub pin is not current in both owner trust files")?;
         let process_key = node_key_fingerprint(&process_public_key).ok_or_else(error)?;
         if !independent_proof_keys(
             &gate.peer_policy.fingerprints,
@@ -356,21 +377,35 @@ impl ConfiguredPlacementAuthority {
             );
         }
         let process_pin = DestinationProcessKeyPin::new(
-            local.node_id().as_str(), instance, pin.owner_epoch,
-            &process_public_key, &local.identity.public_key,
-        ).map_err(|_| "the independent owner process key pin is invalid")?;
-        let assignments = configured_assignments(pin.report_assignments, local.node_id(), instance, pin.owner_epoch)?;
+            local.node_id().as_str(),
+            instance,
+            pin.owner_epoch,
+            &process_public_key,
+            &local.identity.public_key,
+        )
+        .map_err(|_| "the independent owner process key pin is invalid")?;
+        let assignments = configured_assignments(
+            pin.report_assignments,
+            local.node_id(),
+            instance,
+            pin.owner_epoch,
+        )?;
         #[cfg(all(target_os = "linux", feature = "onion"))]
-        let observer = match observer::ConfiguredObserver::open(directory, observer::ObserverPins {
-            owner: &local.identity,
-            process_key: &process_public_key,
-            hub: &gate,
-            hub_onion: pin.onion_locator.as_deref(),
-            client_authority: observer_client_authority,
-        }) {
+        let observer = match observer::ConfiguredObserver::open(
+            directory,
+            observer::ObserverPins {
+                owner: &local.identity,
+                process_key: &process_public_key,
+                hub: &gate,
+                hub_onion: pin.onion_locator.as_deref(),
+                client_authority: observer_client_authority,
+            },
+        ) {
             Ok(observer) => observer.map(Arc::new),
             Err(_) => {
-                tracing::warn!("Owner successor proof disabled because its independent observer enrollment is invalid");
+                tracing::warn!(
+                    "Owner successor proof disabled because its independent observer enrollment is invalid"
+                );
                 None
             }
         };
@@ -386,25 +421,38 @@ impl ConfiguredPlacementAuthority {
                 prepare_onion_lookup(directory, &locator, local, hub)?,
                 OwnerProofIngress::OnionOnly,
             ),
-            (Some(_), None) => return Err("Onion owner placement needs [session_listener] onion = true".into()),
+            (Some(_), None) => {
+                return Err("Onion owner placement needs [session_listener] onion = true".into());
+            }
             (None, Some(address)) if node_bind.is_some_and(|addr| addr.ip().is_loopback()) => (
-                OwnerPlacementLookupClient::new_loopback(address, local, hub).map_err(|_| error())?,
+                OwnerPlacementLookupClient::new_loopback(address, local, hub)
+                    .map_err(|_| error())?,
                 OwnerProofIngress::LoopbackLabOnly,
             ),
-            (None, Some(_)) => return Err("loopback owner placement requires a loopback owner listener".into()),
-            _ => return Err(format!("exactly one onion_locator or loopback_address is required in {PIN_FILE}")),
+            (None, Some(_)) => {
+                return Err("loopback owner placement requires a loopback owner listener".into());
+            }
+            _ => {
+                return Err(format!(
+                    "exactly one onion_locator or loopback_address is required in {PIN_FILE}"
+                ));
+            }
         };
-        gate.current().map_err(|_| "current independent Hub trust was withdrawn during owner setup")?;
-        Ok((Self {
-            gate,
-            client: Arc::new(client),
-            owner_epoch: pin.owner_epoch,
-            ingress,
-            managed_status: pin.managed_status,
-            assignments,
-            #[cfg(all(target_os = "linux", feature = "onion"))]
-            observer,
-        }, custody))
+        gate.current()
+            .map_err(|_| "current independent Hub trust was withdrawn during owner setup")?;
+        Ok((
+            Self {
+                gate,
+                client: Arc::new(client),
+                owner_epoch: pin.owner_epoch,
+                ingress,
+                managed_status: pin.managed_status,
+                assignments,
+                #[cfg(all(target_os = "linux", feature = "onion"))]
+                observer,
+            },
+            custody,
+        ))
     }
 
     /// Opening a host advances its durable counter and claims the sessions.
@@ -440,7 +488,8 @@ impl ConfiguredPlacementAuthority {
 
     fn status_mode(&self) -> OwnerStatusMode {
         #[cfg(all(target_os = "linux", feature = "onion"))]
-        let observer_ready = self.ingress == OwnerProofIngress::OnionOnly && self.observer.is_some();
+        let observer_ready =
+            self.ingress == OwnerProofIngress::OnionOnly && self.observer.is_some();
         #[cfg(not(all(target_os = "linux", feature = "onion")))]
         let observer_ready = false;
         owner_status_mode(self.managed_status, observer_ready)
@@ -460,7 +509,9 @@ impl ConfiguredPlacementAuthority {
         host: &SessionHost,
         custody: OwnerProcessCustody,
     ) -> Result<Option<Arc<ConfiguredOwnerProof>>, String> {
-        self.gate.current().map_err(|_| "current independent Hub trust was withdrawn during owner setup")?;
+        self.gate
+            .current()
+            .map_err(|_| "current independent Hub trust was withdrawn during owner setup")?;
         if !owner_epoch_allows_proof(self.owner_epoch, host.epoch())? {
             tracing::warn!(
                 configured_epoch = self.owner_epoch.get(),
@@ -470,12 +521,18 @@ impl ConfiguredPlacementAuthority {
             return Ok(None);
         }
         if self.status_mode() == OwnerStatusMode::Disabled {
-            tracing::warn!("Managed Owner Status disabled because its protected observer policy or Onion listener is unavailable");
+            tracing::warn!(
+                "Managed Owner Status disabled because its protected observer policy or Onion listener is unavailable"
+            );
             return Ok(None);
         }
         Ok(Some(Arc::new(ConfiguredOwnerProof {
             gate: Arc::clone(&self.gate),
-            signer: PinnedReservedObserveSigner::new(host.clone(), custody, Arc::clone(&self.client)),
+            signer: PinnedReservedObserveSigner::new(
+                host.clone(),
+                custody,
+                Arc::clone(&self.client),
+            ),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             observer: self.observer.clone(),
         })))
@@ -498,7 +555,8 @@ fn prepare_onion_lookup(
 ) -> Result<OwnerPlacementLookupClient, String> {
     use harw_onion::{OnionClient, OnionClientConfig, OnionLocator};
 
-    let locator: OnionLocator = locator.parse()
+    let locator: OnionLocator = locator
+        .parse()
         .map_err(|_| "owner placement needs an exact v3 onion locator with virtual port")?;
     let root = directory.join("owner-placement-tor-client");
     let state = root.join("state");
@@ -528,13 +586,14 @@ fn prepare_onion_lookup(
 /// Fixed systemd credential supplied to this process only. No ad hoc
 /// key-file path, command-line secret, generated key or node-key fallback.
 fn load_process_credential() -> Result<Zeroizing<[u8; 32]>, String> {
-    let invalid = || format!("direct owner placement requires systemd credential {PROCESS_CREDENTIAL}");
+    let invalid =
+        || format!("direct owner placement requires systemd credential {PROCESS_CREDENTIAL}");
     let path = std::env::var_os("CREDENTIALS_DIRECTORY").ok_or_else(invalid)?;
     let directory = HubPinGate::open_directory(Path::new(&path)).map_err(|_| invalid())?;
     let name = Path::new(PROCESS_CREDENTIAL);
-    let file = harw_fsutil::open_beneath(
-        directory.as_fd(), name, harw_fsutil::OpenMode::read_only(),
-    ).map_err(|_| invalid())?;
+    let file =
+        harw_fsutil::open_beneath(directory.as_fd(), name, harw_fsutil::OpenMode::read_only())
+            .map_err(|_| invalid())?;
     harw_fsutil::ensure_private_regular(&file).map_err(|_| invalid())?;
     let metadata = file.metadata().map_err(|_| invalid())?;
     if metadata.len() != 32 || metadata.nlink() != 1 || metadata.mode() & 0o222 != 0 {
@@ -547,7 +606,7 @@ fn load_process_credential() -> Result<Zeroizing<[u8; 32]>, String> {
     loop {
         match source.read(&mut extra[..]) {
             Ok(0) => break,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {},
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
             _ => return Err(invalid()),
         }
     }
@@ -585,7 +644,9 @@ async fn pin_read<T: Send + 'static>(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         read()
-    }).await.map_err(|_| unavailable())?
+    })
+    .await
+    .map_err(|_| unavailable())?
 }
 
 pub(super) struct ConfiguredOwnerReporter {
@@ -611,41 +672,58 @@ impl ConfiguredOwnerReporter {
     /// The caller starts this only after the selected owner ingress is up.
     /// No Report ever allocates a placement or modifies the selected host.
     pub(super) async fn run(self, listener: AbortHandle, stop: watch::Receiver<bool>) {
-        let Self { gate, client, pin, assignments } = self;
-        cadence::run(assignments, listener, stop, move |assignment, listener, stop| {
-            let client = Arc::clone(&client);
-            let gate = Arc::clone(&gate);
-            let pin = Arc::clone(&pin);
-            async move {
-                let check = || async {
-                    let gate = Arc::clone(&gate);
-                    let pin = Arc::clone(&pin);
-                    let entry = assignment.clone();
-                    let read_listener = listener.clone();
-                    let read_stop = stop.clone();
-                    let result = pin_read(move || {
-                        if !cadence::active(&read_listener, &read_stop) {
-                            return Err(unavailable());
-                        }
-                        gate.current()?;
-                        let epoch = NonZeroU64::new(entry.fence.owner_epoch).ok_or_else(unavailable)?;
-                        pin.validate_publication(
-                            &entry.fence.node_id,
-                            &entry.fence.host_instance,
-                            epoch,
-                            &entry.session,
-                            &entry.tenant,
-                        ).map_err(|_| unavailable())
-                    }).await;
-                    result.is_ok() && cadence::active(&listener, &stop)
-                };
-                if !check().await {
-                    return false;
+        let Self {
+            gate,
+            client,
+            pin,
+            assignments,
+        } = self;
+        cadence::run(
+            assignments,
+            listener,
+            stop,
+            move |assignment, listener, stop| {
+                let client = Arc::clone(&client);
+                let gate = Arc::clone(&gate);
+                let pin = Arc::clone(&pin);
+                async move {
+                    let check = || async {
+                        let gate = Arc::clone(&gate);
+                        let pin = Arc::clone(&pin);
+                        let entry = assignment.clone();
+                        let read_listener = listener.clone();
+                        let read_stop = stop.clone();
+                        let result = pin_read(move || {
+                            if !cadence::active(&read_listener, &read_stop) {
+                                return Err(unavailable());
+                            }
+                            gate.current()?;
+                            let epoch =
+                                NonZeroU64::new(entry.fence.owner_epoch).ok_or_else(unavailable)?;
+                            pin.validate_publication(
+                                &entry.fence.node_id,
+                                &entry.fence.host_instance,
+                                epoch,
+                                &entry.session,
+                                &entry.tenant,
+                            )
+                            .map_err(|_| unavailable())
+                        })
+                        .await;
+                        result.is_ok() && cadence::active(&listener, &stop)
+                    };
+                    if !check().await {
+                        return false;
+                    }
+                    // Recheck the live assignment after authenticated dial, before POST.
+                    client
+                        .publish_owner_report_once(&assignment.fence, check)
+                        .await
+                        .is_ok()
                 }
-                // Recheck the live assignment after authenticated dial, before POST.
-                client.publish_owner_report_once(&assignment.fence, check).await.is_ok()
-            }
-        }).await;
+            },
+        )
+        .await;
     }
 }
 
@@ -668,7 +746,12 @@ impl OwnerObserveProofHandler for ConfiguredOwnerProof {
         &self,
         request: Request<Incoming>,
     ) -> Pin<Box<dyn Future<Output = Response<NodeBody>> + Send + '_>> {
-        Box::pin(owner_observe_proof_response(request, self.gate.hub.as_str(), self.gate.hub_key, self))
+        Box::pin(owner_observe_proof_response(
+            request,
+            self.gate.hub.as_str(),
+            self.gate.hub_key,
+            self,
+        ))
     }
 }
 
@@ -679,14 +762,21 @@ impl ReservedObserveSigner for ConfiguredOwnerProof {
         reservation: [u8; 32],
         presign: [u8; 32],
         transcript: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = Result<[u8; ML_DSA_65_SIGNATURE_LEN], HubIngressError>> + Send + 'a>> {
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<[u8; ML_DSA_65_SIGNATURE_LEN], HubIngressError>> + Send + 'a,
+        >,
+    > {
         Box::pin(async move {
             let check = || {
                 let gate = Arc::clone(&self.gate);
                 pin_read(move || gate.current())
             };
             check().await.map_err(|_| HubIngressError::Forbidden)?;
-            let signature = self.signer.sign(channel, reservation, presign, transcript).await?;
+            let signature = self
+                .signer
+                .sign(channel, reservation, presign, transcript)
+                .await?;
             check().await.map_err(|_| HubIngressError::Forbidden)?;
             Ok(signature)
         })
@@ -716,10 +806,16 @@ impl DirectOwnerPlacementAuthority for ConfiguredPlacementAuthority {
     }
 
     #[cfg(all(target_os = "linux", feature = "onion"))]
-    fn lookup_managed(&self, id: OwnerPlacementLookupId) -> PortFuture<'_, (
-        CurrentOwnerPlacement,
-        harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp,
-    )> {
+    fn lookup_managed(
+        &self,
+        id: OwnerPlacementLookupId,
+    ) -> PortFuture<
+        '_,
+        (
+            CurrentOwnerPlacement,
+            harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp,
+        ),
+    > {
         Box::pin(async move {
             if self.status_mode() != OwnerStatusMode::Managed {
                 return Err(unavailable());
@@ -750,13 +846,27 @@ mod tests {
             process_public_key_hex = "process-pin"
         "#;
         let original: HubPinFile = toml::from_str(base).map_err(ctx("legacy Hub pin TOML"))?;
-        assert_eq!(owner_status_mode(original.managed_status, true), OwnerStatusMode::Static);
-        assert_eq!(owner_status_mode(original.managed_status, false), OwnerStatusMode::Static);
+        assert_eq!(
+            owner_status_mode(original.managed_status, true),
+            OwnerStatusMode::Static
+        );
+        assert_eq!(
+            owner_status_mode(original.managed_status, false),
+            OwnerStatusMode::Static
+        );
         let opted_in: HubPinFile = toml::from_str(&format!("{base}\nmanaged_status = true\n"))
             .map_err(ctx("managed Hub pin TOML"))?;
-        assert_eq!(owner_status_mode(opted_in.managed_status, true), OwnerStatusMode::Managed);
-        assert_eq!(owner_status_mode(opted_in.managed_status, false), OwnerStatusMode::Disabled);
-        assert!(toml::from_str::<HubPinFile>(&format!("{base}\nmanaged_status = 'true'\n")).is_err());
+        assert_eq!(
+            owner_status_mode(opted_in.managed_status, true),
+            OwnerStatusMode::Managed
+        );
+        assert_eq!(
+            owner_status_mode(opted_in.managed_status, false),
+            OwnerStatusMode::Disabled
+        );
+        assert!(
+            toml::from_str::<HubPinFile>(&format!("{base}\nmanaged_status = 'true'\n")).is_err()
+        );
         Ok(())
     }
 

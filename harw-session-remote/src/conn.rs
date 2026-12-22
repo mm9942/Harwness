@@ -27,24 +27,25 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::{Future, poll_fn};
-use std::task::Poll;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 
 use futures_util::{SinkExt, StreamExt};
+use harw_node_transport::{
+    ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, UpgradedIo,
+    empty_body,
+};
 #[cfg(feature = "onion-files")]
 pub use harw_onion::DialedOnionStream;
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::channel::{
     CLIENT_ONION_SERVICE, ClientChannel, ONION_LOCATOR_GENERATION_HEADER,
     ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER,
 };
-use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::cloud_files::{ChunkRequest, FileChunk};
-use harw_node_transport::{
-    ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, UpgradedIo, empty_body,
-};
 use harw_protocol::methods::{METHOD_DOD_WAKE, METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME};
 use harw_protocol::session_wire::{
     HelloAck, HelloParams, INITIAL_ATTACH_CONTROL_MAX_BYTES, INITIAL_ATTACH_CONTROL_MAX_FRAMES,
@@ -251,7 +252,9 @@ impl Shared {
                         replaced = state.subs.remove(session);
                         state.resume_cursors.remove(session);
                     }
-                    Effect::FilePull(_) => return Err(PortError::Protocol("expected binary file chunk".into())),
+                    Effect::FilePull(_) => {
+                        return Err(PortError::Protocol("expected binary file chunk".into()));
+                    }
                     Effect::None => {}
                 }
             }
@@ -412,12 +415,10 @@ impl Subscription {
         }
         let terminal = matches!(
             &envelope.frame,
-            SessionFrame::Lagged { .. }
-                | SessionFrame::Revoked
-                | SessionFrame::HostDraining { .. }
+            SessionFrame::Lagged { .. } | SessionFrame::Revoked | SessionFrame::HostDraining { .. }
         );
-        let readiness = !state.initial_ready
-            && matches!(&envelope.frame, SessionFrame::Presence { .. });
+        let readiness =
+            !state.initial_ready && matches!(&envelope.frame, SessionFrame::Presence { .. });
         let initial_control = !state.initial_ready
             && matches!(
                 &envelope.frame,
@@ -451,7 +452,10 @@ impl Subscription {
                 cursor: resume_from,
                 frame: SessionFrame::Lagged { resume_from },
             };
-            state.queue.push_back(QueuedFrame { envelope: marker, control_bytes: 0 });
+            state.queue.push_back(QueuedFrame {
+                envelope: marker,
+                control_bytes: 0,
+            });
             state.end = Some(StreamEnd::Clean);
             Push::Closed
         } else {
@@ -466,7 +470,10 @@ impl Subscription {
                 state.queued_control_bytes += control_bytes;
             }
             let cursor = envelope.cursor;
-            state.queue.push_back(QueuedFrame { envelope, control_bytes });
+            state.queue.push_back(QueuedFrame {
+                envelope,
+                control_bytes,
+            });
             if terminal {
                 state.end = Some(StreamEnd::Clean);
                 Push::Closed
@@ -534,7 +541,10 @@ impl fmt::Debug for RemoteFrames {
 
 impl RemoteFrames {
     pub(crate) fn new(sub: Arc<Subscription>, connection: &RemoteConnection) -> Self {
-        Self { sub, lifetime: connection.lifetime.clone() }
+        Self {
+            sub,
+            lifetime: connection.lifetime.clone(),
+        }
     }
 }
 
@@ -576,7 +586,11 @@ impl ChannelLiveness {
 
     #[must_use]
     pub fn is_retired(&self) -> bool {
-        self.network.is_cancelled() || self.owner.as_ref().is_some_and(CancellationToken::is_cancelled)
+        self.network.is_cancelled()
+            || self
+                .owner
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
 
     pub async fn retired(&self) {
@@ -613,9 +627,17 @@ mod domain_visit;
 #[cfg(feature = "onion-files")]
 pub use domain_visit::DomainVisit;
 #[cfg(feature = "onion-files")]
-pub(crate) type PinnedDomains = Arc<dyn Fn(ClientChannel, Arc<DomainVisit>, ConnectOptions,
-    tokio::time::Instant, crate::ConnectCancellation) -> PortFuture<'static, Arc<RemoteConnection>>
-    + Send + Sync>;
+pub(crate) type PinnedDomains = Arc<
+    dyn Fn(
+            ClientChannel,
+            Arc<DomainVisit>,
+            ConnectOptions,
+            tokio::time::Instant,
+            crate::ConnectCancellation,
+        ) -> PortFuture<'static, Arc<RemoteConnection>>
+        + Send
+        + Sync,
+>;
 
 /// An upgraded, hello-completed connection. Owned by [`crate::RemotePort`].
 pub struct RemoteConnection {
@@ -648,7 +670,12 @@ pub struct RemoteConnection {
 impl fmt::Debug for RemoteConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("RemoteConnection");
-        if !self.hello.features.iter().any(|name| name == features::DOD_WAKE_V1) {
+        if !self
+            .hello
+            .features
+            .iter()
+            .any(|name| name == features::DOD_WAKE_V1)
+        {
             debug.field("hello", &self.hello);
         }
         debug.finish_non_exhaustive()
@@ -664,16 +691,28 @@ impl RemoteConnection {
     #[must_use]
     pub fn with_pinned_domains<F, Fut>(mut self, acquire: F) -> Self
     where
-        F: Fn(ClientChannel, Arc<DomainVisit>, ConnectOptions, tokio::time::Instant, crate::ConnectCancellation)
-            -> Fut + Send + Sync + 'static,
+        F: Fn(
+                ClientChannel,
+                Arc<DomainVisit>,
+                ConnectOptions,
+                tokio::time::Instant,
+                crate::ConnectCancellation,
+            ) -> Fut
+            + Send
+            + Sync
+            + 'static,
         Fut: Future<Output = Result<Arc<Self>, crate::ConnectFailure>> + Send + 'static,
     {
-        self.pinned_domains = Some(Arc::new(move |channel, scope, options, deadline, cancel| {
-            let visit = acquire(channel, scope, options, deadline, cancel);
-            Box::pin(async move {
-                visit.await.map_err(|_| PortError::Transport("isolated service unavailable".into()))
-            })
-        }));
+        self.pinned_domains = Some(Arc::new(
+            move |channel, scope, options, deadline, cancel| {
+                let visit = acquire(channel, scope, options, deadline, cancel);
+                Box::pin(async move {
+                    visit
+                        .await
+                        .map_err(|_| PortError::Transport("isolated service unavailable".into()))
+                })
+            },
+        ));
         self
     }
 
@@ -718,7 +757,9 @@ impl RemoteConnection {
     pub fn check_session_link(&self, max_silence: std::time::Duration) -> Result<(), PortError> {
         self.require_live()?;
         if lock(&self.shared.last_inbound).elapsed() > max_silence {
-            return Err(PortError::Transport("no recent session frames or heartbeat".into()));
+            return Err(PortError::Transport(
+                "no recent session frames or heartbeat".into(),
+            ));
         }
         Ok(())
     }
@@ -726,30 +767,49 @@ impl RemoteConnection {
     /// Whether this carrier's exact platform route has expired.
     #[must_use]
     pub fn route_retired(&self) -> bool {
-        self.lifetime.as_ref().is_some_and(ChannelLiveness::is_retired)
+        self.lifetime
+            .as_ref()
+            .is_some_and(ChannelLiveness::is_retired)
     }
 
     /// Retire an optional isolated stream without waiting for its peer to
     /// acknowledge a close frame. Resolve its pending calls and attachments.
     pub fn abort_transport(&self) {
-        self.shared.finish(&PortError::Transport("connection retired locally".to_owned()));
+        self.shared.finish(&PortError::Transport(
+            "connection retired locally".to_owned(),
+        ));
         self.driver.abort();
     }
 
     pub(crate) fn require_cloud_files(&self) -> Result<(), PortError> {
-        if !self.offered_onion_files || self.authenticated_node.is_none() ||
-            self.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR ||
-            !self.hello.features.iter().any(|f| f == features::CLOUD_FILES_V1)
+        if !self.offered_onion_files
+            || self.authenticated_node.is_none()
+            || self.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR
+            || !self
+                .hello
+                .features
+                .iter()
+                .any(|f| f == features::CLOUD_FILES_V1)
         {
-            return Err(PortError::Denied("Cloud Files requires a negotiated pinned Onion session".into()));
+            return Err(PortError::Denied(
+                "Cloud Files requires a negotiated pinned Onion session".into(),
+            ));
         }
         self.require_live()
     }
 
     pub(crate) async fn file_chunk(&self, pull: ChunkRequest) -> Result<FileChunk, PortError> {
         self.require_cloud_files()?;
-        let params = serde_json::to_value(&pull).map_err(|_| PortError::Protocol("invalid pull".into()))?;
-        match self.request(harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK, params, Effect::FilePull(pull.offset)).await? {
+        let params =
+            serde_json::to_value(&pull).map_err(|_| PortError::Protocol("invalid pull".into()))?;
+        match self
+            .request(
+                harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK,
+                params,
+                Effect::FilePull(pull.offset),
+            )
+            .await?
+        {
             WireReply::FileChunk(chunk) => Ok(chunk),
             WireReply::Json(_) => Err(PortError::Protocol("expected file chunk".into())),
         }
@@ -759,7 +819,11 @@ impl RemoteConnection {
         if self.authenticated_node.is_none()
             || !self.offered_direct_owner_status
             || !self.hello.granted.observe
-            || !self.hello.features.iter().any(|feature| feature == features::DIRECT_OWNER_STATUS_V1)
+            || !self
+                .hello
+                .features
+                .iter()
+                .any(|feature| feature == features::DIRECT_OWNER_STATUS_V1)
         {
             return Err(PortError::Denied(
                 "direct owner status was not negotiated on an authenticated Observe connection"
@@ -814,12 +878,17 @@ impl RemoteConnection {
         });
         self.require_live()?;
         if method == METHOD_DOD_WAKE && self.isolated_domain != Some(ClientChannel::Dod) {
-            return Err(PortError::Denied("DoD wake requires a private channel".into()));
+            return Err(PortError::Denied(
+                "DoD wake requires a private channel".into(),
+            ));
         }
-        if self.isolated_domain.is_some_and(|channel| {
-            !channel.negotiated_domain_method(method, &self.hello)
-        }) {
-            return Err(PortError::Denied("method not negotiated on this channel".into()));
+        if self
+            .isolated_domain
+            .is_some_and(|channel| !channel.negotiated_domain_method(method, &self.hello))
+        {
+            return Err(PortError::Denied(
+                "method not negotiated on this channel".into(),
+            ));
         }
         let params_len = envelope.params_len()?;
         if params_len.saturating_add(ENVELOPE_SLACK) > self.max_message_bytes {
@@ -832,11 +901,16 @@ impl RemoteConnection {
         // a pending request that was never handed to the writer.
         let slot = if self.isolated_domain.is_some() {
             self.out.try_reserve().map_err(|error| match error {
-                mpsc::error::TrySendError::Full(()) => PortError::Busy("channel writer busy".into()),
+                mpsc::error::TrySendError::Full(()) => {
+                    PortError::Busy("channel writer busy".into())
+                }
                 mpsc::error::TrySendError::Closed(()) => self.shared.end_error(),
             })?
         } else {
-            self.out.reserve().await.map_err(|_| self.shared.end_error())?
+            self.out
+                .reserve()
+                .await
+                .map_err(|_| self.shared.end_error())?
         };
         let id = format!("c{}", self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let (reply, answer) = oneshot::channel();
@@ -849,8 +923,12 @@ impl RemoteConnection {
             if state.pending.len() >= self.max_pending {
                 return Err(PortError::Busy("too many pending requests".into()));
             }
-            if matches!(effect, Effect::FilePull(_)) &&
-                state.pending.values().any(|p| matches!(p.effect, Effect::FilePull(_))) {
+            if matches!(effect, Effect::FilePull(_))
+                && state
+                    .pending
+                    .values()
+                    .any(|p| matches!(p.effect, Effect::FilePull(_)))
+            {
                 return Err(PortError::Busy("another file pull is pending".into()));
             }
             state.pending.insert(
@@ -868,7 +946,7 @@ impl RemoteConnection {
             Ok(outcome) => {
                 ChannelLiveness::require(self.lifetime.as_ref())?;
                 outcome
-            },
+            }
             Err(_) => Err(self.shared.end_error()),
         }
     }
@@ -906,7 +984,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if wake::requested(options) {
-        return Err(PortError::Denied("DoD wake requires a private channel".into()));
+        return Err(PortError::Denied(
+            "DoD wake requires a private channel".into(),
+        ));
     }
     start_with_liveness(ws, options, authenticated_node, pinned_onion, None).await
 }
@@ -928,8 +1008,12 @@ where
     let (out, mut out_rx) = mpsc::channel::<wake::Outgoing>(OUTBOUND_BUFFER);
     let (mut sink, mut stream) = ws.split();
 
-    let offered_onion_files = pinned_onion && authenticated_node.is_some()
-        && options.features.iter().any(|f| f == features::CLOUD_FILES_V1);
+    let offered_onion_files = pinned_onion
+        && authenticated_node.is_some()
+        && options
+            .features
+            .iter()
+            .any(|f| f == features::CLOUD_FILES_V1);
     let task_shared = Arc::clone(&shared);
     let task_lifetime = lifetime.clone();
     let supervisor = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -943,9 +1027,10 @@ where
                 }
                 let message = match item {
                     Ok(harw_session_ws::Message::Close(frame)) => {
-                        if frame.as_ref().is_some_and(|frame|
-                            u16::from(frame.code) == harw_session_ws::codec::CloseReason::Revoked.code())
-                        {
+                        if frame.as_ref().is_some_and(|frame| {
+                            u16::from(frame.code)
+                                == harw_session_ws::codec::CloseReason::Revoked.code()
+                        }) {
                             task_shared.peer_revoked.cancel();
                         }
                         break peer_close_error(frame);
@@ -957,7 +1042,9 @@ where
                 if let harw_session_ws::Message::Binary(bytes) = &message
                     && offered_onion_files
                 {
-                    if let Err(error) = task_shared.on_file_chunk(bytes) { break error; }
+                    if let Err(error) = task_shared.on_file_chunk(bytes) {
+                        break error;
+                    }
                     continue;
                 }
                 match decode(message, &limits) {
@@ -1005,12 +1092,16 @@ where
                             if let Err(error) = ChannelLiveness::require(task_lifetime.as_ref()) {
                                 return Poll::Ready(Err(error));
                             }
-                            send.as_mut().poll(cx).map(|result| result.map_err(websocket_port_error))
+                            send.as_mut()
+                                .poll(cx)
+                                .map(|result| result.map_err(websocket_port_error))
                         });
                         match tokio::time::timeout(limits.idle_timeout, write).await {
-                            Ok(Ok(())) => {},
+                            Ok(Ok(())) => {}
                             Ok(Err(error)) => break error,
-                            Err(_) => break PortError::Transport("connection write timed out".into()),
+                            Err(_) => {
+                                break PortError::Transport("connection write timed out".into());
+                            }
                         }
                     }
                     Err(error) => {
@@ -1058,9 +1149,10 @@ where
         hello_features_filtered: false,
         authenticated_node,
         offered_onion_files,
-        offered_direct_owner_status: options.features.iter().any(|feature| {
-            feature == features::DIRECT_OWNER_STATUS_V1
-        }),
+        offered_direct_owner_status: options
+            .features
+            .iter()
+            .any(|feature| feature == features::DIRECT_OWNER_STATUS_V1),
         max_message_bytes: limits.max_message_bytes,
         max_pending: limits.max_in_flight.clamp(1, 256),
         lifetime,
@@ -1068,21 +1160,41 @@ where
     let params = HelloParams {
         client_label: options.client_label.clone(),
         wire_minor: SESSION_WIRE_MINOR,
-        features: options.features.iter()
+        features: options
+            .features
+            .iter()
             .filter(|f| *f != features::CLOUD_FILES_V1 || offered_onion_files)
-            .cloned().collect(),
+            .cloned()
+            .collect(),
         requested_caps: options.requested_caps,
     };
     connection.hello = connection
         .call::<_, HelloAck>(METHOD_SESSION_HELLO, &params, Effect::None)
-        .await.map_err(|error| if private_wake { wake::redact(error) } else { error })?;
-    if !private_wake && connection.hello.features.iter().any(|name| name == features::DOD_WAKE_V1) {
+        .await
+        .map_err(|error| {
+            if private_wake {
+                wake::redact(error)
+            } else {
+                error
+            }
+        })?;
+    if !private_wake
+        && connection
+            .hello
+            .features
+            .iter()
+            .any(|name| name == features::DOD_WAKE_V1)
+    {
         return Err(PortError::Protocol("unsolicited DoD wake feature".into()));
     }
-    if !offered_onion_files || connection.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR {
+    if !offered_onion_files || connection.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR
+    {
         #[cfg(feature = "onion-files")]
         let received = connection.hello.features.len();
-        connection.hello.features.retain(|f| f != features::CLOUD_FILES_V1);
+        connection
+            .hello
+            .features
+            .retain(|f| f != features::CLOUD_FILES_V1);
         #[cfg(feature = "onion-files")]
         {
             connection.hello_features_filtered = received != connection.hello.features.len();
@@ -1096,7 +1208,6 @@ where
 
 fn hello_error(error: PortError) -> RemoteError {
     RemoteError::Connect(format!("session.hello failed: {error}"))
-
 }
 
 fn upgrade_error(error: UpgradeError) -> RemoteError {
@@ -1332,16 +1443,18 @@ pub(crate) async fn connect_verified_node_onion(
     transport: &ClientOptions,
 ) -> Result<RemoteConnection, RemoteError> {
     let attempt = async {
-        let client = NodeTransportClient::connect_over(
-            io, local, expected_node, verifier, transport,
-        ).await.map_err(|error| match error {
-            harw_node_transport::TransportError::Handshake(
-                harw_node_transport::HandshakeError::PeerMismatch { .. }
-                | harw_node_transport::HandshakeError::Verify(_)
-            ) => RemoteError::SourceIdentity,
-            other => RemoteError::Connect(format!("node transport: {other}")),
-        })?;
-        let actual = verified_node_key(&client, expected_node).ok_or(RemoteError::SourceIdentity)?;
+        let client =
+            NodeTransportClient::connect_over(io, local, expected_node, verifier, transport)
+                .await
+                .map_err(|error| match error {
+                    harw_node_transport::TransportError::Handshake(
+                        harw_node_transport::HandshakeError::PeerMismatch { .. }
+                        | harw_node_transport::HandshakeError::Verify(_),
+                    ) => RemoteError::SourceIdentity,
+                    other => RemoteError::Connect(format!("node transport: {other}")),
+                })?;
+        let actual =
+            verified_node_key(&client, expected_node).ok_or(RemoteError::SourceIdentity)?;
         if expected_fingerprint.is_some_and(|expected| actual != expected) {
             return Err(RemoteError::SourceIdentity);
         }
@@ -1393,9 +1506,14 @@ async fn upgrade_authenticated_node(
         NodeUpgradeError::Wire(error) => error,
         NodeUpgradeError::Transport(error) => upgrade_error(error),
     })?;
-    let connection = start(ws, options, Some(node), pinned_onion).await.map_err(hello_error)?;
+    let connection = start(ws, options, Some(node), pinned_onion)
+        .await
+        .map_err(hello_error)?;
     #[cfg(feature = "onion-files")]
-    let connection = RemoteConnection { authenticated_key, ..connection };
+    let connection = RemoteConnection {
+        authenticated_key,
+        ..connection
+    };
     Ok(connection)
 }
 
@@ -1467,7 +1585,9 @@ pub(crate) fn matches_publication(
     let service = exact_header(headers, ONION_SERVICE_HEADER);
     let generation = |name| {
         exact_header(headers, name)
-            .filter(|value| !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .filter(|value| {
+                !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit())
+            })
             .and_then(|value| value.parse::<u64>().ok())
     };
     let locator_generation = generation(ONION_LOCATOR_GENERATION_HEADER);
@@ -1523,90 +1643,139 @@ mod tests {
         use harw_session_ws::codec::ok_response;
         let shared = Shared::new();
         let (reply, waiter) = oneshot::channel();
-        lock(&shared.state).pending.insert("c1".into(), Pending {
-            method: "dod.snapshot", reply, effect: Effect::None,
-        });
+        lock(&shared.state).pending.insert(
+            "c1".into(),
+            Pending {
+                method: "dod.snapshot",
+                reply,
+                effect: Effect::None,
+            },
+        );
         drop(waiter);
-        assert!(shared.on_response(ok_response("c1".into(), Value::Null)).is_ok());
-        assert!(matches!(shared.on_response(ok_response("c1".into(), Value::Null)), Err(PortError::Protocol(_))));
-        assert!(matches!(shared.on_response(ok_response("c99".into(), Value::Null)), Err(PortError::Protocol(_))));
+        assert!(
+            shared
+                .on_response(ok_response("c1".into(), Value::Null))
+                .is_ok()
+        );
+        assert!(matches!(
+            shared.on_response(ok_response("c1".into(), Value::Null)),
+            Err(PortError::Protocol(_))
+        ));
+        assert!(matches!(
+            shared.on_response(ok_response("c99".into(), Value::Null)),
+            Err(PortError::Protocol(_))
+        ));
     }
 
     #[tokio::test]
-    async fn exact_route_retirement_resolves_pending_requests_without_replay() -> Result<(), Box<dyn std::error::Error>> {
+    async fn exact_route_retirement_resolves_pending_requests_without_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
         use harw_session_ws::codec::{encode_response, ok_response};
 
         for retirement in 0..3 {
             let network = CancellationToken::new();
             let owner = CancellationToken::new();
             let lifetime = ChannelLiveness::new(network.clone(), Some(owner.clone()));
-        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
-        let (received, pending) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
-            let Inbound::Request(hello) = decode(hello, &WsLimits::default()).map_err(|_| "decode hello")? else {
-                return Err("expected hello");
-            };
-            let ack = HelloAck {
-                wire_minor: SESSION_WIRE_MINOR,
-                features: Vec::new(),
-                host_epoch: 0,
-                granted: ClientCaps::OBSERVE,
-            };
-            let response = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "encode hello ack")?);
-            server.send(encode_response(&response).map_err(|_| "encode response")?).await.map_err(|_| "write hello")?;
-            server.next().await.ok_or("missing pending call")?.map_err(|_| "read pending call")?;
-            received.send(()).map_err(|_| "missing request observer")?;
-            assert!(!matches!(server.next().await, Some(Ok(harw_session_ws::Message::Text(_)))));
-            Ok::<_, &'static str>(())
-        });
-        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
-        let mut options = ConnectOptions::new("DoD fixture");
-        options.limits.max_in_flight = 1;
-        let connection = start_with_liveness(ws, &options, None, false, Some(lifetime)).await?;
-        let silence = std::time::Duration::from_secs(60);
-        let last = *lock(&connection.shared.last_inbound);
-        connection.check_session_link(silence)?;
-        *lock(&connection.shared.last_inbound) = last - std::time::Duration::from_secs(61);
-        assert!(matches!(connection.check_session_link(silence), Err(PortError::Transport(_))));
-        // The observation is passive. A successful response may establish
-        // liveness again without reissuing any application request.
-        *lock(&connection.shared.last_inbound) = last;
-        connection.check_session_link(silence)?;
-        let request = connection.request("dod.snapshot", Value::Null, Effect::None);
-        tokio::pin!(request);
-        tokio::select! {
-            result = &mut request => panic!("unexpected early result: {}", result.err().map_or_else(|| "success".into(), |err| err.to_string())),
-            result = pending => result?,
-        }
-        let second = connection.request("dod.snapshot", Value::Null, Effect::None).await;
-        assert!(matches!(second, Err(PortError::Busy(_))));
-        match retirement {
-            0 => connection.abort_transport(),
-            1 => network.cancel(),
-            _ => owner.cancel(),
-        }
-        let late = connection.request("dod.snapshot", Value::Null, Effect::None).await;
-        assert!(matches!(late, Err(PortError::Transport(_))));
-        assert!(matches!(request.await, Err(PortError::Transport(_))));
-        assert!(!connection.peer_revoked());
-        assert!(lock(&connection.shared.state).pending.is_empty());
-        tokio::time::timeout(std::time::Duration::from_secs(5), task).await???;
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+            let (received, pending) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let hello = server
+                    .next()
+                    .await
+                    .ok_or("missing hello")?
+                    .map_err(|_| "read hello")?;
+                let Inbound::Request(hello) =
+                    decode(hello, &WsLimits::default()).map_err(|_| "decode hello")?
+                else {
+                    return Err("expected hello");
+                };
+                let ack = HelloAck {
+                    wire_minor: SESSION_WIRE_MINOR,
+                    features: Vec::new(),
+                    host_epoch: 0,
+                    granted: ClientCaps::OBSERVE,
+                };
+                let response = ok_response(
+                    hello.id,
+                    serde_json::to_value(ack).map_err(|_| "encode hello ack")?,
+                );
+                server
+                    .send(encode_response(&response).map_err(|_| "encode response")?)
+                    .await
+                    .map_err(|_| "write hello")?;
+                server
+                    .next()
+                    .await
+                    .ok_or("missing pending call")?
+                    .map_err(|_| "read pending call")?;
+                received.send(()).map_err(|_| "missing request observer")?;
+                assert!(!matches!(
+                    server.next().await,
+                    Some(Ok(harw_session_ws::Message::Text(_)))
+                ));
+                Ok::<_, &'static str>(())
+            });
+            let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+            let mut options = ConnectOptions::new("DoD fixture");
+            options.limits.max_in_flight = 1;
+            let connection = start_with_liveness(ws, &options, None, false, Some(lifetime)).await?;
+            let silence = std::time::Duration::from_secs(60);
+            let last = *lock(&connection.shared.last_inbound);
+            connection.check_session_link(silence)?;
+            *lock(&connection.shared.last_inbound) = last - std::time::Duration::from_secs(61);
+            assert!(matches!(
+                connection.check_session_link(silence),
+                Err(PortError::Transport(_))
+            ));
+            // The observation is passive. A successful response may establish
+            // liveness again without reissuing any application request.
+            *lock(&connection.shared.last_inbound) = last;
+            connection.check_session_link(silence)?;
+            let request = connection.request("dod.snapshot", Value::Null, Effect::None);
+            tokio::pin!(request);
+            tokio::select! {
+                result = &mut request => panic!("unexpected early result: {}", result.err().map_or_else(|| "success".into(), |err| err.to_string())),
+                result = pending => result?,
+            }
+            let second = connection
+                .request("dod.snapshot", Value::Null, Effect::None)
+                .await;
+            assert!(matches!(second, Err(PortError::Busy(_))));
+            match retirement {
+                0 => connection.abort_transport(),
+                1 => network.cancel(),
+                _ => owner.cancel(),
+            }
+            let late = connection
+                .request("dod.snapshot", Value::Null, Effect::None)
+                .await;
+            assert!(matches!(late, Err(PortError::Transport(_))));
+            assert!(matches!(request.await, Err(PortError::Transport(_))));
+            assert!(!connection.peer_revoked());
+            assert!(lock(&connection.shared.state).pending.is_empty());
+            tokio::time::timeout(std::time::Duration::from_secs(5), task).await???;
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn feature_revocation_and_websocket_revocation_are_distinct() -> Result<(), Box<dyn std::error::Error>> {
+    async fn feature_revocation_and_websocket_revocation_are_distinct()
+    -> Result<(), Box<dyn std::error::Error>> {
         use harw_protocol::session_wire::error_codes;
         use harw_session_ws::codec::{CloseReason, encode_response, error_response, ok_response};
 
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
         let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let task = tokio::spawn(async move {
-            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
-            let Inbound::Request(hello) = decode(hello, &WsLimits::default()).map_err(|_| "decode hello")? else {
+            let hello = server
+                .next()
+                .await
+                .ok_or("missing hello")?
+                .map_err(|_| "read hello")?;
+            let Inbound::Request(hello) =
+                decode(hello, &WsLimits::default()).map_err(|_| "decode hello")?
+            else {
                 return Err("expected hello");
             };
             let ack = HelloAck {
@@ -1615,21 +1784,45 @@ mod tests {
                 host_epoch: 0,
                 granted: ClientCaps::OBSERVE,
             };
-            let response = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "encode hello ack")?);
-            server.send(encode_response(&response).map_err(|_| "encode response")?).await.map_err(|_| "write hello")?;
-            let request = server.next().await.ok_or("missing first call")?.map_err(|_| "read first call")?;
-            let Inbound::Request(request) = decode(request, &WsLimits::default()).map_err(|_| "decode first call")? else {
+            let response = ok_response(
+                hello.id,
+                serde_json::to_value(ack).map_err(|_| "encode hello ack")?,
+            );
+            server
+                .send(encode_response(&response).map_err(|_| "encode response")?)
+                .await
+                .map_err(|_| "write hello")?;
+            let request = server
+                .next()
+                .await
+                .ok_or("missing first call")?
+                .map_err(|_| "read first call")?;
+            let Inbound::Request(request) =
+                decode(request, &WsLimits::default()).map_err(|_| "decode first call")?
+            else {
                 return Err("expected first call");
             };
             let response = error_response(request.id, error_codes::REVOKED, "feature unavailable");
-            server.send(encode_response(&response).map_err(|_| "encode revocation")?).await.map_err(|_| "write revocation")?;
-            server.next().await.ok_or("missing next call")?.map_err(|_| "read next call")?;
-            server.close(Some(CloseReason::Revoked.to_close_frame())).await.map_err(|_| "close")?;
+            server
+                .send(encode_response(&response).map_err(|_| "encode revocation")?)
+                .await
+                .map_err(|_| "write revocation")?;
+            server
+                .next()
+                .await
+                .ok_or("missing next call")?
+                .map_err(|_| "read next call")?;
+            server
+                .close(Some(CloseReason::Revoked.to_close_frame()))
+                .await
+                .map_err(|_| "close")?;
             Ok::<_, &'static str>(())
         });
         let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
         let connection = start(ws, &ConnectOptions::new("DoD fixture"), None, false).await?;
-        let first = connection.request("dod.snapshot", Value::Null, Effect::None).await;
+        let first = connection
+            .request("dod.snapshot", Value::Null, Effect::None)
+            .await;
         assert!(matches!(first, Err(PortError::Revoked)));
         assert!(!connection.peer_revoked());
         let (second, ()) = tokio::join!(
@@ -1644,7 +1837,8 @@ mod tests {
 
     #[cfg(feature = "onion")]
     #[test]
-    fn managed_successor_requires_one_exact_labeled_publication() -> Result<(), Box<dyn std::error::Error>> {
+    fn managed_successor_requires_one_exact_labeled_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
         use harw_onion::rotation::LocatorGeneration;
         use harw_protocol::channel::{
             CLIENT_ONION_SERVICE, ONION_LOCATOR_GENERATION_HEADER,
@@ -1653,59 +1847,102 @@ mod tests {
 
         let successor = LocatorGeneration::new(2)?;
         let mut headers = http::HeaderMap::new();
-        headers.insert(ONION_SERVICE_HEADER, http::HeaderValue::from_static(CLIENT_ONION_SERVICE));
-        headers.insert(ONION_LOCATOR_GENERATION_HEADER, http::HeaderValue::from_static("2"));
+        headers.insert(
+            ONION_SERVICE_HEADER,
+            http::HeaderValue::from_static(CLIENT_ONION_SERVICE),
+        );
+        headers.insert(
+            ONION_LOCATOR_GENERATION_HEADER,
+            http::HeaderValue::from_static("2"),
+        );
         assert!(!matches_publication(&headers, successor));
-        headers.insert(ONION_PUBLICATION_GENERATION_HEADER, http::HeaderValue::from_static("7"));
+        headers.insert(
+            ONION_PUBLICATION_GENERATION_HEADER,
+            http::HeaderValue::from_static("7"),
+        );
         assert!(matches_publication(&headers, successor));
         assert!(!matches_publication(&headers, LocatorGeneration::FIRST));
         for invalid in ["+2", "02", "0", "2,2", "18446744073709551616"] {
-            for name in [ONION_LOCATOR_GENERATION_HEADER, ONION_PUBLICATION_GENERATION_HEADER] {
+            for name in [
+                ONION_LOCATOR_GENERATION_HEADER,
+                ONION_PUBLICATION_GENERATION_HEADER,
+            ] {
                 let mut foreign = headers.clone();
                 foreign.insert(name, http::HeaderValue::from_static(invalid));
                 assert!(!matches_publication(&foreign, successor));
             }
         }
-        headers.append(ONION_LOCATOR_GENERATION_HEADER, http::HeaderValue::from_static("2"));
+        headers.append(
+            ONION_LOCATOR_GENERATION_HEADER,
+            http::HeaderValue::from_static("2"),
+        );
         assert!(!matches_publication(&headers, successor));
         Ok(())
     }
 
     #[tokio::test]
     async fn direct_peer_cannot_claim_onion_via_hello() -> Result<(), Box<dyn std::error::Error>> {
-        use harw_protocol::cloud_files::FilesCommand;
         use harw_protocol::SessionPort;
+        use harw_protocol::cloud_files::FilesCommand;
         use harw_session_ws::codec::{encode_response, ok_response};
 
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
         let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let peer = tokio::spawn(async move {
-            let msg = server.next().await.ok_or("missing hello")?.map_err(|_| "read")?;
+            let msg = server
+                .next()
+                .await
+                .ok_or("missing hello")?
+                .map_err(|_| "read")?;
             let Inbound::Request(req) = decode(msg, &WsLimits::default()).map_err(|_| "hello")?
-            else { return Err("expected hello") };
+            else {
+                return Err("expected hello");
+            };
             let hello: HelloParams = serde_json::from_value(req.params).map_err(|_| "params")?;
             assert!(!hello.features.iter().any(|f| f == features::CLOUD_FILES_V1));
             let ack = HelloAck {
                 wire_minor: SESSION_WIRE_MINOR,
                 features: vec![features::CLOUD_FILES_V1.to_owned()],
-                host_epoch: 0, granted: ClientCaps::NONE,
+                host_epoch: 0,
+                granted: ClientCaps::NONE,
             };
             let response = ok_response(req.id, serde_json::to_value(ack).map_err(|_| "ack")?);
-            server.send(encode_response(&response).map_err(|_| "encode")?).await.map_err(|_| "write")?;
+            server
+                .send(encode_response(&response).map_err(|_| "encode")?)
+                .await
+                .map_err(|_| "write")?;
             // Dropping the local client must be the next message. Neither a
             // catalog selector nor a chunk ticket may be sent to this peer.
-            assert!(matches!(server.next().await, None | Some(Ok(harw_session_ws::Message::Close(_)))));
+            assert!(matches!(
+                server.next().await,
+                None | Some(Ok(harw_session_ws::Message::Close(_)))
+            ));
             Ok::<_, &'static str>(())
         });
         let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
         let mut options = ConnectOptions::new("files fixture");
         options.features.push(features::CLOUD_FILES_V1.into());
         let connection = start(ws, &options, Some(NodeId::try_from_str("source")?), false).await?;
-        assert!(!connection.hello.features.iter().any(|f| f == features::CLOUD_FILES_V1));
+        assert!(
+            !connection
+                .hello
+                .features
+                .iter()
+                .any(|f| f == features::CLOUD_FILES_V1)
+        );
         let port = crate::RemotePort::new(connection);
-        assert!(matches!(port.cloud_files(FilesCommand::ListExports).await, Err(PortError::Denied(_))));
-        assert!(matches!(port.cloud_file_chunk(ChunkRequest { ticket: "private".into(), offset: 0 }).await,
-            Err(PortError::Denied(_))));
+        assert!(matches!(
+            port.cloud_files(FilesCommand::ListExports).await,
+            Err(PortError::Denied(_))
+        ));
+        assert!(matches!(
+            port.cloud_file_chunk(ChunkRequest {
+                ticket: "private".into(),
+                offset: 0
+            })
+            .await,
+            Err(PortError::Denied(_))
+        ));
         drop(port);
         tokio::time::timeout(std::time::Duration::from_secs(5), peer).await???;
         Ok(())
@@ -1811,8 +2048,12 @@ mod tests {
         let total = u32::try_from(FRAME_QUEUE_CAP).map_err(|error| error.to_string())?;
         for frame in [
             SessionFrame::Revoked,
-            SessionFrame::HostDraining { retry_after_ms: 9_000 },
-            SessionFrame::Lagged { resume_from: heartbeat(&session, 17).cursor },
+            SessionFrame::HostDraining {
+                retry_after_ms: 9_000,
+            },
+            SessionFrame::Lagged {
+                resume_from: heartbeat(&session, 17).cursor,
+            },
         ] {
             let sub = Subscription::new();
             for live in 0..total {
@@ -1826,13 +2067,21 @@ mod tests {
                 let queued = sub.next().await.map_err(|error| error.to_string())?;
                 assert_eq!(queued.map(|frame| frame.cursor.live), Some(live));
             }
-            let final_frame = sub.next().await.map_err(|error| error.to_string())?
+            let final_frame = sub
+                .next()
+                .await
+                .map_err(|error| error.to_string())?
                 .ok_or("missing terminal frame")?;
             assert_eq!(
                 serde_json::to_value(final_frame.frame).map_err(|error| error.to_string())?,
                 expected,
             );
-            assert!(sub.next().await.map_err(|error| error.to_string())?.is_none());
+            assert!(
+                sub.next()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_none()
+            );
         }
         Ok(())
     }
@@ -1845,7 +2094,9 @@ mod tests {
         let session = SessionId::try_from_str("s-attach").map_err(|error| error.to_string())?;
         let sub = Subscription::new();
         let total = u32::try_from(FRAME_QUEUE_CAP).map_err(|error| error.to_string())?;
-        let now = "2026-01-01T00:00:00Z".parse().map_err(|_| "fixture timestamp")?;
+        let now = "2026-01-01T00:00:00Z"
+            .parse()
+            .map_err(|_| "fixture timestamp")?;
         let id = ApprovalId::new();
         let request = ApprovalRequest {
             id: id.clone(),
@@ -1875,12 +2126,16 @@ mod tests {
         });
         assert_eq!(sub.push(notice), Push::Control);
         let mut presence = heartbeat(&session, total);
-        presence.frame = SessionFrame::Presence { attached: Vec::new() };
+        presence.frame = SessionFrame::Presence {
+            attached: Vec::new(),
+        };
         assert_eq!(sub.push(presence), Push::Open);
 
         // Only the first Presence uses the attach-control budget.
         let mut live_presence = heartbeat(&session, total);
-        live_presence.frame = SessionFrame::Presence { attached: Vec::new() };
+        live_presence.frame = SessionFrame::Presence {
+            attached: Vec::new(),
+        };
         assert_eq!(sub.push(live_presence), Push::Closed);
         let next = || async { sub.next().await.map_err(|error| error.to_string()) };
         for live in 0..total {
@@ -1891,10 +2146,14 @@ mod tests {
         assert!(matches!(next().await?.map(|frame| frame.frame),
             Some(SessionFrame::Session(SessionEvent::SessionError { message, .. }))
                 if message == APPROVAL_REPLAY_INCOMPLETE_NOTICE));
-        assert!(matches!(next().await?.map(|frame| frame.frame),
-            Some(SessionFrame::Presence { .. })));
-        assert!(matches!(next().await?.map(|frame| frame.frame),
-            Some(SessionFrame::Lagged { .. })));
+        assert!(matches!(
+            next().await?.map(|frame| frame.frame),
+            Some(SessionFrame::Presence { .. })
+        ));
+        assert!(matches!(
+            next().await?.map(|frame| frame.frame),
+            Some(SessionFrame::Lagged { .. })
+        ));
         assert!(next().await?.is_none());
         Ok(())
     }

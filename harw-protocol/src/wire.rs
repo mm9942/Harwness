@@ -73,7 +73,9 @@ impl std::fmt::Debug for RequestEnvelope {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut request = formatter.debug_struct("RequestEnvelope");
         if self.method == crate::methods::METHOD_DOD_WAKE {
-            return request.field("method", &self.method).finish_non_exhaustive();
+            return request
+                .field("method", &self.method)
+                .finish_non_exhaustive();
         }
         request
             .field("jsonrpc", &self.jsonrpc)

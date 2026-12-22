@@ -209,7 +209,9 @@ impl CommandTarget {
     async fn selected(
         enrollment: Arc<CommandEnrollment>,
         profile: &ConnectionProfile,
-        #[cfg(all(target_os = "linux", feature = "onion"))] managed: Option<Arc<crate::attach_cmd::hosted::PinnedSource>>,
+        #[cfg(all(target_os = "linux", feature = "onion"))] managed: Option<
+            Arc<crate::attach_cmd::hosted::PinnedSource>,
+        >,
     ) -> Result<Self, String> {
         let client = enrollment
             .context

@@ -227,7 +227,10 @@ impl ExecutionAdmission {
             approval_actor,
             remote_creator: identity.tenant.as_ref().and_then(|tenant| {
                 (identity.agent.is_none() && identity.is_remote()).then(|| {
-                    (tenant.clone(), crate::record::CreatorExecutionBinding::from_identity(identity))
+                    (
+                        tenant.clone(),
+                        crate::record::CreatorExecutionBinding::from_identity(identity),
+                    )
                 })
             }),
         }
@@ -289,7 +292,9 @@ impl ExecutionAdmission {
 #[cfg(test)]
 #[test]
 fn remote_creator_requires_current_tenant_device_node_and_key() {
-    use harw_types::{AuthStrength, DeviceId, IngressSurface, NodeId, PrincipalKind, TenantId, TrustZone};
+    use harw_types::{
+        AuthStrength, DeviceId, IngressSurface, NodeId, PrincipalKind, TenantId, TrustZone,
+    };
     let tenant = TenantId::from_str("tenant");
     let device = DeviceId::from_str("phone");
     let node = NodeId::from_str("client");
@@ -299,9 +304,14 @@ fn remote_creator_requires_current_tenant_device_node_and_key() {
     };
     assert!(!admission(&creator).admits_remote_creator(&tenant, &device, &node, &[9; 32]));
     creator.principal = Principal::trusted_ingress(
-        PrincipalKind::Human, "device:phone", IngressSurface::Gateway, PermissionTier::Operator,
+        PrincipalKind::Human,
+        "device:phone",
+        IngressSurface::Gateway,
+        PermissionTier::Operator,
     );
-    creator.actor = ApprovalActor::Operator { id: "device:phone".into() };
+    creator.actor = ApprovalActor::Operator {
+        id: "device:phone".into(),
+    };
     creator.device = Some(device.clone());
     creator.authenticated_node = Some(node.clone());
     creator.authenticated_key_fingerprint = Some([9; 32]);
@@ -314,7 +324,10 @@ fn remote_creator_requires_current_tenant_device_node_and_key() {
     assert!(!current.admits_remote_creator(&tenant, &device, &NodeId::new(), &[9; 32]));
     assert!(!current.admits_remote_creator(&tenant, &device, &node, &[8; 32]));
     creator.principal = Principal::trusted_ingress(
-        PrincipalKind::Human, "device:phone", IngressSurface::Gateway, PermissionTier::Observer,
+        PrincipalKind::Human,
+        "device:phone",
+        IngressSurface::Gateway,
+        PermissionTier::Observer,
     );
     assert!(!admission(&creator).admits_remote_creator(&tenant, &device, &node, &[9; 32]));
 }
@@ -334,15 +347,23 @@ pub trait TurnDriver: Send + Sync + 'static {
     }
 
     /// Whether the driver commits an exact edit and signals the hosted replay boundary.
-    fn supports_exact_rewind(&self) -> bool { false }
+    fn supports_exact_rewind(&self) -> bool {
+        false
+    }
 
     /// Actual processed-writer post-sync cursor, not a replay or file head.
-    fn archive_published_head(&self, _session: &SessionId) -> Result<Option<std::num::NonZeroU64>, HostError> {
+    fn archive_published_head(
+        &self,
+        _session: &SessionId,
+    ) -> Result<Option<std::num::NonZeroU64>, HostError> {
         Ok(None)
     }
 
     /// The authoritative destination/source mapping, without opening a core or model.
-    fn archive_journal_binding(&self, _session: &SessionId) -> Result<ArchiveJournalBinding, HostError> {
+    fn archive_journal_binding(
+        &self,
+        _session: &SessionId,
+    ) -> Result<ArchiveJournalBinding, HostError> {
         Err(HostError::NotImplemented("archive journal binding"))
     }
 

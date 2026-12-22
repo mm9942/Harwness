@@ -44,7 +44,10 @@ use std::time::{Duration, Instant};
 
 use harw_extension_api::AgentSpawnError;
 use harw_types::SessionId;
-use harw_types::{ItemId, background_result::{BackgroundResult, BackgroundSource}};
+use harw_types::{
+    ItemId,
+    background_result::{BackgroundResult, BackgroundSource},
+};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
@@ -1165,7 +1168,9 @@ impl Drop for AttemptQuestion {
     fn drop(&mut self) {
         self.comms.drop_question(&self.child, self.id);
         if let Some(inbox) = self.comms.state().inbox.get_mut(self.parent.as_str()) {
-            inbox.retain(|message| message.child != self.child || message.question_id != Some(self.id));
+            inbox.retain(|message| {
+                message.child != self.child || message.question_id != Some(self.id)
+            });
         }
     }
 }
@@ -1188,16 +1193,23 @@ struct CommsState {
 impl CommsState {
     fn parent_message_is_stale(&self, message: &ParentMessage) -> bool {
         let child = message.child.as_str();
-        self.journals.get(child).is_some_and(|journal| !journal.running)
+        self.journals
+            .get(child)
+            .is_some_and(|journal| !journal.running)
             || message.question_id.is_some_and(|id| {
-                !self.questions.get(child).is_some_and(|question| question.id == id)
+                !self
+                    .questions
+                    .get(child)
+                    .is_some_and(|question| question.id == id)
             })
     }
 
     /// Entfernt die offene Frage von `child` und verbucht ihre Wartezeit.
     fn take_question(&mut self, child: &str) -> Option<PendingQuestion> {
         let question = self.questions.remove(child)?;
-        if !question.pauses_child { return Some(question); }
+        if !question.pauses_child {
+            return Some(question);
+        }
         let waited = question.asked_at.elapsed();
         let total = self.question_waited.entry(child.to_owned()).or_default();
         *total = total.saturating_add(waited);
@@ -1462,7 +1474,12 @@ impl ChildComms {
     pub fn deliver_result_to_running_child(&self, result: BackgroundResult) -> bool {
         let mut state = self.state();
         let child = result.recipient().as_str().to_owned();
-        if !result.is_valid() || !state.journals.get(&child).is_some_and(|journal| journal.running) {
+        if !result.is_valid()
+            || !state
+                .journals
+                .get(&child)
+                .is_some_and(|journal| journal.running)
+        {
             return false;
         }
         let mailbox = state.background_results.entry(child.clone()).or_default();
@@ -1470,9 +1487,16 @@ impl ChildComms {
             return false;
         }
         if let Some(journal) = state.journals.get_mut(&child) {
-            journal.push(JournalEntryKind::Note(excerpt(result.body(), ENTRY_DETAIL_MAX_CHARS)));
+            journal.push(JournalEntryKind::Note(excerpt(
+                result.body(),
+                ENTRY_DETAIL_MAX_CHARS,
+            )));
         }
-        state.background_results.entry(child).or_default().push_back(result);
+        state
+            .background_results
+            .entry(child)
+            .or_default()
+            .push_back(result);
         true
     }
 
@@ -1484,7 +1508,12 @@ impl ChildComms {
             .into_iter()
             .flatten()
             .filter_map(ParentMessage::record);
-        let jobs = state.background_results.get(recipient.as_str()).into_iter().flatten().cloned();
+        let jobs = state
+            .background_results
+            .get(recipient.as_str())
+            .into_iter()
+            .flatten()
+            .cloned();
         messages.chain(jobs).collect()
     }
 
@@ -1504,7 +1533,10 @@ impl ChildComms {
 
     /// UI observation of the existing inbox without consuming model delivery.
     pub fn peek_parent_messages(&self, parent: &SessionId) -> Vec<ParentMessage> {
-        self.state().inbox.get(parent.as_str()).map_or_else(Vec::new, |queue| queue.iter().cloned().collect())
+        self.state()
+            .inbox
+            .get(parent.as_str())
+            .map_or_else(Vec::new, |queue| queue.iter().cloned().collect())
     }
 
     /// Plan R9, Teil F: der direkte Elternteil von `child`, solange dessen
@@ -1578,8 +1610,14 @@ impl ChildComms {
     /// laufendes Kind), landet sie in dessen Postfach, sonst im Eingang der
     /// Wurzel ([`Self::take_parent_messages`]).
     fn route_to_parent(state: &mut CommsState, message: ParentMessage) -> bool {
-        let to_root = !state.journals.get(message.parent.as_str()).is_some_and(|journal| journal.running);
-        let inbox = state.inbox.entry(message.parent.as_str().to_owned()).or_default();
+        let to_root = !state
+            .journals
+            .get(message.parent.as_str())
+            .is_some_and(|journal| journal.running);
+        let inbox = state
+            .inbox
+            .entry(message.parent.as_str().to_owned())
+            .or_default();
         if inbox.len() >= PARENT_INBOX_MAX {
             inbox.pop_front();
         }
@@ -1631,7 +1669,9 @@ impl ChildComms {
             .lock()
             .map_err(|_| "Child information inbox is unavailable")?;
         let message = Self::sealed_info_message(&state, child, parent, info)?;
-        let record = message.record().ok_or("Child information record is invalid")?;
+        let record = message
+            .record()
+            .ok_or("Child information record is invalid")?;
         if expected_digest.is_some_and(|expected| record.digest() != expected) {
             return Err("Child information changed before enqueue".to_owned());
         }
@@ -1657,7 +1697,12 @@ impl ChildComms {
         info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
     ) -> Option<harw_types::ContentDigest> {
         let state = self.state.lock().ok()?;
-        Some(Self::sealed_info_message(&state, child, parent, info).ok()?.record()?.digest())
+        Some(
+            Self::sealed_info_message(&state, child, parent, info)
+                .ok()?
+                .record()?
+                .digest(),
+        )
     }
 
     fn sealed_info_message(
@@ -1746,13 +1791,24 @@ impl ChildComms {
         let state = self.state.lock().ok()?;
         if !state.journals.get(child.as_str()).is_some_and(|journal| {
             journal.running && &journal.parent == parent && journal.role == role
-        }) || state.inbox.get(parent.as_str()).is_some_and(|inbox| inbox.len() >= PARENT_INBOX_MAX)
+        }) || state
+            .inbox
+            .get(parent.as_str())
+            .is_some_and(|inbox| inbox.len() >= PARENT_INBOX_MAX)
             || state.next_question == u64::MAX
         {
             return None;
         }
-        let (id, answer) = self.ask_parent_locked(state, child, parent, role, &text, false).ok()?;
-        Some(AttemptQuestion { comms: self.clone(), child: child.clone(), parent: parent.clone(), id, answer })
+        let (id, answer) = self
+            .ask_parent_locked(state, child, parent, role, &text, false)
+            .ok()?;
+        Some(AttemptQuestion {
+            comms: self.clone(),
+            child: child.clone(),
+            parent: parent.clone(),
+            id,
+            answer,
+        })
     }
 
     fn ask_parent_locked(
@@ -2028,11 +2084,16 @@ mod tests {
         assert_eq!(comms.question_wait(&child), Duration::ZERO);
         drop(first);
         assert!(!comms.has_parent_messages(&parent));
-        let next = ask(&parent, "executor", "ready?")
-            .ok_or(TestError::Missing("next question"))?;
+        let next = ask(&parent, "executor", "ready?").ok_or(TestError::Missing("next question"))?;
         assert_eq!(comms.take_parent_messages(&parent).len(), 1);
-        assert_eq!(comms.deliver_to_child(&child, "parent", "yes"), Ok(MessageDelivery::AnsweredQuestion));
-        assert_eq!(next.answer(Duration::from_secs(1)).await.as_deref(), Some("yes"));
+        assert_eq!(
+            comms.deliver_to_child(&child, "parent", "yes"),
+            Ok(MessageDelivery::AnsweredQuestion)
+        );
+        assert_eq!(
+            next.answer(Duration::from_secs(1)).await.as_deref(),
+            Some("yes")
+        );
         assert_eq!(comms.question_wait(&child), Duration::ZERO);
         Ok(())
     }
@@ -2043,9 +2104,23 @@ mod tests {
         let comms = Arc::new(ChildComms::default());
         comms.open_journal(&child, &parent, "worker", None);
         for _ in 0..PARENT_INBOX_MAX {
-            assert!(comms.post_info(&SessionId::new(), &parent, "worker", "local", Instant::now()).is_ok());
+            assert!(
+                comms
+                    .post_info(
+                        &SessionId::new(),
+                        &parent,
+                        "worker",
+                        "local",
+                        Instant::now()
+                    )
+                    .is_ok()
+            );
         }
-        assert!(comms.begin_attempt_question(&child, &parent, "worker", "question?").is_none());
+        assert!(
+            comms
+                .begin_attempt_question(&child, &parent, "worker", "question?")
+                .is_none()
+        );
         let inbox = comms.take_parent_messages(&parent);
         assert_eq!(inbox.len(), PARENT_INBOX_MAX);
         assert!(inbox.iter().all(|message| message.text == "local"));
@@ -2326,14 +2401,22 @@ mod tests {
     fn system_notes_reach_only_running_children() {
         let comms = ChildComms::default();
         let (child, parent) = ids();
-        let note = || BackgroundResult::capture(
-            child.clone(),
-            BackgroundSource::Job { owner: child.clone(), job_id: "job-x".to_owned() },
-            "[job x] finished".to_owned(),
-        ).unwrap();
+        let note = || {
+            BackgroundResult::capture(
+                child.clone(),
+                BackgroundSource::Job {
+                    owner: child.clone(),
+                    job_id: "job-x".to_owned(),
+                },
+                "[job x] finished".to_owned(),
+            )
+            .unwrap()
+        };
         assert!(!comms.deliver_result_to_running_child(note()));
         comms.open_journal(&child, &parent, "executor", None);
-        let _question = comms.ask_parent(&child, &parent, "executor", "Frage?").unwrap();
+        let _question = comms
+            .ask_parent(&child, &parent, "executor", "Frage?")
+            .unwrap();
         let result = note();
         assert!(comms.deliver_result_to_running_child(result.clone()));
         assert!(comms.has_pending_question(&child));
@@ -2359,8 +2442,16 @@ mod tests {
             .unwrap();
         let now = Instant::now();
         let first = SealedChildInfo::new([1; 16], "Zwischenstand").unwrap();
-        assert!(comms.post_sealed_info(&child, &parent, &first, now, None).is_ok());
-        assert!(comms.post_sealed_info(&child, &parent, &first, now, None).is_ok());
+        assert!(
+            comms
+                .post_sealed_info(&child, &parent, &first, now, None)
+                .is_ok()
+        );
+        assert!(
+            comms
+                .post_sealed_info(&child, &parent, &first, now, None)
+                .is_ok()
+        );
         assert!(comms.has_pending_question(&child));
         assert!(
             comms
@@ -2380,7 +2471,13 @@ mod tests {
         comms.acknowledge_results(&parent, std::slice::from_ref(&id));
         assert!(
             comms
-                .post_sealed_info(&child, &parent, &first, now + PARENT_INFO_MIN_INTERVAL, None)
+                .post_sealed_info(
+                    &child,
+                    &parent,
+                    &first,
+                    now + PARENT_INFO_MIN_INTERVAL,
+                    None
+                )
                 .is_ok()
         );
         let queued_again = comms.pending_results(&parent);

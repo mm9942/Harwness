@@ -171,8 +171,8 @@ pub fn parse_hosted_answer(
     let args: AskUserArgs = serde_json::from_value(arguments.clone())
         .map_err(|_| "Invalid question arguments".to_owned())?;
     validate(&args)?;
-    let answer: AskUserAnswer = serde_json::from_str(reply)
-        .map_err(|_| "Invalid answer format".to_owned())?;
+    let answer: AskUserAnswer =
+        serde_json::from_str(reply).map_err(|_| "Invalid answer format".to_owned())?;
     if answer.answers.len() != args.questions.len() {
         return Err("Answer each question".into());
     }
@@ -330,7 +330,10 @@ mod tests {
             r#"{"answers":[{"question":"Welche Variante?","selected":["Option 0"]}]}"#,
         )
         .map_err(ctx("hosted answer"))?;
-        assert_eq!(answer_json(&answer)["answers"][0]["selected"][0], "Option 0");
+        assert_eq!(
+            answer_json(&answer)["answers"][0]["selected"][0],
+            "Option 0"
+        );
 
         for response in [
             r#"{"answers":[{"question":"Andere Frage?","selected":["Option 0"]}]}"#,

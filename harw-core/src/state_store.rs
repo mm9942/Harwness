@@ -583,14 +583,20 @@ pub trait StateStore: Send + Sync {
 
     /// Host-only evidence admission; ordinary StateStore implementations do not track title inputs.
     fn begin_title_seed<'a>(
-        &'a self, _sid: &'a SessionId, _turn: &'a TurnId, _human: bool, _preceding_users: usize,
+        &'a self,
+        _sid: &'a SessionId,
+        _turn: &'a TurnId,
+        _human: bool,
+        _preceding_users: usize,
     ) -> ExtFuture<'a, StateStoreResult<bool>> {
         Box::pin(async { Ok(false) })
     }
 
     /// Existing journal item write, with exact byte location returned by its durable writer.
     fn save_title_seed_item<'a>(
-        &'a self, sid: &'a SessionId, item: &'a TurnItem,
+        &'a self,
+        sid: &'a SessionId,
+        item: &'a TurnItem,
     ) -> ExtFuture<'a, StateStoreResult<Option<TitleSeedLocation>>> {
         Box::pin(async move {
             self.save_turn(sid, item).await?;
@@ -600,15 +606,21 @@ pub trait StateStore: Send + Sync {
 
     /// Bind the actual durable user item, or retire the index when its ID is unprovable.
     fn attach_title_seed_user<'a>(
-        &'a self, _sid: &'a SessionId, _turn: &'a TurnId, _user: Option<TitleSeedLocation>,
+        &'a self,
+        _sid: &'a SessionId,
+        _turn: &'a TurnId,
+        _user: Option<TitleSeedLocation>,
     ) -> ExtFuture<'a, StateStoreResult<()>> {
         Box::pin(async { Ok(()) })
     }
 
     /// A terminal outcome comes from the runtime, not a streaming projection.
     fn finish_title_seed<'a>(
-        &'a self, _sid: &'a SessionId, _turn: &'a TurnId,
-        _completed: bool, _assistant: Option<TitleSeedLocation>,
+        &'a self,
+        _sid: &'a SessionId,
+        _turn: &'a TurnId,
+        _completed: bool,
+        _assistant: Option<TitleSeedLocation>,
     ) -> ExtFuture<'a, StateStoreResult<()>> {
         Box::pin(async { Ok(()) })
     }
@@ -621,10 +633,7 @@ pub trait StateStore: Send + Sync {
 
     /// Actual configured archive journal location and thread mapping.
     /// No core state, provider, or model is opened by this query.
-    fn archive_journal_binding(
-        &self,
-        _sid: &SessionId,
-    ) -> Option<(std::path::PathBuf, ThreadRef)> {
+    fn archive_journal_binding(&self, _sid: &SessionId) -> Option<(std::path::PathBuf, ThreadRef)> {
         None
     }
 
@@ -830,7 +839,8 @@ struct SequenceSlot {
 const TITLE_USER_OBSERVATION_CAP: u64 = 4;
 
 fn is_title_user_record(kind: RecordKind, payload: &serde_json::Value) -> bool {
-    kind == RecordKind::Item && payload.get("type").and_then(serde_json::Value::as_str) == Some("user_message")
+    kind == RecordKind::Item
+        && payload.get("type").and_then(serde_json::Value::as_str) == Some("user_message")
 }
 
 // Runs blocking file I/O off the async executor when a Tokio runtime is
@@ -1032,11 +1042,17 @@ impl TranscriptStateStore {
         kind: RecordKind,
         payload: serde_json::Value,
     ) -> StateStoreResult<()> {
-        self.append_record_inner(sid, kind, payload, false).await.map(|_| ())
+        self.append_record_inner(sid, kind, payload, false)
+            .await
+            .map(|_| ())
     }
 
     async fn append_record_inner(
-        &self, sid: &SessionId, kind: RecordKind, payload: serde_json::Value, capture: bool,
+        &self,
+        sid: &SessionId,
+        kind: RecordKind,
+        payload: serde_json::Value,
+        capture: bool,
     ) -> StateStoreResult<Option<TitleSeedLocation>> {
         let slot = self.session_slot(sid)?;
         let store = Arc::clone(&self.transcript_store);
@@ -1064,9 +1080,11 @@ impl TranscriptStateStore {
                 payload,
             );
             let is_user = is_title_user_record(record.kind, &record.payload);
-            let location = match if capture { store.append_title_item(&record) }
-                else { store.append(&record).map(|()| None) }
-            {
+            let location = match if capture {
+                store.append_title_item(&record)
+            } else {
+                store.append(&record).map(|()| None)
+            } {
                 Ok(location) => location,
                 Err(error) => {
                     slot.committed_next.store(0, Ordering::Release);
@@ -1080,7 +1098,10 @@ impl TranscriptStateStore {
             if is_user {
                 let count = slot.title_users_plus_one.load(Ordering::Relaxed);
                 if count != 0 {
-                    slot.title_users_plus_one.store((count + 1).min(TITLE_USER_OBSERVATION_CAP + 1), Ordering::Release);
+                    slot.title_users_plus_one.store(
+                        (count + 1).min(TITLE_USER_OBSERVATION_CAP + 1),
+                        Ordering::Release,
+                    );
                 }
             }
             *writer_next = Some(next);
@@ -1130,7 +1151,11 @@ impl StateStore for TranscriptStateStore {
     }
 
     fn begin_title_seed<'a>(
-        &'a self, sid: &'a SessionId, turn: &'a TurnId, human: bool, preceding_users: usize,
+        &'a self,
+        sid: &'a SessionId,
+        turn: &'a TurnId,
+        human: bool,
+        preceding_users: usize,
     ) -> ExtFuture<'a, StateStoreResult<bool>> {
         let store = Arc::clone(&self.transcript_store);
         let thread = (self.thread_for_session)(sid);
@@ -1140,21 +1165,32 @@ impl StateStore for TranscriptStateStore {
             run_blocking("title_seed_begin", move || {
                 if human {
                     let _writer = lock_state(&slot.next, "title_seed_begin")?;
-                    let durable_users = slot.title_users_plus_one.load(Ordering::Acquire)
-                        .checked_sub(1).and_then(|count| usize::try_from(count).ok());
+                    let durable_users = slot
+                        .title_users_plus_one
+                        .load(Ordering::Acquire)
+                        .checked_sub(1)
+                        .and_then(|count| usize::try_from(count).ok());
                     Ok(title_seed::begin_title_seed(
-                        store.root(), &sid, &thread, &turn, preceding_users, durable_users,
+                        store.root(),
+                        &sid,
+                        &thread,
+                        &turn,
+                        preceding_users,
+                        durable_users,
                     )?)
                 } else {
                     title_seed::invalidate_title_seed(store.root(), &sid)?;
                     Ok(false)
                 }
-            }).await
+            })
+            .await
         })
     }
 
     fn save_title_seed_item<'a>(
-        &'a self, sid: &'a SessionId, item: &'a TurnItem,
+        &'a self,
+        sid: &'a SessionId,
+        item: &'a TurnItem,
     ) -> ExtFuture<'a, StateStoreResult<Option<TitleSeedLocation>>> {
         Box::pin(async move {
             validate_background_recipient(sid, item)?;
@@ -1162,40 +1198,58 @@ impl StateStore for TranscriptStateStore {
                 self.save_turn(sid, item).await?;
                 return Ok(None);
             }
-            let payload = serde_json::to_value(item).map_err(harw_session_store::SessionStoreError::from)?;
-            self.append_record_inner(sid, RecordKind::Item, payload, true).await
+            let payload =
+                serde_json::to_value(item).map_err(harw_session_store::SessionStoreError::from)?;
+            self.append_record_inner(sid, RecordKind::Item, payload, true)
+                .await
         })
     }
 
     fn attach_title_seed_user<'a>(
-        &'a self, sid: &'a SessionId, turn: &'a TurnId, user: Option<TitleSeedLocation>,
+        &'a self,
+        sid: &'a SessionId,
+        turn: &'a TurnId,
+        user: Option<TitleSeedLocation>,
     ) -> ExtFuture<'a, StateStoreResult<()>> {
         let store = Arc::clone(&self.transcript_store);
         let (sid, turn) = (sid.clone(), turn.clone());
         Box::pin(async move {
             run_blocking("title_seed_user", move || {
-                Ok(title_seed::attach_title_user(store.root(), &sid, &turn, user)?)
-            }).await
+                Ok(title_seed::attach_title_user(
+                    store.root(),
+                    &sid,
+                    &turn,
+                    user,
+                )?)
+            })
+            .await
         })
     }
 
     fn finish_title_seed<'a>(
-        &'a self, sid: &'a SessionId, turn: &'a TurnId,
-        completed: bool, assistant: Option<TitleSeedLocation>,
+        &'a self,
+        sid: &'a SessionId,
+        turn: &'a TurnId,
+        completed: bool,
+        assistant: Option<TitleSeedLocation>,
     ) -> ExtFuture<'a, StateStoreResult<()>> {
         let store = Arc::clone(&self.transcript_store);
         let (sid, turn) = (sid.clone(), turn.clone());
         Box::pin(async move {
             run_blocking("title_seed_finish", move || {
-                Ok(title_seed::finish_title_seed(store.root(), &sid, &turn, completed, assistant)?)
-            }).await
+                Ok(title_seed::finish_title_seed(
+                    store.root(),
+                    &sid,
+                    &turn,
+                    completed,
+                    assistant,
+                )?)
+            })
+            .await
         })
     }
 
-    fn archive_journal_binding(
-        &self,
-        sid: &SessionId,
-    ) -> Option<(std::path::PathBuf, ThreadRef)> {
+    fn archive_journal_binding(&self, sid: &SessionId) -> Option<(std::path::PathBuf, ThreadRef)> {
         Some((
             self.transcript_store.root().to_path_buf(),
             (self.thread_for_session)(sid),
@@ -1591,7 +1645,9 @@ impl StateStore for TranscriptStateStore {
                     if record.kind == RecordKind::Item {
                         // A rewrite can copy old rows; on an ambiguous restart this may
                         // over-count and safely disable titles, but never overlook a gap.
-                        if title_users < TITLE_USER_OBSERVATION_CAP && is_title_user_record(record.kind, &record.payload) {
+                        if title_users < TITLE_USER_OBSERVATION_CAP
+                            && is_title_user_record(record.kind, &record.payload)
+                        {
                             title_users += 1;
                         }
                         items.push(
@@ -1606,7 +1662,8 @@ impl StateStore for TranscriptStateStore {
                     }
                 }
                 if let Some(slot) = slot.as_ref().filter(|_| writer.is_some()) {
-                    slot.title_users_plus_one.store(title_users + 1, Ordering::Release);
+                    slot.title_users_plus_one
+                        .store(title_users + 1, Ordering::Release);
                 }
                 Ok(ConversationHistory::from_items(items))
             })

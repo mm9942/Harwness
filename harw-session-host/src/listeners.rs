@@ -201,12 +201,18 @@ impl ListenerAdmission {
     fn admits(&self, row: &Registered) -> bool {
         row.info.name == self.name
             && row.info.enabled
-            && row.owner.live().is_some_and(|owner| Arc::ptr_eq(owner, &self.owner))
+            && row
+                .owner
+                .live()
+                .is_some_and(|owner| Arc::ptr_eq(owner, &self.owner))
     }
 
     #[must_use]
     pub fn enabled(&self) -> bool {
-        self.registry.0.lock().is_ok_and(|rows| rows.iter().any(|row| self.admits(row)))
+        self.registry
+            .0
+            .lock()
+            .is_ok_and(|rows| rows.iter().any(|row| self.admits(row)))
     }
 
     /// Order an immediate local effect against disable, drop and replacement
@@ -261,25 +267,45 @@ mod tests {
             let (paused, pause_seen) = mpsc::channel();
             let (resume, decision_released) = mpsc::channel();
             let before = old.clone();
-            let decision = threads.spawn(move || before.with_live_registration(|| {
-                paused.send(()).expect("test can observe decision pause");
-                decision_released.recv_timeout(timeout).expect("test can release decision");
-            }));
-            pause_seen.recv_timeout(timeout).expect("decision reached action");
+            let decision = threads.spawn(move || {
+                before.with_live_registration(|| {
+                    paused.send(()).expect("test can observe decision pause");
+                    decision_released
+                        .recv_timeout(timeout)
+                        .expect("test can release decision");
+                })
+            });
+            pause_seen
+                .recv_timeout(timeout)
+                .expect("decision reached action");
 
             let (retiring, retirement_started) = mpsc::channel();
             let (finished, retirement_finished) = mpsc::channel();
             let next_registry = registry.clone();
             let retirement = threads.spawn(move || {
-                retiring.send(()).expect("test can observe retirement start");
+                retiring
+                    .send(())
+                    .expect("test can observe retirement start");
                 drop(first);
-                let next = next_registry.acquire(info()).expect("replacement registration");
-                finished.send(()).expect("test can observe retirement finish");
+                let next = next_registry
+                    .acquire(info())
+                    .expect("replacement registration");
+                finished
+                    .send(())
+                    .expect("test can observe retirement finish");
                 next
             });
-            retirement_started.recv_timeout(timeout).expect("retirement started");
-            assert!(matches!(registry.0.try_lock(), Err(TryLockError::WouldBlock)));
-            assert!(matches!(retirement_finished.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            retirement_started
+                .recv_timeout(timeout)
+                .expect("retirement started");
+            assert!(matches!(
+                registry.0.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ));
+            assert!(matches!(
+                retirement_finished.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
             resume.send(()).expect("decision still paused");
             assert_eq!(decision.join().expect("decision thread"), Some(()));
             let next = retirement.join().expect("retirement thread");

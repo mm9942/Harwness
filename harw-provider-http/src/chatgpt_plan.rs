@@ -154,7 +154,11 @@ pub(crate) async fn read_response(
             None => crate::sse::responses_event(&event, sink)?,
         };
         if let Some(value) = value {
-            if value.get("status").and_then(Value::as_str).unwrap_or("completed") == "completed"
+            if value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed")
+                == "completed"
                 && value
                     .get("output")
                     .and_then(Value::as_array)
@@ -179,7 +183,9 @@ pub(crate) async fn read_response(
     .await;
     match body_read {
         Ok(()) => match terminal {
-            Some(body) => Ok(NativeStreamOutcome::Completed(partial.retain_visible_text(body))),
+            Some(body) => Ok(NativeStreamOutcome::Completed(
+                partial.retain_visible_text(body),
+            )),
             None if partial.has_text() => Ok(partial.into_interrupted(false)),
             None => Err(ModelError::Truncated {
                 message: "ChatGPT plan response stream ended before its terminal event".into(),

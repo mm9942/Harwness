@@ -30,13 +30,15 @@ use harw_types::NodeId;
 use serde::Deserialize;
 
 use super::{
-    ConfiguredOnion, decode_hex, plain_absolute, private_directory,
+    ConfiguredOnion, decode_hex,
     observer_floor::{HubObserverFloor, RECORD_LIMIT, SignedHubObserverCheckpoint},
+    plain_absolute, private_directory,
 };
 
 const INVALID: &str = "Owner Hub: managed observer enrollment or retained route does not match";
 const SOURCE_ERROR: &str = "Owner Hub: managed observer input is not a stable private file";
-const PROOF_ERROR: &str = "Owner Hub: managed Owner did not prove the independently signed successor";
+const PROOF_ERROR: &str =
+    "Owner Hub: managed Owner did not prove the independently signed successor";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,15 +126,21 @@ impl ConfiguredObserver {
         let (history, mut watched) = self.read_client_history(&identity, context.hub_locator)?;
         let (bytes, watch) = WatchInput::read(&self.signed_checkpoint_file, RECORD_LIMIT)?;
         watched.push(watch);
-        let candidate: SignedHubObserverCheckpoint = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        let candidate: SignedHubObserverCheckpoint =
+            serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         let observer_key = decode_hex(&self.observer_public_key_hex).ok_or(INVALID)?;
         let candidate_id = candidate.verified_target(&self.scope, &observer_key, &history)?;
-        let locator: OnionLocator = candidate.checkpoint.owner_route.locator.parse().map_err(|_| INVALID)?;
+        let locator: OnionLocator = candidate
+            .checkpoint
+            .owner_route
+            .locator
+            .parse()
+            .map_err(|_| INVALID)?;
         if !destinations.insert(locator.to_string()) {
             return Err(INVALID.into());
         }
-        let candidate_link = ConfiguredOwnerDirectLink::new_onion(locator, identity.clone())
-            .map_err(|_| INVALID)?;
+        let candidate_link =
+            ConfiguredOwnerDirectLink::new_onion(locator, identity.clone()).map_err(|_| INVALID)?;
 
         let transition = if self.provision_once {
             if candidate.checkpoint.prior.is_some() {
@@ -140,10 +148,15 @@ impl ConfiguredObserver {
             }
             FloorTransition::Provision
         } else {
-            let open = |expected| HubObserverFloor::open_existing(
-                &self.runtime_directory, &self.retention_directory,
-                self.scope.clone(), &observer_key, expected,
-            );
+            let open = |expected| {
+                HubObserverFloor::open_existing(
+                    &self.runtime_directory,
+                    &self.retention_directory,
+                    self.scope.clone(),
+                    &observer_key,
+                    expected,
+                )
+            };
             match open(candidate_id) {
                 Ok(floor) => FloorTransition::Keep(floor),
                 Err(_) => {
@@ -153,9 +166,16 @@ impl ConfiguredObserver {
             }
         };
         let proof = prove_hub_successor(
-            context.tor, context.local, pin, &candidate_link, &self.scope,
-            &candidate.checkpoint, context.deadline,
-        ).await.map_err(|error| format!("{PROOF_ERROR} ({error})"))?;
+            context.tor,
+            context.local,
+            pin,
+            &candidate_link,
+            &self.scope,
+            &candidate.checkpoint,
+            context.deadline,
+        )
+        .await
+        .map_err(|error| format!("{PROOF_ERROR} ({error})"))?;
         if watched.iter().any(|input| !input.is_current()) {
             return Err(SOURCE_ERROR.into());
         }
@@ -166,8 +186,13 @@ impl ConfiguredObserver {
                 floor
             }
             FloorTransition::Provision => HubObserverFloor::provision(
-                &self.runtime_directory, &self.retention_directory, self.scope.clone(),
-                &observer_key, &candidate, &history, &proof,
+                &self.runtime_directory,
+                &self.retention_directory,
+                self.scope.clone(),
+                &observer_key,
+                &candidate,
+                &history,
+                &proof,
             )?,
         };
         let current = floor.current(&history)?;
@@ -195,32 +220,46 @@ impl ConfiguredObserver {
         })
     }
 
-    fn check_enrollment(&self, context: &LinkContext<'_>, identity: &NodeIdentity) -> Result<(), String> {
+    fn check_enrollment(
+        &self,
+        context: &LinkContext<'_>,
+        identity: &NodeIdentity,
+    ) -> Result<(), String> {
         if self.scope.owner_node != identity.node_id.as_str()
             || node_key_fingerprint(&identity.public_key) != Some(self.scope.owner_transport_key)
             || self.scope.hub_node != context.local.node_id().as_str()
-            || node_key_fingerprint(&context.local.identity.public_key) != Some(self.scope.hub_transport_key)
+            || node_key_fingerprint(&context.local.identity.public_key)
+                != Some(self.scope.hub_transport_key)
             || self.scope.hub_onion != context.hub_locator.to_string()
         {
             return Err(INVALID.into());
         }
 
         let protected = [
-            context.home, context.owner_directory, context.observe_directory,
-            &context.onion.service_state, &context.onion.service_cache,
-            &context.onion.outbound_state, &context.onion.outbound_cache,
+            context.home,
+            context.owner_directory,
+            context.observe_directory,
+            &context.onion.service_state,
+            &context.onion.service_cache,
+            &context.onion.outbound_state,
+            &context.onion.outbound_cache,
             &self.runtime_directory,
         ];
         let retention = &self.retention_directory;
         if !plain_absolute(retention)
             || !plain_absolute(&self.runtime_directory)
             || self.signed_checkpoint_file.starts_with(retention)
-            || self.client_history_file.as_deref().is_some_and(|path| path.starts_with(retention))
+            || self
+                .client_history_file
+                .as_deref()
+                .is_some_and(|path| path.starts_with(retention))
         {
             return Err(INVALID.into());
         }
-        let retained = private_directory(retention).ok_or(INVALID)?
-            .metadata().map_err(|_| INVALID)?;
+        let retained = private_directory(retention)
+            .ok_or(INVALID)?
+            .metadata()
+            .map_err(|_| INVALID)?;
         for path in protected {
             let other = std::fs::metadata(path).map_err(|_| INVALID)?;
             if retention.starts_with(path)
@@ -240,31 +279,47 @@ impl ConfiguredObserver {
     ) -> Result<(VerifiedHubClientHistory, Vec<WatchInput>), String> {
         let client_key = decode_hex(&self.client_authority_public_key_hex).ok_or(INVALID)?;
         let client_fingerprint = harw_protocol::onion_rollover::digest(&client_key);
-        self.scope.matches_client(&self.client_scope, client_fingerprint).map_err(|_| INVALID)?;
+        self.scope
+            .matches_client(&self.client_scope, client_fingerprint)
+            .map_err(|_| INVALID)?;
         let authority = LocatorAuthority::from_trusted_key(
-            self.client_scope.authority_id.clone(), self.client_scope.authority_version, client_key,
-        ).map_err(|_| INVALID)?;
-        let profile = ConnectionProfile::from_json(&serde_json::json!({
-            "version": 1,
-            "label": "Owner Hub managed Client",
-            "server_node_id": identity.node_id.as_str(),
-            "server_public_key_hex": data_encoding::HEXLOWER.encode(&identity.public_key),
-            "onion": &self.client_genesis_onion,
-        }).to_string()).map_err(|_| INVALID)?;
+            self.client_scope.authority_id.clone(),
+            self.client_scope.authority_version,
+            client_key,
+        )
+        .map_err(|_| INVALID)?;
+        let profile = ConnectionProfile::from_json(
+            &serde_json::json!({
+                "version": 1,
+                "label": "Owner Hub managed Client",
+                "server_node_id": identity.node_id.as_str(),
+                "server_public_key_hex": data_encoding::HEXLOWER.encode(&identity.public_key),
+                "onion": &self.client_genesis_onion,
+            })
+            .to_string(),
+        )
+        .map_err(|_| INVALID)?;
         let genesis = profile.onion().ok_or(INVALID)?;
-        if genesis.host() == hub_locator.host() || genesis.to_string() != self.client_genesis_onion {
+        if genesis.host() == hub_locator.host() || genesis.to_string() != self.client_genesis_onion
+        {
             return Err(INVALID.into());
         }
         // Public Client recipient enrollment is needed only for read-only
         // replay. The Hub keeps its separately pinned authenticated identity.
         let recipient = NodeIdentity {
-            node_id: NodeId::try_from_str(&self.client_scope.recipient_node).map_err(|_| INVALID)?,
+            node_id: NodeId::try_from_str(&self.client_scope.recipient_node)
+                .map_err(|_| INVALID)?,
             public_key: decode_hex(&self.client_recipient_public_key_hex).ok_or(INVALID)?,
             key_ref: String::new(),
         };
         let enrollment = RolloverEnrollment::from_trusted_profile(
-            self.client_scope.clone(), &profile, &recipient, authority, LocatorGeneration::FIRST,
-        ).map_err(|_| INVALID)?;
+            self.client_scope.clone(),
+            &profile,
+            &recipient,
+            authority,
+            LocatorGeneration::FIRST,
+        )
+        .map_err(|_| INVALID)?;
         let mut watched = Vec::new();
         let bundle = if let Some(path) = self.client_history_file.as_deref() {
             let (bytes, watch) = WatchInput::read(path, MAX_RECOVERY_BUNDLE_BYTES as u64)?;
@@ -273,7 +328,9 @@ impl ConfiguredObserver {
         } else {
             None
         };
-        let history = enrollment.verify_hub_observer_history(bundle.as_ref()).map_err(|_| INVALID)?;
+        let history = enrollment
+            .verify_hub_observer_history(bundle.as_ref())
+            .map_err(|_| INVALID)?;
         Ok((history, watched))
     }
 }
@@ -313,15 +370,28 @@ impl WatchInput {
             return Err(SOURCE_ERROR);
         }
         let mut bytes = Vec::new();
-        (&file).take(limit + 1).read_to_end(&mut bytes).map_err(|_| SOURCE_ERROR)?;
+        (&file)
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| SOURCE_ERROR)?;
         if bytes.len() as u64 != stamp.len
             || FileStamp::from(file.metadata().map_err(|_| SOURCE_ERROR)?) != stamp
-            || !same_file_at(parent.as_fd(), Path::new(path.file_name().ok_or(SOURCE_ERROR)?), &file)
-                .map_err(|_| SOURCE_ERROR)?
+            || !same_file_at(
+                parent.as_fd(),
+                Path::new(path.file_name().ok_or(SOURCE_ERROR)?),
+                &file,
+            )
+            .map_err(|_| SOURCE_ERROR)?
         {
             return Err(SOURCE_ERROR);
         }
-        Ok((bytes, Self { path: path.into(), stamp }))
+        Ok((
+            bytes,
+            Self {
+                path: path.into(),
+                stamp,
+            },
+        ))
     }
 
     fn is_current(&self) -> bool {
@@ -335,7 +405,8 @@ fn open_input(path: &Path) -> Result<(File, File, FileStamp), &'static str> {
     }
     let parent = private_directory(path.parent().ok_or(SOURCE_ERROR)?).ok_or(SOURCE_ERROR)?;
     let name = Path::new(path.file_name().ok_or(SOURCE_ERROR)?);
-    let file = open_beneath(parent.as_fd(), name, OpenMode::read_only()).map_err(|_| SOURCE_ERROR)?;
+    let file =
+        open_beneath(parent.as_fd(), name, OpenMode::read_only()).map_err(|_| SOURCE_ERROR)?;
     ensure_private_regular(&file).map_err(|_| SOURCE_ERROR)?;
     let metadata = file.metadata().map_err(|_| SOURCE_ERROR)?;
     if metadata.nlink() != 1 {
@@ -366,8 +437,8 @@ pub(super) async fn wait_for_change(inputs: Vec<Arc<WatchInput>>) {
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    use crate::test_support::{TestResult, ctx};
     use super::*;
+    use crate::test_support::{TestResult, ctx};
 
     #[test]
     fn managed_observer_input_snapshot_detects_replacement_and_removal() -> TestResult {
@@ -376,7 +447,8 @@ mod tests {
         let replacement = temp.path().join("next.json");
         let write_private = |path: &Path| -> TestResult {
             fs::write(path, b"{}").map_err(ctx("fixture file"))?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(ctx("fixture mode"))
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .map_err(ctx("fixture mode"))
         };
         write_private(&path)?;
         let (_, watch) = WatchInput::read(&path, 8).map_err(ctx("capture observer input"))?;
@@ -396,7 +468,8 @@ mod tests {
         let path = temp.path().join("observer.json");
         let symlink = temp.path().join("alias.json");
         fs::write(&path, b"{}").map_err(ctx("fixture file"))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(ctx("fixture mode"))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(ctx("fixture mode"))?;
         std::os::unix::fs::symlink(&path, &symlink).map_err(ctx("create alias"))?;
         assert!(WatchInput::read(&path, 1).is_err());
         assert!(WatchInput::read(&symlink, 8).is_err());

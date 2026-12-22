@@ -92,41 +92,41 @@
 //! assert_eq!(app.cells_len(), 1);
 //! ```
 
+mod agent_event_state;
+mod composer;
+mod composition;
+mod conversation_state;
+mod error;
+mod history_access;
+mod host_mode;
+pub(crate) mod hosted;
+#[cfg(feature = "onion-dod")]
+pub(crate) mod hosted_dod;
 #[cfg(feature = "onion-cloud-files")]
 mod hosted_files;
 #[cfg(all(unix, feature = "onion-fleet"))]
 mod hosted_fleet;
 mod input;
-mod terminal;
-#[cfg(all(unix, feature = "onion-terminal"))]
-pub mod remote_terminal;
+mod key_routing;
+mod monitoring;
+mod permission_state;
 #[cfg(all(unix, feature = "onion-operator-command"))]
 pub mod pinned_command;
-mod turn_events;
-mod key_routing;
-mod viewport;
-pub(crate) mod hosted;
-#[cfg(feature = "onion-dod")]
-pub(crate) mod hosted_dod;
-mod error;
-mod composition;
-mod session_overlays;
+#[cfg(all(unix, feature = "onion-terminal"))]
+pub mod remote_terminal;
 mod session_export;
-mod permission_state;
-mod tool_history;
-mod monitoring;
-mod conversation_state;
-mod agent_event_state;
+mod session_overlays;
 mod state_access;
-mod host_mode;
-mod history_access;
-mod composer;
+mod terminal;
+mod tool_history;
+mod turn_events;
+mod viewport;
 
-pub use input::{LineAction, classify_line};
-pub(crate) use terminal::TerminalGuard;
 pub use error::TuiError;
 use input::*;
+pub use input::{LineAction, classify_line};
 use key_routing::*;
+pub(crate) use terminal::TerminalGuard;
 use turn_events::*;
 use viewport::*;
 
@@ -198,12 +198,12 @@ mod chrome_localization_tests;
 #[cfg(test)]
 mod mission_landscape_tests;
 
+#[cfg(test)]
+use session_export::{ExportRequest, build_export, build_export_markdown};
 use session_export::{
     export_choice_dialog, export_request_for_command, export_request_from_data,
     export_timestamp_now, resolve_export_choice, resolve_export_request,
 };
-#[cfg(test)]
-use session_export::{ExportRequest, build_export, build_export_markdown};
 
 use crate::i18n::{tr, tr_args, tr_args_for, tr_for};
 
@@ -901,7 +901,6 @@ pub enum Role {
     System,
 }
 
-
 /// Zustand des interaktiven Chat-Renderers.
 ///
 /// # Beschreibung
@@ -1362,7 +1361,6 @@ impl std::fmt::Debug for ChatApp {
     }
 }
 
-
 // PL-100 Phase 4 (B22, ADR 0002): Aufräumen und Ablaufprüfung einer
 // Host-Arbeitsphase, direkt gegen Registry und Ledger (ohne
 // Runtime-Montage, die TUI-Tests sonst nicht haben).
@@ -1579,7 +1577,6 @@ fn editor_cursor_byte(editor: &InputEditor) -> usize {
     line_end
 }
 
-
 fn resume_request(raw: &str) -> Option<TuiRunOutcome> {
     let mut words = raw.split_whitespace();
     match words.next()? {
@@ -1618,11 +1615,18 @@ fn expand_mentions_for_turn(
         return (text.to_owned(), String::new(), None);
     }
     let Some(access) = access else {
-        let attempted = text.split_whitespace().filter_map(|word| word.strip_prefix('@'))
+        let attempted = text
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix('@'))
             .any(|token| token.contains(['/', '.']) || token.starts_with("full:"));
-        return (text.to_owned(), String::new(), attempted.then(|| {
-            "Datei nicht angehängt. Der Sitzung fehlt der Lesezugriff auf das Projekt.".to_owned()
-        }));
+        return (
+            text.to_owned(),
+            String::new(),
+            attempted.then(|| {
+                "Datei nicht angehängt. Der Sitzung fehlt der Lesezugriff auf das Projekt."
+                    .to_owned()
+            }),
+        );
     };
     let root = std::path::Path::new(project_root);
     let expanded = expand_authorized_mentions(text, root, MentionLimits::default(), access);
@@ -1938,14 +1942,17 @@ async fn process_pending_fetches(app: &mut ChatApp) -> bool {
     }
     for (target, command) in requests {
         let result = match app.sandbox() {
-            Ok(sandbox) => fetch_command_data(
-                app.language,
-                app.runtime.as_ref(),
-                &app.adapters,
-                sandbox,
-                &app.session_id,
-                &command,
-            ).await,
+            Ok(sandbox) => {
+                fetch_command_data(
+                    app.language,
+                    app.runtime.as_ref(),
+                    &app.adapters,
+                    sandbox,
+                    &app.session_id,
+                    &command,
+                )
+                .await
+            }
             Err(error) => Err(error.to_string()),
         };
         apply_fetch_result(app, target, result);
@@ -2796,7 +2803,10 @@ pub(crate) struct QuitArm {
     at: Instant,
 }
 
-#[cfg(all(unix, any(feature = "onion-terminal", feature = "onion-operator-command")))]
+#[cfg(all(
+    unix,
+    any(feature = "onion-terminal", feature = "onion-operator-command")
+))]
 fn chat_modal_active(app: &ChatApp) -> bool {
     app.overlay.is_some()
         || app.sudo.is_open()
@@ -2816,7 +2826,9 @@ fn route_pinned_command(app: &mut ChatApp, line: &str) -> bool {
     if chat_modal_active(app) {
         return true;
     }
-    let Some(workspace) = app.command_workspace.as_mut() else { return false };
+    let Some(workspace) = app.command_workspace.as_mut() else {
+        return false;
+    };
     let share = workspace.input(line);
     app.input.clear();
     app.command_popup = None;
@@ -2848,7 +2860,8 @@ fn route_workspace_input(app: &mut ChatApp, input: QueuedTuiEvent) -> Result<Tui
         if !workspace.accepts_chat(input.generation) {
             return Err(modal && workspace.visible());
         }
-        if !modal && matches!(&input.event, TuiEvent::Key(key) if remote_terminal::toggle_key(key)) {
+        if !modal && matches!(&input.event, TuiEvent::Key(key) if remote_terminal::toggle_key(key))
+        {
             app.pending_quit = None;
             workspace.toggle();
             return Err(true);
@@ -3059,7 +3072,9 @@ pub(crate) async fn run_loop(
         if operator_shell::poll_idle(app) {
             frame_req.schedule_frame();
         }
-        let automatic = !work_driver_start.is_open() && submitted.is_none() && background_agents::take_auto_turn(app);
+        let automatic = !work_driver_start.is_open()
+            && submitted.is_none()
+            && background_agents::take_auto_turn(app);
         if automatic {
             submitted = Some(String::new());
         }
@@ -3627,7 +3642,8 @@ pub(crate) async fn run_loop(
         };
 
         let (turn_text, file_context, attachment_note) = if !automatic && text.contains('@') {
-            let access = harw_core::attachments::WorkspaceFileAccess::current(gateway.session_mut());
+            let access =
+                harw_core::attachments::WorkspaceFileAccess::current(gateway.session_mut());
             expand_mentions_for_turn(&app.project_root, &text, access.as_ref())
         } else {
             (text.clone(), String::new(), None)
@@ -3667,7 +3683,11 @@ pub(crate) async fn run_loop(
         // Chat offen und der Fehler wird als System-Zeile angezeigt.
         // `TuiError::Io` bleibt fatal und propagiert weiterhin nach
         // oben, da er einen nicht behebbaren Terminalfehler anzeigt.
-        let turn_images = if automatic { Vec::new() } else { app.images.take() };
+        let turn_images = if automatic {
+            Vec::new()
+        } else {
+            app.images.take()
+        };
         let review_work_driver = work_driver_start.has_launcher();
         let turn_result = run_turn_streaming(
             guard,
@@ -3754,7 +3774,6 @@ pub(crate) async fn run_loop(
     }
 }
 
-
 /// Baut nach einem `/goal check` den sichtbaren Zielstand.
 ///
 /// # Beschreibung
@@ -3837,7 +3856,6 @@ pub(crate) async fn frame_scheduler(
         tokio::time::sleep(MIN_FRAME_INTERVAL).await;
     }
 }
-
 
 /// Treibt genau einen Turn (Spinner animiert) und streamt die Antwort simuliert.
 ///
@@ -3970,7 +3988,9 @@ async fn run_turn_streaming(
         file_context,
         background_results: background_agents::pending_notices(app),
         background_only: text.is_none(),
-        control: TurnControl::new().with_cancel(cancel).with_retry_progress(retry_progress),
+        control: TurnControl::new()
+            .with_cancel(cancel)
+            .with_retry_progress(retry_progress),
         ..TurnInput::default()
     };
     spinner.start();
@@ -4380,15 +4400,18 @@ async fn drive_turn_animated(
         };
 
         match result {
-            Err(CoreError::Model(ModelError::RateLimited { retry_after_secs, .. })) => {
-                (None, Some(Some(retry_after_secs)))
-            }
+            Err(CoreError::Model(ModelError::RateLimited {
+                retry_after_secs, ..
+            })) => (None, Some(Some(retry_after_secs))),
             Err(CoreError::Model(ModelError::Transient {
                 status: Some(429),
                 retry_after_secs,
                 ..
             })) => (None, Some(retry_after_secs)),
-            other => (Some(other.map_err(|error| TuiError::Core(error.to_string()))?), None),
+            other => (
+                Some(other.map_err(|error| TuiError::Core(error.to_string()))?),
+                None,
+            ),
         }
     };
 
@@ -6499,9 +6522,6 @@ fn status_mark_spans(
     }
     (spans, used)
 }
-
-
-
 
 #[cfg(test)]
 mod history_localization_tests;

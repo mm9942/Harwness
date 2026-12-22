@@ -58,8 +58,12 @@ impl Profile {
 
     fn probe(&self) -> Result<[u8; 32], Refusal> {
         let actual = local::probe(
-            &self.socket, self.launcher_uid, self.execution_scope, &self.fingerprint()?,
-        ).map_err(|_| Refusal::Unavailable)?;
+            &self.socket,
+            self.launcher_uid,
+            self.execution_scope,
+            &self.fingerprint()?,
+        )
+        .map_err(|_| Refusal::Unavailable)?;
         if actual == [0; 32] || self.custody.is_some_and(|expected| actual != expected) {
             return Err(Refusal::Unavailable);
         }
@@ -150,13 +154,16 @@ impl OperatorCommandService {
         }
         if owner_host {
             if config.state_dir == std::path::Path::new(harw_job_exec::OWNER_HOST_CWD) {
-                return Err(io::Error::other("owner command requires a separate journal directory"));
+                return Err(io::Error::other(
+                    "owner command requires a separate journal directory",
+                ));
             }
             state::root_private_dir(&config.state_dir)?;
         }
         let boot = owner_host.then(state::boot_id).transpose()?;
         let profiles = indexed_profiles(config.profiles, uid, config.execution_scope)?;
-        let grants = TerminalGrantTable::from_command_file(config.grant_file, config.execution_scope)?;
+        let grants =
+            TerminalGrantTable::from_command_file(config.grant_file, config.execution_scope)?;
         let journal = State::open(config.state_dir, config.state_dir_identity)?;
         let receipts = recover(&journal, &profiles, &config.node)?;
         Ok(Arc::new(Self {
@@ -741,7 +748,9 @@ impl CommandAuthority {
                 .unwrap_or(CommandState::Refused)
         };
         if persist_recovery
-            .and_then(|()| self.authorize_gate(run, profile, revision, false, || prepared.stage_exec()))
+            .and_then(|()| {
+                self.authorize_gate(run, profile, revision, false, || prepared.stage_exec())
+            })
             .is_err()
         {
             return finish(denial(), prepared.abort().is_ok());
@@ -869,12 +878,17 @@ impl CommandAuthority {
         let grants = &self.service.grants;
         let current = || {
             self.service.check_journal().is_ok()
-                && self.fleet_release.as_ref().is_none_or(|checks| (checks.local)())
+                && self
+                    .fleet_release
+                    .as_ref()
+                    .is_none_or(|checks| (checks.local)())
         };
         let send = || {
-            if self.fleet_release.as_ref().is_some_and(|checks| {
-                std::time::Instant::now() >= checks.deadline
-            }) {
+            if self
+                .fleet_release
+                .as_ref()
+                .is_some_and(|checks| std::time::Instant::now() >= checks.deadline)
+            {
                 return Err(PolicyRefusal::Denied);
             }
             send().map_err(|_| PolicyRefusal::Unavailable)
@@ -993,7 +1007,9 @@ fn recover_with(
 ) -> io::Result<usize> {
     let mut rows = Vec::new();
     let mut unresolved = false;
-    let owner_host = profiles.values().any(|profile| profile.execution_scope == ExecutionScope::OwnerHost);
+    let owner_host = profiles
+        .values()
+        .any(|profile| profile.execution_scope == ExecutionScope::OwnerHost);
     for (index, row) in journal.records::<Record>()?.enumerate() {
         if index >= MAX_RECEIPTS {
             unresolved = true;
@@ -1011,14 +1027,14 @@ fn recover_with(
             || !record.status.is_valid()
             || is_owner_host_profile(&record.status.profile) != owner_host
             || key != record_key(&record.owner, &record.status.receipt)?
-            || record
-                .recovery
-                .as_ref()
-                .is_some_and(|lease| {
-                    !state::valid_id(&lease.id)
-                        || lease.boot.is_some() != owner_host
-                        || lease.boot.as_ref().is_some_and(|boot| uuid::Uuid::parse_str(boot).is_err())
-                })
+            || record.recovery.as_ref().is_some_and(|lease| {
+                !state::valid_id(&lease.id)
+                    || lease.boot.is_some() != owner_host
+                    || lease
+                        .boot
+                        .as_ref()
+                        .is_some_and(|boot| uuid::Uuid::parse_str(boot).is_err())
+            })
         {
             unresolved = true;
             continue;

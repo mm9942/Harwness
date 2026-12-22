@@ -4,9 +4,11 @@ use super::*;
 use harw_protocol::onion_rollover::Digest;
 use harw_protocol::terminal::{TerminalProfileInfo, TerminalSize, TerminalSnapshot, TerminalState};
 use harw_session_host::{ClientIdentity, membership::VerifiedUserMembership};
-use harw_session_remote::rollover::{MountedRollover, RolloverError};
-use harw_session_remote::terminal::{Disconnect, OpenIntent, TerminalConnection, TerminalError, TerminalEvent};
 use harw_session_remote::ConnectCancellation;
+use harw_session_remote::rollover::{MountedRollover, RolloverError};
+use harw_session_remote::terminal::{
+    Disconnect, OpenIntent, TerminalConnection, TerminalError, TerminalEvent,
+};
 use harw_terminal::{
     TerminalAccess, TerminalDirectoryIdentity, TerminalGrant, TerminalGrantTable, TerminalIdentity,
     TerminalProfile, TerminalService, TerminalServiceConfig,
@@ -29,8 +31,11 @@ pub(super) struct Launcher {
 
 impl Launcher {
     pub(super) fn from_env() -> TestResult<Self> {
-        let socket = PathBuf::from(std::env::var_os("HARW_TEST_TERMINAL_LAUNCHER_SOCKET")
-            .ok_or("set HARW_TEST_TERMINAL_LAUNCHER_SOCKET to the disposable VM launcher socket")?);
+        let socket = PathBuf::from(
+            std::env::var_os("HARW_TEST_TERMINAL_LAUNCHER_SOCKET").ok_or(
+                "set HARW_TEST_TERMINAL_LAUNCHER_SOCKET to the disposable VM launcher socket",
+            )?,
+        );
         let uid = std::env::var("HARW_TEST_TERMINAL_LAUNCHER_UID")?.parse()?;
         Ok(Self { socket, uid })
     }
@@ -50,15 +55,20 @@ impl Launcher {
             key_fingerprint: member.key_fingerprint,
             node: node.clone(),
         };
-        let grants = TerminalGrantTable::new(1, vec![TerminalGrant {
-            identity: identity.clone(),
-            profile: PROFILE.into(),
-            expires_unix_secs: u64::MAX,
-        }])?;
+        let grants = TerminalGrantTable::new(
+            1,
+            vec![TerminalGrant {
+                identity: identity.clone(),
+                profile: PROFILE.into(),
+                expires_unix_secs: u64::MAX,
+            }],
+        )?;
         let broker = TerminalService::start(TerminalServiceConfig {
             node,
             state_dir: state_dir.canonicalize()?,
-            state_dir_identity: TerminalDirectoryIdentity::from_fd(std::fs::File::open(state_dir)?)?,
+            state_dir_identity: TerminalDirectoryIdentity::from_fd(std::fs::File::open(
+                state_dir,
+            )?)?,
             profiles: vec![TerminalProfile {
                 id: PROFILE.into(),
                 account: ACCOUNT.into(),
@@ -69,7 +79,9 @@ impl Launcher {
         })?;
         // Sample the original lease before retiring the carrier. Every client
         // operation under test uses the dedicated authenticated Onion route.
-        let observer = broker.access(identity, Arc::new(|| true)).map_err(refusal)?;
+        let observer = broker
+            .access(identity, Arc::new(|| true))
+            .map_err(refusal)?;
         Ok((listener.with_terminal(broker)?, TerminalProbe { observer }))
     }
 }
@@ -92,8 +104,13 @@ impl TerminalProbe {
         let mut connection = owner
             .connect_monitored_terminal(Instant::now() + NETWORK, cancel)
             .await?;
-        let origin = connection.managed_route_record().ok_or("missing original route binding")?;
-        let profile = TerminalProfileInfo { id: PROFILE.into(), account: ACCOUNT.into() };
+        let origin = connection
+            .managed_route_record()
+            .ok_or("missing original route binding")?;
+        let profile = TerminalProfileInfo {
+            id: PROFILE.into(),
+            account: ACCOUNT.into(),
+        };
         assert!(connection.profiles().contains(&profile));
         let mut intent = OpenIntent::new(PROFILE, TerminalSize { rows: 24, cols: 80 })?;
         connection.begin_open(&mut intent).await?;
@@ -107,12 +124,14 @@ impl TerminalProbe {
                 }
                 sleep(POLL).await;
             }
-        }).await??;
+        })
+        .await??;
         assert_eq!(original.state, TerminalState::Attached);
         assert_eq!(original.handle.epoch, 1);
         assert_eq!(original.input_offset, 0);
         let original = if exercise_input {
-            let TerminalEvent::Opened(opened) = timeout(LOCAL, connection.next_event()).await?? else {
+            let TerminalEvent::Opened(opened) = timeout(LOCAL, connection.next_event()).await??
+            else {
                 return Err("original Open acknowledgement unavailable".into());
             };
             assert_eq!(opened.handle, original.handle);
@@ -124,18 +143,28 @@ impl TerminalProbe {
             timeout(LOCAL, async {
                 loop {
                     let rows = self.observer.list().map_err(refusal)?;
-                    if let Some(row) = intent.reconcile(&rows) && row.input_offset != 0 {
+                    if let Some(row) = intent.reconcile(&rows)
+                        && row.input_offset != 0
+                    {
                         assert_eq!(row.handle, original.handle);
                         assert_eq!(row.input_offset, 1);
                         return Ok::<_, io::Error>(row.clone());
                     }
                     sleep(POLL).await;
                 }
-            }).await??
+            })
+            .await??
         } else {
             original
         };
-        Ok(PendingOpen { connection, origin, profile, intent, original, observer: self.observer })
+        Ok(PendingOpen {
+            connection,
+            origin,
+            profile,
+            intent,
+            original,
+            observer: self.observer,
+        })
     }
 }
 
@@ -177,14 +206,24 @@ impl PendingOpen {
 
         let exact = self.intent.request_id();
         assert!(matches!(
-            owner.lookup_terminal_open([0; 32], exact, &self.profile, Instant::now() + NETWORK, cancel).await,
+            owner
+                .lookup_terminal_open(
+                    [0; 32],
+                    exact,
+                    &self.profile,
+                    Instant::now() + NETWORK,
+                    cancel
+                )
+                .await,
             Err(RolloverError::Stale),
         ));
         // The broker may hide a retired lease while its cleanup is in flight.
         // Permit an inconclusive List until it can report the original row.
         let deadline = Instant::now() + NETWORK;
         let recovered = loop {
-            let receipt = owner.lookup_terminal_open(self.origin, exact, &self.profile, deadline, cancel).await?;
+            let receipt = owner
+                .lookup_terminal_open(self.origin, exact, &self.profile, deadline, cancel)
+                .await?;
             if let Some(receipt) = receipt
                 && receipt.state == TerminalState::Revoked
             {
@@ -199,16 +238,42 @@ impl PendingOpen {
         assert_eq!(recovered.open_request_id, exact);
         assert_eq!(recovered.input_offset, self.original.input_offset);
         assert_eq!(recovered.output_start, recovered.output_end);
-        assert!(recovered.signal.is_some(), "launcher must report the stopped process after cgroup cleanup");
-        assert!(recovered.exit_code.is_none(), "the fixture process must stay active until retirement");
+        assert!(
+            recovered.signal.is_some(),
+            "launcher must report the stopped process after cgroup cleanup"
+        );
+        assert!(
+            recovered.exit_code.is_none(),
+            "the fixture process must stay active until retirement"
+        );
 
         let unknown = OpenIntent::new(PROFILE, recovered.size)?;
-        assert!(owner.lookup_terminal_open(
-            self.origin, unknown.request_id(), &self.profile, Instant::now() + NETWORK, cancel,
-        ).await?.is_none());
-        let wrong_account = TerminalProfileInfo { id: PROFILE.into(), account: "different-account".into() };
+        assert!(
+            owner
+                .lookup_terminal_open(
+                    self.origin,
+                    unknown.request_id(),
+                    &self.profile,
+                    Instant::now() + NETWORK,
+                    cancel,
+                )
+                .await?
+                .is_none()
+        );
+        let wrong_account = TerminalProfileInfo {
+            id: PROFILE.into(),
+            account: "different-account".into(),
+        };
         assert!(matches!(
-            owner.lookup_terminal_open(self.origin, exact, &wrong_account, Instant::now() + NETWORK, cancel).await,
+            owner
+                .lookup_terminal_open(
+                    self.origin,
+                    exact,
+                    &wrong_account,
+                    Instant::now() + NETWORK,
+                    cancel
+                )
+                .await,
             Err(RolloverError::Terminal(TerminalError::Refused(
                 harw_protocol::terminal::TerminalErrorCode::Denied,
             ))),

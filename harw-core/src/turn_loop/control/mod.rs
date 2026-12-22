@@ -654,7 +654,10 @@ impl TurnControl {
 
     // Teilt `calls` am Rest des Werkzeug-Budgets: behält die ersten
     // `rest` Aufrufe und liefert die übrigen samt Ergebnistext.
-    pub(super) fn split_over_tool_budget(&self, calls: &mut Vec<ToolCall>) -> Option<(Vec<ToolCall>, String)> {
+    pub(super) fn split_over_tool_budget(
+        &self,
+        calls: &mut Vec<ToolCall>,
+    ) -> Option<(Vec<ToolCall>, String)> {
         let mut meter = self.meter();
         let (limit, used_before) = meter.tool_call_budget?;
         let used = used_before.saturating_add(meter.tool_calls);

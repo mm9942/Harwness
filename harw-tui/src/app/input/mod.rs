@@ -174,7 +174,10 @@ pub(super) fn queue_shell_result(
     let text = build_shell_turn_message(&shell);
     app.last_shell_command = Some(shell.command);
     if let Some(record) = BackgroundResult::capture_with_id(
-        request.clone(), app.session_id().clone(), BackgroundSource::OperatorShell { request }, text,
+        request.clone(),
+        app.session_id().clone(),
+        BackgroundSource::OperatorShell { request },
+        text,
     ) {
         super::background_agents::enqueue_background_notice(app, record, auto_turn);
     }

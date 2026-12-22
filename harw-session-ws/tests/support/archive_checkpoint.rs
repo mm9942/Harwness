@@ -642,37 +642,76 @@ async fn previous_archive_discovers_before_first_edit_without_manual_checkpoint(
     let time = |sequence: u64| jiff::Timestamp::from_second(1_700_000_000 + sequence as i64);
     let record = |sequence, kind, payload| -> TestResult<_> {
         Ok(TranscriptRecord::new(
-            source.clone(), thread(&source), sequence, time(sequence)?, kind, payload,
+            source.clone(),
+            thread(&source),
+            sequence,
+            time(sequence)?,
+            kind,
+            payload,
         ))
     };
     let rows = [
-        record(0, RecordKind::Item, json!({"type":"user_message","id":old_user,
-            "content":[{"type":"text","text":"original prompt"}]}))?,
-        record(1, RecordKind::Item, json!({"type":"assistant_message","id":old_reply,
-            "content":[{"type":"text","text":"original reply"}]}))?,
-        record(2, RecordKind::Lifecycle, json!({"marker":"history_replace_started",
-            "rewind_target_item_id":old_user,"item_count":0}))?,
-        record(3, RecordKind::Lifecycle, json!({"marker":"history_replaced","item_count":0}))?,
-        record(4, RecordKind::Item, json!({"type":"user_message","id":ItemId::new(),
-            "content":[{"type":"text","text":"replacement prompt"}]}))?,
+        record(
+            0,
+            RecordKind::Item,
+            json!({"type":"user_message","id":old_user,
+            "content":[{"type":"text","text":"original prompt"}]}),
+        )?,
+        record(
+            1,
+            RecordKind::Item,
+            json!({"type":"assistant_message","id":old_reply,
+            "content":[{"type":"text","text":"original reply"}]}),
+        )?,
+        record(
+            2,
+            RecordKind::Lifecycle,
+            json!({"marker":"history_replace_started",
+            "rewind_target_item_id":old_user,"item_count":0}),
+        )?,
+        record(
+            3,
+            RecordKind::Lifecycle,
+            json!({"marker":"history_replaced","item_count":0}),
+        )?,
+        record(
+            4,
+            RecordKind::Item,
+            json!({"type":"user_message","id":ItemId::new(),
+            "content":[{"type":"text","text":"replacement prompt"}]}),
+        )?,
     ];
     TranscriptStore::new(&driver.root).append_group(&rows)?;
     let params = json!({"session_id":source});
     let previous = call(&mut owner, "previous", PREVIOUS, params.clone()).await?;
-    let previous = previous.result.ok_or_else(|| format!("previous {:?}", previous.error))?;
+    let previous = previous
+        .result
+        .ok_or_else(|| format!("previous {:?}", previous.error))?;
     assert_eq!(previous["before_sequence"], 2);
     assert_eq!(previous["cause"], "user_edit");
     assert_eq!(previous["recorded_at"], serde_json::to_value(time(3)?)?);
-    let checkpoint = previous["checkpoint"]["checkpoint_id"].as_str().ok_or("checkpoint ID")?;
+    let checkpoint = previous["checkpoint"]["checkpoint_id"]
+        .as_str()
+        .ok_or("checkpoint ID")?;
     let again = call(&mut owner, "again", PREVIOUS, params.clone()).await?;
     assert_eq!(again.result, Some(previous.clone()));
-    let older = call(&mut owner, "older", PREVIOUS,
-        json!({"session_id":source,"before_sequence":2})).await?;
+    let older = call(
+        &mut owner,
+        "older",
+        PREVIOUS,
+        json!({"session_id":source,"before_sequence":2}),
+    )
+    .await?;
     assert_eq!(older.result, Some(Value::Null));
 
     let mut old = open_ws(&host, actor.clone()).await?;
-    let _ = call(&mut old, "hello", METHOD_SESSION_HELLO,
-        json!({"client_label":"archive-v5-old","wire_minor":5,"features":[FEATURE]})).await?;
+    let _ = call(
+        &mut old,
+        "hello",
+        METHOD_SESSION_HELLO,
+        json!({"client_label":"archive-v5-old","wire_minor":5,"features":[FEATURE]}),
+    )
+    .await?;
     let denied = call(&mut old, "denied", PREVIOUS, params.clone()).await?;
     assert_eq!(denied.error.map(|e| e.code), Some(error_codes::DENIED));
 
@@ -680,8 +719,14 @@ async fn previous_archive_discovers_before_first_edit_without_manual_checkpoint(
     let page = call(&mut owner, "page", PAGE, page_params.clone()).await?;
     let page = page.result.ok_or("retained page")?;
     assert_eq!(page["rows"].as_array().map(Vec::len), Some(2));
-    assert_eq!(page["rows"][1]["locator"], json!({"sequence":1,"item_id":old_reply}));
-    assert_eq!(page["rows"][1]["recorded_at"], serde_json::to_value(time(1)?)?);
+    assert_eq!(
+        page["rows"][1]["locator"],
+        json!({"sequence":1,"item_id":old_reply})
+    );
+    assert_eq!(
+        page["rows"][1]["recorded_at"],
+        serde_json::to_value(time(1)?)?
+    );
     assert!(!page.to_string().contains("replacement prompt"));
 
     drop(old);
@@ -694,12 +739,19 @@ async fn previous_archive_discovers_before_first_edit_without_manual_checkpoint(
     assert_eq!(restored_page.result, Some(page));
     let cold = call(&mut owner, "cold", PREVIOUS, params).await?;
     assert!(cold.error.is_some(), "no fresh authority from physical EOF");
-    let fork = call(&mut owner, "fork", FORK, json!({
-        "session_id":source, "checkpoint_id":checkpoint,
-        "row":{"sequence":1,"item_id":old_reply},
-        "client_operation_id":"previous-archive-test",
-    })).await?;
-    let fork: SessionSummary = serde_json::from_value(fork.result.ok_or("verified archived fork")?)?;
+    let fork = call(
+        &mut owner,
+        "fork",
+        FORK,
+        json!({
+            "session_id":source, "checkpoint_id":checkpoint,
+            "row":{"sequence":1,"item_id":old_reply},
+            "client_operation_id":"previous-archive-test",
+        }),
+    )
+    .await?;
+    let fork: SessionSummary =
+        serde_json::from_value(fork.result.ok_or("verified archived fork")?)?;
     assert_ne!(fork.session_id, source);
     assert_eq!(driver.effects.load(Ordering::SeqCst), 0);
     assert_eq!(restored_driver.effects.load(Ordering::SeqCst), 0);
@@ -764,8 +816,13 @@ async fn session_media_preview_is_canonical_scoped_and_chunks_retained_original(
     let mut owner = open_ws(&host, actor.clone()).await?;
     let hello = json!({"client_label":"media-fixture","wire_minor":5,"features":[FEATURE, CAP]});
     let ack = call(&mut owner, "hello", METHOD_SESSION_HELLO, hello.clone()).await?;
-    assert!(ack.result.ok_or("hello")?["features"].as_array().ok_or("features")?
-        .iter().any(|feature| feature == CAP));
+    assert!(
+        ack.result.ok_or("hello")?["features"]
+            .as_array()
+            .ok_or("features")?
+            .iter()
+            .any(|feature| feature == CAP)
+    );
     let first = call(&mut owner, "create-one", METHOD_SESSION_CREATE, json!({})).await?;
     let first: SessionSummary = serde_json::from_value(first.result.ok_or("first source")?)?;
     let second = call(&mut owner, "create-two", METHOD_SESSION_CREATE, json!({})).await?;
@@ -778,22 +835,41 @@ async fn session_media_preview_is_canonical_scoped_and_chunks_retained_original(
     let other = ItemId::new();
     let fixture = |sid: &SessionId, first: &ItemId, second: &ItemId, image| -> TestResult {
         let t = jiff::Timestamp::from_second(1_700_000_000)?;
-        let record = |seq, kind, data| {
-            TranscriptRecord::new(sid.clone(), thread(sid), seq, t, kind, data)
-        };
+        let record =
+            |seq, kind, data| TranscriptRecord::new(sid.clone(), thread(sid), seq, t, kind, data);
         TranscriptStore::new(&driver.root).append_group(&[
-            record(0, RecordKind::Lifecycle,
-                   json!({"marker":"history_replace_started","item_count":2})),
-            record(1, RecordKind::Item, json!({"type":"user_message","id":first,
-                   "content":[{"type":"text","text":"same"},{"type":"media","media":image}]})),
-            record(2, RecordKind::Item, json!({"type":"user_message","id":second,
-                   "content":[{"type":"text","text":"same"},{"type":"media","media":tiny}]})),
-            record(3, RecordKind::Lifecycle, json!({"marker":"history_replaced","item_count":2})),
+            record(
+                0,
+                RecordKind::Lifecycle,
+                json!({"marker":"history_replace_started","item_count":2}),
+            ),
+            record(
+                1,
+                RecordKind::Item,
+                json!({"type":"user_message","id":first,
+                   "content":[{"type":"text","text":"same"},{"type":"media","media":image}]}),
+            ),
+            record(
+                2,
+                RecordKind::Item,
+                json!({"type":"user_message","id":second,
+                   "content":[{"type":"text","text":"same"},{"type":"media","media":tiny}]}),
+            ),
+            record(
+                3,
+                RecordKind::Lifecycle,
+                json!({"marker":"history_replaced","item_count":2}),
+            ),
         ])?;
         Ok(())
     };
     fixture(&first.session_id, &selected, &other, large.clone())?;
-    fixture(&second.session_id, &ItemId::new(), &ItemId::new(), tiny.clone())?;
+    fixture(
+        &second.session_id,
+        &ItemId::new(),
+        &ItemId::new(),
+        tiny.clone(),
+    )?;
     let mut request = json!({"session_id":first.session_id,"source":{"kind":"canonical",
         "item_id":selected},"attachment_index":0,"mode":"thumbnail"});
     let thumb = call(&mut owner, "thumb", PREVIEW, request.clone()).await?;
@@ -805,13 +881,29 @@ async fn session_media_preview_is_canonical_scoped_and_chunks_retained_original(
     wrong["session_id"] = json!(second.session_id);
     let unknown = call(&mut owner, "wrong-session", PREVIEW, wrong).await?;
     assert_eq!(unknown.result, Some(json!({"status":"missing"})));
-    let legacy = call(&mut owner, "legacy-member", "media.get",
-        json!({"session_id":second.session_id,"media":tiny})).await?;
-    assert!(legacy.result.is_some(), "legacy wire still reads actual membership");
+    let legacy = call(
+        &mut owner,
+        "legacy-member",
+        "media.get",
+        json!({"session_id":second.session_id,"media":tiny}),
+    )
+    .await?;
+    assert!(
+        legacy.result.is_some(),
+        "legacy wire still reads actual membership"
+    );
     let unmapped = driver.media.put(&media_fixture_png(41))?;
-    let legacy_denied = call(&mut owner, "legacy-nonmember", "media.get",
-        json!({"session_id":second.session_id,"media":unmapped})).await?;
-    assert!(legacy_denied.error.is_some(), "global digest is not authority");
+    let legacy_denied = call(
+        &mut owner,
+        "legacy-nonmember",
+        "media.get",
+        json!({"session_id":second.session_id,"media":unmapped}),
+    )
+    .await?;
+    assert!(
+        legacy_denied.error.is_some(),
+        "global digest is not authority"
+    );
     let mut wrong = request.clone();
     wrong["attachment_index"] = json!(1);
     let missing = call(&mut owner, "unknown-slot", PREVIEW, wrong).await?;
@@ -820,15 +912,25 @@ async fn session_media_preview_is_canonical_scoped_and_chunks_retained_original(
     request["mode"] = json!("visible_preview");
     let mut expected_offset = 0_u64;
     for part in 0..(MEDIA_PREVIEW_MAX_BYTES / MEDIA_PREVIEW_PART_BYTES) {
-        let reply = call(&mut owner, &format!("part-{part}"), PREVIEW, request.clone()).await?;
-        let reply = reply.result.ok_or_else(|| format!("part error: {:?}", reply.error))?;
+        let reply = call(
+            &mut owner,
+            &format!("part-{part}"),
+            PREVIEW,
+            request.clone(),
+        )
+        .await?;
+        let reply = reply
+            .result
+            .ok_or_else(|| format!("part error: {:?}", reply.error))?;
         assert_eq!(reply["status"], "part");
         assert_eq!(reply["total_bytes"], large.bytes());
         assert_eq!(reply["offset"], expected_offset);
         assert_eq!(reply["mime"], "image/png");
         let count = (large.bytes() - expected_offset).min(MEDIA_PREVIEW_PART_BYTES as u64);
-        assert_eq!(reply["data_b64"].as_str().ok_or("data")?.len(),
-            count.div_ceil(3) as usize * 4);
+        assert_eq!(
+            reply["data_b64"].as_str().ok_or("data")?.len(),
+            count.div_ceil(3) as usize * 4
+        );
         assert!(serde_json::to_vec(&reply)?.len() < 1024 * 1024);
         expected_offset += count;
         if reply["continuation"].is_null() {
@@ -838,7 +940,13 @@ async fn session_media_preview_is_canonical_scoped_and_chunks_retained_original(
         if part == 0 {
             let mut stranger = open_ws(&host, actor.clone()).await?;
             let _ = call(&mut stranger, "hello", METHOD_SESSION_HELLO, hello.clone()).await?;
-            let interposed = call(&mut stranger, "foreign-continuation", PREVIEW, request.clone()).await?;
+            let interposed = call(
+                &mut stranger,
+                "foreign-continuation",
+                PREVIEW,
+                request.clone(),
+            )
+            .await?;
             assert_eq!(interposed.result, Some(json!({"status":"busy"})));
         }
     }
@@ -846,8 +954,13 @@ async fn session_media_preview_is_canonical_scoped_and_chunks_retained_original(
 
     // Archive bytes use the exact issued checkpoint and stored row, not
     // the current matching text or a bare digest.
-    let issued = call(&mut owner, "issue", ISSUE,
-        json!({"session_id":first.session_id,"expected":{"generation":0,"durable_next":4}})).await?;
+    let issued = call(
+        &mut owner,
+        "issue",
+        ISSUE,
+        json!({"session_id":first.session_id,"expected":{"generation":0,"durable_next":4}}),
+    )
+    .await?;
     let id = issued.result.ok_or("archive receipt")?["checkpoint_id"].clone();
     let mut archived = json!({"session_id":first.session_id,
         "source":{"kind":"archive","checkpoint_id":id,"row":{"sequence":2,"item_id":other}},

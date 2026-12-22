@@ -125,10 +125,7 @@ impl SealedControlHeader {
             .expires_at_ms
             .checked_sub(self.issued_at_ms)
             .ok_or(SealedControlShapeError::InvalidLifetime)?;
-        if self.issued_at_ms == 0
-            || lifetime == 0
-            || lifetime > MAX_SEALED_CONTROL_LIFETIME_MS
-        {
+        if self.issued_at_ms == 0 || lifetime == 0 || lifetime > MAX_SEALED_CONTROL_LIFETIME_MS {
             return Err(SealedControlShapeError::InvalidLifetime);
         }
         if self.envelope_len == 0 || self.envelope_len > MAX_SEALED_CONTROL_INNER_BYTES {
@@ -223,7 +220,12 @@ impl<'a> SealedControlFrame<'a> {
         let signature = signature
             .try_into()
             .map_err(|_| SealedControlShapeError::InvalidSignatureLength)?;
-        Ok(Self { header, header_bytes, envelope, signature })
+        Ok(Self {
+            header,
+            header_bytes,
+            envelope,
+            signature,
+        })
     }
 
     /// Encode exact framing for a caller-supplied cryptographic envelope.
@@ -310,7 +312,8 @@ pub fn sealed_control_signature_transcript(
 
 fn signature_transcript(header: &[u8], len: u32, envelope: &[u8]) -> Vec<u8> {
     let digest = ContentDigest::of(envelope);
-    let mut transcript = Vec::with_capacity(SIGNATURE_DOMAIN.len() + SEALED_CONTROL_HEADER_BYTES + 4 + 32);
+    let mut transcript =
+        Vec::with_capacity(SIGNATURE_DOMAIN.len() + SEALED_CONTROL_HEADER_BYTES + 4 + 32);
     transcript.extend_from_slice(SIGNATURE_DOMAIN);
     transcript.extend_from_slice(header);
     transcript.extend_from_slice(&len.to_be_bytes());
@@ -323,7 +326,8 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], SealedControlShape
         .split_at_checked(N)
         .ok_or(SealedControlShapeError::WrongLength)?;
     *bytes = tail;
-    head.try_into().map_err(|_| SealedControlShapeError::WrongLength)
+    head.try_into()
+        .map_err(|_| SealedControlShapeError::WrongLength)
 }
 
 #[cfg(test)]
@@ -345,16 +349,27 @@ mod tests {
     }
 
     #[test]
-    fn signature_transcript_binds_header_and_all_envelope_bytes() -> Result<(), SealedControlShapeError> {
+    fn signature_transcript_binds_header_and_all_envelope_bytes()
+    -> Result<(), SealedControlShapeError> {
         let header = header();
         let envelope = vec![1; 1024];
         let base = sealed_control_signature_transcript(&header, &envelope)?;
-        let frame = SealedControlFrame::encode(&header, &envelope, &[0; SEALED_CONTROL_SIGNATURE_BYTES])?;
-        assert_eq!(base, SealedControlFrame::decode(&frame)?.signature_transcript());
+        let frame =
+            SealedControlFrame::encode(&header, &envelope, &[0; SEALED_CONTROL_SIGNATURE_BYTES])?;
+        assert_eq!(
+            base,
+            SealedControlFrame::decode(&frame)?.signature_transcript()
+        );
         let mut changed_header = header.clone();
         changed_header.message_id = [5; 16];
-        assert_ne!(base, sealed_control_signature_transcript(&changed_header, &envelope)?);
-        assert_ne!(base, sealed_control_signature_transcript(&header, &vec![2; 1024])?);
+        assert_ne!(
+            base,
+            sealed_control_signature_transcript(&changed_header, &envelope)?
+        );
+        assert_ne!(
+            base,
+            sealed_control_signature_transcript(&header, &vec![2; 1024])?
+        );
         assert_eq!(
             sealed_control_signature_transcript(&header, &[]),
             Err(SealedControlShapeError::InvalidEnvelopeLength),
@@ -406,14 +421,26 @@ mod tests {
     fn rejects_zero_selectors_and_invalid_lifetimes() {
         let mut value = header();
         value.recipient_credential = [0; 32];
-        assert_eq!(value.validate_shape(), Err(SealedControlShapeError::ZeroSelector));
+        assert_eq!(
+            value.validate_shape(),
+            Err(SealedControlShapeError::ZeroSelector)
+        );
         let mut value = header();
         value.expires_at_ms = value.issued_at_ms;
-        assert_eq!(value.validate_shape(), Err(SealedControlShapeError::InvalidLifetime));
+        assert_eq!(
+            value.validate_shape(),
+            Err(SealedControlShapeError::InvalidLifetime)
+        );
         value.expires_at_ms = value.issued_at_ms - 1;
-        assert_eq!(value.validate_shape(), Err(SealedControlShapeError::InvalidLifetime));
+        assert_eq!(
+            value.validate_shape(),
+            Err(SealedControlShapeError::InvalidLifetime)
+        );
         value.expires_at_ms = value.issued_at_ms + MAX_SEALED_CONTROL_LIFETIME_MS + 1;
-        assert_eq!(value.validate_shape(), Err(SealedControlShapeError::InvalidLifetime));
+        assert_eq!(
+            value.validate_shape(),
+            Err(SealedControlShapeError::InvalidLifetime)
+        );
     }
 
     #[test]
@@ -429,14 +456,22 @@ mod tests {
         value.envelope_len = MAX_SEALED_CONTROL_INNER_BYTES;
         assert!(value.encode().is_ok());
         value.envelope_len = 0;
-        assert_eq!(value.encode(), Err(SealedControlShapeError::InvalidEnvelopeLength));
+        assert_eq!(
+            value.encode(),
+            Err(SealedControlShapeError::InvalidEnvelopeLength)
+        );
         Ok(())
     }
 
     #[test]
     fn debug_omits_selectors() {
         let debug = format!("{:?}", header());
-        for name in ["sender_credential", "recipient_credential", "context_commitment", "message_id"] {
+        for name in [
+            "sender_credential",
+            "recipient_credential",
+            "context_commitment",
+            "message_id",
+        ] {
             assert!(!debug.contains(name));
         }
     }

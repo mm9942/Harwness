@@ -8,8 +8,8 @@ use harw_protocol::onion_rollover::{Digest, RolloverPlane, RouteScope, VERSION, 
 use harw_session_remote::{
     ConnectionProfile, OnionConnector, OnionLocator,
     rollover::{
-        CheckpointOwner, LocatorAuthority, LocatorGeneration, MountedRollover,
-        RolloverEnrollment, RolloverError,
+        CheckpointOwner, LocatorAuthority, LocatorGeneration, MountedRollover, RolloverEnrollment,
+        RolloverError,
     },
 };
 use serde::Deserialize;
@@ -86,7 +86,9 @@ impl TargetRole {
             || config.scope.service != CLIENT_ONION_SERVICE
             || config.genesis_locator != locator.to_string()
             || config.genesis_generation == Some(0)
-            || config.genesis_high_water.is_some_and(|floor|floor < config.genesis_generation.unwrap_or(1))
+            || config
+                .genesis_high_water
+                .is_some_and(|floor| floor < config.genesis_generation.unwrap_or(1))
             || !independent_layout(&config.journal, &config.checkpoint_directory, &profile_root)
         {
             return Err(
@@ -129,8 +131,8 @@ impl TargetRole {
         )?;
         let genesis = LocatorGeneration::new(config.genesis_generation.unwrap_or(1))
             .map_err(|_| RolloverError::Scope)?;
-        let high_water=LocatorGeneration::new(config.genesis_high_water.unwrap_or(genesis.get()))
-            .map_err(|_|RolloverError::Scope)?;
+        let high_water = LocatorGeneration::new(config.genesis_high_water.unwrap_or(genesis.get()))
+            .map_err(|_| RolloverError::Scope)?;
         let enrollment = RolloverEnrollment::from_trusted_profile_at_floor(
             config.scope.clone(),
             &profile,
@@ -257,7 +259,7 @@ impl TargetWitness {
             return false;
         }
         crate::session_serve_remote::read_private_peer_pins(&self.profile_dir)
-        .is_ok_and(|pins| selected_pin(&pins, &self.node).ok() == Some(self.host_key.as_str()))
+            .is_ok_and(|pins| selected_pin(&pins, &self.node).ok() == Some(self.host_key.as_str()))
     }
 }
 

@@ -5,18 +5,19 @@ use std::sync::Arc;
 
 use harw_protocol::PortError;
 use harw_protocol::channel::{
-    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_OBSERVATION_FEATURE, ASSISTANT_HISTORY_PART_FEATURE,
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_OBSERVATION_FEATURE,
+    ASSISTANT_HISTORY_PART_FEATURE,
 };
 use harw_protocol::methods::{METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART};
 use harw_protocol::uia::{
     AssistantHistoryPage as WireHistoryPage, AssistantHistoryPart as WireHistoryPart,
     AssistantHistoryPartRequest, AssistantHistoryRequest, AssistantHistoryToken,
-    AssistantInstanceRef, AssistantObservedHistoryPage, AssistantSubmitProof, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES,
+    AssistantInstanceRef, AssistantObservedHistoryPage, AssistantSubmitProof,
+    MAX_ASSISTANT_HISTORY_MESSAGE_BYTES,
 };
 
 use crate::{
-    AssistantPresentationConnection, ConnectCancellation, ConnectOptions,
-    assistant_presentation,
+    AssistantPresentationConnection, ConnectCancellation, ConnectOptions, assistant_presentation,
 };
 
 pub use harw_protocol::uia::{AssistantHistoryMessage, AssistantHistoryRole};
@@ -84,7 +85,10 @@ impl AssistantHistoryPageWithParts {
 
 impl AssistantHistoryConnection {
     pub(crate) fn new(channel: AssistantPresentationConnection) -> Self {
-        Self { channel, visit: Arc::new(()) }
+        Self {
+            channel,
+            visit: Arc::new(()),
+        }
     }
 
     /// Authority epoch reported by the pinned coordinator during negotiation.
@@ -136,11 +140,13 @@ impl AssistantHistoryConnection {
         limit: NonZeroU16,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantHistoryObservation, PortError> {
-        let (page, proof) = self.history_with_submit_proof(
-            expected, config_revision, before, limit, cancellation,
-        ).await?;
+        let (page, proof) = self
+            .history_with_submit_proof(expected, config_revision, before, limit, cancellation)
+            .await?;
         if proof.is_some() {
-            return Err(PortError::Protocol("submit proof on read-only Assistant history".into()));
+            return Err(PortError::Protocol(
+                "submit proof on read-only Assistant history".into(),
+            ));
         }
         Ok(page)
     }
@@ -229,7 +235,9 @@ impl AssistantHistoryConnection {
                 || &cursor.instance != expected
                 || cursor.config_revision != config_revision
         }) {
-            return Err(PortError::Denied("Assistant history cursor changed scope".into()));
+            return Err(PortError::Denied(
+                "Assistant history cursor changed scope".into(),
+            ));
         }
         let query = AssistantHistoryRequest {
             instance_id: expected.key.instance_id.clone(),
@@ -237,20 +245,31 @@ impl AssistantHistoryConnection {
             before: before.map(|cursor| cursor.token),
             limit,
         };
-        query.validate().map_err(|_| PortError::Protocol("invalid Assistant history limit".into()))?;
-        let (page, recorded_at) = if self.channel.has_feature(ASSISTANT_HISTORY_OBSERVATION_FEATURE) {
-            let observed: AssistantObservedHistoryPage = self.channel.call_assistant(
-                expected, METHOD_ASSISTANT_HISTORY, &query, cancellation,
-            ).await?;
+        query
+            .validate()
+            .map_err(|_| PortError::Protocol("invalid Assistant history limit".into()))?;
+        let (page, recorded_at) = if self
+            .channel
+            .has_feature(ASSISTANT_HISTORY_OBSERVATION_FEATURE)
+        {
+            let observed: AssistantObservedHistoryPage = self
+                .channel
+                .call_assistant(expected, METHOD_ASSISTANT_HISTORY, &query, cancellation)
+                .await?;
             observed.validate().map_err(|_| {
                 PortError::Protocol("invalid Assistant history observations".into())
             })?;
-            let times = observed.observations.into_iter().map(|record| record.recorded_at).collect();
+            let times = observed
+                .observations
+                .into_iter()
+                .map(|record| record.recorded_at)
+                .collect();
             (observed.page, Some(times))
         } else {
-            let page: WireHistoryPage = self.channel.call_assistant(
-                expected, METHOD_ASSISTANT_HISTORY, &query, cancellation,
-            ).await?;
+            let page: WireHistoryPage = self
+                .channel
+                .call_assistant(expected, METHOD_ASSISTANT_HISTORY, &query, cancellation)
+                .await?;
             (page, None)
         };
         validate_page(expected, &query, &page)?;
@@ -261,7 +280,9 @@ impl AssistantHistoryConnection {
             .collect::<Result<Vec<_>, _>>()?;
         self.require_current(cancellation)?;
         if before.is_some() && page.submit_proof.is_some() {
-            return Err(PortError::Protocol("submit proof on older Assistant history".into()));
+            return Err(PortError::Protocol(
+                "submit proof on older Assistant history".into(),
+            ));
         }
         Ok((
             AssistantHistoryObservation {
@@ -289,7 +310,9 @@ pub(crate) fn connect_options() -> ConnectOptions {
         MAX_ASSISTANT_HISTORY_MESSAGE_BYTES,
     );
     options.features.push(ASSISTANT_HISTORY_PART_FEATURE.into());
-    options.features.push(ASSISTANT_HISTORY_OBSERVATION_FEATURE.into());
+    options
+        .features
+        .push(ASSISTANT_HISTORY_OBSERVATION_FEATURE.into());
     options
 }
 
@@ -363,7 +386,8 @@ mod tests {
                 ack.features.pop().as_deref(),
                 Some(ASSISTANT_HISTORY_PART_FEATURE)
             );
-            ack.features.push(ASSISTANT_HISTORY_OBSERVATION_FEATURE.into());
+            ack.features
+                .push(ASSISTANT_HISTORY_OBSERVATION_FEATURE.into());
             assert!(!assistant_presentation::negotiated(&ack, &options));
             ack.features.pop();
             assert!(assistant_presentation::negotiated(&ack, &options));
@@ -452,12 +476,20 @@ mod tests {
                 submit_proof: None,
             };
             let mut observed = AssistantObservedHistoryPage {
-                observations: page.messages.iter().zip([10, 9]).map(|(message, second)| {
-                    Ok(harw_protocol::uia::AssistantRecordedItem {
-                        id: message.id.clone(),
-                        recorded_at: harw_protocol::uia::AssistantHistoryRecordedAt::new(second, 123_456_789)?,
+                observations: page
+                    .messages
+                    .iter()
+                    .zip([10, 9])
+                    .map(|(message, second)| {
+                        Ok(harw_protocol::uia::AssistantRecordedItem {
+                            id: message.id.clone(),
+                            recorded_at: harw_protocol::uia::AssistantHistoryRecordedAt::new(
+                                second,
+                                123_456_789,
+                            )?,
+                        })
                     })
-                }).collect::<TestResult<Vec<_>>>()?,
+                    .collect::<TestResult<Vec<_>>>()?,
                 page,
             };
             observed.validate()?;
@@ -527,10 +559,13 @@ mod tests {
                 .history_with_observations(&expected, revision, None, limit, &cancel)
                 .await?;
             let page = observed.page;
-            assert_eq!(observed.recorded_at.ok_or("missing capture times")?, [
-                harw_protocol::uia::AssistantHistoryRecordedAt::new(10, 123_456_789)?,
-                harw_protocol::uia::AssistantHistoryRecordedAt::new(9, 123_456_789)?,
-            ]);
+            assert_eq!(
+                observed.recorded_at.ok_or("missing capture times")?,
+                [
+                    harw_protocol::uia::AssistantHistoryRecordedAt::new(10, 123_456_789)?,
+                    harw_protocol::uia::AssistantHistoryRecordedAt::new(9, 123_456_789)?,
+                ]
+            );
             let [None, Some(cursor)] = page.continuations.as_slice() else {
                 return Err("expected one continuation on the second message".into());
             };
@@ -596,8 +631,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_pagination_uses_only_the_current_visit_and_exact_configuration()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let expected = selection()?;
         let instance = expected.clone();
         let revision = NonZeroU64::MIN;
@@ -607,16 +641,23 @@ mod tests {
         let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let peer = tokio::spawn(async move {
             let limits = WsLimits::default();
-            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
-            let Inbound::Request(hello) = decode(hello, &limits).map_err(|_| "decode hello")? else {
+            let hello = server
+                .next()
+                .await
+                .ok_or("missing hello")?
+                .map_err(|_| "read hello")?;
+            let Inbound::Request(hello) = decode(hello, &limits).map_err(|_| "decode hello")?
+            else {
                 return Err("expected hello");
             };
-            let params: HelloParams = serde_json::from_value(hello.params).map_err(|_| "hello params")?;
+            let params: HelloParams =
+                serde_json::from_value(hello.params).map_err(|_| "hello params")?;
             assert_eq!(hello.method, harw_protocol::methods::METHOD_SESSION_HELLO);
             assert_eq!(
                 params.features.as_slice(),
                 [
-                    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE,
+                    ASSISTANT_HISTORY_FEATURE,
+                    ASSISTANT_HISTORY_PART_FEATURE,
                     ASSISTANT_HISTORY_OBSERVATION_FEATURE,
                 ]
             );
@@ -628,19 +669,30 @@ mod tests {
                 granted: ClientCaps::OBSERVE,
             };
             assert!(assistant_presentation::negotiated(&ack, &connect_options()));
-            assert!(!assistant_presentation::negotiated(&ack, &assistant_presentation::connect_options()));
+            assert!(!assistant_presentation::negotiated(
+                &ack,
+                &assistant_presentation::connect_options()
+            ));
             let reply = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "ack")?);
-            server.send(encode_response(&reply).map_err(|_| "encode hello ack")?)
-                .await.map_err(|_| "send hello ack")?;
+            server
+                .send(encode_response(&reply).map_err(|_| "encode hello ack")?)
+                .await
+                .map_err(|_| "send hello ack")?;
 
             for prior in [None, None, Some(token)] {
-                let raw = server.next().await.ok_or("missing history request")?.map_err(|_| "read request")?;
-                let Inbound::Request(request) = decode(raw, &limits).map_err(|_| "decode request")? else {
+                let raw = server
+                    .next()
+                    .await
+                    .ok_or("missing history request")?
+                    .map_err(|_| "read request")?;
+                let Inbound::Request(request) =
+                    decode(raw, &limits).map_err(|_| "decode request")?
+                else {
                     return Err("expected history request");
                 };
                 assert_eq!(request.method, METHOD_ASSISTANT_HISTORY);
-                let query: AssistantHistoryRequest = serde_json::from_value(request.params)
-                    .map_err(|_| "history params")?;
+                let query: AssistantHistoryRequest =
+                    serde_json::from_value(request.params).map_err(|_| "history params")?;
                 assert_eq!(query.instance_id.as_str(), "assistant-1");
                 assert_eq!(query.config_revision, revision);
                 assert_eq!(query.limit, NonZeroU16::MIN);
@@ -662,9 +714,12 @@ mod tests {
                     next: prior.is_none().then_some(token),
                     submit_proof: None,
                 };
-                let reply = ok_response(request.id, serde_json::to_value(page).map_err(|_| "page")?);
-                server.send(encode_response(&reply).map_err(|_| "response")?)
-                    .await.map_err(|_| "send history page")?;
+                let reply =
+                    ok_response(request.id, serde_json::to_value(page).map_err(|_| "page")?);
+                server
+                    .send(encode_response(&reply).map_err(|_| "response")?)
+                    .await
+                    .map_err(|_| "send history page")?;
             }
             held.await.map_err(|_| "client fixture ended")?;
             Ok::<_, &'static str>(())
@@ -672,13 +727,14 @@ mod tests {
 
         let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
         let node = expected.coordinator.node.clone();
-        let connection = crate::conn::start(ws, &connect_options(), Some(node.clone()), false).await?;
-        let history = AssistantHistoryConnection::new(
-            AssistantPresentationConnection::new(
-                connection, node, [2; 32],
-                crate::assistant_submit_receipt::AssistantReceiptSource::fixture(),
-            ),
-        );
+        let connection =
+            crate::conn::start(ws, &connect_options(), Some(node.clone()), false).await?;
+        let history = AssistantHistoryConnection::new(AssistantPresentationConnection::new(
+            connection,
+            node,
+            [2; 32],
+            crate::assistant_submit_receipt::AssistantReceiptSource::fixture(),
+        ));
         let cancellation = ConnectCancellation::new();
         let foreign = AssistantHistoryCursor {
             visit: Arc::new(()),
@@ -687,7 +743,15 @@ mod tests {
             token,
         };
         assert!(matches!(
-            history.history(&expected, revision, Some(&foreign), NonZeroU16::MIN, &cancellation).await,
+            history
+                .history(
+                    &expected,
+                    revision,
+                    Some(&foreign),
+                    NonZeroU16::MIN,
+                    &cancellation
+                )
+                .await,
             Err(PortError::Denied(_))
         ));
         let AssistantHistoryPage { messages, next } = history
@@ -707,7 +771,15 @@ mod tests {
         assert!(matches!(page.continuations.as_slice(), [None]));
         let next = page.next.ok_or("cursor missing")?;
         assert!(matches!(
-            history.history(&expected, revision, Some(&next), NonZeroU16::MIN, &cancellation).await,
+            history
+                .history(
+                    &expected,
+                    revision,
+                    Some(&next),
+                    NonZeroU16::MIN,
+                    &cancellation
+                )
+                .await,
             Err(PortError::Protocol(_))
         ));
         finish.send(()).map_err(|_| "server fixture ended")?;

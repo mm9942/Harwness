@@ -26,18 +26,18 @@ use harw_protocol::onion_rollover::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-mod runtime;
-mod recovery_export;
-mod reachability;
-pub(crate) mod recipients;
 pub(crate) mod authority;
-pub(crate) mod operator;
-mod store;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) mod internal;
-pub(crate) use runtime::{ConfiguredRollover, RunningRollover};
+pub(crate) mod operator;
+mod reachability;
+pub(crate) mod recipients;
+mod recovery_export;
+mod runtime;
+mod store;
 #[cfg(test)]
 pub(crate) use runtime::signed_routes::{SignedRoutes, SupervisedRoutes};
+pub(crate) use runtime::{ConfiguredRollover, RunningRollover};
 use store::Journal;
 
 const KEY_FILE: &str = "locator-authority.pk8";
@@ -95,7 +95,13 @@ pub(crate) struct LocatorSigner {
 
 impl LocatorSigner {
     pub(crate) fn open(directory: &Path, scope: RouteScope, public_key: Vec<u8>) -> Result<Self> {
-        Self::open_scoped(directory, scope, public_key, RolloverPlane::Client, CLIENT_ONION_SERVICE)
+        Self::open_scoped(
+            directory,
+            scope,
+            public_key,
+            RolloverPlane::Client,
+            CLIENT_ONION_SERVICE,
+        )
     }
 
     fn open_scoped(
@@ -174,7 +180,10 @@ impl LocatorSigner {
         self.directory.still_owned()?;
         authority::require_role(&self.directory, &self.scope, &self.public_key)?;
         self.directory.require_file(&self.custody)?;
-        let meta = self.custody.metadata().map_err(|_| "locator authority key unavailable")?;
+        let meta = self
+            .custody
+            .metadata()
+            .map_err(|_| "locator authority key unavailable")?;
         if self.changed_at != (meta.ctime(), meta.ctime_nsec())
             || !self.directory.same_file(KEY_FILE, &self.custody)?
         {
@@ -263,7 +272,10 @@ impl PrivateDirectory {
         self.still_owned()?;
         Ok(Self {
             path: self.path.clone(),
-            dir: self.dir.try_clone().map_err(|_| "private directory unavailable")?,
+            dir: self
+                .dir
+                .try_clone()
+                .map_err(|_| "private directory unavailable")?,
         })
     }
 

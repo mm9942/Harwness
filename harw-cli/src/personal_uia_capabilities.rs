@@ -12,10 +12,7 @@ use harw_runtime::{
     EntryKind, RuntimeAssembly, RuntimeSpec,
     uia_capabilities::{Capability, resolve_operator_command, tool_inventory},
 };
-use harw_session_host::{
-    membership::VerifiedUserMembership,
-    uia_catalog::PersonalUiaModelRoute,
-};
+use harw_session_host::{membership::VerifiedUserMembership, uia_catalog::PersonalUiaModelRoute};
 use harw_tui::{
     FixedAgentUiRestrictions, TuiClientSources, TuiRunOptions, TuiSessionWiring,
     WorkDriverLaunchPhase,
@@ -33,10 +30,10 @@ use crate::{
 
 mod origin;
 pub(crate) use origin::workspace_fingerprint;
-mod routes;
 pub(crate) mod activity;
 #[cfg(test)]
 pub(crate) mod goal_fixture;
+mod routes;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,12 +72,19 @@ pub(crate) fn list(
     allow_reviewed_stop: bool,
 ) -> Result<(), String> {
     if allow_reviewed_stop && (purpose != Purpose::Work || instance.is_none()) {
-        return Err("Für eine Stoppprüfung sind --purpose work und --instance erforderlich.".into());
+        return Err(
+            "Für eine Stoppprüfung sind --purpose work und --instance erforderlich.".into(),
+        );
     }
     let (home, target) = open_target(global, device, instance)?;
     let target = Arc::new(target);
     let mounted = if purpose == Purpose::Work {
-        Some(assemble(global, &home, Arc::clone(&target), allow_reviewed_stop)?)
+        Some(assemble(
+            global,
+            &home,
+            Arc::clone(&target),
+            allow_reviewed_stop,
+        )?)
     } else {
         None
     };
@@ -101,12 +105,16 @@ pub(crate) fn list(
         } else {
             "personal_conversation"
         },
-        configured_conversation: target.record().is_active() && target.record().model_route.is_some(),
+        configured_conversation: target.record().is_active()
+            && target.record().model_route.is_some(),
         definition: &target.record().definition,
         config_revision: target.record().config_revision,
         coordinator: &target.record().coordinator_node,
-        local_operator: routes::inventory(&home, &target, mounted.is_some()).map_err(|error| error.to_string())?,
-        work_policy: mounted.is_some().then(|| routes::work_policy(&capabilities)),
+        local_operator: routes::inventory(&home, &target, mounted.is_some())
+            .map_err(|error| error.to_string())?,
+        work_policy: mounted
+            .is_some()
+            .then(|| routes::work_policy(&capabilities)),
         capabilities,
         work_driver: mounted
             .as_ref()
@@ -178,9 +186,11 @@ pub(crate) fn work(
     );
     let activity_target = Arc::clone(&target);
     let activity_spec = spec.clone();
-    let mut sources = TuiClientSources::default().with_work_driver_activity_filter(Arc::new(
-        move |jobs, id| {
-            let Some(endpoint) = endpoint else { return false };
+    let mut sources =
+        TuiClientSources::default().with_work_driver_activity_filter(Arc::new(move |jobs, id| {
+            let Some(endpoint) = endpoint else {
+                return false;
+            };
             let Some(route) =
                 crate::chat_work_driver::personal_activity_route(jobs, &activity_spec.cwd, id)
             else {
@@ -190,8 +200,7 @@ pub(crate) fn work(
                 candidate.endpoint == endpoint
                     && candidate.current_link(&activity_spec, &activity_target, id)
             })
-        },
-    ));
+        }));
     if let Some(endpoint) = endpoint {
         let launcher = crate::chat_work_driver::personal_launcher(
             &home,
@@ -399,8 +408,7 @@ fn recover_catalog_work(
                 &workspace,
                 |id, bytes| {
                     serde_json::from_slice::<DetachedOrigin>(bytes).is_ok_and(|candidate| {
-                        candidate.endpoint == endpoint
-                            && candidate.current_link(&spec, &target, id)
+                        candidate.endpoint == endpoint && candidate.current_link(&spec, &target, id)
                     })
                 },
             );
@@ -552,9 +560,15 @@ fn open_target(
 }
 
 fn assemble(
-    global: &GlobalArgs, home: &Path, target: Arc<Target>, allow_reviewed_stop: bool,
+    global: &GlobalArgs,
+    home: &Path,
+    target: Arc<Target>,
+    allow_reviewed_stop: bool,
 ) -> Result<MountedWork, String> {
-    target.record().require_active().map_err(|error| error.to_string())?;
+    target
+        .record()
+        .require_active()
+        .map_err(|error| error.to_string())?;
     if global.agent.is_some()
         || global.model.is_some()
         || !global.add_dir.is_empty()
@@ -588,7 +602,9 @@ fn assemble(
         let approved_route = route.clone();
         Arc::new(move || {
             crate::personal_uia_lifecycle::hosted_here(&trusted_home, target.record())
-                && target.with_current_catalog(|_, record| record.require_active()).is_ok()
+                && target
+                    .with_current_catalog(|_, record| record.require_active())
+                    .is_ok()
                 && workspace.get().is_some_and(|(root, expected)| {
                     origin::workspace_fingerprint(&trusted_home, root)
                         .is_ok_and(|actual| actual == *expected)
@@ -610,8 +626,13 @@ fn assemble(
         session = SessionId::new();
     }
     let driver = activity::control::bind(
-        &session, home, Arc::clone(&target), Arc::clone(&admission),
-        Arc::clone(&workspace), endpoint, allow_reviewed_stop,
+        &session,
+        home,
+        Arc::clone(&target),
+        Arc::clone(&admission),
+        Arc::clone(&workspace),
+        endpoint,
+        allow_reviewed_stop,
     )?;
     let (assembly, wiring) = assemble_personal_uia_work(
         spec,

@@ -33,10 +33,7 @@ pub(super) struct PersonalTurn {
 }
 
 impl PersonalTurn {
-    pub(super) fn select(
-        session: &AgentSession,
-        purpose: PersonalTurnPurpose,
-    ) -> CoreResult<Self> {
+    pub(super) fn select(session: &AgentSession, purpose: PersonalTurnPurpose) -> CoreResult<Self> {
         let selected = Self {
             session_id: session.id().clone(),
             purpose,
@@ -53,7 +50,10 @@ impl PersonalTurn {
             spawn.organizational_role == AgentRoleId::UserInterface
                 && spawn.ceiling.as_ref().is_some_and(|ceiling| {
                     ceiling.max_trust.trust_rank() >= TrustClass::Instruction.trust_rank()
-                        && ceiling.sections.iter().any(|section| section.as_str() == ROLE_SECTION)
+                        && ceiling
+                            .sections
+                            .iter()
+                            .any(|section| section.as_str() == ROLE_SECTION)
                 })
         });
         if session.id() != &self.session_id

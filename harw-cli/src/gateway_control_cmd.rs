@@ -19,7 +19,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cli::{
-    AttachArgs, GatewayControlAction, GatewayControlArgs, GlobalArgs, HostedAssistantAction, HostedSharedAssistantAction,
+    AttachArgs, GatewayControlAction, GatewayControlArgs, GlobalArgs, HostedAssistantAction,
+    HostedSharedAssistantAction,
 };
 use crate::output::Printer;
 
@@ -28,13 +29,17 @@ const ASSISTANT_MESSAGE_LIMIT: usize = 8 * 1024;
 pub(crate) fn run(global: &GlobalArgs, args: GatewayControlArgs) -> Result<(), String> {
     #[cfg(feature = "onion")]
     if let GatewayControlAction::FencedOwnerStatus { hub, session } = &args.action {
-        let owner = args.host.as_deref().ok_or("Fenced owner status requires --host OWNER_ALIAS")?;
+        let owner = args
+            .host
+            .as_deref()
+            .ok_or("Fenced owner status requires --host OWNER_ALIAS")?;
         if args.socket.is_some() || owner == hub.as_str() {
             return Err("Fenced owner status requires distinct owner and Hub Onion aliases".into());
         }
         return run_fenced_owner_status(global, owner, hub, session.clone());
     }
-    let direct_owner_status = matches!(&args.action, GatewayControlAction::DirectOwnerStatus { .. });
+    let direct_owner_status =
+        matches!(&args.action, GatewayControlAction::DirectOwnerStatus { .. });
     if direct_owner_status && args.host.is_none() {
         return Err("Direct owner status requires an explicit pinned --host OWNER_ALIAS".into());
     }
@@ -48,7 +53,9 @@ pub(crate) fn run(global: &GlobalArgs, args: GatewayControlArgs) -> Result<(), S
     })
     .map_err(|error| escape(&error))?;
     if direct_owner_status && !matches!(&target, crate::attach_cmd::Target::Node { .. }) {
-        return Err("Direct owner status requires an authenticated node alias, not a Unix socket".into());
+        return Err(
+            "Direct owner status requires an authenticated node alias, not a Unix socket".into(),
+        );
     }
     let transport = target.transport_name();
     let prompt = match &args.action {
@@ -63,15 +70,19 @@ pub(crate) fn run(global: &GlobalArgs, args: GatewayControlArgs) -> Result<(), S
             for id in recall {
                 validate_id(id, 64)?;
                 if id == message_id || !unique.insert(id) {
-                    return Err("Recall IDs must be distinct completed turns, not the outgoing message ID".into());
+                    return Err(
+                        "Recall IDs must be distinct completed turns, not the outgoing message ID"
+                            .into(),
+                    );
                 }
             }
             Some(read_assistant_prompt(io::stdin().lock())?)
         }
         GatewayControlAction::Assistant {
-            action: HostedAssistantAction::Shared {
-                action: HostedSharedAssistantAction::Send { message_id },
-            },
+            action:
+                HostedAssistantAction::Shared {
+                    action: HostedSharedAssistantAction::Send { message_id },
+                },
         } => {
             validate_id(message_id, 64)?;
             Some(read_assistant_prompt(io::stdin().lock())?)
@@ -91,7 +102,9 @@ pub(crate) fn run(global: &GlobalArgs, args: GatewayControlArgs) -> Result<(), S
         .map_err(|err| format!("Cannot start gateway client: {err}"))?;
     let mut options = ConnectOptions::new("harw gateway control");
     if direct_owner_status {
-        options.features.push(features::DIRECT_OWNER_STATUS_V1.to_owned());
+        options
+            .features
+            .push(features::DIRECT_OWNER_STATUS_V1.to_owned());
         options.requested_caps = Some(ClientCaps::OBSERVE);
     } else {
         options.features = [
@@ -132,8 +145,10 @@ fn run_fenced_owner_status(
     hub_alias: &str,
     session: SessionId,
 ) -> Result<(), String> {
-    let resolve = |alias: &str| crate::attach_cmd::resolve_alias(alias)
-        .map_err(|_| "Fenced owner status: configured Onion alias unavailable".to_owned());
+    let resolve = |alias: &str| {
+        crate::attach_cmd::resolve_alias(alias)
+            .map_err(|_| "Fenced owner status: configured Onion alias unavailable".to_owned())
+    };
     let owner = resolve(owner_alias)?;
     let hub = resolve(hub_alias)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -142,7 +157,10 @@ fn run_fenced_owner_status(
         .build()
         .map_err(|_| "Cannot start fenced owner status client")?;
     let status = runtime.block_on(crate::attach_cmd::fenced_owner_status(
-        owner, hub, global.home.clone(), session,
+        owner,
+        hub,
+        global.home.clone(),
+        session,
     ))?;
     print_owner_status(&Printer::new(global.output()), status)
 }
@@ -257,12 +275,16 @@ async fn dispatch(
         }
         GatewayControlAction::DirectOwnerStatus { session } => {
             require(features::DIRECT_OWNER_STATUS_V1)?;
-            let status = port.direct_owner_status(session).await.map_err(port_error)?;
+            let status = port
+                .direct_owner_status(session)
+                .await
+                .map_err(port_error)?;
             print_owner_status(printer, status)
         }
         #[cfg(feature = "onion")]
-        GatewayControlAction::FencedOwnerStatus { .. } =>
-            Err("Fenced owner status requires the dedicated two-link path".into()),
+        GatewayControlAction::FencedOwnerStatus { .. } => {
+            Err("Fenced owner status requires the dedicated two-link path".into())
+        }
         GatewayControlAction::Rename { session, title } => {
             require(features::PROJECTS)?;
             let session_id = parse_session(&session)?;
@@ -367,8 +389,8 @@ async fn dispatch(
                         })
                         .await
                     };
-                    let snapshot = result
-                        .map_err(|error| uncertain(error, &message_id, "assistant send"))?;
+                    let snapshot =
+                        result.map_err(|error| uncertain(error, &message_id, "assistant send"))?;
                     let turn = snapshot
                         .turns
                         .iter()
@@ -409,23 +431,36 @@ async fn dispatch_shared_assistant(
     prompt: Option<String>,
     printer: &Printer,
 ) -> Result<(), String> {
-    use harw_protocol::session_wire::CloudAssistantSharedStatusV1 as Status;
     use CloudAssistantSharedCommandV1 as Command;
     use HostedSharedAssistantAction as Action;
+    use harw_protocol::session_wire::CloudAssistantSharedStatusV1 as Status;
     let show_history = matches!(action, Action::History);
     let mut sent = None;
     let command = match action {
         Action::Status | Action::History => Command::Status,
         Action::Provision => Command::Provision,
         Action::RequestJoin => Command::RequestJoin,
-        Action::Approve { request_id, fingerprint } => {
+        Action::Approve {
+            request_id,
+            fingerprint,
+        } => {
             if !valid_exact_hex(&request_id, 32) || !valid_exact_hex(&fingerprint, 64) {
-                return Err("Use the full request ID and lowercase key fingerprint shown in shared status".into());
+                return Err(
+                    "Use the full request ID and lowercase key fingerprint shown in shared status"
+                        .into(),
+                );
             }
-            let current = port.cloud_assistant_shared(Command::Status).await.map_err(port_error)?;
-            if current.status != Status::Owner || !current.devices.iter().any(|device| {
-                device.pending && device.request_id == request_id && device.key_fingerprint_hex == fingerprint
-            }) {
+            let current = port
+                .cloud_assistant_shared(Command::Status)
+                .await
+                .map_err(port_error)?;
+            if current.status != Status::Owner
+                || !current.devices.iter().any(|device| {
+                    device.pending
+                        && device.request_id == request_id
+                        && device.key_fingerprint_hex == fingerprint
+                })
+            {
                 return Err("The exact pending device and key could not be confirmed".into());
             }
             Command::Approve { request_id }
@@ -443,7 +478,10 @@ async fn dispatch_shared_assistant(
         Action::Send { message_id } => {
             let text = prompt.ok_or("Assistant message missing")?;
             sent = Some(message_id.clone());
-            Command::Submit { client_message_id: message_id, text }
+            Command::Submit {
+                client_message_id: message_id,
+                text,
+            }
         }
     };
     let result = port.cloud_assistant_shared(command).await;
@@ -452,17 +490,33 @@ async fn dispatch_shared_assistant(
         None => result.map_err(port_error)?,
     };
     if let Some(id) = sent {
-        let turn = snapshot.turns.iter().find(|turn| turn.client_message_id == id)
+        let turn = snapshot
+            .turns
+            .iter()
+            .find(|turn| turn.client_message_id == id)
             .ok_or("The host did not confirm this message in the shared room")?;
-        return printer.value(&escape(&turn.answer), json!({ "client_message_id": id, "answer": &turn.answer }));
+        return printer.value(
+            &escape(&turn.answer),
+            json!({ "client_message_id": id, "answer": &turn.answer }),
+        );
     }
     if show_history {
         if !matches!(snapshot.status, Status::Owner | Status::Participant) {
             return Err("This device cannot read the shared conversation".into());
         }
-        let text = snapshot.turns.iter().map(|turn| format!(
-            "Turn {}\nYou: {}\nAssistant: {}", escape(&turn.client_message_id), escape(&turn.text), escape(&turn.answer),
-        )).collect::<Vec<_>>().join("\n");
+        let text = snapshot
+            .turns
+            .iter()
+            .map(|turn| {
+                format!(
+                    "Turn {}\nYou: {}\nAssistant: {}",
+                    escape(&turn.client_message_id),
+                    escape(&turn.text),
+                    escape(&turn.answer),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         return output(printer, &text, &snapshot.turns);
     }
     let status = match snapshot.status {
@@ -478,18 +532,33 @@ async fn dispatch_shared_assistant(
         text.push_str(&format!("\nYour request: {}", escape(request)));
     }
     for device in &snapshot.devices {
-        text.push_str(&format!("\n{}: {} (node {}, key {}, {})",
-            escape(&device.request_id), escape(&device.device_id), escape(&device.node_id),
-            escape(&device.key_fingerprint_hex), if device.pending { "pending" } else { "admitted" }));
+        text.push_str(&format!(
+            "\n{}: {} (node {}, key {}, {})",
+            escape(&device.request_id),
+            escape(&device.device_id),
+            escape(&device.node_id),
+            escape(&device.key_fingerprint_hex),
+            if device.pending {
+                "pending"
+            } else {
+                "admitted"
+            }
+        ));
     }
-    printer.value(&text, json!({
-        "status": snapshot.status, "completed_turns": snapshot.turns.len(),
-        "own_request_id": snapshot.own_request_id, "devices": snapshot.devices,
-    }))
+    printer.value(
+        &text,
+        json!({
+            "status": snapshot.status, "completed_turns": snapshot.turns.len(),
+            "own_request_id": snapshot.own_request_id, "devices": snapshot.devices,
+        }),
+    )
 }
 
 fn valid_exact_hex(value: &str, len: usize) -> bool {
-    value.len() == len && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         && value.bytes().any(|byte| byte != b'0')
 }
 
@@ -608,9 +677,7 @@ mod tests {
             "websocket: Space limit exceeded",
         ] {
             let message = uncertain(
-                PortError::Transport(format!(
-                    "reply was not received: {terminal_cause}"
-                )),
+                PortError::Transport(format!("reply was not received: {terminal_cause}")),
                 "operation-5",
                 "resolve-empty",
             );
@@ -618,7 +685,10 @@ mod tests {
             assert!(message.contains("`resolve-empty` with the same ID `operation-5` and target"));
             assert!(message.contains("do not choose a new ID"));
         }
-        for refusal in [PortError::Revoked, PortError::Protocol("invalid operation ID".into())] {
+        for refusal in [
+            PortError::Revoked,
+            PortError::Protocol("invalid operation ID".into()),
+        ] {
             let message = uncertain(refusal, "operation-5", "resolve-empty");
             assert!(!message.contains("delivery is unconfirmed"));
             assert!(!message.contains("resolve-empty"));

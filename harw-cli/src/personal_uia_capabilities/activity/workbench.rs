@@ -106,8 +106,8 @@ pub(crate) fn snapshot(
 
 // Same lifecycle and disposition pairs as the SessionHost status projection.
 fn cycle_state(status: &TriggerJobStatus) -> Result<AssistantJobState, HostError> {
-    use harw_protocol::uia::AssistantJobState as State;
     use harw_job_runtime::JobDisposition as Disposition;
+    use harw_protocol::uia::AssistantJobState as State;
     use harw_session_store::trigger::TriggerJobState as Job;
 
     Ok(match (status.state, status.disposition) {
@@ -127,8 +127,8 @@ fn cycle_state(status: &TriggerJobStatus) -> Result<AssistantJobState, HostError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser as _;
     use crate::cli::{Cli, Command, UiaAction};
+    use clap::Parser as _;
 
     #[test]
     fn exact_workbench_selection_is_required_bounded_and_ordered()

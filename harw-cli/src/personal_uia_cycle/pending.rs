@@ -7,14 +7,18 @@ use std::{
 };
 
 use clap::Args;
-use harw_plan_bridge::trigger_cycle::{PersonalTriggerCycles, TriggerCycleRequest, TriggerCycleReview};
+use harw_plan_bridge::trigger_cycle::{
+    PersonalTriggerCycles, TriggerCycleRequest, TriggerCycleReview,
+};
 use harw_protocol::uia::AssistantOwnerWorkReference;
 use harw_session_host::{
     HostError, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
     record::RecordStore,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
-use harw_session_store::{ApprovalStore, JobStore, TranscriptStore, TriggerAdmissionStore, TriggerKey};
+use harw_session_store::{
+    ApprovalStore, JobStore, TranscriptStore, TriggerAdmissionStore, TriggerKey,
+};
 use harw_types::{ItemId, WorkId};
 use serde_json::{Value, json};
 
@@ -167,11 +171,8 @@ fn inspect(
         .as_str()
         .starts_with(super::DEVICE_APPROVAL_PREFIX)
     {
-        let approval = super::device_approval_id(
-            selected.source,
-            target.member(),
-            original.original_grant(),
-        )?;
+        let approval =
+            super::device_approval_id(selected.source, target.member(), original.original_grant())?;
         if &approval != selected.approval {
             return Err(HostError::NotFound);
         }

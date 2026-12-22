@@ -49,7 +49,9 @@ impl fmt::Display for MountedFactError {
         match self {
             Self::ScopeMismatch => formatter.write_str("fact store scope does not match mount"),
             Self::ReadDenied => formatter.write_str("fact read denied"),
-            Self::ProcessingDenied(reason) => write!(formatter, "fact processing denied: {reason:?}"),
+            Self::ProcessingDenied(reason) => {
+                write!(formatter, "fact processing denied: {reason:?}")
+            }
             Self::Store(error) => fmt::Display::fmt(error, formatter),
         }
     }
@@ -138,8 +140,10 @@ mod tests {
     #[test]
     fn denied_remote_route_precedes_normal_store_errors() -> TestResult {
         let directory = tempfile::tempdir().map_err(ctx("temporary store"))?;
-        let store = FactStore::open(directory.path(), FactScope::Project).map_err(ctx("open store"))?;
-        let mounted = MountedFactSource::from_verified_mount(SOURCE, &store).map_err(ctx("mount"))?;
+        let store =
+            FactStore::open(directory.path(), FactScope::Project).map_err(ctx("open store"))?;
+        let mounted =
+            MountedFactSource::from_verified_mount(SOURCE, &store).map_err(ctx("mount"))?;
         let provider = ProviderId::from("provider-a");
         let model = ModelId::from("model-a");
         let processor = RemoteProcessor {
@@ -158,7 +162,9 @@ mod tests {
         });
         assert!(matches!(
             result,
-            Err(MountedFactError::ProcessingDenied(MemoryProcessingDenial::DestinationDenied))
+            Err(MountedFactError::ProcessingDenied(
+                MemoryProcessingDenial::DestinationDenied
+            ))
         ));
         Ok(())
     }
@@ -166,7 +172,8 @@ mod tests {
     #[test]
     fn reads_only_the_selected_fact_and_revalidates_before_returning_text() -> TestResult {
         let directory = tempfile::tempdir().map_err(ctx("temporary store"))?;
-        let store = FactStore::open(directory.path(), FactScope::Project).map_err(ctx("open store"))?;
+        let store =
+            FactStore::open(directory.path(), FactScope::Project).map_err(ctx("open store"))?;
         store
             .write(&Fact {
                 name: "allowed-note".to_owned(),
@@ -181,7 +188,8 @@ mod tests {
                 body: "approved evidence".to_owned(),
             })
             .map_err(ctx("write fact"))?;
-        let mounted = MountedFactSource::from_verified_mount(SOURCE, &store).map_err(ctx("mount"))?;
+        let mounted =
+            MountedFactSource::from_verified_mount(SOURCE, &store).map_err(ctx("mount"))?;
         let local = |max_fact_bytes| FactProcessingRequest {
             execution_node: SOURCE.storage_node,
             mode: MemoryProcessingMode::default(),
@@ -212,7 +220,8 @@ mod tests {
         assert!(matches!(revoked, Err(MountedFactError::ReadDenied)));
         assert_eq!(checks, 2);
 
-        let text = mounted.read_for_processing("allowed-note", local(4096), selected)
+        let text = mounted
+            .read_for_processing("allowed-note", local(4096), selected)
             .map_err(ctx("read fact"))?
             .ok_or(TestError::Missing("fact"))?;
         assert_eq!(text.description, "approved description");

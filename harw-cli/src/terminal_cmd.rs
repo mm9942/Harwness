@@ -144,10 +144,15 @@ impl TerminalTarget {
         (alias, endpoint, expected_node): (String, String, String),
         enrollment: Arc<TerminalEnrollment>,
     ) -> Result<Self, String> {
-        let mut selected = enrollment.pins.lines().map(str::trim)
+        let mut selected = enrollment
+            .pins
+            .lines()
+            .map(str::trim)
             .filter_map(|line| line.split_once('|'))
             .filter_map(|(node, key)| (node.trim() == expected_node).then(|| key.trim()));
-        let pin = selected.next().ok_or("selected host has no pinned key in the enrolled profile")?;
+        let pin = selected
+            .next()
+            .ok_or("selected host has no pinned key in the enrolled profile")?;
         if selected.next().is_some() {
             return Err("The terminal worker has an ambiguous enrolled pin".into());
         }
@@ -211,10 +216,15 @@ impl TerminalTarget {
         let mut binding = self.binding.clone();
         binding.endpoint = match (&self.managed_enrollment, origin) {
             (Some(enrollment), Some(origin)) => {
-                format!("managed:{enrollment}:{}", blake3::Hash::from_bytes(origin).to_hex())
+                format!(
+                    "managed:{enrollment}:{}",
+                    blake3::Hash::from_bytes(origin).to_hex()
+                )
             }
             (None, None) => binding.endpoint,
-            _ => return Err("The terminal Open has no matching authenticated route binding".into()),
+            _ => {
+                return Err("The terminal Open has no matching authenticated route binding".into());
+            }
         };
         Ok(binding)
     }
@@ -226,10 +236,15 @@ impl TerminalTarget {
             receipt.require_binding(&self.binding)?;
             return Ok(None);
         }
-        let enrollment = self.managed_enrollment.as_ref()
+        let enrollment = self
+            .managed_enrollment
+            .as_ref()
             .ok_or("The saved terminal Open belongs to a managed route")?;
         let prefix = format!("managed:{enrollment}:");
-        let origin = receipt.binding.endpoint.strip_prefix(&prefix)
+        let origin = receipt
+            .binding
+            .endpoint
+            .strip_prefix(&prefix)
             .and_then(|hex| {
                 let hash = blake3::Hash::from_hex(hex).ok()?;
                 (hash.to_hex().as_str() == hex).then_some(*hash.as_bytes())
@@ -344,17 +359,31 @@ impl TerminalSource for TerminalTarget {
                 Some(_) => {
                     #[cfg(all(target_os = "linux", feature = "onion"))]
                     if let (Some(source), Some(origin)) = (&self.managed, origin) {
-                        let owner = source.managed_owner().await?.ok_or("Managed terminal enrollment changed")?;
-                        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+                        let owner = source
+                            .managed_owner()
+                            .await?
+                            .ok_or("Managed terminal enrollment changed")?;
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(120);
                         let cancellation = ConnectCancellation::new();
-                        owner.synchronize_channel_before(deadline, &cancellation).await
+                        owner
+                            .synchronize_channel_before(deadline, &cancellation)
+                            .await
                             .map_err(|error| error.to_string())?;
                         let profile = harw_session_remote::terminal::TerminalProfileInfo {
                             id: receipt.profile.clone(),
                             account: receipt.account.clone(),
                         };
-                        owner.lookup_terminal_open(origin, request_id, &profile, deadline, &cancellation)
-                            .await.map_err(|error| error.to_string())?
+                        owner
+                            .lookup_terminal_open(
+                                origin,
+                                request_id,
+                                &profile,
+                                deadline,
+                                &cancellation,
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?
                             .filter(|row| receipt.matches_snapshot(row))
                     } else {
                         None
@@ -367,7 +396,10 @@ impl TerminalSource for TerminalTarget {
                     if !receipt.permits_profile(connection.profiles()) {
                         return Err("The saved profile and account are not currently granted on the original worker.".into());
                     }
-                    listed(&mut connection).await?.into_iter().find(|row| receipt.matches_snapshot(row))
+                    listed(&mut connection)
+                        .await?
+                        .into_iter()
+                        .find(|row| receipt.matches_snapshot(row))
                 }
             };
             self.enrollment.require_same_identity().await?;
@@ -450,7 +482,10 @@ impl WorkspaceSources {
         let source = TerminalTarget::new(target, enrollment.clone())?;
         #[cfg(all(target_os = "linux", feature = "onion"))]
         let source = if let Some(managed) = managed {
-            let owner = managed.managed_owner().await?.ok_or("Managed terminal enrollment changed")?;
+            let owner = managed
+                .managed_owner()
+                .await?
+                .ok_or("Managed terminal enrollment changed")?;
             TerminalTarget {
                 managed: Some(managed),
                 managed_enrollment: Some(owner.enrollment_digest().to_string()),
@@ -701,7 +736,9 @@ async fn open(
         profile: profile.to_owned(),
         size,
     };
-    target.save_open_on(&request, connection.managed_route_record()).await?;
+    target
+        .save_open_on(&request, connection.managed_route_record())
+        .await?;
     let event = match connection.begin_open(&mut intent).await {
         Ok(()) => connection.next_event().await,
         Err(error) => Err(error),

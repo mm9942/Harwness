@@ -553,12 +553,17 @@ mod tests {
         };
         let wire = serde_json::to_value(event).map_err(ctx("encode diagnostics"))?;
         match serde_json::from_value::<TurnEvent>(wire).map_err(ctx("decode diagnostics"))? {
-            TurnEvent::ContextUpdated { diagnostics: actual, .. } => {
+            TurnEvent::ContextUpdated {
+                diagnostics: actual,
+                ..
+            } => {
                 assert_eq!(actual, Some(diagnostics));
             }
-            other => return Err(crate::test_support::TestError::Unexpected(format!(
-                "unexpected event: {other:?}"
-            ))),
+            other => {
+                return Err(crate::test_support::TestError::Unexpected(format!(
+                    "unexpected event: {other:?}"
+                )));
+            }
         }
         Ok(())
     }

@@ -324,7 +324,15 @@ pub fn build_personal_work_model(
     resolver: Option<&dyn SecretResolver>,
     admission: PersonalWorkAdmission,
 ) -> RuntimeResult<Arc<dyn ModelProvider>> {
-    build_personal_root_work_model(home, config, provider, model, resolver, admission, Default::default())
+    build_personal_root_work_model(
+        home,
+        config,
+        provider,
+        model,
+        resolver,
+        admission,
+        Default::default(),
+    )
 }
 
 pub(crate) fn build_personal_root_work_model(
@@ -337,7 +345,11 @@ pub(crate) fn build_personal_root_work_model(
     driver: PersonalDriverTools,
 ) -> RuntimeResult<Arc<dyn ModelProvider>> {
     let backend = build_persistent_uia_model(home, config, provider, model, resolver)?;
-    Ok(Arc::new(AdmittedPersonalWorkModel { backend, admission, driver }))
+    Ok(Arc::new(AdmittedPersonalWorkModel {
+        backend,
+        admission,
+        driver,
+    }))
 }
 
 /// Derived only after replacing the ordinary operations with root-bound
@@ -412,7 +424,8 @@ impl ModelProvider for AdmittedPersonalWorkModel {
                     .push_str(" Personal Work allows only the process view (kind=process).");
             }
             if tool.name.as_str() == "doc.read_pdf" {
-                tool.description.push_str(" Personal Work requires local extraction (backend=native).");
+                tool.description
+                    .push_str(" Personal Work requires local extraction (backend=native).");
             }
         }
         Box::pin(async move {
@@ -435,7 +448,11 @@ impl ModelProvider for AdmittedPersonalWorkModel {
                 let name = call.name.as_str();
                 !offered_driver.allows(name)
                     || (name == "doc.read_pdf"
-                        && call.arguments.get("backend").and_then(serde_json::Value::as_str) != Some("native"))
+                        && call
+                            .arguments
+                            .get("backend")
+                            .and_then(serde_json::Value::as_str)
+                            != Some("native"))
                     || (name == "ps" && !harw_ops::ps::is_process_only_model_call(&call.arguments))
             }) {
                 return Err(ModelError::RequestFailed(
@@ -511,9 +528,11 @@ pub(crate) fn installed_personal_uia_provider<'a>(
         .get(provider.as_str())
         .filter(|provider| provider.enabled)
         .ok_or_else(|| personal_route_error("the selected personal UIA provider is not enabled"))?;
-    if !config.models.get(model.as_str()).is_some_and(|entry| {
-        entry.id == model.as_str() && entry.provider == provider.as_str()
-    }) {
+    if !config
+        .models
+        .get(model.as_str())
+        .is_some_and(|entry| entry.id == model.as_str() && entry.provider == provider.as_str())
+    {
         return Err(personal_route_error(
             "the selected personal UIA model is not cataloged for that provider",
         ));
@@ -537,8 +556,14 @@ struct ExactPersonalUiaModel {
 
 impl ModelProvider for ExactPersonalUiaModel {
     fn respond<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
-        if request.provider_id.as_ref().is_some_and(|id| id != &self.provider)
-            || request.model_id.as_ref().is_some_and(|id| id != &self.model)
+        if request
+            .provider_id
+            .as_ref()
+            .is_some_and(|id| id != &self.provider)
+            || request
+                .model_id
+                .as_ref()
+                .is_some_and(|id| id != &self.model)
         {
             return Box::pin(async {
                 Err(ModelError::RequestFailed(
@@ -1276,7 +1301,10 @@ mod tests {
 
     fn personal_model_config() -> ResolvedConfig {
         let mut config = two_provider_config();
-        config.models.insert("personal-model".to_owned(), model_toml("personal-model", "local-b"));
+        config.models.insert(
+            "personal-model".to_owned(),
+            model_toml("personal-model", "local-b"),
+        );
         config
     }
 
@@ -1321,15 +1349,12 @@ mod tests {
         impl ModelProvider for ModelRequestsUnscopedJobTool {
             fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
                 assert_eq!(
-                    request.tools.iter().map(harw_tools::ToolSpec::name).collect::<Vec<_>>(),
-                    vec![
-                        "fs.read",
-                        "plan",
-                        "goal",
-                        "status",
-                        "ps",
-                        "doc.read_pdf",
-                    ],
+                    request
+                        .tools
+                        .iter()
+                        .map(harw_tools::ToolSpec::name)
+                        .collect::<Vec<_>>(),
+                    vec!["fs.read", "plan", "goal", "status", "ps", "doc.read_pdf",],
                 );
                 Box::pin(async {
                     // Simulate a model already knowing a job ID of another
@@ -1378,14 +1403,7 @@ mod tests {
             "mcp.team_queue.harw_job_submit_preview",
             "mcp.external.search",
         ];
-        let allowed = [
-            "fs.read",
-            "plan",
-            "goal",
-            "status",
-            "ps",
-            "doc.read_pdf",
-        ];
+        let allowed = ["fs.read", "plan", "goal", "status", "ps", "doc.read_pdf"];
         for (name, ps_arguments, admitted) in blocked
             .into_iter()
             .map(|name| (name, None, false))
@@ -1396,8 +1414,16 @@ mod tests {
                     .map(|name| (name, None, true)),
             )
             .chain([
-                ("doc.read_pdf", Some(serde_json::json!({"backend":"native"})), true),
-                ("doc.read_pdf", Some(serde_json::json!({"backend":"auto"})), false),
+                (
+                    "doc.read_pdf",
+                    Some(serde_json::json!({"backend":"native"})),
+                    true,
+                ),
+                (
+                    "doc.read_pdf",
+                    Some(serde_json::json!({"backend":"auto"})),
+                    false,
+                ),
                 ("doc.read_pdf", Some(serde_json::json!({})), false),
                 ("ps", Some(serde_json::json!({})), false),
                 ("ps", Some(serde_json::json!({"kind":"work"})), false),
@@ -1425,14 +1451,23 @@ mod tests {
                 driver: Default::default(),
             };
             let mut request = empty_request();
-            request.tools = blocked.into_iter().chain(allowed)
-                .map(|name| harw_tools::ToolSpec::Function(harw_tools::FunctionToolSpec {
-                    name: harw_tools::ToolName::new(name),
-                    description: String::new(),
-                    parameters: Default::default(),
-                    strict: false,
-                })).collect();
-            assert_eq!(model.respond(request).await.is_ok(), admitted, "tool {name}");
+            request.tools = blocked
+                .into_iter()
+                .chain(allowed)
+                .map(|name| {
+                    harw_tools::ToolSpec::Function(harw_tools::FunctionToolSpec {
+                        name: harw_tools::ToolName::new(name),
+                        description: String::new(),
+                        parameters: Default::default(),
+                        strict: false,
+                    })
+                })
+                .collect();
+            assert_eq!(
+                model.respond(request).await.is_ok(),
+                admitted,
+                "tool {name}"
+            );
         }
         Ok(())
     }
@@ -1456,9 +1491,13 @@ mod tests {
         config.harness.default_model = None;
         config.harness.uia_provider = Some("local-a".to_owned());
         config.harness.uia_model = Some("legacy-uia-model".to_owned());
-        let selected = config.providers.get_mut("local-b")
+        let selected = config
+            .providers
+            .get_mut("local-b")
             .ok_or(TestError::Missing("configured personal provider"))?;
-        selected.auth = Some(harw_config::SecretRef::Secrets("personal-secret-fixture".to_owned()));
+        selected.auth = Some(harw_config::SecretRef::Secrets(
+            "personal-secret-fixture".to_owned(),
+        ));
         selected.auth_header = Some("bearer".to_owned());
         let resolver = Resolver(std::cell::Cell::new(0));
         let provider = ProviderId::from("local-b");
@@ -1474,17 +1513,28 @@ mod tests {
         assert!(config.harness.default_model.is_none());
 
         let mut rejected = config.clone();
-        let selected = rejected.providers.get_mut("local-b")
+        let selected = rejected
+            .providers
+            .get_mut("local-b")
             .ok_or(TestError::Missing("configured personal provider"))?;
         selected.base_url = "http://10.0.0.9:8080/v1".to_owned();
         selected.allow_insecure_lan = true;
         assert!(installed_personal_uia_provider(&rejected, &provider, &model).is_err());
-        assert!(build_persistent_uia_model(
-            home, &rejected, &provider, &model, Some(&resolver),
-        ).is_err());
-        assert!(build_personal_work_model(
-            home, &rejected, &provider, &model, Some(&resolver), Arc::new(|| true),
-        ).is_err());
+        assert!(
+            build_persistent_uia_model(home, &rejected, &provider, &model, Some(&resolver),)
+                .is_err()
+        );
+        assert!(
+            build_personal_work_model(
+                home,
+                &rejected,
+                &provider,
+                &model,
+                Some(&resolver),
+                Arc::new(|| true),
+            )
+            .is_err()
+        );
         assert_eq!(resolver.0.get(), 1);
 
         for (provider, model) in [
@@ -1492,13 +1542,25 @@ mod tests {
             ("local-b", "legacy-uia-model"),
             ("unavailable-ordinary-provider", "personal-model"),
         ] {
-            assert!(build_persistent_uia_model(
-                home, &config, &ProviderId::from(provider), &ModelId::from(model), Some(&resolver),
-            ).is_err());
+            assert!(
+                build_persistent_uia_model(
+                    home,
+                    &config,
+                    &ProviderId::from(provider),
+                    &ModelId::from(model),
+                    Some(&resolver),
+                )
+                .is_err()
+            );
         }
-        config.providers.get_mut("local-b")
-            .ok_or(TestError::Missing("configured personal provider"))?.enabled = false;
-        assert!(build_persistent_uia_model(home, &config, &provider, &model, Some(&resolver)).is_err());
+        config
+            .providers
+            .get_mut("local-b")
+            .ok_or(TestError::Missing("configured personal provider"))?
+            .enabled = false;
+        assert!(
+            build_persistent_uia_model(home, &config, &provider, &model, Some(&resolver)).is_err()
+        );
         assert_eq!(resolver.0.get(), 1);
         Ok(())
     }
@@ -1511,20 +1573,45 @@ mod tests {
         let model = ModelId::from("personal-model");
         let recorder = harw_core::testing::RecordingModelProvider::new();
         let fake: Arc<dyn ModelProvider> = Arc::new(recorder.clone());
-        assert!(build_personal_model(
-            &spec, &config, ModelSource::Override(Arc::clone(&fake)), &provider, &model, None,
-        ).is_err());
-        assert!(build_personal_model(
-            &spec, &config, ModelSource::Echo("fixture".into()), &provider, &model, None,
-        ).is_err());
+        assert!(
+            build_personal_model(
+                &spec,
+                &config,
+                ModelSource::Override(Arc::clone(&fake)),
+                &provider,
+                &model,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_personal_model(
+                &spec,
+                &config,
+                ModelSource::Echo("fixture".into()),
+                &provider,
+                &model,
+                None,
+            )
+            .is_err()
+        );
         let pinned = Arc::new(PinnedModelProvider::new(
-            fake, Some(provider.clone()), Some(model.clone()),
+            fake,
+            Some(provider.clone()),
+            Some(model.clone()),
         ));
         let (backend, _, _) = build_personal_model(
-            &spec, &config, ModelSource::Override(pinned), &provider, &model, None,
-        ).map_err(ctx("trusted pinned provider"))?;
+            &spec,
+            &config,
+            ModelSource::Override(pinned),
+            &provider,
+            &model,
+            None,
+        )
+        .map_err(ctx("trusted pinned provider"))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
-            .build().map_err(ctx("current-thread runtime"))?;
+            .build()
+            .map_err(ctx("current-thread runtime"))?;
         for request in [
             empty_request().with_provider_id(Some(ProviderId::from("ordinary-provider"))),
             empty_request().with_model_id(Some(ModelId::from("ordinary-model"))),
@@ -1532,8 +1619,12 @@ mod tests {
             assert!(runtime.block_on(backend.respond(request)).is_err());
         }
         assert!(recorder.last().is_none());
-        runtime.block_on(backend.respond(empty_request())).map_err(ctx("exact request"))?;
-        let recorded = recorder.last().ok_or(TestError::Missing("exact model request"))?;
+        runtime
+            .block_on(backend.respond(empty_request()))
+            .map_err(ctx("exact request"))?;
+        let recorded = recorder
+            .last()
+            .ok_or(TestError::Missing("exact model request"))?;
         assert_eq!(recorded.provider_id.as_ref(), Some(&provider));
         assert_eq!(recorded.model_id.as_ref(), Some(&model));
         Ok(())

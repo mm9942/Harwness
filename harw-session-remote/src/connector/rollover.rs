@@ -8,8 +8,8 @@ use harw_node_transport::{HandshakeError, TransportError, empty_body, full_body}
 use harw_onion::IsolationScope;
 use harw_protocol::channel::CLIENT_ONION_SERVICE;
 use harw_protocol::onion_rollover::{
-    COMMITTED_PATH, CandidateChallenge, CandidateResponse, CommittedAck, DecisionKind, Digest, HandoverState,
-    MAX_ROLLOVER_MESSAGE, MAX_ROLLOVER_STATE, PROBE_PATH, RolloverPlane, STATE_PATH,
+    COMMITTED_PATH, CandidateChallenge, CandidateResponse, CommittedAck, DecisionKind, Digest,
+    HandoverState, MAX_ROLLOVER_MESSAGE, MAX_ROLLOVER_STATE, PROBE_PATH, RolloverPlane, STATE_PATH,
     SignedDecision, SignedOffer, VERSION, digest, handover_lineage_path, handover_state_path,
 };
 use http::{Request, StatusCode, header};
@@ -17,13 +17,13 @@ use http_body_util::{BodyExt, Limited};
 
 use super::{
     ClientChannel, ClientOptions, ConnectCancellation, ConnectFailure, ConnectFailureKind,
-    ConnectOptions, ConnectStage, Instant,
-    NodeTransportClient, OnionConnector, RemoteConnection, SelectedPeer, checked_deadline, during,
-    finish, verified_node_key,
+    ConnectOptions, ConnectStage, Instant, NodeTransportClient, OnionConnector, RemoteConnection,
+    SelectedPeer, checked_deadline, during, finish, verified_node_key,
 };
 use crate::channel_manager::{CarrierFence, ChannelKey, ClientChannelScope};
 use crate::rollover::{
-    PinCheckpoint, PinRevision, PinSnapshot, RolloverEnrollment, RolloverError, RoutePinStore, locator,
+    PinCheckpoint, PinRevision, PinSnapshot, RolloverEnrollment, RolloverError, RoutePinStore,
+    locator,
 };
 use fenced_stream::FencedStream;
 
@@ -208,7 +208,10 @@ impl RolloverCarrier {
 }
 
 impl ManagedOnionRollover {
-    pub(crate) fn external_channel_liveness(&self, expected: PinRevision) -> Result<crate::ChannelLiveness> {
+    pub(crate) fn external_channel_liveness(
+        &self,
+        expected: PinRevision,
+    ) -> Result<crate::ChannelLiveness> {
         let (snapshot, fence) = self.active_route()?;
         if snapshot.revision() != expected {
             return Err(RolloverError::Stale);
@@ -288,7 +291,9 @@ impl ManagedOnionRollover {
             if cancellation.is_cancelled() {
                 return Err(super::cancelled(ConnectStage::RolloverProbe).into());
             }
-            self.connector.require_network(generation).map_err(|_| RolloverError::Stale)
+            self.connector
+                .require_network(generation)
+                .map_err(|_| RolloverError::Stale)
         };
         let check_current = |deadline| -> Result<()> {
             check_authority()?;
@@ -332,7 +337,8 @@ impl ManagedOnionRollover {
         match outcome {
             Ok(()) => check_current(deadline)?,
             Err(error)
-                if submitted && matches!(&error, RolloverError::Connect(failure)
+                if submitted
+                    && matches!(&error, RolloverError::Connect(failure)
                     if failure.stage() == ConnectStage::RolloverProbe && failure.is_retryable()) =>
             {
                 // This reply may have been lost after the durable write.
@@ -405,15 +411,9 @@ impl ManagedOnionRollover {
         isolation.extend(snapshot.active_record());
         let isolation = IsolationScope::from_label(&isolation).map_err(|_| RolloverError::Probe)?;
         let network = self.connector.network_generation();
-        let (mut transport, deadline) = connect_authenticated(
-            &self.connector,
-            enrollment,
-            route,
-            isolation,
-            network,
-            io,
-        )
-        .await?;
+        let (mut transport, deadline) =
+            connect_authenticated(&self.connector, enrollment, route, isolation, network, io)
+                .await?;
         let response = async {
             for (path, targeted) in [(exact_path.as_str(), true), (STATE_PATH, false)] {
                 let request = Request::get(path)
@@ -551,7 +551,8 @@ impl ManagedOnionRollover {
                 || !(1..=256).contains(&purpose.len())
                 || !channel.dod_wake_hello(
                     harw_protocol::session_wire::SESSION_WIRE_MINOR,
-                    options.requested_caps, &options.features,
+                    options.requested_caps,
+                    &options.features,
                 )
             {
                 return Err(RolloverError::Unsupported);
@@ -569,9 +570,11 @@ impl ManagedOnionRollover {
             ClientChannel::Dod => b"dod".as_slice(),
             ClientChannel::Assistant => b"assistant-presentation".as_slice(),
             ClientChannel::Endpoint => b"endpoint-diagnostics".as_slice(),
-            domain if domain.domain_route().is_some() => {
-                domain.domain_route().ok_or(RolloverError::Unsupported)?.1.as_bytes()
-            }
+            domain if domain.domain_route().is_some() => domain
+                .domain_route()
+                .ok_or(RolloverError::Unsupported)?
+                .1
+                .as_bytes(),
             _ => return Err(RolloverError::Unsupported),
         };
         let enrollment = self.store.enrollment();
@@ -754,13 +757,19 @@ impl ManagedOnionRollover {
         .await?;
         let network = proof.network;
         let mut active = self.active();
-        self.store.commit(expected, decision, ClientCommitProof(proof), check_checkpoint, || {
-            if cancellation.is_cancelled() || self.connector.require_network(network).is_err() {
-                return Err(RolloverError::Probe);
-            }
-            self.retire(&mut active);
-            Ok(())
-        })
+        self.store.commit(
+            expected,
+            decision,
+            ClientCommitProof(proof),
+            check_checkpoint,
+            || {
+                if cancellation.is_cancelled() || self.connector.require_network(network).is_err() {
+                    return Err(RolloverError::Probe);
+                }
+                self.retire(&mut active);
+                Ok(())
+            },
+        )
     }
 
     pub(crate) fn stage_recovery(
@@ -798,13 +807,14 @@ impl ManagedOnionRollover {
         .map_err(pending_recovery_proof)?;
         let network = proof.network;
         let mut active = self.active();
-        self.store.finish_recovery(expected, ClientCommitProof(proof), check_checkpoint, || {
-            if cancellation.is_cancelled() || self.connector.require_network(network).is_err() {
-                return Err(RolloverError::Probe);
-            }
-            self.retire(&mut active);
-            Ok(())
-        })
+        self.store
+            .finish_recovery(expected, ClientCommitProof(proof), check_checkpoint, || {
+                if cancellation.is_cancelled() || self.connector.require_network(network).is_err() {
+                    return Err(RolloverError::Probe);
+                }
+                self.retire(&mut active);
+                Ok(())
+            })
     }
 
     /// Resolve a marked journal from its durable original outcome.
@@ -812,7 +822,9 @@ impl ManagedOnionRollover {
         let mut active = self.active();
         let current = self.store.reconcile();
         if current.as_ref().is_err()
-            || current.as_ref().is_ok_and(|snapshot| snapshot.is_recovering())
+            || current
+                .as_ref()
+                .is_ok_and(|snapshot| snapshot.is_recovering())
             || active.as_ref().is_some_and(|pin| {
                 current
                     .as_ref()
@@ -892,10 +904,13 @@ async fn receive_commit_ack(
     Ok(true)
 }
 
-async fn decode_commit_ack(response: http::Response<hyper::body::Incoming>) -> Result<Option<CommittedAck>> {
+async fn decode_commit_ack(
+    response: http::Response<hyper::body::Incoming>,
+) -> Result<Option<CommittedAck>> {
     let present = control_response_has_body(response.status())?;
-    if present && response.headers().get(header::CONTENT_TYPE)
-        != Some(&header::HeaderValue::from_static("application/json"))
+    if present
+        && response.headers().get(header::CONTENT_TYPE)
+            != Some(&header::HeaderValue::from_static("application/json"))
     {
         return Err(RolloverError::Probe);
     }
@@ -931,7 +946,8 @@ fn control_response_has_body(status: StatusCode) -> Result<bool> {
 
 fn rollover_control_http_failure(error: &hyper::Error) -> RolloverError {
     if error.is_canceled() {
-        return ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::Unavailable).into();
+        return ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::Unavailable)
+            .into();
     }
     let kind = super::http_failure_kind(error);
     let kind = std::error::Error::source(error)
@@ -994,8 +1010,7 @@ mod commit_ack_tests {
 
     #[tokio::test]
     async fn only_a_complete_empty_receipt_miss_permits_submission()
-        -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         use hyper_util::rt::TokioIo;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1128,60 +1143,111 @@ mod commit_ack_tests {
             offer: RouteOffer {
                 version: VERSION,
                 scope: harw_protocol::onion_rollover::RouteScope {
-                    deployment: "deployment".into(), service: CLIENT_ONION_SERVICE.into(),
-                    plane: RolloverPlane::Client, node: "owner".into(), transport_fingerprint: [1; 32],
-                    tenant: "tenant".into(), recipient_node: "client".into(), recipient_fingerprint: [2; 32],
-                    enrollment_revision: 3, policy_revision: 4, authority_id: "authority".into(), authority_version: 1,
+                    deployment: "deployment".into(),
+                    service: CLIENT_ONION_SERVICE.into(),
+                    plane: RolloverPlane::Client,
+                    node: "owner".into(),
+                    transport_fingerprint: [1; 32],
+                    tenant: "tenant".into(),
+                    recipient_node: "client".into(),
+                    recipient_fingerprint: [2; 32],
+                    enrollment_revision: 3,
+                    policy_revision: 4,
+                    authority_id: "authority".into(),
+                    authority_version: 1,
                 },
                 prior: RouteVersion {
                     generation: 1,
-                    locator: "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443".into(),
+                    locator: "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443"
+                        .into(),
                 },
-                prior_high_water: 1, prior_record: [3; 32], prior_lineage: [3; 32],
+                prior_high_water: 1,
+                prior_record: [3; 32],
+                prior_lineage: [3; 32],
                 candidate: RouteVersion {
                     generation: 2,
-                    locator: "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443".into(),
+                    locator: "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443"
+                        .into(),
                 },
-                rotation_id: [4; 16], probe_nonce: [5; 32], not_before_ms: 100, expires_at_ms: 200,
+                rotation_id: [4; 16],
+                probe_nonce: [5; 32],
+                not_before_ms: 100,
+                expires_at_ms: 200,
             },
         };
         let decision = SignedDecision {
             signature: vec![7; ML_DSA_87_SIGNATURE_BYTES],
             decision: RouteDecision {
-                version: VERSION, offer_digest: offer.offer.commitment()?, rotation_id: offer.offer.rotation_id,
-                candidate_generation: 2, decided_at_ms: 125, decision_epoch: 1,
-                kind: DecisionKind::Commit { drain_until_ms: 150 },
+                version: VERSION,
+                offer_digest: offer.offer.commitment()?,
+                rotation_id: offer.offer.rotation_id,
+                candidate_generation: 2,
+                decided_at_ms: 125,
+                decision_epoch: 1,
+                kind: DecisionKind::Commit {
+                    drain_until_ms: 150,
+                },
             },
         };
         let mut observed = HandoverState {
-            offer: offer.clone(), decision: None,
-            progress: HandoverProgress { required: 1, staged: 1, committed: 0 },
+            offer: offer.clone(),
+            decision: None,
+            progress: HandoverProgress {
+                required: 1,
+                staged: 1,
+                committed: 0,
+            },
         };
         let wanted = offer.offer.commitment()?;
         let lineage = offer.offer.prior_lineage;
         let mut unrelated = wanted;
         unrelated[0] ^= 1;
-        assert!(matches_handover_query(&observed, Some(wanted), lineage, true)?);
+        assert!(matches_handover_query(
+            &observed,
+            Some(wanted),
+            lineage,
+            true
+        )?);
         assert!(matches_handover_query(&observed, None, lineage, true)?);
         assert!(matches!(
             matches_handover_query(&observed, Some(unrelated), lineage, true),
             Err(RolloverError::Conflict)
         ));
-        assert!(!matches_handover_query(&observed, Some(unrelated), lineage, false)?);
-        assert!(matches!(exact_candidate_commit(&observed, &offer, &decision), Err(RolloverError::RecoveryPending)));
+        assert!(!matches_handover_query(
+            &observed,
+            Some(unrelated),
+            lineage,
+            false
+        )?);
+        assert!(matches!(
+            exact_candidate_commit(&observed, &offer, &decision),
+            Err(RolloverError::RecoveryPending)
+        ));
         observed.decision = Some(decision.clone());
-        assert_eq!(exact_candidate_commit(&observed, &offer, &decision)?, decision.decision.commitment()?);
+        assert_eq!(
+            exact_candidate_commit(&observed, &offer, &decision)?,
+            decision.decision.commitment()?
+        );
         let mut different = decision.clone();
         different.decision.kind = DecisionKind::Abort;
         observed.decision = Some(different);
-        assert!(matches!(exact_candidate_commit(&observed, &offer, &decision), Err(RolloverError::Conflict)));
+        assert!(matches!(
+            exact_candidate_commit(&observed, &offer, &decision),
+            Err(RolloverError::Conflict)
+        ));
         Ok(())
     }
 
     #[test]
     fn busy_control_response_is_retryable_and_refusal_is_terminal() {
-        assert!(matches!(control_response_has_body(StatusCode::OK), Ok(true)));
-        assert!(matches!(control_response_has_body(StatusCode::NOT_FOUND), Ok(false)));
+        assert!(matches!(
+            control_response_has_body(StatusCode::OK),
+            Ok(true)
+        ));
+        assert!(matches!(
+            control_response_has_body(StatusCode::NOT_FOUND),
+            Ok(false)
+        ));
         assert!(matches!(
             control_response_has_body(StatusCode::SERVICE_UNAVAILABLE),
             Err(RolloverError::Connect(error)) if error.is_retryable()
@@ -1232,12 +1298,7 @@ impl ClientCommitProof {
 }
 
 impl CandidateProof {
-    fn require_live(
-        &self,
-        root: Digest,
-        revision: PinRevision,
-        offer: Digest,
-    ) -> Result<()> {
+    fn require_live(&self, root: Digest, revision: PinRevision, offer: Digest) -> Result<()> {
         if self.root != root
             || self.revision != revision
             || self.offer != offer
@@ -1370,9 +1431,10 @@ fn matches_handover_query(
         Some(offer) => state.offer.offer.commitment()? == offer,
         None => {
             state.offer.offer.prior_lineage == lineage
-                || state.decision.as_ref().is_some_and(|decision| {
-                    decision.decision.commitment().ok() == Some(lineage)
-                })
+                || state
+                    .decision
+                    .as_ref()
+                    .is_some_and(|decision| decision.decision.commitment().ok() == Some(lineage))
         }
     };
     if targeted && !matches {
@@ -1419,11 +1481,18 @@ async fn read_candidate_commit(
     exact_candidate_commit(&state, offer, decision)
 }
 
-fn exact_candidate_commit(state: &HandoverState, offer: &SignedOffer, decision: &SignedDecision) -> Result<Digest> {
+fn exact_candidate_commit(
+    state: &HandoverState,
+    offer: &SignedOffer,
+    decision: &SignedDecision,
+) -> Result<Digest> {
     if &state.offer != offer {
         return Err(RolloverError::Conflict);
     }
-    let observed = state.decision.as_ref().ok_or(RolloverError::RecoveryPending)?;
+    let observed = state
+        .decision
+        .as_ref()
+        .ok_or(RolloverError::RecoveryPending)?;
     if observed != decision || !matches!(observed.decision.kind, DecisionKind::Commit { .. }) {
         return Err(RolloverError::Conflict);
     }
@@ -1445,18 +1514,13 @@ async fn connect_authenticated(
         .channels
         .network_liveness(network)
         .ok_or_else(|| super::cancelled(ConnectStage::Dial))?;
-    let dialed = during(
-        ConnectStage::Dial,
-        dial_deadline,
-        cancellation,
-        async {
-            tokio::select! {
-                biased;
-                () = lifetime.retired() => Err(super::cancelled(ConnectStage::Dial)),
-                dial = connector.dial_isolated(target, isolation, dial_deadline, network) => dial,
-            }
-        },
-    )
+    let dialed = during(ConnectStage::Dial, dial_deadline, cancellation, async {
+        tokio::select! {
+            biased;
+            () = lifetime.retired() => Err(super::cancelled(ConnectStage::Dial)),
+            dial = connector.dial_isolated(target, isolation, dial_deadline, network) => dial,
+        }
+    })
     .await;
     connector.require_network(network)?;
     let stream = FencedStream::new(dialed??, lifetime, ());

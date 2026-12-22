@@ -44,8 +44,15 @@ impl NodeContext {
         mode: PinMount,
     ) -> Result<ManagedRolloverTarget> {
         self.managed_rollover_at(
-            profile, scope, authority, LocatorGeneration::FIRST, journal, checkpoints, mode,
-        ).await
+            profile,
+            scope,
+            authority,
+            LocatorGeneration::FIRST,
+            journal,
+            checkpoints,
+            mode,
+        )
+        .await
     }
 
     /// Mount a separately reviewed recipient that first joined at this exact
@@ -65,8 +72,16 @@ impl NodeContext {
         mode: PinMount,
     ) -> Result<ManagedRolloverTarget> {
         self.managed_rollover_at_floor(
-            profile,scope,authority,genesis,genesis,journal,checkpoints,mode,
-        ).await
+            profile,
+            scope,
+            authority,
+            genesis,
+            genesis,
+            journal,
+            checkpoints,
+            mode,
+        )
+        .await
     }
 
     /// Enroll the active route and its independently approved reservation

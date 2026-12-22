@@ -88,7 +88,10 @@ pub(super) fn signed_offer(
     Ok(SignedOffer { offer, signature })
 }
 
-pub(super) fn signed_abort(offer: &SignedOffer, signer: &PqdsaKeyPair) -> TestResult<SignedDecision> {
+pub(super) fn signed_abort(
+    offer: &SignedOffer,
+    signer: &PqdsaKeyPair,
+) -> TestResult<SignedDecision> {
     let decision = RouteDecision {
         version: VERSION,
         offer_digest: offer.offer.commitment()?,
@@ -114,184 +117,266 @@ pub(super) fn sign(signer: &PqdsaKeyPair, data: &[u8]) -> TestResult<Vec<u8>> {
 
 #[test]
 fn fresh_second_generation_rejects_old_recipient_and_cannot_reseed_existing_pins() -> TestResult {
-    let (old,signer)=fixture()?;
-    let directory=tempfile::tempdir()?;
-    let old_path=directory.path().join("old");
-    let original=RoutePinStore::provision(&old_path,old.clone())?;
-    let first=original.current()?;
-    let previous=signed_offer(&old,&first,2,B,&signer)?;
-    let before=std::fs::read(old_path.join("routes-v1.json"))?;
+    let (old, signer) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let old_path = directory.path().join("old");
+    let original = RoutePinStore::provision(&old_path, old.clone())?;
+    let first = original.current()?;
+    let previous = signed_offer(&old, &first, 2, B, &signer)?;
+    let before = std::fs::read(old_path.join("routes-v1.json"))?;
 
-    let key=PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)?;
-    let authority=LocatorAuthority::from_trusted_key(
-        "additional".into(),1,key.public_key().as_ref().to_vec(),
+    let key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)?;
+    let authority = LocatorAuthority::from_trusted_key(
+        "additional".into(),
+        1,
+        key.public_key().as_ref().to_vec(),
     )?;
-    let peer=NodeIdentity {
-        node_id:NodeId::try_from_str("device-two")?,
-        public_key:vec![3;ML_DSA_65_PUBLIC_KEY_LEN],
-        key_ref:"second-device".into(),
+    let peer = NodeIdentity {
+        node_id: NodeId::try_from_str("device-two")?,
+        public_key: vec![3; ML_DSA_65_PUBLIC_KEY_LEN],
+        key_ref: "second-device".into(),
     };
-    let mut scope=old.scope.clone();
-    scope.recipient_node=peer.node_id.as_str().to_owned();
-    scope.recipient_fingerprint=node_key_fingerprint(&peer.public_key).ok_or("fingerprint")?;
-    scope.authority_id="additional".to_owned();
-    scope.authority_version=1;
-    scope.enrollment_revision=10;
-    scope.policy_revision=10;
-    let profile=ConnectionProfile::from_json(&serde_json::json!({
-        "version":1,"label":"second","server_node_id":"node",
-        "server_public_key_hex":hex::encode(&old.remote_key),"onion":B,
-    }).to_string())?;
-    let generation=LocatorGeneration::new(2)?;
-    assert!(RolloverEnrollment::from_trusted_profile_at(
-        scope.clone(),&profile,&peer,authority.clone(),generation,LocatorGeneration::FIRST,
-    ).is_err());
-    let fresh=RolloverEnrollment::from_trusted_profile_at(
-        scope.clone(),&profile,&peer,authority.clone(),generation,generation,
+    let mut scope = old.scope.clone();
+    scope.recipient_node = peer.node_id.as_str().to_owned();
+    scope.recipient_fingerprint = node_key_fingerprint(&peer.public_key).ok_or("fingerprint")?;
+    scope.authority_id = "additional".to_owned();
+    scope.authority_version = 1;
+    scope.enrollment_revision = 10;
+    scope.policy_revision = 10;
+    let profile = ConnectionProfile::from_json(
+        &serde_json::json!({
+            "version":1,"label":"second","server_node_id":"node",
+            "server_public_key_hex":hex::encode(&old.remote_key),"onion":B,
+        })
+        .to_string(),
     )?;
-    assert!(RoutePinStore::provision(&old_path,fresh.clone()).is_err());
-    let path=directory.path().join("fresh");
-    let pins=RoutePinStore::provision(&path,fresh.clone())?;
-    let second=pins.current()?;
-    assert_eq!(second.active().generation().get(),2);
-    assert_eq!(second.high_water().get(),2);
-    assert_ne!(second.active_record(),first.active_record());
-    assert!(pins.stage_at(second.revision(),previous,125).is_err());
-    let third=signed_offer(&fresh,&second,3,C,&key)?;
-    assert!(original.stage_at(first.revision(),third.clone(),125).is_err());
+    let generation = LocatorGeneration::new(2)?;
+    assert!(
+        RolloverEnrollment::from_trusted_profile_at(
+            scope.clone(),
+            &profile,
+            &peer,
+            authority.clone(),
+            generation,
+            LocatorGeneration::FIRST,
+        )
+        .is_err()
+    );
+    let fresh = RolloverEnrollment::from_trusted_profile_at(
+        scope.clone(),
+        &profile,
+        &peer,
+        authority.clone(),
+        generation,
+        generation,
+    )?;
+    assert!(RoutePinStore::provision(&old_path, fresh.clone()).is_err());
+    let path = directory.path().join("fresh");
+    let pins = RoutePinStore::provision(&path, fresh.clone())?;
+    let second = pins.current()?;
+    assert_eq!(second.active().generation().get(), 2);
+    assert_eq!(second.high_water().get(), 2);
+    assert_ne!(second.active_record(), first.active_record());
+    assert!(pins.stage_at(second.revision(), previous, 125).is_err());
+    let third = signed_offer(&fresh, &second, 3, C, &key)?;
+    assert!(
+        original
+            .stage_at(first.revision(), third.clone(), 125)
+            .is_err()
+    );
     // The independently approved floor can exceed the current locator
     // generation after Abort. No previous recipient history is imported.
-    let with_floor=RolloverEnrollment::from_trusted_profile_at_floor(
-        scope,&profile,&peer,authority,generation,LocatorGeneration::new(3)?,generation,
+    let with_floor = RolloverEnrollment::from_trusted_profile_at_floor(
+        scope,
+        &profile,
+        &peer,
+        authority,
+        generation,
+        LocatorGeneration::new(3)?,
+        generation,
     )?;
-    let joined_path=directory.path().join("after-abort");
-    let late=RoutePinStore::provision(&joined_path,with_floor.clone())?;
-    let join=late.current()?;
-    assert_eq!(join.active().generation().get(),2);
-    assert_eq!(join.high_water().get(),3);
-    assert_ne!(join.active_record(),second.active_record());
-    assert!(late.stage_at(join.revision(),third.clone(),125).is_err());
-    let fourth=signed_offer(&with_floor,&join,4,C,&key)?;
-    let staged=late.stage_at(join.revision(),fourth,125)?;
+    let joined_path = directory.path().join("after-abort");
+    let late = RoutePinStore::provision(&joined_path, with_floor.clone())?;
+    let join = late.current()?;
+    assert_eq!(join.active().generation().get(), 2);
+    assert_eq!(join.high_water().get(), 3);
+    assert_ne!(join.active_record(), second.active_record());
+    assert!(late.stage_at(join.revision(), third.clone(), 125).is_err());
+    let fourth = signed_offer(&with_floor, &join, 4, C, &key)?;
+    let staged = late.stage_at(join.revision(), fourth, 125)?;
     drop(late);
-    assert!(RoutePinStore::open(&joined_path,fresh.clone(),staged.checkpoint()).is_err());
-    let resumed=RoutePinStore::open(&joined_path,with_floor,staged.checkpoint())?;
-    assert_eq!(resumed.current()?.high_water().get(),4);
-    let reservation=pins.stage_at(second.revision(),third.clone(),125)?;
-    let decision=signed_abort(&third,&key)?;
-    let (record,route)=fresh.verify_client_publication([(&third,&decision)],None)?;
-    assert_eq!(record,second.active_record());
-    assert_eq!(route.generation,2);
-    assert_eq!(route.locator,B);
-    let aborted=pins.abort_at(reservation.revision(),decision,350)?;
+    assert!(RoutePinStore::open(&joined_path, fresh.clone(), staged.checkpoint()).is_err());
+    let resumed = RoutePinStore::open(&joined_path, with_floor, staged.checkpoint())?;
+    assert_eq!(resumed.current()?.high_water().get(), 4);
+    let reservation = pins.stage_at(second.revision(), third.clone(), 125)?;
+    let decision = signed_abort(&third, &key)?;
+    let (record, route) = fresh.verify_client_publication([(&third, &decision)], None)?;
+    assert_eq!(record, second.active_record());
+    assert_eq!(route.generation, 2);
+    assert_eq!(route.locator, B);
+    let aborted = pins.abort_at(reservation.revision(), decision, 350)?;
     drop(pins);
-    let restarted=RoutePinStore::open(&path,fresh,aborted.checkpoint())?;
-    assert_eq!(restarted.current()?.high_water().get(),3);
-    assert_eq!(std::fs::read(old_path.join("routes-v1.json"))?,before);
+    let restarted = RoutePinStore::open(&path, fresh, aborted.checkpoint())?;
+    assert_eq!(restarted.current()?.high_water().get(), 3);
+    assert_eq!(std::fs::read(old_path.join("routes-v1.json"))?, before);
     Ok(())
 }
 
 #[test]
-fn internal_floor_failure_requires_reconciliation_and_a_commit_still_needs_live_proof() -> TestResult {
-    use std::sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}};
+fn internal_floor_failure_requires_reconciliation_and_a_commit_still_needs_live_proof() -> TestResult
+{
     use crate::internal_probe::InternalRecipient;
-    use harw_protocol::onion_rollover::{CandidateChallenge,CandidateResponse,HandoverState,HandoverProgress};
+    use harw_protocol::onion_rollover::{
+        CandidateChallenge, CandidateResponse, HandoverProgress, HandoverState,
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     #[derive(Default)]
     struct Owner {
-        floor:Mutex<Option<PinCheckpoint>>,
-        fail:AtomicBool,
+        floor: Mutex<Option<PinCheckpoint>>,
+        fail: AtomicBool,
     }
 
     impl CheckpointOwner for Owner {
         fn current(&self, _: &RouteScope) -> Result<Option<PinCheckpoint>> {
             Ok(*self.floor.lock().map_err(|_| RolloverError::Checkpoint)?)
         }
-        fn compare_and_set(&self,_:&RouteScope,expected:Option<PinCheckpoint>,next:PinCheckpoint) -> Result<()> {
+        fn compare_and_set(
+            &self,
+            _: &RouteScope,
+            expected: Option<PinCheckpoint>,
+            next: PinCheckpoint,
+        ) -> Result<()> {
             let mut floor = self.floor.lock().map_err(|_| RolloverError::Checkpoint)?;
-            if self.fail.load(Ordering::Acquire) || *floor != expected {return Err(RolloverError::Checkpoint);}
+            if self.fail.load(Ordering::Acquire) || *floor != expected {
+                return Err(RolloverError::Checkpoint);
+            }
             *floor = Some(next);
             Ok(())
         }
     }
 
-    let (mut enrollment,signer) = fixture()?;
+    let (mut enrollment, signer) = fixture()?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("internal");
     let owner = Arc::new(Owner::default());
-    let mount = |enrollment:RolloverEnrollment,mode:PinMount| {
-        InternalRecipient::mount(&path,enrollment,owner.clone(),mode)
+    let mount = |enrollment: RolloverEnrollment, mode: PinMount| {
+        InternalRecipient::mount(&path, enrollment, owner.clone(), mode)
     };
-    assert!(matches!(mount(enrollment.clone(),PinMount::ProvisionIfAbsent),Err(RolloverError::Scope)));
+    assert!(matches!(
+        mount(enrollment.clone(), PinMount::ProvisionIfAbsent),
+        Err(RolloverError::Scope)
+    ));
     enrollment.scope.plane = RolloverPlane::Internal;
     enrollment.scope.service = "internal-main".into();
-    enrollment.root_digest = enrollment.root.anchor(&enrollment.scope,enrollment.authority.fingerprint)?;
-    let mut recipient = mount(enrollment.clone(),PinMount::ProvisionIfAbsent)?;
+    enrollment.root_digest = enrollment
+        .root
+        .anchor(&enrollment.scope, enrollment.authority.fingerprint)?;
+    let mut recipient = mount(enrollment.clone(), PinMount::ProvisionIfAbsent)?;
     let initial = recipient.current()?;
     let image = std::fs::read(path.join("routes-v1.json"))?;
-    let mut offer = signed_offer(&enrollment,&initial,2,B,&signer)?;
+    let mut offer = signed_offer(&enrollment, &initial, 2, B, &signer)?;
     let now = now_ms()?;
-    offer.offer.not_before_ms = now-100;
-    offer.offer.expires_at_ms = now+60_000;
-    offer.signature = sign(&signer,&offer.offer.transcript()?)?;
+    offer.offer.not_before_ms = now - 100;
+    offer.offer.expires_at_ms = now + 60_000;
+    offer.signature = sign(&signer, &offer.offer.transcript()?)?;
     let mut state = HandoverState {
-        offer:offer.clone(),decision:None,
-        progress:HandoverProgress {required:1,staged:0,committed:0},
+        offer: offer.clone(),
+        decision: None,
+        progress: HandoverProgress {
+            required: 1,
+            staged: 0,
+            committed: 0,
+        },
     };
     let pending = recipient.ingest(&state)?;
     assert!(owner.current(enrollment.scope())? == Some(pending.checkpoint()));
-    assert!(matches!(mount(enrollment.clone(),PinMount::Existing),Err(RolloverError::Conflict)));
+    assert!(matches!(
+        mount(enrollment.clone(), PinMount::Existing),
+        Err(RolloverError::Conflict)
+    ));
     drop(recipient);
 
     // Simulate process loss immediately before delivering the original
     // persisted stage request. A foreign challenge cannot replace it.
-    let pins = RoutePinStore::open(&path,enrollment.clone(),pending.checkpoint())?;
+    let pins = RoutePinStore::open(&path, enrollment.clone(), pending.checkpoint())?;
     let mut response = CandidateResponse {
-        challenge:CandidateChallenge {
-            version:VERSION,scope:enrollment.scope.clone(),candidate:offer.offer.candidate.clone(),
-            offer_digest:offer.offer.commitment()?,rotation_id:offer.offer.rotation_id,
-            probe_nonce:offer.offer.probe_nonce,staged_checkpoint:offer.offer.staged_checkpoint(enrollment.root_digest)?,
-            challenge:[0;32],
+        challenge: CandidateChallenge {
+            version: VERSION,
+            scope: enrollment.scope.clone(),
+            candidate: offer.offer.candidate.clone(),
+            offer_digest: offer.offer.commitment()?,
+            rotation_id: offer.offer.rotation_id,
+            probe_nonce: offer.offer.probe_nonce,
+            staged_checkpoint: offer.offer.staged_checkpoint(enrollment.root_digest)?,
+            challenge: [0; 32],
         },
-        publication_generation:3,
+        publication_generation: 3,
     };
-    assert!(pins.retain_internal_probe(pending.revision(),response.clone()).is_err());
-    response.challenge.challenge = [9;32];
-    let staged = pins.retain_internal_probe(pending.revision(),response.clone())?;
-    assert!(pins.retain_internal_probe(staged.revision(),response.clone()).is_err());
+    assert!(
+        pins.retain_internal_probe(pending.revision(), response.clone())
+            .is_err()
+    );
+    response.challenge.challenge = [9; 32];
+    let staged = pins.retain_internal_probe(pending.revision(), response.clone())?;
+    assert!(
+        pins.retain_internal_probe(staged.revision(), response.clone())
+            .is_err()
+    );
     drop(pins);
-    let mut recipient = mount(enrollment.clone(),PinMount::Existing)?;
+    let mut recipient = mount(enrollment.clone(), PinMount::Existing)?;
     assert!(recipient.current()?.internal_stage == Some(response));
     let decision = RouteDecision {
-        version:VERSION,offer_digest:offer.offer.commitment()?,rotation_id:offer.offer.rotation_id,
-        candidate_generation:2,decided_at_ms:now,decision_epoch:1,
-        kind:DecisionKind::Commit {drain_until_ms:now+50_000},
+        version: VERSION,
+        offer_digest: offer.offer.commitment()?,
+        rotation_id: offer.offer.rotation_id,
+        candidate_generation: 2,
+        decided_at_ms: now,
+        decision_epoch: 1,
+        kind: DecisionKind::Commit {
+            drain_until_ms: now + 50_000,
+        },
     };
-    let mut commit = SignedDecision {signature:sign(&signer,&decision.transcript()?)?,decision};
+    let mut commit = SignedDecision {
+        signature: sign(&signer, &decision.transcript()?)?,
+        decision,
+    };
     commit.signature[0] ^= 1;
     state.decision = Some(commit.clone());
-    assert!(matches!(recipient.ingest(&state),Err(RolloverError::Signature)));
+    assert!(matches!(
+        recipient.ingest(&state),
+        Err(RolloverError::Signature)
+    ));
     assert!(recipient.current()?.revision() == staged.revision());
     commit.signature[0] ^= 1;
     state.decision = Some(commit);
-    owner.fail.store(true,Ordering::Release);
-    assert!(matches!(recipient.ingest(&state),Err(RolloverError::Checkpoint)));
+    owner.fail.store(true, Ordering::Release);
+    assert!(matches!(
+        recipient.ingest(&state),
+        Err(RolloverError::Checkpoint)
+    ));
     assert!(recipient.current().is_err());
     drop(recipient);
-    owner.fail.store(false,Ordering::Release);
-    assert!(matches!(mount(enrollment.clone(),PinMount::Existing),Err(RolloverError::Checkpoint)));
+    owner.fail.store(false, Ordering::Release);
+    assert!(matches!(
+        mount(enrollment.clone(), PinMount::Existing),
+        Err(RolloverError::Checkpoint)
+    ));
     assert!(matches!(
         mount(enrollment.clone(), PinMount::ProvisionIfAbsent),
         Err(RolloverError::Checkpoint)
     ));
-    let recipient = mount(enrollment.clone(),PinMount::ReconcileExisting)?;
+    let recipient = mount(enrollment.clone(), PinMount::ReconcileExisting)?;
     let plan = recipient.current()?;
     assert!(plan.is_recovering() && plan.committed.is_none());
-    assert_eq!(plan.active(),initial.active());
+    assert_eq!(plan.active(), initial.active());
     assert!(owner.current(enrollment.scope())? == Some(plan.checkpoint()));
     drop(recipient);
-    std::fs::write(path.join("routes-v1.json"),image)?;
-    assert!(mount(enrollment,PinMount::ReconcileExisting).is_err());
+    std::fs::write(path.join("routes-v1.json"), image)?;
+    assert!(mount(enrollment, PinMount::ReconcileExisting).is_err());
     Ok(())
 }
 
@@ -383,7 +468,9 @@ fn validated_recovery_chain_resumes_after_its_abort_prefix() -> TestResult {
     let abort = signed_abort(&abandoned, &signer)?;
     let source_initial = source.current()?;
     let after_abort = source.replay_aborted_at(
-        source_initial.revision(), &[(abandoned.clone(), abort.clone())], 301,
+        source_initial.revision(),
+        &[(abandoned.clone(), abort.clone())],
+        301,
     )?;
     let mut offer = signed_offer(&enrollment, &after_abort, 3, C, &signer)?;
     offer.offer.not_before_ms = 400;
@@ -396,7 +483,9 @@ fn validated_recovery_chain_resumes_after_its_abort_prefix() -> TestResult {
         candidate_generation: 3,
         decided_at_ms: 450,
         decision_epoch: 3,
-        kind: DecisionKind::Commit { drain_until_ms: 475 },
+        kind: DecisionKind::Commit {
+            drain_until_ms: 475,
+        },
     };
     let commit = SignedDecision {
         signature: sign(&signer, &decision.transcript()?)?,
@@ -435,7 +524,9 @@ fn expired_offer_can_be_staged_with_its_on_time_commit_for_a_fresh_probe() -> Te
         candidate_generation: 2,
         decided_at_ms: 150,
         decision_epoch: 1,
-        kind: DecisionKind::Commit { drain_until_ms: 175 },
+        kind: DecisionKind::Commit {
+            drain_until_ms: 175,
+        },
     };
     let commit = SignedDecision {
         signature: sign(&signer, &decision.transcript()?)?,
@@ -573,7 +664,10 @@ fn competing_carrier_cannot_clear_an_interrupted_write() -> TestResult {
         Err(RolloverError::Conflict)
     ));
     assert_eq!(std::fs::read(&marker_path)?, marker);
-    assert!(matches!(store.current(), Err(RolloverError::OutcomeUncertain)));
+    assert!(matches!(
+        store.current(),
+        Err(RolloverError::OutcomeUncertain)
+    ));
 
     drop(incumbent);
     let (_lease, restored) = contender.lease_carrier_snapshot(true)?;
@@ -632,10 +726,15 @@ fn hub_observer_history_rejects_an_abort_as_a_live_client_route() -> TestResult 
         candidate_generation: 3,
         decided_at_ms: 150,
         decision_epoch: 3,
-        kind: DecisionKind::Commit { drain_until_ms: 200 },
+        kind: DecisionKind::Commit {
+            drain_until_ms: 200,
+        },
     };
     let signature = sign(&signer, &decision.transcript()?)?;
-    let committed = SignedDecision { decision, signature };
+    let committed = SignedDecision {
+        decision,
+        signature,
+    };
     let shape = |transitions: &[(SignedOffer, SignedDecision)]| -> TestResult<RecoveryBundle> {
         let wire = serde_json::json!({
             "version": VERSION,
@@ -645,7 +744,10 @@ fn hub_observer_history_rejects_an_abort_as_a_live_client_route() -> TestResult 
         });
         Ok(RecoveryBundle::from_json(&serde_json::to_vec(&wire)?)?)
     };
-    let bundle = shape(&[(first.clone(), aborted.clone()), (second.clone(), committed.clone())])?;
+    let bundle = shape(&[
+        (first.clone(), aborted.clone()),
+        (second.clone(), committed.clone()),
+    ])?;
     let history = enrollment.verify_hub_observer_history(Some(&bundle))?;
     let scope = HubObserverScope {
         deployment: enrollment.scope().deployment.clone(),
@@ -677,7 +779,11 @@ fn hub_observer_history_rejects_an_abort_as_a_live_client_route() -> TestResult 
     checkpoint.client_record = committed.decision.commitment()?;
     history.matches_latest(&scope, &checkpoint)?;
     let skipped = shape(&[(second, committed)])?;
-    assert!(enrollment.verify_hub_observer_history(Some(&skipped)).is_err());
+    assert!(
+        enrollment
+            .verify_hub_observer_history(Some(&skipped))
+            .is_err()
+    );
     let mut wrong = scope.clone();
     wrong.client_authority_key = [9; 32];
     assert!(history.matches_latest(&wrong, &checkpoint).is_err());

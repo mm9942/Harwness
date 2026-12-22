@@ -49,7 +49,10 @@ pub(crate) async fn run(connector: Arc<dyn HostedDodConnector>) -> Result<(), su
         match input {
             Some((Event::Key(key), _))
                 if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('c' | 'd')) => return Ok(()),
+                    && matches!(key.code, KeyCode::Char('c' | 'd')) =>
+            {
+                return Ok(());
+            }
             Some((Event::Key(key), captured)) => {
                 if view.key(key, Some(captured)) {
                     return Ok(());
@@ -217,7 +220,8 @@ impl ReviewScroll {
             KeyCode::PageUp => page.top.saturating_sub(page.height),
             KeyCode::PageDown => page.top.saturating_add(page.height),
             _ => return,
-        }.min(page.last_top());
+        }
+        .min(page.last_top());
         if next != self.top {
             self.top = next;
             self.page = None;
@@ -434,7 +438,11 @@ impl HostedDod {
     }
 
     fn lookup(&mut self) {
-        let Some(row) = self.saved.as_ref().and_then(|saved| saved.get(self.selected)) else {
+        let Some(row) = self
+            .saved
+            .as_ref()
+            .and_then(|saved| saved.get(self.selected))
+        else {
             return;
         };
         let Some(source) = self.source.clone() else {
@@ -473,8 +481,8 @@ impl HostedDod {
             return false;
         }
         match key.code {
-            KeyCode::PageUp | KeyCode::PageDown if self.tab.scrollable()
-                && key.kind != KeyEventKind::Release =>
+            KeyCode::PageUp | KeyCode::PageDown
+                if self.tab.scrollable() && key.kind != KeyEventKind::Release =>
             {
                 self.evidence_scroll.get_mut().turn(key.code);
             }
@@ -498,7 +506,9 @@ impl HostedDod {
                 self.row_action.invalidate();
             }
             KeyCode::Char('n') if key.kind == KeyEventKind::Press && self.tab == Tab::Inbox => {
-                let next = self.snapshot.as_ref()
+                let next = self
+                    .snapshot
+                    .as_ref()
                     .and_then(|view| view.inbox.as_ref())
                     .and_then(|inbox| inbox.next.clone());
                 if let Some(next) = next {
@@ -539,8 +549,7 @@ impl HostedDod {
         if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
             return;
         }
-        if matches!(key.code, KeyCode::Char('1' | '2' | '3') | KeyCode::Enter)
-            && !self.may_answer()
+        if matches!(key.code, KeyCode::Char('1' | '2' | '3') | KeyCode::Enter) && !self.may_answer()
         {
             self.notice = "No current answer authority. Refresh the original inbox.".into();
             return;
@@ -605,13 +614,18 @@ impl HostedDod {
         }
         self.row_action.did_draw();
         if let Some(draft) = self.draft.as_mut() {
-            draft.review.did_draw(self.painted.take(), draft.answer.is_some());
+            draft
+                .review
+                .did_draw(self.painted.take(), draft.answer.is_some());
         }
     }
 
     fn rows(&self) -> usize {
         match self.tab {
-            Tab::Assignments => self.snapshot.as_ref().map_or(0, |view| view.current_assignments().count()),
+            Tab::Assignments => self
+                .snapshot
+                .as_ref()
+                .map_or(0, |view| view.current_assignments().count()),
             Tab::Findings => self.snapshot.as_ref().map_or(0, |view| view.findings.len()),
             Tab::Inbox => self
                 .snapshot
@@ -685,16 +699,23 @@ impl HostedDod {
             Tab::Receipts => &[LOOK_UP_RECEIPT],
             _ => &[],
         };
-        self.row_action.painted.set(
-            self.pending.is_none() && action_line_is_visible(&text, body, row_actions),
-        );
+        self.row_action
+            .painted
+            .set(self.pending.is_none() && action_line_is_visible(&text, body, row_actions));
         let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
         let (offset, keys) = if self.tab.scrollable() && body.height > 0 {
             let mut scroll = self.evidence_scroll.get();
             let lines = paragraph.line_count(body.width);
             let offset = scroll.draw(body.width, body.height, lines);
             self.evidence_scroll.set(scroll);
-            (offset, if lines > usize::from(body.height) { " · PgUp/PgDn Scroll" } else { "" })
+            (
+                offset,
+                if lines > usize::from(body.height) {
+                    " · PgUp/PgDn Scroll"
+                } else {
+                    ""
+                },
+            )
         } else {
             (0, "")
         };
@@ -796,7 +817,9 @@ impl HostedDod {
         lines.push(health_schema(view));
         let assigned = view.current_assignments().count();
         if assigned > 0 {
-            lines.push(format!("Assistant assignments on this page · {assigned} · a View guidance"));
+            lines.push(format!(
+                "Assistant assignments on this page · {assigned} · a View guidance"
+            ));
         }
         if !view.installed {
             lines.push("DoD producer is not installed.".into());
@@ -843,7 +866,8 @@ impl HostedDod {
         ));
         lines.push(format!(
             "{} shown · {} retained at snapshot",
-            view.findings.len(), count(view.findings_retained_total)
+            view.findings.len(),
+            count(view.findings_retained_total)
         ));
         lines.push(audit::History::from_snapshot(view).summary());
         if view.verified_empty {
@@ -885,14 +909,20 @@ impl HostedDod {
                     clean(&sample.target_digest), sample.observed_unix,
                     bit(sample.freeze_requested), bit(sample.kernel_frozen), bit(sample.warden_marker_present)
                 ));
-                lines.push(match sample.network_generation.zip(sample.network_observed_unix) {
-                    Some((generation, time)) => format!(
-                        "Rules at {time} · generation {generation} · ingress {} · egress {}",
-                        bit(sample.network_ingress), bit(sample.network_egress)
-                    ),
-                    None => "Network rules unknown · no fresh target-bound readback".into(),
-                });
-                if let Some((checked, deadline)) = sample.warden_hold_checked_unix.zip(sample.warden_thaw_at_unix) {
+                lines.push(
+                    match sample.network_generation.zip(sample.network_observed_unix) {
+                        Some((generation, time)) => format!(
+                            "Rules at {time} · generation {generation} · ingress {} · egress {}",
+                            bit(sample.network_ingress),
+                            bit(sample.network_egress)
+                        ),
+                        None => "Network rules unknown · no fresh target-bound readback".into(),
+                    },
+                );
+                if let Some((checked, deadline)) = sample
+                    .warden_hold_checked_unix
+                    .zip(sample.warden_thaw_at_unix)
+                {
                     lines.push(format!("Warden timer checked {checked} · planned thaw {deadline} · verify actual release separately"));
                 } else {
                     lines.push("Warden timer and release status unknown.".into());
@@ -938,10 +968,16 @@ impl HostedDod {
         if view.current_health_stale() != Some(false) {
             lines.push("Current inventory unknown. Rows below are historical.".into());
         } else if let Some(expected) = &view.expected_sensors {
-            let missing: Vec<_> = expected.iter()
+            let missing: Vec<_> = expected
+                .iter()
                 .filter(|id| !view.sensors.iter().any(|row| row.id == **id))
-                .map(|id| clean(id)).collect();
-            lines.push(format!("Configured sensors · {} expected · {} missing", expected.len(), missing.len()));
+                .map(|id| clean(id))
+                .collect();
+            lines.push(format!(
+                "Configured sensors · {} expected · {} missing",
+                expected.len(),
+                missing.len()
+            ));
             if !missing.is_empty() {
                 lines.push(missing.join(", "));
             }
@@ -1054,9 +1090,11 @@ impl HostedDod {
 
     fn receipts_body(&self) -> String {
         let mut lines = Vec::new();
-        if let Some((saved, record)) = self.saved.as_ref().and_then(|saved| {
-            saved.get(self.selected).map(|record| (saved, record))
-        }) {
+        if let Some((saved, record)) = self
+            .saved
+            .as_ref()
+            .and_then(|saved| saved.get(self.selected).map(|record| (saved, record)))
+        {
             lines.push(format!(
                 "Saved unresolved {} of {}",
                 self.selected + 1,
@@ -1110,7 +1148,9 @@ fn action_line_is_visible(text: &str, body: Rect, labels: &[&str]) -> bool {
     for (index, line) in text.lines().enumerate() {
         if labels.contains(&line) {
             let prefix = text.lines().take(index + 1).collect::<Vec<_>>().join("\n");
-            return Paragraph::new(prefix).wrap(Wrap { trim: false }).line_count(body.width)
+            return Paragraph::new(prefix)
+                .wrap(Wrap { trim: false })
+                .line_count(body.width)
                 <= usize::from(body.height);
         }
     }
@@ -1195,17 +1235,38 @@ mod tests {
     #[test]
     fn dod_row_action_requires_the_visible_selected_row() {
         let body = format!("Pending questions\nFinding abc\n{REVIEW_QUESTION}\nNext page");
-        assert!(!action_line_is_visible(&body, Rect::new(0, 0, 40, 2), &[REVIEW_QUESTION]));
-        assert!(!action_line_is_visible(&body, Rect::new(0, 0, 16, 3), &[REVIEW_QUESTION]));
-        assert!(action_line_is_visible(&body, Rect::new(0, 0, 40, 3), &[REVIEW_QUESTION]));
-        assert!(!action_line_is_visible(&body, Rect::new(0, 0, 40, 5), &[LOOK_UP_RECEIPT]));
+        assert!(!action_line_is_visible(
+            &body,
+            Rect::new(0, 0, 40, 2),
+            &[REVIEW_QUESTION]
+        ));
+        assert!(!action_line_is_visible(
+            &body,
+            Rect::new(0, 0, 16, 3),
+            &[REVIEW_QUESTION]
+        ));
+        assert!(action_line_is_visible(
+            &body,
+            Rect::new(0, 0, 40, 3),
+            &[REVIEW_QUESTION]
+        ));
+        assert!(!action_line_is_visible(
+            &body,
+            Rect::new(0, 0, 40, 5),
+            &[LOOK_UP_RECEIPT]
+        ));
     }
 
     #[test]
     fn dod_confirmation_requires_every_wrapped_review_line_after_scroll_or_reflow() {
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let mut review = ReviewScroll::default();
-        let page = |top| ReviewPage { top, width: 40, height: 3, lines: 8 };
+        let page = |top| ReviewPage {
+            top,
+            width: 40,
+            height: 3,
+            lines: 8,
+        };
 
         review.did_draw(Some(page(0)), true);
         assert_eq!(review.reviewed_until, 3);
@@ -1224,12 +1285,21 @@ mod tests {
         let captured_before_final_draw = Instant::now() - Duration::from_secs(1);
         review.did_draw(Some(page(5)), true);
         assert_eq!(review.reviewed_until, 8);
-        assert!(!confirm_key(enter, review.drawn, Some(captured_before_final_draw)));
+        assert!(!confirm_key(
+            enter,
+            review.drawn,
+            Some(captured_before_final_draw)
+        ));
         assert!(confirm_key(enter, review.drawn, Some(Instant::now())));
 
-        review.did_draw(Some(ReviewPage { width: 30, ..page(0) }), true);
+        review.did_draw(
+            Some(ReviewPage {
+                width: 30,
+                ..page(0)
+            }),
+            true,
+        );
         assert_eq!(review.reviewed_until, 3);
         assert!(!confirm_key(enter, review.drawn, Some(Instant::now())));
     }
-
 }

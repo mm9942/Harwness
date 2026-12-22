@@ -38,15 +38,15 @@ fn private_dir(path: &Path) -> std::io::Result<PathBuf> {
 /// Read one whole fixture message even when Tor splits it across reads.
 async fn echo(mut stream: OnionStream) {
     let mut buf = [0u8; PING.len()];
-    if stream.read_exact(&mut buf).await.is_ok()
-        && stream.write_all(&buf).await.is_ok()
-    {
+    if stream.read_exact(&mut buf).await.is_ok() && stream.write_all(&buf).await.is_ok() {
         let _ = stream.flush().await;
     }
 }
 
 async fn verify_echo(client: &OnionClient, locator: &OnionLocator) -> TestResult {
-    let mut stream = client.dial_with_retry(locator, Duration::from_secs(180)).await?;
+    let mut stream = client
+        .dial_with_retry(locator, Duration::from_secs(180))
+        .await?;
     tokio::time::timeout(Duration::from_secs(15), async {
         stream.write_all(PING).await?;
         stream.flush().await?;

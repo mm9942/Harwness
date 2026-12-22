@@ -354,8 +354,9 @@ pub(super) mod tests {
 
     async fn upgraded_scoped_socket(
         plane: crate::OnionPlane,
-        #[cfg(all(unix, feature = "protected-service"))]
-        scope: Option<tokio_util::sync::CancellationToken>,
+        #[cfg(all(unix, feature = "protected-service"))] scope: Option<
+            tokio_util::sync::CancellationToken,
+        >,
     ) -> TestResult<AcceptedFixture> {
         let (owner, publication) = crate::publication::PublicationOwner::new_scoped(
             crate::OnionServiceId::new("internal-test")?,
@@ -508,5 +509,4 @@ pub(super) mod tests {
         sibling_handler.await?;
         Ok(())
     }
-
 }

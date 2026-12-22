@@ -185,7 +185,9 @@ pub(crate) fn expand_authorized_mentions(
         } else {
             expanded.file_context.clear();
             expanded.attached.clear();
-            expanded.rejected.push(("file".to_owned(), "Dateidaten ungültig".to_owned()));
+            expanded
+                .rejected
+                .push(("file".to_owned(), "Dateidaten ungültig".to_owned()));
         }
     }
     expanded
@@ -218,13 +220,15 @@ fn expand_inner(
     };
 
     if let Some(access) = access {
-        let allowed = workspace.root.metadata().is_ok_and(|opened| {
-            access.permits(&workspace.canonical_root, &opened)
-        });
+        let allowed = workspace
+            .root
+            .metadata()
+            .is_ok_and(|opened| access.permits(&workspace.canonical_root, &opened));
         if !allowed {
             for token in tokens {
                 if looks_like_path(token) {
-                    out.rejected.push((token.to_owned(), "Arbeitsbereich wurde geändert".to_owned()));
+                    out.rejected
+                        .push((token.to_owned(), "Arbeitsbereich wurde geändert".to_owned()));
                 }
             }
             return out;
@@ -704,7 +708,11 @@ mod tests {
     #[test]
     fn full_file_request_uses_the_shared_budget_without_partial_or_binary_content() -> TestResult {
         let dir = project()?;
-        let limits = MentionLimits { max_files: 3, max_file_bytes: 4, max_total_bytes: 12 };
+        let limits = MentionLimits {
+            max_files: 3,
+            max_file_bytes: 4,
+            max_total_bytes: 12,
+        };
         fs::write(dir.path().join("exact.txt"), "ä".repeat(6)).map_err(ctx("exact file"))?;
         fs::write(dir.path().join("big.txt"), "x".repeat(13)).map_err(ctx("large file"))?;
         fs::write(dir.path().join("binary.txt"), b"a\0b").map_err(ctx("binary file"))?;
@@ -712,8 +720,8 @@ mod tests {
         assert!(small.attached.is_empty());
         let explicit = expand_file_mentions("@full:exact.txt @README.md", dir.path(), limits);
         assert_eq!(explicit.attached.len(), 1);
-        let snapshot: serde_json::Value = serde_json::from_str(&explicit.file_context)
-            .map_err(ctx("full snapshot"))?;
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&explicit.file_context).map_err(ctx("full snapshot"))?;
         assert_eq!(snapshot[0]["utf8_text"], "ä".repeat(6));
         assert_eq!(snapshot[0]["size_bytes"], 12);
         assert_eq!(snapshot[0]["full"], true);

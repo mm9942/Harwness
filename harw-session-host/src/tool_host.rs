@@ -31,13 +31,13 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use harw_authority::{PermissionSet, SandboxSpec, WorkspaceRegistry};
 #[cfg(feature = "read-only-workspace-tools")]
 use harw_authority::Permission;
+use harw_authority::{PermissionSet, SandboxSpec, WorkspaceRegistry};
 #[cfg(feature = "read-only-workspace-tools")]
 use harw_extension_api::contributors::ToolProvider;
-use harw_protocol::session_wire::{ToolCallParams, ToolCallResultFrame};
 use harw_protocol::dod::ApplicationEvent;
+use harw_protocol::session_wire::{ToolCallParams, ToolCallResultFrame};
 use harw_protocol::{
     ApprovalKind, ApprovalRequest, ResultTrust, ToolApproval, ToolCallResult, ToolDescriptor,
     ToolPlacement, ToolRefusal, TurnEvent,
@@ -59,9 +59,9 @@ use tokio::sync::oneshot;
 use crate::agents::AgentRegistry;
 use crate::approvals::MemoryApprovals;
 use crate::error::HostError;
-use crate::identity::{ConnectionId, ToolGrant};
 #[cfg(feature = "read-only-workspace-tools")]
 use crate::identity::ClientIdentity;
+use crate::identity::{ConnectionId, ToolGrant};
 
 // ---------------------------------------------------------------------------
 // Sandbox backends
@@ -544,12 +544,16 @@ impl ToolHost {
     ) -> Result<Self, HostError> {
         const TOOLS: [&str; 2] = ["fs.read", "fs.list"];
         if scope.agent_id.trim().is_empty() || scope.key_fingerprint == [0; 32] {
-            return Err(HostError::Denied("missing pinned tool agent identity".into()));
+            return Err(HostError::Denied(
+                "missing pinned tool agent identity".into(),
+            ));
         }
         let ceiling = ToolGrant::from_names(TOOLS).narrow_to(&scope.grant_ceiling)?;
-        registry.resolve(&scope.tenant, &scope.workspace).map_err(|error| {
-            HostError::Denied(format!("workspace tool scope is unavailable: {error}"))
-        })?;
+        registry
+            .resolve(&scope.tenant, &scope.workspace)
+            .map_err(|error| {
+                HostError::Denied(format!("workspace tool scope is unavailable: {error}"))
+            })?;
         let sandbox = WorkspaceGatewaySandbox::discover(WorkspaceSandboxConfig {
             registry,
             permissions: PermissionSet::from_policy([Permission::ReadWorkspace]),
@@ -572,7 +576,9 @@ impl ToolHost {
         }
         let mut host = builder.build()?;
         if !TOOLS.into_iter().all(|tool| host.serves(tool)) {
-            return Err(HostError::Protocol("missing workspace read tool schema".into()));
+            return Err(HostError::Protocol(
+                "missing workspace read tool schema".into(),
+            ));
         }
         host.read_only_scope = Some(scope);
         Ok(host)
@@ -618,13 +624,18 @@ impl ToolHost {
                 || identity.tenant.as_ref() != Some(&scope.tenant)
                 || identity.caps != harw_protocol::ClientCaps::TOOL_CALL)
         {
-            return Err(HostError::Denied("pinned workspace tool agent required".into()));
+            return Err(HostError::Denied(
+                "pinned workspace tool agent required".into(),
+            ));
         }
         Ok(())
     }
 
     #[cfg(feature = "read-only-workspace-tools")]
-    pub(crate) fn check_read_only_scope(&self, requested: &SessionScope<'_>) -> Result<(), HostError> {
+    pub(crate) fn check_read_only_scope(
+        &self,
+        requested: &SessionScope<'_>,
+    ) -> Result<(), HostError> {
         if let Some(scope) = &self.read_only_scope
             && (requested.session_id != &scope.session
                 || requested.tenant != Some(&scope.tenant)
@@ -742,8 +753,11 @@ impl ToolHost {
     ) -> Vec<ToolDescriptor> {
         self.tools
             .values()
-            .filter(|entry| grant.contains(&entry.descriptor.name)
-                && matches!(entry.executor, GatewayExecutor::StandaloneReadOnly(_)) == standalone)
+            .filter(|entry| {
+                grant.contains(&entry.descriptor.name)
+                    && matches!(entry.executor, GatewayExecutor::StandaloneReadOnly(_))
+                        == standalone
+            })
             .map(|entry| entry.descriptor.clone())
             .collect()
     }
@@ -840,9 +854,16 @@ impl ToolHost {
         }
     }
 
-    pub(crate) fn cancel_scoped_call(&self, session: &SessionId, id: &ToolCallId, owner: ConnectionId) {
+    pub(crate) fn cancel_scoped_call(
+        &self,
+        session: &SessionId,
+        id: &ToolCallId,
+        owner: ConnectionId,
+    ) {
         let Ok(calls) = self.calls() else { return };
-        if let Some(call) = calls.get(&(session.clone(), id.clone())) && call.connection == owner {
+        if let Some(call) = calls.get(&(session.clone(), id.clone()))
+            && call.connection == owner
+        {
             call.cancel("cancelled by the caller");
         }
     }
@@ -1331,17 +1352,23 @@ mod tests {
         std::fs::create_dir(home.path().join("workspace"))?;
         let tenant = TenantId::try_from_str("local")?;
         let workspace = WorkspaceId::try_from_str("w")?;
-        let registry = WorkspaceRegistry::build(home.path(), [harw_authority::WorkspaceRegistration {
-            tenant: tenant.clone(),
-            workspace: workspace.clone(),
-            root: "workspace".into(),
-        }])?;
+        let registry = WorkspaceRegistry::build(
+            home.path(),
+            [harw_authority::WorkspaceRegistration {
+                tenant: tenant.clone(),
+                workspace: workspace.clone(),
+                root: "workspace".into(),
+            }],
+        )?;
         let sandbox = SandboxSpec::from_resolved(
             registry.resolve(&tenant, &workspace)?,
             PermissionSet::from_policy([harw_authority::Permission::ReadWorkspace]),
         );
         let host = ToolHost::builder(Arc::new(NoGatewaySandbox))
-            .tool(ToolRegistration::new(spec("fs.read"), Arc::new(Echo)).approval(ToolApproval::Never))
+            .tool(
+                ToolRegistration::new(spec("fs.read"), Arc::new(Echo))
+                    .approval(ToolApproval::Never),
+            )
             .build()?;
         let audit = crate::ApplicationAudit::new(None);
         for (id, arguments) in [
@@ -1362,10 +1389,15 @@ mod tests {
         let window = audit.snapshot(1, i64::MAX).ok_or("window")?;
         assert_eq!(
             window.rows.iter().map(|row| row.event).collect::<Vec<_>>(),
-            [ApplicationEvent::ToolAdmitted, ApplicationEvent::ToolRefused],
+            [
+                ApplicationEvent::ToolAdmitted,
+                ApplicationEvent::ToolRefused
+            ],
         );
         let wire = serde_json::to_string(&window)?;
-        assert!(!wire.contains("secret") && !wire.contains("password") && !wire.contains("fs.read"));
+        assert!(
+            !wire.contains("secret") && !wire.contains("password") && !wire.contains("fs.read")
+        );
         Ok(())
     }
 }

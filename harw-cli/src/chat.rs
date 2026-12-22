@@ -351,7 +351,10 @@ pub fn run_chat(
             ));
             let sources = if config.harness.tools.plan.enabled
                 && config.harness.tools.plan.persist
-                && assembly.sandbox().permissions().contains(harw_authority::Permission::ExecuteProcess)
+                && assembly
+                    .sandbox()
+                    .permissions()
+                    .contains(harw_authority::Permission::ExecuteProcess)
             {
                 let launcher = crate::chat_work_driver::launcher(
                     &home,
@@ -401,7 +404,8 @@ pub(crate) fn assemble_personal_uia_work(
     )?;
     let factory = ChatTuiFactory::new(inputs, configured_model_source, Vec::new());
     factory.assemble_with(Some(root_id), |builder| {
-        builder.personal_work(definition, route.provider, route.model, admission)
+        builder
+            .personal_work(definition, route.provider, route.model, admission)
             .personal_driver_control(driver)
     })
 }
@@ -701,7 +705,6 @@ impl ChatTuiFactory {
             add_dirs,
         }
     }
-
 
     fn assemble_with(
         &self,

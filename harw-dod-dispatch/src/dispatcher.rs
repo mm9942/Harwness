@@ -662,7 +662,6 @@ pub enum AskRefusal {
     ClockRegressed,
 }
 
-
 // Ein vergebener Auftrag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InFlight {
@@ -1212,9 +1211,14 @@ impl Dispatcher {
 
     /// Identify the retained queued or running job for this exact input member.
     pub fn job_for_member(&self, finding_id: &str, record_digest: &str) -> Option<TriageJobId> {
-        self.queue.iter().chain(self.in_flight.iter().map(|flight| &flight.job))
-            .find(|job| job.members.iter().any(|member| member.finding_id == finding_id
-                && member.record_digest == record_digest))
+        self.queue
+            .iter()
+            .chain(self.in_flight.iter().map(|flight| &flight.job))
+            .find(|job| {
+                job.members.iter().any(|member| {
+                    member.finding_id == finding_id && member.record_digest == record_digest
+                })
+            })
             .map(|job| job.job_id)
     }
 
@@ -1238,25 +1242,30 @@ impl Dispatcher {
     /// are not remotely answerable. Does not prune or change dispatch state.
     #[must_use]
     pub fn pending_questions(&self, now_unix: i64) -> Vec<PendingQuestion> {
-        self.pending_asks.values().filter_map(|ask| {
-            let expires_at_unix = ask.asked_at_unix.saturating_add(i64::from(self.config.known_key_ttl_secs));
-            if now_unix < ask.asked_at_unix || now_unix > expires_at_unix {
-                return None;
-            }
-            Some(PendingQuestion {
-                ticket: AskTicket {
-                    finding_id: ask.finding.finding_id.clone(),
-                    record_digest: ask.finding.record_digest.clone()?,
-                    revision: ask.revision?,
-                },
-                asked_at_unix: ask.asked_at_unix,
-                expires_at_unix,
-                severity: ask.finding.effective_severity(),
-                sensor: ask.finding.sensor.clone(),
-                uid: ask.finding.uid,
-                cgroup_kid: ask.finding.cgroup_kid,
+        self.pending_asks
+            .values()
+            .filter_map(|ask| {
+                let expires_at_unix = ask
+                    .asked_at_unix
+                    .saturating_add(i64::from(self.config.known_key_ttl_secs));
+                if now_unix < ask.asked_at_unix || now_unix > expires_at_unix {
+                    return None;
+                }
+                Some(PendingQuestion {
+                    ticket: AskTicket {
+                        finding_id: ask.finding.finding_id.clone(),
+                        record_digest: ask.finding.record_digest.clone()?,
+                        revision: ask.revision?,
+                    },
+                    asked_at_unix: ask.asked_at_unix,
+                    expires_at_unix,
+                    severity: ask.finding.effective_severity(),
+                    sensor: ask.finding.sensor.clone(),
+                    uid: ask.finding.uid,
+                    cgroup_kid: ask.finding.cgroup_kid,
+                })
             })
-        }).collect()
+            .collect()
     }
 
     /// Withdraw expired questions even when no new findings are arriving.
@@ -1282,8 +1291,12 @@ impl Dispatcher {
         answer: AskAnswer,
         now_unix: i64,
     ) -> Result<Vec<DispatchAction>, AskRefusal> {
-        let ask = self.pending_asks.get(&ticket.finding_id).ok_or(AskRefusal::Missing)?;
-        if ask.revision != Some(ticket.revision) || ticket.revision == 0
+        let ask = self
+            .pending_asks
+            .get(&ticket.finding_id)
+            .ok_or(AskRefusal::Missing)?;
+        if ask.revision != Some(ticket.revision)
+            || ticket.revision == 0
             || ask.finding.record_digest.as_deref() != Some(ticket.record_digest.as_str())
         {
             return Err(AskRefusal::Stale);
@@ -1834,8 +1847,12 @@ impl Dispatcher {
         let asks_ok = pending_asks.iter().all(|(finding_id, ask)| {
             let finding = &ask.finding;
             *finding_id == finding.finding_id
-                && ask.revision.is_none_or(|revision| revision > 0 && revision < u64::MAX
-                    && revision <= counters.asked_user && ask_revisions.insert(revision))
+                && ask.revision.is_none_or(|revision| {
+                    revision > 0
+                        && revision < u64::MAX
+                        && revision <= counters.asked_user
+                        && ask_revisions.insert(revision)
+                })
                 && finding.loopback
                 && routes.canonical_rule_id(&finding.rule_id) == Some(RULE_EGRESS_FLOW)
                 && admit(finding, routes.lookup(&finding.rule_id)).is_ok_and(Route::is_ai)
@@ -2366,7 +2383,11 @@ impl Dispatcher {
             PendingAsk {
                 finding: finding.clone(),
                 asked_at_unix: now_unix,
-                revision: self.counters.asked_user.checked_add(1).filter(|revision| *revision < u64::MAX),
+                revision: self
+                    .counters
+                    .asked_user
+                    .checked_add(1)
+                    .filter(|revision| *revision < u64::MAX),
             },
         );
         evicted

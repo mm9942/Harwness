@@ -3004,11 +3004,15 @@ impl ToolProvider for RestrictedToolProvider {
     }
 
     fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
-        self.allows(name.as_str()).then(|| self.inner.model_tool_spec(name)).flatten()
+        self.allows(name.as_str())
+            .then(|| self.inner.model_tool_spec(name))
+            .flatten()
     }
 
     fn activation_name(&self, name: &ToolName) -> Option<&str> {
-        self.allows(name.as_str()).then(|| self.inner.activation_name(name)).flatten()
+        self.allows(name.as_str())
+            .then(|| self.inner.activation_name(name))
+            .flatten()
     }
 
     fn tool_source_is_current(&self) -> bool {
@@ -4542,8 +4546,15 @@ pub fn assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_
     host_permits: Option<HostPermitWiring>,
 ) -> RegistryDefaultsResult<AssembledRegistry> {
     assemble_registry_with_named_context(
-        profile, project, overrides, approval_mode, granted, access, sandbox_profile,
-        host_permits, Vec::new(),
+        profile,
+        project,
+        overrides,
+        approval_mode,
+        granted,
+        access,
+        sandbox_profile,
+        host_permits,
+        Vec::new(),
     )
 }
 

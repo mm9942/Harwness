@@ -9,23 +9,27 @@
 use bytes::Bytes;
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::channel::{
-    ASSISTANT_PERSONA_REVISION_FEATURE, ASSISTANT_INBOX_FEATURE, ASSISTANT_PERMISSIONS_FEATURE, ASSISTANT_SETUP_FEATURE, ASSISTANT_SETTINGS_FEATURE, ASSISTANT_LIFECYCLE_FEATURE, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+    ASSISTANT_INBOX_FEATURE, ASSISTANT_LIFECYCLE_FEATURE, ASSISTANT_PERMISSIONS_FEATURE,
+    ASSISTANT_PERSONA_REVISION_FEATURE, ASSISTANT_SETTINGS_FEATURE, ASSISTANT_SETUP_FEATURE,
+    MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
 use harw_protocol::methods::{
     METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START, METHOD_ASSISTANT_DISCOVERY,
-    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_ASSISTANT_INBOX, METHOD_ASSISTANT_PERMISSIONS, METHOD_ASSISTANT_SETUP, METHOD_ASSISTANT_SETTINGS, METHOD_ASSISTANT_LIFECYCLE, METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME,
+    METHOD_ASSISTANT_INBOX, METHOD_ASSISTANT_LIFECYCLE, METHOD_ASSISTANT_PERMISSIONS,
+    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_ASSISTANT_SETTINGS, METHOD_ASSISTANT_SETUP,
+    METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME,
 };
 use harw_protocol::{
-    FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope, WireError,
-    SessionEvent, SessionFrame, WireMessage,
+    FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope,
+    SessionEvent, SessionFrame, WireError, WireMessage,
 };
 use serde::Serialize;
 use serde_json::Value;
-use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::Utf8Bytes;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 
 use crate::limits::WsLimits;
 
@@ -135,10 +139,15 @@ pub fn peer_close_error(frame: Option<CloseFrame>) -> PortError {
     };
     let code = u16::from(frame.code);
     let detail = format!("host closed the connection (WebSocket {code})");
-    match CloseReason::ALL.into_iter().find(|reason| reason.code() == code) {
+    match CloseReason::ALL
+        .into_iter()
+        .find(|reason| reason.code() == code)
+    {
         Some(CloseReason::Revoked) => PortError::Revoked,
         Some(
-            CloseReason::ProtocolError | CloseReason::HelloRequired | CloseReason::MessageTooBig
+            CloseReason::ProtocolError
+            | CloseReason::HelloRequired
+            | CloseReason::MessageTooBig
             | CloseReason::BinaryRefused,
         ) => PortError::Protocol(detail),
         // The standard Going Away and temporary service errors also signal
@@ -154,7 +163,8 @@ pub fn peer_close_error(frame: Option<CloseFrame>) -> PortError {
 pub fn websocket_port_error(error: WebSocketError) -> PortError {
     let detail = format!("websocket: {error}");
     match error {
-        WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed
+        WebSocketError::ConnectionClosed
+        | WebSocketError::AlreadyClosed
         | WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
             PortError::Transport(detail)
         }
@@ -230,9 +240,26 @@ fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
             .get("features")
             .and_then(Value::as_array)
             .is_some_and(|names| {
-                names
-                    .iter()
-                    .any(|name| matches!(name.as_str(), Some(ASSISTANT_PERSONA_REVISION_FEATURE | ASSISTANT_INBOX_FEATURE | ASSISTANT_PERMISSIONS_FEATURE | ASSISTANT_SETUP_FEATURE | harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE | harw_protocol::channel::ASSISTANT_LEARNING_FEATURE | harw_protocol::channel::ASSISTANT_MEMORY_FEATURE | harw_protocol::channel::ASSISTANT_PLANNING_FEATURE | harw_protocol::channel::ASSISTANT_OUTREACH_FEATURE | harw_protocol::channel::ASSISTANT_SCHEDULING_FEATURE | ASSISTANT_SETTINGS_FEATURE | ASSISTANT_LIFECYCLE_FEATURE | harw_protocol::endpoint::FEATURE)))
+                names.iter().any(|name| {
+                    matches!(
+                        name.as_str(),
+                        Some(
+                            ASSISTANT_PERSONA_REVISION_FEATURE
+                                | ASSISTANT_INBOX_FEATURE
+                                | ASSISTANT_PERMISSIONS_FEATURE
+                                | ASSISTANT_SETUP_FEATURE
+                                | harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE
+                                | harw_protocol::channel::ASSISTANT_LEARNING_FEATURE
+                                | harw_protocol::channel::ASSISTANT_MEMORY_FEATURE
+                                | harw_protocol::channel::ASSISTANT_PLANNING_FEATURE
+                                | harw_protocol::channel::ASSISTANT_OUTREACH_FEATURE
+                                | harw_protocol::channel::ASSISTANT_SCHEDULING_FEATURE
+                                | ASSISTANT_SETTINGS_FEATURE
+                                | ASSISTANT_LIFECYCLE_FEATURE
+                                | harw_protocol::endpoint::FEATURE
+                        )
+                    )
+                })
             }),
         _ => false,
     }
@@ -264,14 +291,21 @@ pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError
                 // Count the original request, including JSON whitespace.
                 WireMessage::Request(request)
                     if (request.method == harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
-                        || harw_protocol::channel::AssistantReview::from_method(&request.method).is_some())
-                        && text.len() > harw_protocol::channel::MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES =>
+                        || harw_protocol::channel::AssistantReview::from_method(
+                            &request.method,
+                        )
+                        .is_some())
+                        && text.len()
+                            > harw_protocol::channel::MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES =>
                 {
                     return Err(CodecError::TooBig);
                 }
                 WireMessage::Request(request)
                     if request.method != harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
-                        && harw_protocol::channel::AssistantReview::from_method(&request.method).is_none()
+                        && harw_protocol::channel::AssistantReview::from_method(
+                            &request.method,
+                        )
+                        .is_none()
                         && request.method.starts_with("assistant.")
                         && text.len() > harw_protocol::uia::MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES =>
                 {
@@ -340,8 +374,9 @@ pub(crate) fn project_background_result(envelope: &mut FrameEnvelope, negotiated
     };
     *item = TurnItem::Error(ErrorItem {
         id: original.result.id().clone(),
-        message: "[background_notice_v1] A background result was recorded. Update this client to see it."
-            .into(),
+        message:
+            "[background_notice_v1] A background result was recorded. Update this client to see it."
+                .into(),
         retryable: false,
     });
 }
@@ -618,7 +653,11 @@ mod tests {
 
         notification.params["extra"] = serde_json::json!(true);
         assert!(decode_frame_notification(&notification).is_err());
-        notification.params.as_object_mut().ok_or("missing params")?.remove("extra");
+        notification
+            .params
+            .as_object_mut()
+            .ok_or("missing params")?
+            .remove("extra");
         notification.params["frame"]["kind"] = serde_json::json!("approval_resolved");
         assert!(decode_frame_notification(&notification).is_err());
         Ok(())

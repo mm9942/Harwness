@@ -18,7 +18,9 @@ use harw_protocol::{
     },
     session_port::PortFuture,
 };
-use harw_types::{AuthStrength, DeviceId, IngressSurface, NodeId, PrincipalKind, SessionId, TenantId, TrustZone};
+use harw_types::{
+    AuthStrength, DeviceId, IngressSurface, NodeId, PrincipalKind, SessionId, TenantId, TrustZone,
+};
 use tokio::sync::{Semaphore, watch};
 
 use super::{HostConnection, HostError, HostInner, Need, SessionHost, admit};
@@ -51,7 +53,9 @@ fn record_allows(
         && record.tenant.as_ref() == Some(tenant)
         && record.host_epoch == expected_epoch.get()
         && !record.state.is_terminal()
-        && record.revalidate_creator_execution(identity, identity.principal.tier()).is_ok()
+        && record
+            .revalidate_creator_execution(identity, identity.principal.tier())
+            .is_ok()
 }
 
 pub use harw_protocol::session_wire::OwnerObservationStatus;
@@ -70,8 +74,11 @@ fn check_existing_record(
     // unpublished archive imports, and absent durable records cannot route.
     // Unlike slot()/profile_slot(), this does not hydrate or allocate a slot
     // and does not open the transcript.
-    let durable = host.records.load_for_owner_observation(session)
-        .map_err(|_| unavailable())?.ok_or_else(unavailable)?;
+    let durable = host
+        .records
+        .load_for_owner_observation(session)
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
     if !record_allows(&durable, identity, session, tenant, expected_epoch) {
         return Err(unavailable());
     }
@@ -80,10 +87,17 @@ fn check_existing_record(
     // failed durable close or an unpublished generation must not pass based
     // on the on-disk row alone. Release the slot-table lock before locking
     // the slot itself.
-    let loaded = { host.slots.lock().map_err(|_| unavailable())?.get(session).cloned() };
+    let loaded = {
+        host.slots
+            .lock()
+            .map_err(|_| unavailable())?
+            .get(session)
+            .cloned()
+    };
     if let Some(slot) = loaded {
         let state = slot.lock().map_err(|_| unavailable())?;
-        if state.ephemeral || state.record.generation != durable.generation
+        if state.ephemeral
+            || state.record.generation != durable.generation
             || !record_allows(&state.record, identity, session, tenant, expected_epoch)
         {
             return Err(unavailable());
@@ -91,8 +105,10 @@ fn check_existing_record(
     }
     Ok(match durable.state {
         HostedState::Idle => OwnerObservationStatus::Idle,
-        HostedState::Running | HostedState::WaitingForApproval
-        | HostedState::WaitingForChild | HostedState::Queued { .. } => OwnerObservationStatus::Active,
+        HostedState::Running
+        | HostedState::WaitingForApproval
+        | HostedState::WaitingForChild
+        | HostedState::Queued { .. } => OwnerObservationStatus::Active,
         HostedState::Interrupted => OwnerObservationStatus::Interrupted,
         HostedState::Failed => OwnerObservationStatus::Failed,
         HostedState::Closed => return Err(unavailable()),
@@ -120,7 +136,9 @@ impl HostConnection {
         expected_tenant: &TenantId,
         expected_owner_epoch: NonZeroU64,
     ) -> Result<(), HostError> {
-        self.owner_observation_status(session, expected_tenant, expected_owner_epoch).await.map(|_| ())
+        self.owner_observation_status(session, expected_tenant, expected_owner_epoch)
+            .await
+            .map(|_| ())
     }
 
     async fn owner_observation_status(
@@ -132,13 +150,18 @@ impl HostConnection {
         let check_connection = || {
             let caps = self.granted().map_err(|_| unavailable())?;
             let identity = &self.identity;
-            if self.host.is_draining() || self.host.epoch != expected_owner_epoch.get()
-                || identity.zone != TrustZone::Remote || identity.strength != AuthStrength::MutualTls
+            if self.host.is_draining()
+                || self.host.epoch != expected_owner_epoch.get()
+                || identity.zone != TrustZone::Remote
+                || identity.strength != AuthStrength::MutualTls
                 || identity.principal.kind() != PrincipalKind::Human
                 || identity.principal.surface() != IngressSurface::Gateway
-                || identity.agent.is_some() || identity.device.is_none()
+                || identity.agent.is_some()
+                || identity.device.is_none()
                 || identity.authenticated_node.is_none()
-                || identity.authenticated_key_fingerprint.is_none_or(|key| key == [0; 32])
+                || identity
+                    .authenticated_key_fingerprint
+                    .is_none_or(|key| key == [0; 32])
                 || identity.tenant.as_ref() != Some(expected_tenant)
             {
                 return Err(unavailable());
@@ -147,7 +170,12 @@ impl HostConnection {
         };
         check_connection()?;
         let permit = ADMISSION.try_acquire().map_err(|_| unavailable())?;
-        let memberships = self.host.user_memberships.get().cloned().ok_or_else(unavailable)?;
+        let memberships = self
+            .host
+            .user_memberships
+            .get()
+            .cloned()
+            .ok_or_else(unavailable)?;
         let host = Arc::clone(&self.host);
         let identity = self.identity.clone();
         let session = session.clone();
@@ -160,13 +188,19 @@ impl HostConnection {
             // independently of hello caps and the revocation watcher's tick.
             // Check before touching a record and again before returning.
             let resolve = || {
-                memberships.resolve_current(&identity).map_err(|_| unavailable())?
-                    .filter(|row| row.matches(&identity)).ok_or_else(unavailable)
+                memberships
+                    .resolve_current(&identity)
+                    .map_err(|_| unavailable())?
+                    .filter(|row| row.matches(&identity))
+                    .ok_or_else(unavailable)
             };
             let admitted = resolve()?;
-            let status = check_existing_record(&host, &identity, &session, &tenant, expected_owner_epoch)?;
+            let status =
+                check_existing_record(&host, &identity, &session, &tenant, expected_owner_epoch)?;
             let current = resolve()?;
-            if current.user_id != admitted.user_id || current.issued_revision != admitted.issued_revision {
+            if current.user_id != admitted.user_id
+                || current.issued_revision != admitted.issued_revision
+            {
                 return Err(unavailable());
             }
             Ok(status)
@@ -177,7 +211,6 @@ impl HostConnection {
         Ok(status)
     }
 }
-
 
 /// Exact trusted metadata already configured for the local owner process.
 /// The host binds it once and cannot be repinned to other coordinates.
@@ -272,10 +305,17 @@ pub(super) struct DirectOwnerStatus {
 
 impl DirectOwnerStatus {
     pub(super) fn is_live(&self) -> bool {
-        self.admission.as_ref().is_none_or(crate::listeners::ListenerAdmission::enabled)
-            && self.managed.as_ref().is_none_or(|(_, publication)| publication.is_current())
-            && self.task_closed.has_changed().is_ok() && !*self.task_closed.borrow()
-            && self.listener_closed.has_changed().is_ok() && !*self.listener_closed.borrow()
+        self.admission
+            .as_ref()
+            .is_none_or(crate::listeners::ListenerAdmission::enabled)
+            && self
+                .managed
+                .as_ref()
+                .is_none_or(|(_, publication)| publication.is_current())
+            && self.task_closed.has_changed().is_ok()
+            && !*self.task_closed.borrow()
+            && self.listener_closed.has_changed().is_ok()
+            && !*self.listener_closed.borrow()
     }
 
     pub(super) fn managed_stamp(&self) -> Option<ManagedStatusStamp> {
@@ -292,7 +332,11 @@ impl DirectOwnerStatus {
     }
 
     pub(super) fn reservable(&self) -> bool {
-        self.is_live() && self.connection.get().is_some_and(|weak| weak.strong_count() != 0)
+        self.is_live()
+            && self
+                .connection
+                .get()
+                .is_some_and(|weak| weak.strong_count() != 0)
     }
 }
 
@@ -368,15 +412,23 @@ impl HostConnection {
         admission: Option<crate::listeners::ListenerAdmission>,
         managed: Option<(ManagedStatusStamp, Arc<dyn ManagedOwnerStatusPublication>)>,
     ) {
-        if self.direct_owner_status.is_some() || self.wire_minor.load(std::sync::atomic::Ordering::Acquire) != 0
-            || !pin.owner.upgrade().is_some_and(|owner| Arc::ptr_eq(&owner, &self.host))
+        if self.direct_owner_status.is_some()
+            || self.wire_minor.load(std::sync::atomic::Ordering::Acquire) != 0
+            || !pin
+                .owner
+                .upgrade()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, &self.host))
             || self.identity.zone != TrustZone::Remote
             || self.identity.strength != AuthStrength::MutualTls
             || self.identity.principal.kind() != PrincipalKind::Human
             || self.identity.principal.surface() != IngressSurface::Gateway
-            || self.identity.agent.is_some() || self.identity.device.is_none()
+            || self.identity.agent.is_some()
+            || self.identity.device.is_none()
             || self.identity.authenticated_node.is_none()
-            || self.identity.authenticated_key_fingerprint.is_none_or(|key| key == [0; 32])
+            || self
+                .identity
+                .authenticated_key_fingerprint
+                .is_none_or(|key| key == [0; 32])
             || self.identity.tenant.is_none()
         {
             return;
@@ -398,10 +450,15 @@ impl HostConnection {
         &self,
         session: &SessionId,
     ) -> Result<OwnerObservationStatus, HostError> {
-        let binding = self.direct_owner_status.as_ref()
-            .filter(|binding| binding.is_live()).ok_or_else(unavailable)?;
+        let binding = self
+            .direct_owner_status
+            .as_ref()
+            .filter(|binding| binding.is_live())
+            .ok_or_else(unavailable)?;
         if self.host.direct_owner_placement.get().is_some()
-            || !self.direct_owner_status_negotiated.load(std::sync::atomic::Ordering::Acquire)
+            || !self
+                .direct_owner_status_negotiated
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             // Once a fenced authority is installed, plain V1 cannot bypass it.
             return Err(unavailable());
@@ -417,9 +474,15 @@ impl HostConnection {
             owner_epoch: NonZeroU64::new(owner.epoch).ok_or_else(unavailable)?,
             session: session.as_str(),
             tenant: identity.tenant.as_ref().ok_or_else(unavailable)?.as_str(),
-            caller_node: identity.authenticated_node.as_ref().ok_or_else(unavailable)?.as_str(),
+            caller_node: identity
+                .authenticated_node
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .as_str(),
             caller_device: identity.device.as_ref().ok_or_else(unavailable)?.as_str(),
-            caller_key_fingerprint: identity.authenticated_key_fingerprint.ok_or_else(unavailable)?,
+            caller_key_fingerprint: identity
+                .authenticated_key_fingerprint
+                .ok_or_else(unavailable)?,
         };
         let result = binding.pin.observe_status(self, selection).await?;
         if !binding.is_live() {
@@ -433,8 +496,11 @@ impl HostConnection {
         request: FencedDirectOwnerStatus,
     ) -> Result<OwnerObservationStatus, HostError> {
         let (expected, pair, reservation) = request.into_selection().ok_or_else(unavailable)?;
-        let binding = self.direct_owner_status.as_ref()
-            .filter(|binding| binding.is_live()).ok_or_else(unavailable)?;
+        let binding = self
+            .direct_owner_status
+            .as_ref()
+            .filter(|binding| binding.is_live())
+            .ok_or_else(unavailable)?;
         let owner = binding.pin.owner.upgrade().ok_or_else(unavailable)?;
         let coordinates = owner.owner_process.get().ok_or_else(unavailable)?;
         let identity = &self.identity;
@@ -444,11 +510,23 @@ impl HostConnection {
             owner_epoch: expected.owner_epoch,
             session: expected.session_id.as_str(),
             tenant: identity.tenant.as_ref().ok_or_else(unavailable)?.as_str(),
-            caller_node: identity.authenticated_node.as_ref().ok_or_else(unavailable)?.as_str(),
+            caller_node: identity
+                .authenticated_node
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .as_str(),
             caller_device: identity.device.as_ref().ok_or_else(unavailable)?.as_str(),
-            caller_key_fingerprint: identity.authenticated_key_fingerprint.ok_or_else(unavailable)?,
+            caller_key_fingerprint: identity
+                .authenticated_key_fingerprint
+                .ok_or_else(unavailable)?,
         };
-        self.observe_selected_direct_owner_status(selection, expected.placement_generation, pair, reservation).await
+        self.observe_selected_direct_owner_status(
+            selection,
+            expected.placement_generation,
+            pair,
+            reservation,
+        )
+        .await
     }
 
     /// Read one exact status through the original device's negotiated direct
@@ -467,13 +545,24 @@ impl HostConnection {
         tickets: OwnerPlacementLookupPair,
         reservation: OwnerObservationReservationId,
     ) -> Result<OwnerObservationStatus, HostError> {
-        let binding = self.direct_owner_status.as_ref()
-            .filter(|binding| binding.is_live()).ok_or_else(unavailable)?;
-        let authority = self.host.direct_owner_placement.get().ok_or_else(unavailable)?;
+        let binding = self
+            .direct_owner_status
+            .as_ref()
+            .filter(|binding| binding.is_live())
+            .ok_or_else(unavailable)?;
+        let authority = self
+            .host
+            .direct_owner_placement
+            .get()
+            .ok_or_else(unavailable)?;
         let connection_is_current = || {
             let caps = self.granted().map_err(|_| unavailable())?;
-            if !caps.observe || !binding.is_live() || self.host.is_draining()
-                || !self.fenced_direct_owner_status_negotiated.load(std::sync::atomic::Ordering::Acquire)
+            if !caps.observe
+                || !binding.is_live()
+                || self.host.is_draining()
+                || !self
+                    .fenced_direct_owner_status_negotiated
+                    .load(std::sync::atomic::Ordering::Acquire)
             {
                 return Err(unavailable());
             }
@@ -484,12 +573,18 @@ impl HostConnection {
         if self.identity.tenant.as_ref() != Some(&tenant) {
             return Err(unavailable());
         }
-        let _permit = SELECTED_ADMISSION.try_acquire().map_err(|_| unavailable())?;
-        let (reservation_id, expires_at) = self.consume_signed_owner_reservation(reservation, selection)?;
-        let deadline = Instant::now().checked_add(SELECTED_OBSERVATION_TIMEOUT)
-            .ok_or_else(unavailable)?.min(expires_at);
+        let _permit = SELECTED_ADMISSION
+            .try_acquire()
+            .map_err(|_| unavailable())?;
+        let (reservation_id, expires_at) =
+            self.consume_signed_owner_reservation(reservation, selection)?;
+        let deadline = Instant::now()
+            .checked_add(SELECTED_OBSERVATION_TIMEOUT)
+            .ok_or_else(unavailable)?
+            .min(expires_at);
         let matches = |row: &CurrentOwnerPlacement, phase| {
-            row.tenant == tenant && row.session == session
+            row.tenant == tenant
+                && row.session == session
                 && row.owner_node.as_str() == selection.owner_node
                 && row.owner_instance == selection.owner_instance
                 && row.owner_epoch == selection.owner_epoch
@@ -541,7 +636,9 @@ impl HostConnection {
                 return Err(unavailable());
             }
             Ok(status)
-        }).await.map_err(|_| unavailable())?
+        })
+        .await
+        .map_err(|_| unavailable())?
     }
 }
 
@@ -650,7 +747,10 @@ impl SessionHost {
         if self.inner.is_draining() || self.inner.owner_process.get().is_none() {
             return Err(unavailable());
         }
-        self.inner.direct_owner_placement.set(authority).map_err(|_| unavailable())
+        self.inner
+            .direct_owner_placement
+            .set(authority)
+            .map_err(|_| unavailable())
     }
 
     /// Bind one trusted startup node and instance to this actual host.
@@ -663,18 +763,25 @@ impl SessionHost {
         trusted_instance: &str,
     ) -> Result<OwnerProcessPin, HostError> {
         let valid = |value: &str| {
-            !value.is_empty() && value.len() <= 255 && value.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
-            })
+            !value.is_empty()
+                && value.len() <= 255
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+                })
         };
         if !valid(trusted_node) || !valid(trusted_instance) || self.inner.is_draining() {
             return Err(unavailable());
         }
-        self.inner.owner_process.set(ProcessCoordinates {
-            node: trusted_node.to_owned(),
-            instance: trusted_instance.to_owned(),
-        }).map_err(|_| unavailable())?;
-        Ok(OwnerProcessPin { owner: Arc::downgrade(&self.inner) })
+        self.inner
+            .owner_process
+            .set(ProcessCoordinates {
+                node: trusted_node.to_owned(),
+                instance: trusted_instance.to_owned(),
+            })
+            .map_err(|_| unavailable())?;
+        Ok(OwnerProcessPin {
+            owner: Arc::downgrade(&self.inner),
+        })
     }
 }
 
@@ -696,11 +803,19 @@ impl OwnerProcessPin {
     ) -> Result<(), HostError> {
         let owner = self.owner.upgrade().ok_or_else(unavailable)?;
         let coordinates = owner.owner_process.get().ok_or_else(unavailable)?;
-        let active = || !owner.is_draining()
-            && owner.epoch == epoch.get()
-            && owner.listeners.snapshot().is_ok_and(|listeners| listeners.iter().any(|listener| {
-                listener.enabled && matches!(listener.kind, harw_protocol::session_wire::ListenerKind::Node)
-            }));
+        let active = || {
+            !owner.is_draining()
+                && owner.epoch == epoch.get()
+                && owner.listeners.snapshot().is_ok_and(|listeners| {
+                    listeners.iter().any(|listener| {
+                        listener.enabled
+                            && matches!(
+                                listener.kind,
+                                harw_protocol::session_wire::ListenerKind::Node
+                            )
+                    })
+                })
+        };
         if !active() || coordinates.node != node || coordinates.instance != instance {
             return Err(unavailable());
         }
@@ -710,12 +825,26 @@ impl OwnerProcessPin {
                 && record.host_epoch == epoch.get()
                 && !record.state.is_terminal()
         };
-        let durable = owner.records.load_for_owner_observation(session)
-            .map_err(|_| unavailable())?.filter(|record| matches(record)).ok_or_else(unavailable)?;
-        let loaded = { owner.slots.lock().map_err(|_| unavailable())?.get(session).cloned() };
+        let durable = owner
+            .records
+            .load_for_owner_observation(session)
+            .map_err(|_| unavailable())?
+            .filter(|record| matches(record))
+            .ok_or_else(unavailable)?;
+        let loaded = {
+            owner
+                .slots
+                .lock()
+                .map_err(|_| unavailable())?
+                .get(session)
+                .cloned()
+        };
         if let Some(slot) = loaded {
             let slot = slot.lock().map_err(|_| unavailable())?;
-            if slot.ephemeral || slot.record.generation != durable.generation || !matches(&slot.record) {
+            if slot.ephemeral
+                || slot.record.generation != durable.generation
+                || !matches(&slot.record)
+            {
                 return Err(unavailable());
             }
         }
@@ -753,7 +882,9 @@ impl OwnerProcessPin {
         scope: OwnerObservationScope<'_>,
     ) -> Result<OwnerObservationStatus, HostError> {
         let (session, tenant) = self.match_scope(destination, &scope)?;
-        destination.owner_observation_status(&session, &tenant, scope.owner_epoch).await
+        destination
+            .owner_observation_status(&session, &tenant, scope.owner_epoch)
+            .await
     }
 
     fn match_scope(
@@ -767,12 +898,17 @@ impl OwnerProcessPin {
             || coordinates.node != scope.owner_node
             || coordinates.instance != scope.owner_instance
             || owner.epoch != scope.owner_epoch.get()
-            || destination.identity.authenticated_node.as_ref().map(|id| id.as_str())
+            || destination
+                .identity
+                .authenticated_node
+                .as_ref()
+                .map(|id| id.as_str())
                 != Some(scope.caller_node)
             || destination.identity.device.as_ref().map(|id| id.as_str())
                 != Some(scope.caller_device)
             || scope.caller_key_fingerprint == [0; 32]
-            || destination.identity.authenticated_key_fingerprint != Some(scope.caller_key_fingerprint)
+            || destination.identity.authenticated_key_fingerprint
+                != Some(scope.caller_key_fingerprint)
         {
             return Err(unavailable());
         }

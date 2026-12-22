@@ -282,7 +282,9 @@ impl RecordStore {
         match std::fs::symlink_metadata(self.record_path(id)?) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
-            Ok(_) => Err(HostError::Denied("isolated writer record already exists".into())),
+            Ok(_) => Err(HostError::Denied(
+                "isolated writer record already exists".into(),
+            )),
         }
     }
 
@@ -455,12 +457,12 @@ impl RecordStore {
 
         let record_path = self.record_path(id)?;
         let intent_path = self.archive_intent_path(id)?;
-        let record = record_path.file_name().ok_or_else(|| {
-            HostError::Storage("owner observation record has no filename".into())
-        })?;
-        let intent = intent_path.file_name().ok_or_else(|| {
-            HostError::Storage("owner observation intent has no filename".into())
-        })?;
+        let record = record_path
+            .file_name()
+            .ok_or_else(|| HostError::Storage("owner observation record has no filename".into()))?;
+        let intent = intent_path
+            .file_name()
+            .ok_or_else(|| HostError::Storage("owner observation intent has no filename".into()))?;
         let file = match open_beneath(dir.as_fd(), Path::new(record), OpenMode::read_only()) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -471,7 +473,9 @@ impl RecordStore {
             return Ok(None);
         }
         let mut bytes = Vec::new();
-        (&file).take(MAX_OWNER_OBSERVATION_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+        (&file)
+            .take(MAX_OWNER_OBSERVATION_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_OWNER_OBSERVATION_RECORD_BYTES
             || entry_type_at(dir.as_fd(), Path::new(intent))?.is_some()
             || !same_file_at(dir.as_fd(), Path::new(record), &file)?
@@ -504,20 +508,27 @@ impl RecordStore {
 
         use harw_fsutil::{entry_type_at, same_file_at};
 
-        let unavailable = || HostError::Denied("selected owner provisioning scope is unavailable".into());
+        let unavailable =
+            || HostError::Denied("selected owner provisioning scope is unavailable".into());
         if key_fingerprint == [0; 32] {
             return Err(unavailable());
         }
         let dir = self.epoch_directory()?;
         let lock_name = Path::new(EPOCH_LOCK);
-        let lock = match Self::lock_epoch(&dir, false, |file| file.try_lock().map_err(io::Error::other)) {
+        let lock = match Self::lock_epoch(&dir, false, |file| {
+            file.try_lock().map_err(io::Error::other)
+        }) {
             Ok(lock) => Some(lock),
             // Legacy stores have no lock file until the next normal start.
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let epoch = Self::epoch_at(&dir)?.and_then(NonZeroU64::new).ok_or_else(unavailable)?;
-        let record = self.load_for_owner_observation_at(&dir, session)?.ok_or_else(unavailable)?;
+        let epoch = Self::epoch_at(&dir)?
+            .and_then(NonZeroU64::new)
+            .ok_or_else(unavailable)?;
+        let record = self
+            .load_for_owner_observation_at(&dir, session)?
+            .ok_or_else(unavailable)?;
         let request = record.creator_execution.as_ref().ok_or_else(unavailable)?;
         let principal = format!("device:{}", device.as_str());
         let binding = CreatorExecutionBinding {
@@ -575,7 +586,9 @@ impl RecordStore {
         if (original.dev(), original.ino()) != (current.dev(), current.ino())
             || Self::epoch_at(&dir)? != Some(expected.get())
         {
-            return Err(HostError::Denied("selected owner provisioning epoch changed".into()));
+            return Err(HostError::Denied(
+                "selected owner provisioning epoch changed".into(),
+            ));
         }
         Ok(effect())
     }
@@ -679,7 +692,8 @@ impl RecordStore {
         if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
             return Err(HostError::Storage("host epoch directory changed".into()));
         }
-        Self::epoch_at(&directory)?.and_then(NonZeroU64::new)
+        Self::epoch_at(&directory)?
+            .and_then(NonZeroU64::new)
             .ok_or_else(|| HostError::Storage("durable host epoch unavailable".into()))
     }
 
@@ -1125,11 +1139,12 @@ mod tests {
                 strength: AuthStrength::MutualTls,
             }),
             maximum_tier: PermissionTier::Operator,
-            approval_actor: ApprovalActor::Operator { id: "device:phone".into() },
+            approval_actor: ApprovalActor::Operator {
+                id: "device:phone".into(),
+            },
         });
-        let check = |key| {
-            store.owner_provisioning_epoch(&row.session_id, &tenant, &device, &node, key)
-        };
+        let check =
+            |key| store.owner_provisioning_epoch(&row.session_id, &tenant, &device, &node, key);
         store.save(&row)?;
         harw_fsutil::write_atomic(
             &store.root().join(EPOCH_FILE),
@@ -1143,16 +1158,24 @@ mod tests {
         store.with_owner_provisioning_epoch(epoch, || {
             let competing_store = RecordStore::new(dir.path());
             let competing_dir = competing_store.epoch_directory()?;
-            assert!(RecordStore::lock_epoch(&competing_dir, true, |file| {
-                file.try_lock().map_err(io::Error::other)
-            }).is_err());
+            assert!(
+                RecordStore::lock_epoch(&competing_dir, true, |file| {
+                    file.try_lock().map_err(io::Error::other)
+                })
+                .is_err()
+            );
             Ok::<_, io::Error>(())
         })??;
         assert_eq!(check(key)?, epoch);
 
         let mut wrong_actor = row.clone();
-        let request = wrong_actor.creator_execution.as_mut().ok_or("test fixture lacks approval actor")?;
-        request.approval_actor = ApprovalActor::Operator { id: "device:other".into() };
+        let request = wrong_actor
+            .creator_execution
+            .as_mut()
+            .ok_or("test fixture lacks approval actor")?;
+        request.approval_actor = ApprovalActor::Operator {
+            id: "device:other".into(),
+        };
         store.save(&wrong_actor)?;
         assert!(check(key).is_err());
 

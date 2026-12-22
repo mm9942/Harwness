@@ -12,10 +12,10 @@ pub type Result<T> = std::result::Result<T, FleetError>;
 mod hosted_turn;
 #[path = "process_reservation.rs"]
 mod process_reservation;
-pub use hosted_turn::{HostedTurnReservation, PlacementObservation};
 use hosted_turn::{HostedTurnRecord, HostedTurnResult};
-pub use process_reservation::ProcessReservation;
+pub use hosted_turn::{HostedTurnReservation, PlacementObservation};
 use process_reservation::ProcessRecord;
+pub use process_reservation::ProcessReservation;
 
 const MAX_MEMBERSHIPS: usize = 256;
 pub(super) const MAX_OUTCOMES: usize = 1024;
@@ -716,13 +716,18 @@ impl HubJournal {
     }
 
     #[cfg(feature = "hub-fleet-onion")]
-    pub(super) fn candidate_authority_origin(&self, candidate: &PeerBinding) -> Result<&HubBinding> {
+    pub(super) fn candidate_authority_origin(
+        &self,
+        candidate: &PeerBinding,
+    ) -> Result<&HubBinding> {
         match &self.phase {
             HubPhase::Active { binding, .. } => Ok(binding),
-            HubPhase::Fencing { intent, .. } if &intent.preparation.endpoint == candidate =>
-                Ok(&intent.previous),
-            HubPhase::Surrendered { decision } if &decision.candidate == candidate =>
-                Ok(&decision.previous),
+            HubPhase::Fencing { intent, .. } if &intent.preparation.endpoint == candidate => {
+                Ok(&intent.previous)
+            }
+            HubPhase::Surrendered { decision } if &decision.candidate == candidate => {
+                Ok(&decision.previous)
+            }
             _ => Err(FleetError::Denied),
         }
     }

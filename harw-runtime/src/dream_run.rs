@@ -368,14 +368,7 @@ impl DreamReasoner for ProviderDreamReasoner {
                 event_tx,
             );
             let provider = DreamModel(self.effective_provider());
-            match run_turn(
-                &mut session,
-                &provider,
-                &store,
-                TurnInput::user(prompt),
-            )
-            .await
-            {
+            match run_turn(&mut session, &provider, &store, TurnInput::user(prompt)).await {
                 Ok(TurnOutcome::Completed) => Ok(last_assistant_text(&session)),
                 Ok(other) => Err(format!("Traum-Turn nicht abgeschlossen ({other:?})")),
                 Err(error) => Err(error.to_string()),
@@ -861,7 +854,10 @@ mod tests {
             .collect::<harw_session_store::SessionStoreResult<Vec<_>>>()
             .map_err(ctx("read transcript"))?;
         assert_eq!(records.len(), 2);
-        assert_eq!(SessionPurpose::from_opening_record(&records[0]), Some(SessionPurpose::Dream));
+        assert_eq!(
+            SessionPurpose::from_opening_record(&records[0]),
+            Some(SessionPurpose::Dream)
+        );
         assert_eq!(records[1].kind, RecordKind::Item);
         assert_eq!(records[1].sequence, 1);
         assert_eq!(

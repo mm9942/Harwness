@@ -652,10 +652,17 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks, external: bool) -> Tes
         config: owner_config,
     };
     let inventory = OnionServiceManager::new(
-        if external { OnionAggregateLimits { circuits: 64, streams: 64 } } else { OnionAggregateLimits {
-            circuits: spec.config.limits.max_circuits,
-            streams: spec.config.limits.max_streams,
-        } },
+        if external {
+            OnionAggregateLimits {
+                circuits: 64,
+                streams: 64,
+            }
+        } else {
+            OnionAggregateLimits {
+                circuits: spec.config.limits.max_circuits,
+                streams: spec.config.limits.max_streams,
+            }
+        },
         [spec.clone()],
     )?;
     let intake = ingress.intake();
@@ -814,14 +821,37 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks, external: bool) -> Tes
         .ok_or("managed Owner reporter was not composed")?;
     if external {
         let run = publisher_cutover::Run {
-            root, onion: &onion, observer: &observer, scope: &scope, prior: &completed,
-            owner: &owner.identity, phone: &phone.identity, process: &process.identity,
-            prior_checkpoint: &checkpoint, signed: &signed, history: &history, remote: &remote,
-            observer_key: &observer_authority, client_key: &client_authority, anchor, routes,
-            gate: successor_gate, inventory: &inventory, publication, publisher: &mut tasks.publisher,
-            candidate: &mut tasks.candidate, intake: ingress.intake(), client, profile: &profile,
-            cancel: &cancel, session: &session, reporter: reporter.fixture_client(),
-            placement: &placement, first: &attach, original: &phone_port, genesis: genesis.to_string(),
+            root,
+            onion: &onion,
+            observer: &observer,
+            scope: &scope,
+            prior: &completed,
+            owner: &owner.identity,
+            phone: &phone.identity,
+            process: &process.identity,
+            prior_checkpoint: &checkpoint,
+            signed: &signed,
+            history: &history,
+            remote: &remote,
+            observer_key: &observer_authority,
+            client_key: &client_authority,
+            anchor,
+            routes,
+            gate: successor_gate,
+            inventory: &inventory,
+            publication,
+            publisher: &mut tasks.publisher,
+            candidate: &mut tasks.candidate,
+            intake: ingress.intake(),
+            client,
+            profile: &profile,
+            cancel: &cancel,
+            session: &session,
+            reporter: reporter.fixture_client(),
+            placement: &placement,
+            first: &attach,
+            original: &phone_port,
+            genesis: genesis.to_string(),
         };
         let result = Box::pin(run.exercise()).await;
         drop(attachment);
@@ -1223,7 +1253,11 @@ async fn withdrawn_status_requires_a_distinct_authenticated_floor_refusal() -> T
         current_reads: AtomicUsize::new(1),
         forbidden_reads: AtomicUsize::new(1),
     };
-    let exchange = || Err(RolloverError::ManagedStatus(ManagedStatusStage::HubExchange));
+    let exchange = || {
+        Err(RolloverError::ManagedStatus(
+            ManagedStatusStage::HubExchange,
+        ))
+    };
     for (checked, read, accepted) in [
         (false, false, false),
         (true, false, false),

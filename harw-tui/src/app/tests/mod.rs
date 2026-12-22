@@ -13,8 +13,8 @@ use harw_core::{
 };
 use harw_extension_api::approval_mode::ApprovalModeCell;
 use harw_extension_api::{
-    ExtensionRegistry, ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture,
-    ToolName, ToolOutput, ToolProvider, ToolSpec,
+    ExtensionRegistry, ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture, ToolName,
+    ToolOutput, ToolProvider, ToolSpec,
 };
 use harw_operations::SessionController;
 use harw_operations::registry::OperationRegistry;
@@ -478,8 +478,7 @@ fn reasoning_hidden_mode_pushes_no_cell_but_records_export() -> TestResult {
         ))
     );
     assert!(
-        live_reasoning_lines("x", 80, style::Theme::Dark, ReasoningDisplayMode::Hidden)
-            .is_empty()
+        live_reasoning_lines("x", 80, style::Theme::Dark, ReasoningDisplayMode::Hidden).is_empty()
     );
     Ok(())
 }
@@ -672,8 +671,7 @@ fn live_reasoning_message_mode_shows_header_and_eight_lines() {
         .map(|index| format!("wort{index}"))
         .collect::<Vec<_>>()
         .join(" ");
-    let lines =
-        live_reasoning_lines(&text, 24, style::Theme::Dark, ReasoningDisplayMode::Message);
+    let lines = live_reasoning_lines(&text, 24, style::Theme::Dark, ReasoningDisplayMode::Message);
     assert_eq!(lines.len(), 1 + LIVE_REASONING_MESSAGE_MAX_LINES);
     let rendered: Vec<String> = lines
         .iter()
@@ -762,8 +760,7 @@ fn apply_session_store_started_at_uses_own_field_without_title_job_context() -> 
     let mut app = test_chat_app()?;
     let root =
         std::env::temp_dir().join(format!("harw-tui-app-test-started-at-{}", app.session_id()));
-    let created_at =
-        jiff::Timestamp::from_second(1_700_000_000).map_err(ctx("valid timestamp"))?;
+    let created_at = jiff::Timestamp::from_second(1_700_000_000).map_err(ctx("valid timestamp"))?;
     save_session_meta_with_created_at(&root, app.session_id(), created_at)?;
 
     app = app.with_session_store_root(root.clone());
@@ -788,8 +785,7 @@ fn apply_session_store_started_at_falls_back_to_title_job_context() -> TestResul
         "harw-tui-app-test-started-at-fallback-{}",
         app.session_id()
     ));
-    let created_at =
-        jiff::Timestamp::from_second(1_650_000_000).map_err(ctx("valid timestamp"))?;
+    let created_at = jiff::Timestamp::from_second(1_650_000_000).map_err(ctx("valid timestamp"))?;
     save_session_meta_with_created_at(&root, app.session_id(), created_at)?;
 
     app = app.with_title_job_context(TitleJobContext {
@@ -876,9 +872,8 @@ fn build_shell_turn_message_includes_command_and_exit_code() -> TestResult {
     let message = build_shell_turn_message(&shell_outcome("ls -la", 0, "total 0\n"));
     // Runde 6, Teil B: die Folge-Nachricht nennt „Host“ und cwd.
     assert!(
-        message.starts_with(
-            "Operator command `! ls -la` ran on the host (cwd `/projekt`, Exit 0):"
-        ),
+        message
+            .starts_with("Operator command `! ls -la` ran on the host (cwd `/projekt`, Exit 0):"),
         "{message}"
     );
     assert!(message.contains("host"));
@@ -921,14 +916,23 @@ fn shell_outcome(command: &str, exit_code: i64, combined_output: &str) -> ShellR
 fn queue_shell_result_keeps_submission_separate_and_retains_exact_request() -> TestResult {
     use harw_types::{ItemId, background_result::BackgroundSource};
     let mut app = test_chat_app()?;
-    app.pending_turns.push_back("bereits abgeschickte Nachricht".into());
+    app.pending_turns
+        .push_back("bereits abgeschickte Nachricht".into());
     let request = ItemId::new();
-    queue_shell_result(&mut app, shell_outcome("pwd", 1, "err\n"), request.clone(), true);
+    queue_shell_result(
+        &mut app,
+        shell_outcome("pwd", 1, "err\n"),
+        request.clone(),
+        true,
+    );
 
     assert_eq!(app.pending_turns[0], "bereits abgeschickte Nachricht");
     let pending = background_agents::pending_notices(&app);
     let result = pending.first().ok_or(TestError::Missing("shell result"))?;
-    assert_eq!(result.source(), &BackgroundSource::OperatorShell { request });
+    assert_eq!(
+        result.source(),
+        &BackgroundSource::OperatorShell { request }
+    );
     assert!(result.body().contains("Exit 1"));
     assert!(background_agents::take_auto_turn(&mut app));
     assert!(!background_agents::take_auto_turn(&mut app));
@@ -1070,8 +1074,7 @@ fn file_export_reports_the_actual_collision_suffix() -> TestResult {
         std::process::id(),
         SessionId::new()
     ));
-    let first =
-        export::write_export_path(&path, "first\n").map_err(ctx("create first export"))?;
+    let first = export::write_export_path(&path, "first\n").map_err(ctx("create first export"))?;
 
     resolve_export_request(
         &mut app,
@@ -1539,17 +1542,27 @@ async fn provider_retry_countdown_replaces_thinking_in_active_viewport() -> Test
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20))
         .map_err(ctx("test terminal"))?;
     let mut screen = || -> TestResult<String> {
-        terminal.draw(|frame| render_viewport(frame, &app, &spinner, None)).map_err(ctx("draw"))?;
-        Ok(terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect())
+        terminal
+            .draw(|frame| render_viewport(frame, &app, &spinner, None))
+            .map_err(ctx("draw"))?;
+        Ok(terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect())
     };
 
-    progress.observe(async {
-        let _wait = harw_core::model::begin_rate_limit_wait(Duration::from_secs(23));
-        let waiting = screen()?;
-        assert!(waiting.contains("Rate limited · Retry in "), "{waiting}");
-        assert!(!waiting.contains("thinking… · "), "{waiting}");
-        Ok::<(), TestError>(())
-    }).await?;
+    progress
+        .observe(async {
+            let _wait = harw_core::model::begin_rate_limit_wait(Duration::from_secs(23));
+            let waiting = screen()?;
+            assert!(waiting.contains("Rate limited · Retry in "), "{waiting}");
+            assert!(!waiting.contains("thinking… · "), "{waiting}");
+            Ok::<(), TestError>(())
+        })
+        .await?;
     let thinking = screen()?;
     assert!(!thinking.contains("Rate limited"), "{thinking}");
     assert!(thinking.contains("thinking… · "), "{thinking}");
@@ -2213,8 +2226,8 @@ fn resume_command_becomes_a_runtime_request_only_for_valid_shapes() -> TestResul
 #[test]
 fn durable_history_hydrates_core_and_redacts_non_text_visible_content() -> TestResult {
     use harw_protocol::items::{
-        AssistantMessageItem, ErrorItem, ReasoningItem, ResultTrust, ToolCallItem,
-        ToolCallResult, ToolResultItem, UserMessageItem,
+        AssistantMessageItem, ErrorItem, ReasoningItem, ResultTrust, ToolCallItem, ToolCallResult,
+        ToolResultItem, UserMessageItem,
     };
     use harw_types::{ItemId, ToolCallId};
 
@@ -2439,9 +2452,7 @@ fn incident_hint_is_small_and_only_suggests_bug_report_on_known_signals() -> Tes
         incident_hint(&TuiError::Core("agent killed".to_owned()), 0)
             .is_some_and(|hint| hint.contains("/bug-report"))
     );
-    assert!(
-        incident_hint(&TuiError::Core("ordinary validation error".to_owned()), 9).is_none()
-    );
+    assert!(incident_hint(&TuiError::Core("ordinary validation error".to_owned()), 9).is_none());
     Ok(())
 }
 
@@ -2840,8 +2851,7 @@ async fn rejecting_a_prompt_marks_the_same_cell_as_denied() -> TestResult {
 /// extrahierten Kernlogik [`cancel_turn_and_reject_open_dialogs`], ohne
 /// den vollen `drive_pauses_to_completion`-Ereignis-Loop aufzuziehen.
 #[tokio::test]
-async fn ctrl_c_with_open_approval_dialog_cancels_turn_and_still_rejects_dialog() -> TestResult
-{
+async fn ctrl_c_with_open_approval_dialog_cancels_turn_and_still_rejects_dialog() -> TestResult {
     let (handler, mut prompts) = TuiApprovalHandler::new();
     let request = ItemId::new();
     let call = ToolCall {
@@ -2960,8 +2970,7 @@ fn approval_driver_errors_keep_their_cause() -> TestResult {
 /// Test benutzt denselben Wert direkt. `CommandServices` ist durch die
 /// Closure `F: FnOnce() -> ServiceMap` ersetzt (CE, CONTRACTS-W2d2 §1.2).
 #[tokio::test]
-async fn local_tui_permissions_are_accessible_but_maintainer_commands_are_blocked() -> TestResult
-{
+async fn local_tui_permissions_are_accessible_but_maintainer_commands_are_blocked() -> TestResult {
     let sandbox = test_sandbox()?;
     let operations = test_operations();
     let adapters = operations
@@ -3656,9 +3665,8 @@ fn model_switch_accept_emits_the_command_line_for_each_target() -> TestResult {
 
     for (target, expected) in cases {
         let mut app = test_chat_app()?;
-        let picker =
-            ModelSwitchPicker::new(target, providers.clone(), models.clone(), None, None)
-                .ok_or(TestError::Missing("providers fixture ist nicht leer"))?;
+        let picker = ModelSwitchPicker::new(target, providers.clone(), models.clone(), None, None)
+            .ok_or(TestError::Missing("providers fixture ist nicht leer"))?;
         app.overlay = Some(Overlay::ModelSwitch(Box::new(picker)));
 
         let (bus, mut receiver) = harw_event_channel();
@@ -3785,8 +3793,7 @@ fn local_intercept_rewrites_notes_and_routes_mentions_to_chat() -> TestResult {
         }
     }
 
-    let sessions =
-        local_intercept_for(&app, "/sessions").ok_or(TestError::Missing("sessions"))?;
+    let sessions = local_intercept_for(&app, "/sessions").ok_or(TestError::Missing("sessions"))?;
     assert!(apply_local_intercept(&mut app, sessions, &bus).is_none());
     assert!(matches!(
         receiver.try_recv(),
@@ -4320,8 +4327,8 @@ fn settings_refresh_updates_consumers_without_changing_history_or_draft() -> Tes
 }
 
 #[tokio::test]
-async fn settings_panel_keeps_failed_save_and_committed_warning_visible_after_refresh()
--> TestResult {
+async fn settings_panel_keeps_failed_save_and_committed_warning_visible_after_refresh() -> TestResult
+{
     fn screen(app: &ChatApp, width: u16) -> TestResult<String> {
         let backend = ratatui::backend::TestBackend::new(width, 18);
         let mut terminal = ratatui::Terminal::new(backend).map_err(ctx("settings terminal"))?;
@@ -4360,11 +4367,7 @@ async fn settings_panel_keeps_failed_save_and_committed_warning_visible_after_re
                 },
             );
         } else {
-            app.apply_settings_completion(
-                raw,
-                language,
-                result.as_ref().map_err(String::as_str),
-            );
+            app.apply_settings_completion(raw, language, result.as_ref().map_err(String::as_str));
             app.queue_overlay_refresh();
         }
     }
@@ -4917,13 +4920,11 @@ fn host_warning_stays_complete_next_to_plan_and_goal_marks() -> TestResult {
                 usize::from(width),
             );
             assert!(used <= usize::from(width), "{label} at {width}: {used}");
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1))
-                    .map_err(ctx("test terminal"))?;
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1))
+                .map_err(ctx("test terminal"))?;
             terminal
                 .draw(|frame| {
-                    frame
-                        .render_widget(Paragraph::new(Line::from(spans.clone())), frame.area());
+                    frame.render_widget(Paragraph::new(Line::from(spans.clone())), frame.area());
                 })
                 .map_err(ctx("draw"))?;
             let buffer = terminal.backend().buffer();
@@ -4978,13 +4979,11 @@ fn dod_mark_survives_narrow_widths_after_the_host_warning() -> TestResult {
                 usize::from(width),
             );
             assert!(used <= usize::from(width), "{width}: {used}");
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1))
-                    .map_err(ctx("test terminal"))?;
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1))
+                .map_err(ctx("test terminal"))?;
             terminal
                 .draw(|frame| {
-                    frame
-                        .render_widget(Paragraph::new(Line::from(spans.clone())), frame.area());
+                    frame.render_widget(Paragraph::new(Line::from(spans.clone())), frame.area());
                 })
                 .map_err(ctx("draw"))?;
             let buffer = terminal.backend().buffer();
@@ -5437,9 +5436,8 @@ fn model_switch_cancel_closes_overlay_without_emitting_a_command() -> TestResult
             label: "Claude Sonnet".to_owned(),
         }],
     )];
-    let picker =
-        ModelSwitchPicker::new(PickerTarget::Orchestrator, providers, models, None, None)
-            .ok_or(TestError::Missing("providers fixture ist nicht leer"))?;
+    let picker = ModelSwitchPicker::new(PickerTarget::Orchestrator, providers, models, None, None)
+        .ok_or(TestError::Missing("providers fixture ist nicht leer"))?;
 
     let mut app = test_chat_app()?;
     app.overlay = Some(Overlay::ModelSwitch(Box::new(picker)));
@@ -5716,9 +5714,8 @@ fn narrow_tall_pane_shows_the_agent_dock() -> TestResult {
 
 /// Zeichnet `app` auf einem Testterminal und liefert die Zeilen als Text.
 fn rendered_rows(app: &ChatApp, width: u16, height: u16) -> TestResult<Vec<String>> {
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
-            .map_err(ctx("test terminal"))?;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+        .map_err(ctx("test terminal"))?;
     terminal
         .draw(|frame| render_viewport(frame, app, &Spinner::new(), None))
         .map_err(ctx("draw"))?;
@@ -5783,8 +5780,7 @@ fn portrait_dock_shows_the_reasoning_window_below_the_dock_at_46x78() -> TestRes
         "Kopfzeile fehlt unter dem Dock:\n{shown}"
     );
     assert!(
-        row_at(header + 1).contains("uia-worker")
-            && row_at(header + 1).contains("∴ erste Meldung"),
+        row_at(header + 1).contains("uia-worker") && row_at(header + 1).contains("∴ erste Meldung"),
         "Reasoning-Zeile fehlt:\n{shown}"
     );
     assert!(
@@ -6033,9 +6029,7 @@ fn mission_test_app() -> TestResult<ChatApp> {
     Ok(app)
 }
 
-fn work_driver_activity(
-    state: &str,
-) -> TestResult<harw_ops::work_driver::WorkDriverActivity> {
+fn work_driver_activity(state: &str) -> TestResult<harw_ops::work_driver::WorkDriverActivity> {
     Ok(harw_ops::work_driver::WorkDriverActivity {
         work_id: harw_types::WorkId::new(),
         state: serde_json::from_value(json!(state)).map_err(ctx("WorkDriver job state"))?,
@@ -6127,10 +6121,16 @@ fn active_work_driver_takes_over_live_in_both_geometries() -> TestResult {
             "wave limit 2",
             "verification passed",
         ] {
-            assert!(work_driver.contains(label), "{width}×{height}: {work_driver}");
+            assert!(
+                work_driver.contains(label),
+                "{width}×{height}: {work_driver}"
+            );
         }
         assert!(!work_driver.contains("Prüfe Lens"), "{work_driver}");
-        assert!(!work_driver.contains("internal scope fixture"), "{work_driver}");
+        assert!(
+            !work_driver.contains("internal scope fixture"),
+            "{work_driver}"
+        );
 
         app.mission.toggle_pin("o1");
         let pinned = mission_live_text(&app, width, height)?;
@@ -6626,9 +6626,8 @@ fn multi_paragraph_agent_prose_renders_sanitized_in_the_reasoning_window() -> Te
         orchestrator,
         TurnEvent::ReasoningDelta {
             turn_id: harw_types::TurnId::new(),
-            text:
-                "\n\nAbsatz zwei mit \u{1b}[31mFarbe\u{1b}[0m.\n\nAbsatz drei\u{7} endet hier."
-                    .to_owned(),
+            text: "\n\nAbsatz zwei mit \u{1b}[31mFarbe\u{1b}[0m.\n\nAbsatz drei\u{7} endet hier."
+                .to_owned(),
         },
     );
     mission_event(

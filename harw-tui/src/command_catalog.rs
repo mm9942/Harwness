@@ -360,7 +360,9 @@ mod tests {
         assert_eq!(names("provider"), ["show", "list", "test"]);
         assert_eq!(
             names("models"),
-            ["show", "set", "reset", "pick", "worker", "settings", "session", "uia"]
+            [
+                "show", "set", "reset", "pick", "worker", "settings", "session", "uia"
+            ]
         );
         assert_eq!(names("sandbox-lease"), ["status", "revoke"]);
         assert!(names("mode").contains(&"default"));

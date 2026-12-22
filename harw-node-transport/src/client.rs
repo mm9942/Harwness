@@ -18,8 +18,8 @@ use tokio_rustls::TlsConnector;
 
 use crate::error::TransportError;
 use crate::handshake::{
-    AuthenticatedPeer, CHANNEL_BINDING_LEN, ClientFinish, ClientHandshake, HandshakePolicy,
-    Role, ServerHello, decode_server_accept, now_unix_ms,
+    AuthenticatedPeer, CHANNEL_BINDING_LEN, ClientFinish, ClientHandshake, HandshakePolicy, Role,
+    ServerHello, decode_server_accept, now_unix_ms,
 };
 use crate::identity::{LocalNode, NodeVerifier};
 use crate::owner_process_channel::{LiveOwnerProcessChannel, OwnerProcessChannelBinding};
@@ -158,13 +158,22 @@ impl NodeTransportClient {
         expected_peer: &harw_types::NodeId,
         verifier: &crate::TranscriptWrappedVerifier<crate::PinnedPeers>,
         timeout: Duration,
-    ) -> Result<(
-        AuthenticatedPeer,
-        tokio_rustls::client::TlsStream<tokio::net::UnixStream>,
-    ), TransportError> {
+    ) -> Result<
+        (
+            AuthenticatedPeer,
+            tokio_rustls::client::TlsStream<tokio::net::UnixStream>,
+        ),
+        TransportError,
+    > {
         let connected = tokio::time::timeout(
             timeout,
-            Self::secure(io, local, expected_peer, verifier, &HandshakePolicy::DEFAULT),
+            Self::secure(
+                io,
+                local,
+                expected_peer,
+                verifier,
+                &HandshakePolicy::DEFAULT,
+            ),
         )
         .await
         .map_err(|_| TransportError::HandshakeTimeout)??;
@@ -186,7 +195,11 @@ impl NodeTransportClient {
         let binding = tls::client_channel_binding(stream.get_ref().1)?;
         let (peer, peer_key_fingerprint) =
             client_handshake(&mut stream, binding, local, expected_peer, verifier, policy).await?;
-        Ok(ConnectedNode { peer, peer_key_fingerprint, stream })
+        Ok(ConnectedNode {
+            peer,
+            peer_key_fingerprint,
+            stream,
+        })
     }
 
     async fn finish<I>(connected: ConnectedNode<I>) -> Result<Self, TransportError>
@@ -194,12 +207,20 @@ impl NodeTransportClient {
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         // Only the successful node handshake can reach this method.
-        let ConnectedNode { peer, peer_key_fingerprint, stream } = connected;
+        let ConnectedNode {
+            peer,
+            peer_key_fingerprint,
+            stream,
+        } = connected;
         let exporter = tls::client_owner_process_exporter(stream.get_ref().1)?;
         let (sender, connection) =
             hyper::client::conn::http1::handshake::<_, NodeBody>(TokioIo::new(stream)).await?;
-        let (live_channel, owner_process_channel) =
-            LiveOwnerProcessChannel::new(peer.clone(), exporter, Role::Client, peer_key_fingerprint);
+        let (live_channel, owner_process_channel) = LiveOwnerProcessChannel::new(
+            peer.clone(),
+            exporter,
+            Role::Client,
+            peer_key_fingerprint,
+        );
         let connection = tokio::spawn(async move {
             let _live_channel = live_channel;
             // `with_upgrades` is inert unless a request asks for an upgrade
@@ -228,7 +249,9 @@ impl NodeTransportClient {
     #[must_use]
     pub fn owner_process_channel_binding(&self) -> Option<OwnerProcessChannelBinding> {
         let binding = &self.owner_process_channel;
-        binding.verified_peer_key_fingerprint().map(|_| binding.clone())
+        binding
+            .verified_peer_key_fingerprint()
+            .map(|_| binding.clone())
     }
 
     /// Sends `request` and hands back the response plus the authenticated
@@ -284,7 +307,11 @@ where
     write_frame(stream, &hello.encode()).await?;
     let server_hello = ServerHello::decode(&read_frame(stream).await?)?;
     let (pending, peer_key_fingerprint) = handshake.on_server_hello_with_key_fingerprint(
-        &server_hello, binding, verifier, policy, now_unix_ms(),
+        &server_hello,
+        binding,
+        verifier,
+        policy,
+        now_unix_ms(),
     )?;
     let signature = local.signer.sign(&pending.signing_payload()).await?;
     write_frame(stream, &ClientFinish { signature }.encode()).await?;

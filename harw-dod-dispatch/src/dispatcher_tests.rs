@@ -1729,34 +1729,77 @@ fn exact_question_ticket_survives_restart_and_refuses_a_second_answer() -> TestR
     let config = roomy();
     let mut dispatcher = Dispatcher::new(config)?;
     let _ = dispatcher.offer(loopback(1), NOW);
-    let shown = dispatcher.pending_questions(NOW).into_iter().next().ok_or_else(missing("question"))?;
+    let shown = dispatcher
+        .pending_questions(NOW)
+        .into_iter()
+        .next()
+        .ok_or_else(missing("question"))?;
     let encoded = dispatcher.snapshot().to_json()?;
     let mut restored = Dispatcher::restore(config, DispatchState::from_json_bounded(&encoded)?)?;
     assert_eq!(restored.pending_questions(NOW), vec![shown.clone()]);
     let mut wrong = shown.ticket.clone();
     wrong.record_digest = "00".repeat(32);
-    assert_eq!(restored.resolve_ask_exact(&wrong, AskAnswer::TreatNormally, NOW), Err(AskRefusal::Stale));
-    assert_eq!(restored.resolve_ask_exact(&shown.ticket, AskAnswer::Allow, NOW - 1), Err(AskRefusal::ClockRegressed));
-    assert!(restored.resolve_ask_exact(&shown.ticket, AskAnswer::TreatNormally, NOW).is_ok());
-    assert_eq!(restored.resolve_ask_exact(&shown.ticket, AskAnswer::TreatNormally, NOW), Err(AskRefusal::Missing));
+    assert_eq!(
+        restored.resolve_ask_exact(&wrong, AskAnswer::TreatNormally, NOW),
+        Err(AskRefusal::Stale)
+    );
+    assert_eq!(
+        restored.resolve_ask_exact(&shown.ticket, AskAnswer::Allow, NOW - 1),
+        Err(AskRefusal::ClockRegressed)
+    );
+    assert!(
+        restored
+            .resolve_ask_exact(&shown.ticket, AskAnswer::TreatNormally, NOW)
+            .is_ok()
+    );
+    assert_eq!(
+        restored.resolve_ask_exact(&shown.ticket, AskAnswer::TreatNormally, NOW),
+        Err(AskRefusal::Missing)
+    );
     assert_eq!(restored.queue_len(), 1);
     Ok(())
 }
 
 #[test]
 fn exact_question_ticket_cannot_answer_a_reopened_question() -> TestResult {
-    let config = DispatchConfig { known_key_ttl_secs: 100, ..roomy() };
+    let config = DispatchConfig {
+        known_key_ttl_secs: 100,
+        ..roomy()
+    };
     let mut dispatcher = Dispatcher::new(config)?;
     let _ = dispatcher.offer(loopback(1), NOW);
-    let old = dispatcher.pending_questions(NOW).into_iter().next().ok_or_else(missing("old question"))?;
+    let old = dispatcher
+        .pending_questions(NOW)
+        .into_iter()
+        .next()
+        .ok_or_else(missing("old question"))?;
     assert!(dispatcher.pending_questions(NOW + 101).is_empty());
-    assert_eq!(dispatcher.resolve_ask_exact(&old.ticket, AskAnswer::Allow, NOW + 101), Err(AskRefusal::Expired));
-    assert_eq!(dispatcher.expire_questions(NOW + 101), vec![DispatchAction::AskWithdrawn { finding_id: uuid(1) }]);
+    assert_eq!(
+        dispatcher.resolve_ask_exact(&old.ticket, AskAnswer::Allow, NOW + 101),
+        Err(AskRefusal::Expired)
+    );
+    assert_eq!(
+        dispatcher.expire_questions(NOW + 101),
+        vec![DispatchAction::AskWithdrawn {
+            finding_id: uuid(1)
+        }]
+    );
     let _ = dispatcher.offer(loopback(1), NOW + 101);
-    let new = dispatcher.pending_questions(NOW + 101).into_iter().next().ok_or_else(missing("new question"))?;
+    let new = dispatcher
+        .pending_questions(NOW + 101)
+        .into_iter()
+        .next()
+        .ok_or_else(missing("new question"))?;
     assert_ne!(old.ticket.revision, new.ticket.revision);
-    assert_eq!(dispatcher.resolve_ask_exact(&old.ticket, AskAnswer::Allow, NOW + 101), Err(AskRefusal::Stale));
-    assert!(dispatcher.resolve_ask_exact(&new.ticket, AskAnswer::TreatNormally, NOW + 101).is_ok());
+    assert_eq!(
+        dispatcher.resolve_ask_exact(&old.ticket, AskAnswer::Allow, NOW + 101),
+        Err(AskRefusal::Stale)
+    );
+    assert!(
+        dispatcher
+            .resolve_ask_exact(&new.ticket, AskAnswer::TreatNormally, NOW + 101)
+            .is_ok()
+    );
     Ok(())
 }
 

@@ -87,8 +87,8 @@ impl QuietHours {
 
     fn contains(&self, now: Timestamp, timezone: TimeZone) -> bool {
         let local = now.to_zoned(timezone);
-        let minute = u16::from(local.hour().unsigned_abs()) * 60
-            + u16::from(local.minute().unsigned_abs());
+        let minute =
+            u16::from(local.hour().unsigned_abs()) * 60 + u16::from(local.minute().unsigned_abs());
         if self.start_minute < self.end_minute {
             (self.start_minute..self.end_minute).contains(&minute)
         } else {
@@ -99,18 +99,27 @@ impl QuietHours {
 
 impl ContactPolicy {
     fn validate(&self) -> Result<Option<TimeZone>, &'static str> {
-        if self.scope.as_ref().is_some_and(|scope| {
-            !valid_id(&scope.tenant) || !valid_id(&scope.assistant)
-        }) || (self.mode != ContactMode::Off
-            && (self.scope.is_none() || self.allowed_topics.is_empty()))
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !valid_id(&scope.tenant) || !valid_id(&scope.assistant))
+            || (self.mode != ContactMode::Off
+                && (self.scope.is_none() || self.allowed_topics.is_empty()))
             || self.allowed_topics.len() > MAX_TOPICS
             || self.muted_topics.len() > MAX_TOPICS
-            || self.allowed_topics.iter().chain(&self.muted_topics).any(|topic| !valid_id(topic))
+            || self
+                .allowed_topics
+                .iter()
+                .chain(&self.muted_topics)
+                .any(|topic| !valid_id(topic))
             || self.min_interval_seconds < MIN_CONTACT_INTERVAL_SECONDS
         {
             return Err("invalid proactive contact policy");
         }
-        self.quiet_hours.as_ref().map(QuietHours::timezone).transpose()
+        self.quiet_hours
+            .as_ref()
+            .map(QuietHours::timezone)
+            .transpose()
     }
 }
 
@@ -186,7 +195,11 @@ impl ContactSettings {
     /// Evaluate only. The caller must independently verify current scope and
     /// evidence and serialize any future admission with policy/history updates.
     #[must_use]
-    pub fn assess(&self, candidate: &ContactCandidate, ctx: &ContactContext<'_>) -> ContactDecision {
+    pub fn assess(
+        &self,
+        candidate: &ContactCandidate,
+        ctx: &ContactContext<'_>,
+    ) -> ContactDecision {
         use ContactDecision::*;
 
         if self.policy.mode == ContactMode::Off {
@@ -271,7 +284,9 @@ impl ContactSettings {
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_BYTES
-        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 fn is_profile_owner(principal: &Principal) -> bool {
@@ -279,8 +294,14 @@ fn is_profile_owner(principal: &Principal) -> bool {
     // Its permission tier for ordinary profile writes is Operator.
     principal.kind() == PrincipalKind::Human
         && principal.tier() >= PermissionTier::Operator
-        && matches!(principal.surface(), IngressSurface::Tui | IngressSurface::Cli)
-        && principal.id().strip_prefix("uid:").is_some_and(|uid| uid.parse::<u32>().is_ok())
+        && matches!(
+            principal.surface(),
+            IngressSurface::Tui | IngressSurface::Cli
+        )
+        && principal
+            .id()
+            .strip_prefix("uid:")
+            .is_some_and(|uid| uid.parse::<u32>().is_ok())
 }
 
 fn profile_binding(profile_dir: &Path) -> ContentDigest {
@@ -300,7 +321,9 @@ fn parse_settings(doc: &str, profile_dir: &Path) -> Result<ContactSettings, OpEr
     if doc.trim().is_empty() {
         return Ok(ContactSettings::default());
     }
-    let settings = toml::from_str::<ProfileDocument>(doc).map_err(|_| config_error())?.contact;
+    let settings = toml::from_str::<ProfileDocument>(doc)
+        .map_err(|_| config_error())?
+        .contact;
     settings.policy.validate().map_err(|_| config_error())?;
     if settings.revision == 0
         || settings.owner.is_none()
@@ -353,11 +376,16 @@ fn save(
     let mut writer = ConfigWriter::open_locked(&path).map_err(|_| config_error())?;
     let current = parse_settings(&writer.document(), profile_dir)?;
     if current.revision != expected_revision
-        || current.owner.as_deref().is_some_and(|current| current != owner)
+        || current
+            .owner
+            .as_deref()
+            .is_some_and(|current| current != owner)
     {
         return Err(config_conflict());
     }
-    policy.validate().map_err(|message| OpError::InvalidArguments(message.to_owned()))?;
+    policy
+        .validate()
+        .map_err(|message| OpError::InvalidArguments(message.to_owned()))?;
     let next = ContactSettings {
         revision: current.revision.checked_add(1).ok_or_else(config_error)?,
         owner: Some(owner.to_owned()),
@@ -366,7 +394,9 @@ fn save(
     };
     let data = toml::to_string(&next).map_err(|_| config_error())?;
     let doc: toml_edit::DocumentMut = data.parse().map_err(|_| config_error())?;
-    writer.set_value("contact", doc.into_item()).map_err(|_| config_error())?;
+    writer
+        .set_value("contact", doc.into_item())
+        .map_err(|_| config_error())?;
     parse_settings(&writer.document(), profile_dir)?;
     let outcome = writer.save_with_outcome().map_err(|_| config_error())?;
     Ok((next, outcome))
@@ -381,12 +411,16 @@ pub struct ProactiveArgs {
 
 impl FromRawArgs for ProactiveArgs {
     fn from_raw_args(tokens: &[String]) -> Result<Self, OpError> {
-        Ok(Self { tokens: tokens.to_vec() })
+        Ok(Self {
+            tokens: tokens.to_vec(),
+        })
     }
 }
 
 fn usage() -> OpError {
-    OpError::InvalidArguments("/proactive show | set <revision> <policy-json> | off <revision>".to_owned())
+    OpError::InvalidArguments(
+        "/proactive show | set <revision> <policy-json> | off <revision>".to_owned(),
+    )
 }
 
 #[operation(
@@ -400,7 +434,9 @@ fn usage() -> OpError {
 async fn proactive(ctx: &OpContext, args: ProactiveArgs) -> Result<OpOutput, OpError> {
     let principal = crate::plan::require_principal(ctx)?;
     if !is_profile_owner(principal) {
-        return Err(OpError::NotAvailable("Only the local profile owner may manage proactive contact.".to_owned()));
+        return Err(OpError::NotAvailable(
+            "Only the local profile owner may manage proactive contact.".to_owned(),
+        ));
     }
     let profile = crate::config_util::bound_home(ctx)?;
     let tokens = args.tokens.iter().map(String::as_str).collect::<Vec<_>>();
@@ -408,24 +444,44 @@ async fn proactive(ctx: &OpContext, args: ProactiveArgs) -> Result<OpOutput, OpE
         [] | ["show"] => (load(profile)?, false),
         ["off", revision] => {
             let revision = revision.parse().map_err(|_| usage())?;
-            let (settings, outcome) = save(&profile.profile_dir, principal.id(), revision, ContactPolicy::default())?;
-            (settings, matches!(outcome, ConfigSaveOutcome::DurabilityUncertain(_)))
+            let (settings, outcome) = save(
+                &profile.profile_dir,
+                principal.id(),
+                revision,
+                ContactPolicy::default(),
+            )?;
+            (
+                settings,
+                matches!(outcome, ConfigSaveOutcome::DurabilityUncertain(_)),
+            )
         }
         ["set", revision, policy @ ..] if !policy.is_empty() => {
             let revision = revision.parse().map_err(|_| usage())?;
-            if policy.iter().map(|token| token.len().saturating_add(1)).try_fold(0usize, usize::checked_add)
+            if policy
+                .iter()
+                .map(|token| token.len().saturating_add(1))
+                .try_fold(0usize, usize::checked_add)
                 .is_none_or(|size| size > MAX_POLICY_BYTES)
             {
                 return Err(usage());
             }
             let policy = serde_json::from_str(&policy.join(" ")).map_err(|_| usage())?;
             let (settings, outcome) = save(&profile.profile_dir, principal.id(), revision, policy)?;
-            (settings, matches!(outcome, ConfigSaveOutcome::DurabilityUncertain(_)))
+            (
+                settings,
+                matches!(outcome, ConfigSaveOutcome::DurabilityUncertain(_)),
+            )
         }
         _ => return Err(usage()),
     };
-    if settings.owner.as_deref().is_some_and(|owner| owner != principal.id()) {
-        return Err(OpError::NotAvailable("This policy belongs to a different profile owner.".to_owned()));
+    if settings
+        .owner
+        .as_deref()
+        .is_some_and(|owner| owner != principal.id())
+    {
+        return Err(OpError::NotAvailable(
+            "This policy belongs to a different profile owner.".to_owned(),
+        ));
     }
     let text = serde_json::to_string_pretty(&settings).map_err(|_| config_error())?;
     let text = if warning {
@@ -444,7 +500,10 @@ mod tests {
     use super::*;
 
     fn scope() -> ContactScope {
-        ContactScope { tenant: "tenant".into(), assistant: "assistant".into() }
+        ContactScope {
+            tenant: "tenant".into(),
+            assistant: "assistant".into(),
+        }
     }
 
     fn policy() -> ContactPolicy {
@@ -485,7 +544,10 @@ mod tests {
     fn candidate_admission_fences_scope_source_silence_and_cooldown()
     -> Result<(), Box<dyn std::error::Error>> {
         let principal = Principal::trusted_ingress(
-            PrincipalKind::Human, "uid:7", IngressSurface::Tui, PermissionTier::Operator,
+            PrincipalKind::Human,
+            "uid:7",
+            IngressSurface::Tui,
+            PermissionTier::Operator,
         );
         let profile = ContentDigest::of(b"profile");
         let source = ContentDigest::of(b"authorized observation");
@@ -523,30 +585,45 @@ mod tests {
             last_contact_at: None,
             now: "2026-03-08T14:00:00Z".parse()?,
         };
-        assert_eq!(ContactSettings::default().assess(&candidate, &ctx), ContactDecision::Disabled);
+        assert_eq!(
+            ContactSettings::default().assess(&candidate, &ctx),
+            ContactDecision::Disabled
+        );
         assert_eq!(settings.assess(&candidate, &ctx), ContactDecision::Eligible);
         ctx.unanswered = true;
-        assert_eq!(settings.assess(&candidate, &ctx), ContactDecision::Unanswered);
+        assert_eq!(
+            settings.assess(&candidate, &ctx),
+            ContactDecision::Unanswered
+        );
         ctx.unanswered = false;
         ctx.seen_dedup_key = Some(candidate.dedup_key);
-        assert_eq!(settings.assess(&candidate, &ctx), ContactDecision::Duplicate);
+        assert_eq!(
+            settings.assess(&candidate, &ctx),
+            ContactDecision::Duplicate
+        );
         ctx.seen_dedup_key = None;
         ctx.last_contact_at = Some("2026-03-07T14:00:01Z".parse()?);
         assert_eq!(settings.assess(&candidate, &ctx), ContactDecision::Cooldown);
         ctx.last_contact_at = Some("2026-03-07T14:00:00Z".parse()?);
         assert_eq!(settings.assess(&candidate, &ctx), ContactDecision::Eligible);
         ctx.follows_outgoing_contact = true;
-        assert_eq!(settings.assess(&candidate, &ctx), ContactDecision::SourceNotAuthorized);
+        assert_eq!(
+            settings.assess(&candidate, &ctx),
+            ContactDecision::SourceNotAuthorized
+        );
         ctx.follows_outgoing_contact = false;
         let mut candidate = candidate.clone();
         candidate.revision += 1;
-        assert_eq!(settings.assess(&candidate, &ctx), ContactDecision::StaleScopeOrPolicy);
+        assert_eq!(
+            settings.assess(&candidate, &ctx),
+            ContactDecision::StaleScopeOrPolicy
+        );
         Ok(())
     }
 
     #[test]
-    fn quiet_hours_handle_repeated_local_time_at_dst_end()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn quiet_hours_handle_repeated_local_time_at_dst_end() -> Result<(), Box<dyn std::error::Error>>
+    {
         let hours = QuietHours {
             timezone: "America/New_York".into(),
             start_minute: 22 * 60,

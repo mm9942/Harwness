@@ -108,9 +108,7 @@ const NO_SNAPSHOT_MESSAGE: &str = "Für diese Sitzung wurde noch kein Sitzungszu
 #[must_use]
 fn format_usage(snapshot: &SessionStateSnapshot, meta: Option<&SessionMeta>) -> String {
     let usage = &snapshot.total_usage;
-    let opt = |value: Option<u64>| {
-        value.map_or_else(|| "n/v".to_owned(), |v| v.to_string())
-    };
+    let opt = |value: Option<u64>| value.map_or_else(|| "n/v".to_owned(), |v| v.to_string());
     let cache_hits = opt(usage.cached_tokens);
     let cache_writes = opt(usage.cache_write_tokens);
     let prompt_tokens = usage.prompt_tokens();

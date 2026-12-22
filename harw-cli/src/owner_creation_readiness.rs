@@ -20,7 +20,8 @@ use harw_fsutil::{
     open_dir_nofollow, same_file_at,
 };
 use harw_infra_client::{
-    AuthHubClient, BearerToken, ClientOptions as InfraOptions, KeyRef, MAX_TOKEN_LEN, OwnerEpochClient,
+    AuthHubClient, BearerToken, ClientOptions as InfraOptions, KeyRef, MAX_TOKEN_LEN,
+    OwnerEpochClient,
 };
 use harw_node_transport::{
     AuthHubNodeSigner, ClientOptions as NodeOptions, LocalNode, NodeIdentity, NodeTransportClient,
@@ -89,15 +90,20 @@ fn decode<const N: usize>(input: &str) -> Result<[u8; N], String> {
     if input.len() != N * 2 {
         return Err(invalid_config());
     }
-    data_encoding::HEXLOWER.decode(input.as_bytes()).map_err(|_| invalid_config())?
-        .try_into().map_err(|_| invalid_config())
+    data_encoding::HEXLOWER
+        .decode(input.as_bytes())
+        .map_err(|_| invalid_config())?
+        .try_into()
+        .map_err(|_| invalid_config())
 }
 
 fn valid_node(node: &str) -> bool {
-    !node.is_empty() && node.len() <= 128 && !node.starts_with('.')
-        && node.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-        })
+    !node.is_empty()
+        && node.len() <= 128
+        && !node.starts_with('.')
+        && node
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn trusted_parent(path: &Path, owner: u32) -> Result<File, String> {
@@ -115,11 +121,15 @@ fn trusted_parent(path: &Path, owner: u32) -> Result<File, String> {
         Ok(())
     };
     let parent = path.parent().ok_or_else(invalid_config)?;
-    let mut directory = File::from(open_dir_nofollow(Path::new("/")).map_err(|_| invalid_config())?);
+    let mut directory =
+        File::from(open_dir_nofollow(Path::new("/")).map_err(|_| invalid_config())?);
     validate(&directory)?;
     for component in parent.components().skip(1) {
-        let Component::Normal(name) = component else { return Err(invalid_config()); };
-        directory = open_dir_at(directory.as_fd(), Path::new(name)).map_err(|_| invalid_config())?;
+        let Component::Normal(name) = component else {
+            return Err(invalid_config());
+        };
+        directory =
+            open_dir_at(directory.as_fd(), Path::new(name)).map_err(|_| invalid_config())?;
         validate(&directory)?;
     }
     Ok(directory)
@@ -131,10 +141,14 @@ fn snapshot_identity(meta: &Metadata) -> (u64, u64) {
 
 fn same_file_snapshot(a: &Metadata, b: &Metadata) -> bool {
     snapshot_identity(a) == snapshot_identity(b)
-        && a.uid() == b.uid() && a.mode() == b.mode() && a.nlink() == b.nlink()
+        && a.uid() == b.uid()
+        && a.mode() == b.mode()
+        && a.nlink() == b.nlink()
         && a.len() == b.len()
-        && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
-        && a.mtime() == b.mtime() && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
 }
 
 struct PrivateFile {
@@ -161,7 +175,13 @@ impl PrivateFile {
         if meta.nlink() != 1 || meta.len() == 0 || meta.len() > max as u64 {
             return Err(invalid_config());
         }
-        let pinned = Self { path: path.to_owned(), file, meta, parent_id: snapshot_identity(&parent_meta), owner };
+        let pinned = Self {
+            path: path.to_owned(),
+            file,
+            meta,
+            parent_id: snapshot_identity(&parent_meta),
+            owner,
+        };
         pinned.check()?;
         Ok(pinned)
     }
@@ -186,7 +206,9 @@ impl PrivateFile {
     fn bytes(&self) -> Result<Zeroizing<Vec<u8>>, String> {
         let mut bytes = Zeroizing::new(vec![0u8; self.meta.len() as usize]);
         let mut reader = &self.file;
-        reader.read_exact(&mut bytes[..]).map_err(|_| invalid_config())?;
+        reader
+            .read_exact(&mut bytes[..])
+            .map_err(|_| invalid_config())?;
         let mut more = Zeroizing::new([0u8; 1]);
         if reader.read(&mut more[..]).map_err(|_| invalid_config())? != 0 {
             return Err(changed());
@@ -207,7 +229,13 @@ struct SocketPin {
 impl SocketPin {
     fn capture(path: &Path, owner: u32, writer: bool) -> Result<Self, String> {
         let (parent_id, socket) = Self::metadata(path, owner, writer)?;
-        Ok(Self { path: path.to_owned(), owner, writer, parent_id, socket })
+        Ok(Self {
+            path: path.to_owned(),
+            owner,
+            writer,
+            parent_id,
+            socket,
+        })
     }
 
     fn metadata(path: &Path, owner: u32, writer: bool) -> Result<((u64, u64), Metadata), String> {
@@ -215,14 +243,21 @@ impl SocketPin {
         let basename = path.file_name().ok_or_else(invalid_config)?;
         let parent = trusted_parent(path, owner)?;
         let parent_meta = parent.metadata().map_err(|_| unavailable())?;
-        let anchored = PathBuf::from("/proc/self/fd").join(parent.as_raw_fd().to_string()).join(basename);
+        let anchored = PathBuf::from("/proc/self/fd")
+            .join(parent.as_raw_fd().to_string())
+            .join(basename);
         let socket = std::fs::symlink_metadata(anchored).map_err(|_| unavailable())?;
-        if !socket.file_type().is_socket() || socket.nlink() != 1 || socket.uid() != owner
+        if !socket.file_type().is_socket()
+            || socket.nlink() != 1
+            || socket.uid() != owner
             || socket.mode() & 0o002 != 0
-            || (writer && (parent_path.file_name().and_then(|name| name.to_str()) != Some(WRITER_DIRECTORY)
-                || basename.to_str() != Some(WRITER_SOCKET)
-                || parent_meta.uid() != owner || parent_meta.mode() & 0o777 != 0o700
-                || socket.mode() & 0o777 != 0o600))
+            || (writer
+                && (parent_path.file_name().and_then(|name| name.to_str())
+                    != Some(WRITER_DIRECTORY)
+                    || basename.to_str() != Some(WRITER_SOCKET)
+                    || parent_meta.uid() != owner
+                    || parent_meta.mode() & 0o777 != 0o700
+                    || socket.mode() & 0o777 != 0o600))
         {
             return Err(invalid_config());
         }
@@ -247,16 +282,22 @@ pub(crate) fn run(pin_path: &Path, tenant: &str, session: &str) -> Result<(), St
         return Err("Owner readiness: supply the creation receipt JSON on stdin".into());
     }
     let mut receipt = Vec::new();
-    stdin.lock().take((MAX_OWNER_CREATION_RECEIPT_WIRE_BYTES + 1) as u64)
-        .read_to_end(&mut receipt).map_err(|_| "Owner readiness: receipt input unavailable")?;
+    stdin
+        .lock()
+        .take((MAX_OWNER_CREATION_RECEIPT_WIRE_BYTES + 1) as u64)
+        .read_to_end(&mut receipt)
+        .map_err(|_| "Owner readiness: receipt input unavailable")?;
     if receipt.is_empty() || receipt.len() > MAX_OWNER_CREATION_RECEIPT_WIRE_BYTES {
         return Err("Owner readiness: receipt input has an invalid length".into());
     }
 
     let uid = rustix::process::geteuid().as_raw();
     let config_file = PrivateFile::open(pin_path, uid, PIN_BYTES)?;
-    let config: Config = serde_json::from_slice(&config_file.bytes()?).map_err(|_| invalid_config())?;
-    if config.version != 1 || !valid_node(&config.node) || !valid_node(&config.hub_node)
+    let config: Config =
+        serde_json::from_slice(&config_file.bytes()?).map_err(|_| invalid_config())?;
+    if config.version != 1
+        || !valid_node(&config.node)
+        || !valid_node(&config.hub_node)
         || config.hub_node == config.node
         || config.netsec_peer_uid == uid
     {
@@ -270,34 +311,60 @@ pub(crate) fn run(pin_path: &Path, tenant: &str, session: &str) -> Result<(), St
     let receipt_key = decode::<ML_DSA_65_PUBLIC_KEY_LEN>(&config.receipt_public_key_hex)?;
     let owner_key = decode::<ML_DSA_65_PUBLIC_KEY_LEN>(&config.node_public_key_hex)?;
     let readiness_key = decode::<ML_DSA_65_PUBLIC_KEY_LEN>(&config.readiness_public_key_hex)?;
-    if hub_pin == [0; 32] || [&receipt_key, &owner_key, &readiness_key].into_iter()
-        .any(|key| node_key_fingerprint(key) == Some(hub_pin))
+    if hub_pin == [0; 32]
+        || [&receipt_key, &owner_key, &readiness_key]
+            .into_iter()
+            .any(|key| node_key_fingerprint(key) == Some(hub_pin))
     {
         return Err(invalid_config());
     }
     let scope = || OwnerCreationPinScope {
-        node: &config.node, instance: &config.instance, epoch: config.epoch, namespace_id,
+        node: &config.node,
+        instance: &config.instance,
+        epoch: config.epoch,
+        namespace_id,
     };
-    let receipt_pin = OwnerCreationKeyPin::new(scope(), &receipt_key, &owner_key, OwnerCreationObserveKey::Disabled)
-        .map_err(|_| invalid_config())?;
-    let receipt = receipt_pin.verify_json(tenant, session, &receipt).map_err(|error| error.to_string())?;
+    let receipt_pin = OwnerCreationKeyPin::new(
+        scope(),
+        &receipt_key,
+        &owner_key,
+        OwnerCreationObserveKey::Disabled,
+    )
+    .map_err(|_| invalid_config())?;
+    let receipt = receipt_pin
+        .verify_json(tenant, session, &receipt)
+        .map_err(|error| error.to_string())?;
     let readiness_pin = OwnerReadinessPin::new(
-        scope(), &readiness_key, &owner_key, &receipt_key, OwnerCreationObserveKey::Disabled,
-    ).map_err(|_| invalid_config())?;
+        scope(),
+        &readiness_key,
+        &owner_key,
+        &receipt_key,
+        OwnerCreationObserveKey::Disabled,
+    )
+    .map_err(|_| invalid_config())?;
 
     let writer = SocketPin::capture(&config.writer_socket, uid, true)?;
     let auth_socket = SocketPin::capture(&config.auth_socket, config.auth_socket_owner_uid, false)?;
     let _root_controlled_netsec = trusted_parent(&config.netsec_socket, 0)?;
-    let netsec_socket = SocketPin::capture(&config.netsec_socket, config.netsec_socket_owner_uid, false)?;
-    let ids = [snapshot_identity(&writer.socket), snapshot_identity(&auth_socket.socket), snapshot_identity(&netsec_socket.socket)];
+    let netsec_socket =
+        SocketPin::capture(&config.netsec_socket, config.netsec_socket_owner_uid, false)?;
+    let ids = [
+        snapshot_identity(&writer.socket),
+        snapshot_identity(&auth_socket.socket),
+        snapshot_identity(&netsec_socket.socket),
+    ];
     if ids[0] == ids[1] || ids[0] == ids[2] || ids[1] == ids[2] {
         return Err(invalid_config());
     }
-    let token_file = config.auth_token_file.as_deref().map(|path| PrivateFile::open(path, uid, TOKEN_BYTES))
+    let token_file = config
+        .auth_token_file
+        .as_deref()
+        .map(|path| PrivateFile::open(path, uid, TOKEN_BYTES))
         .transpose()?;
-    let token = token_file.as_ref().map(|file| {
-        BearerToken::from_secret(file.bytes()?).map_err(|_| invalid_config())
-    }).transpose()?;
+    let token = token_file
+        .as_ref()
+        .map(|file| BearerToken::from_secret(file.bytes()?).map_err(|_| invalid_config()))
+        .transpose()?;
     let check = || {
         config_file.check()?;
         if let Some(file) = &token_file {
@@ -312,45 +379,70 @@ pub(crate) fn run(pin_path: &Path, tenant: &str, session: &str) -> Result<(), St
     // Filesystem inode ownership and the auth service's kernel peer UID
     // are separate pins. On socket activation the latter may be PID1.
     let auth = AuthHubClient::new_uid_pinned(
-        config.auth_socket, config.auth_peer_uid, token, InfraOptions::default(),
-    ).map_err(|_| invalid_config())?;
+        config.auth_socket,
+        config.auth_peer_uid,
+        token,
+        InfraOptions::default(),
+    )
+    .map_err(|_| invalid_config())?;
     let netsec = OwnerEpochClient::new(config.netsec_socket, config.netsec_peer_uid)
         .map_err(|_| invalid_config())?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(|_| unavailable())?;
     runtime.block_on(async {
-        let key = KeyRef::latest(NODE_IDENTITY_NAMESPACE, hub_node.as_str()).map_err(|_| invalid_config())?;
-        let public = auth.public_key(&key).await.map_err(|_| unavailable())?.into_vec();
+        let key = KeyRef::latest(NODE_IDENTITY_NAMESPACE, hub_node.as_str())
+            .map_err(|_| invalid_config())?;
+        let public = auth
+            .public_key(&key)
+            .await
+            .map_err(|_| unavailable())?
+            .into_vec();
         if node_key_fingerprint(&public) != Some(hub_pin) {
             return Err(invalid_config());
         }
         let signer = AuthHubNodeSigner::new(Arc::new(HubSign(auth)), &hub_node)
             .and_then(|signer| signer.with_self_check(public.clone()))
             .map_err(|_| invalid_config())?;
-        let hub = LocalNode::new(NodeIdentity {
-            key_ref: format!("{NODE_IDENTITY_NAMESPACE}/{}", hub_node.as_str()),
-            node_id: hub_node,
-            public_key: public,
-        }, Arc::new(signer));
+        let hub = LocalNode::new(
+            NodeIdentity {
+                key_ref: format!("{NODE_IDENTITY_NAMESPACE}/{}", hub_node.as_str()),
+                node_id: hub_node,
+                public_key: public,
+            },
+            Arc::new(signer),
+        );
         let mut peers = PinnedPeers::new();
-        peers.pin(owner_node.clone(), owner_key.to_vec()).map_err(|_| invalid_config())?;
+        peers
+            .pin(owner_node.clone(), owner_key.to_vec())
+            .map_err(|_| invalid_config())?;
         let verifier = TranscriptWrappedVerifier::new(peers);
         check()?;
         let stream = tokio::time::timeout(DIAL_TIMEOUT, UnixStream::connect(&writer.path))
-            .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?;
         if stream.peer_cred().map_err(|_| unavailable())?.uid() != uid {
             return Err(unavailable());
         }
         writer.check()?;
         let mut node_options = NodeOptions::default();
         node_options.handshake_timeout = HANDSHAKE_TIMEOUT;
-        let mut client = NodeTransportClient::connect_over(stream, &hub, &owner_node, &verifier, &node_options)
-            .await.map_err(|_| unavailable())?;
+        let mut client =
+            NodeTransportClient::connect_over(stream, &hub, &owner_node, &verifier, &node_options)
+                .await
+                .map_err(|_| unavailable())?;
         check()?;
-        let proof = readiness_pin.query(&hub, &mut client, &netsec, &receipt).await
+        let proof = readiness_pin
+            .query(&hub, &mut client, &netsec, &receipt)
+            .await
             .map_err(|error| error.to_string())?;
         check()?;
-        proof.confirm_current(&receipt).await.map_err(|error| error.to_string())?;
+        proof
+            .confirm_current(&receipt)
+            .await
+            .map_err(|error| error.to_string())?;
         check()?;
         // The client stays alive through the final observation and output.
         if client.owner_process_channel_binding().is_none() {
@@ -359,6 +451,7 @@ pub(crate) fn run(pin_path: &Path, tenant: &str, session: &str) -> Result<(), St
         writeln!(
             io::stdout().lock(),
             "Guarded writer readiness verified at this check. No ownership was assigned.",
-        ).map_err(|_| "Owner readiness: could not write verification result".to_owned())
+        )
+        .map_err(|_| "Owner readiness: could not write verification result".to_owned())
     })
 }

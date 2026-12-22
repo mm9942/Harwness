@@ -30,9 +30,10 @@ use harw_protocol::{
 };
 use harw_session_host::{
     AssistantGrantAuthority, HostError, PersonalUiaReceiptRequest,
-    canonical_persistent_uia_user_message_id, read_persistent_uia_completed_receipt,
+    canonical_persistent_uia_user_message_id,
     identity::{ClientIdentity, ConnectionId},
     membership::VerifiedUserMembership,
+    read_persistent_uia_completed_receipt,
     record::RecordStore,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute, PersonalUiaRecord},
     uia_grants::PersonalUiaGrantStore,
@@ -72,10 +73,10 @@ mod memory_corrections;
 mod notebook;
 #[path = "../personal_uia_capabilities/activity/control_tests.rs"]
 mod personal_driver_control;
-#[path = "../personal_uia_model/integration.rs"]
-mod profile_model;
 #[path = "prepare_for_device_tests.rs"]
 mod prepare_for_device;
+#[path = "../personal_uia_model/integration.rs"]
+mod profile_model;
 #[path = "reflection_tests.rs"]
 mod reflection;
 
@@ -702,12 +703,9 @@ pub(super) fn cycle_spec(workspace: &Path, now: Timestamp, expiry: Timestamp) ->
 
 // Reach the real HTTP dispatch admission, then unconditionally stop there.
 // The nested check runs only if the worker's outer check permitted dispatch.
-fn dispatch_allowed(
-    runtime: &tokio::runtime::Runtime,
-    worker: &Arc<execution::Execution>,
-) -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn dispatch_allowed(runtime: &tokio::runtime::Runtime, worker: &Arc<execution::Execution>) -> bool {
     use harw_provider_http::ExactRequestAdmission;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let reached = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&reached);
@@ -733,13 +731,23 @@ fn dispatch_allowed(
 fn followed_cycle_rechecks_profile_and_signer_before_dispatch_and_publication() -> TestResult {
     let root = tempfile::tempdir()?;
     let OwnerFixture {
-        home, profile, remote, authhub, registry, record, ..
+        home,
+        profile,
+        remote,
+        authhub,
+        registry,
+        record,
+        ..
     } = owner_fixture(root.path())?;
     // One device opts in. A second member of the same owner submits the job.
     const ALTERNATE_MODEL: &str = "cycle-alternate-same-provider";
     fs::write(
-        profile.join("models").join(format!("{ALTERNATE_MODEL}.toml")),
-        format!("id = {ALTERNATE_MODEL:?}\nprovider = {DEFAULT_PROVIDER:?}\ncontext_window = 32768\n"),
+        profile
+            .join("models")
+            .join(format!("{ALTERNATE_MODEL}.toml")),
+        format!(
+            "id = {ALTERNATE_MODEL:?}\nprovider = {DEFAULT_PROVIDER:?}\ncontext_window = 32768\n"
+        ),
     )?;
     let (_, review) = profile_model::invoke_model(&home, &["--follow-profile"])?;
     let token = review["confirmation"].as_str().ok_or("profile review")?;
@@ -752,10 +760,14 @@ fn followed_cycle_rechecks_profile_and_signer_before_dispatch_and_publication() 
     assert_eq!(policy.owner_device.as_str(), ORIGIN);
     let config_file = profile.join("config.toml");
     let defaults = fs::read_to_string(&config_file)?;
-    let change_profile = || fs::write(
-        &config_file,
-        format!("{defaults}uia_provider = {DEFAULT_PROVIDER:?}\nuia_model = {ALTERNATE_MODEL:?}\n"),
-    );
+    let change_profile = || {
+        fs::write(
+            &config_file,
+            format!(
+                "{defaults}uia_provider = {DEFAULT_PROVIDER:?}\nuia_model = {ALTERNATE_MODEL:?}\n"
+            ),
+        )
+    };
     let restore_profile = || fs::write(&config_file, &defaults);
     let epoch = NonZeroU64::new(RecordStore::new(&remote.join("host")).next_epoch()?)
         .ok_or("fixture epoch")?;
@@ -780,10 +792,16 @@ fn followed_cycle_rechecks_profile_and_signer_before_dispatch_and_publication() 
     fs::write(workspace.join("README.md"), "# Fixture\n\n## Usage\n")?;
     harw_home::trust::trust_project(&home, &workspace)?;
     let spec = root.path().join("cycle.json");
-    fs::write(&spec, serde_json::to_vec(&cycle_spec(&workspace, now, expiry)?)?)?;
+    fs::write(
+        &spec,
+        serde_json::to_vec(&cycle_spec(&workspace, now, expiry)?)?,
+    )?;
     let submit = [
-        "submit", "--source", document.to_str().ok_or("fixture source")?,
-        "--spec", spec.to_str().ok_or("fixture spec")?,
+        "submit",
+        "--source",
+        document.to_str().ok_or("fixture source")?,
+        "--spec",
+        spec.to_str().ok_or("fixture spec")?,
     ];
     let preview = invoke(&home, OTHER_DEVICE, &submit)?;
     assert_eq!(preview["model_route"]["model"], DEFAULT_MODEL);
@@ -800,7 +818,9 @@ fn followed_cycle_rechecks_profile_and_signer_before_dispatch_and_publication() 
     assert!(invoke(&home, OTHER_DEVICE, &confirm).is_err());
     assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
     restore_profile()?;
-    let provider = profile.join("providers").join(format!("{DEFAULT_PROVIDER}.toml"));
+    let provider = profile
+        .join("providers")
+        .join(format!("{DEFAULT_PROVIDER}.toml"));
     let original = fs::read(&provider)?;
     write_provider(&provider, DEFAULT_PROVIDER, REPLACEMENT_ENDPOINT)?;
     assert!(invoke(&home, OTHER_DEVICE, &submit).is_err());
@@ -828,9 +848,14 @@ fn followed_cycle_rechecks_profile_and_signer_before_dispatch_and_publication() 
             now: Timestamp::now(),
         },
     )?;
-    let open = || authhub.block_on(execution::Execution::open(
-        &home, &workspace, Arc::clone(&jobs), &claim,
-    ));
+    let open = || {
+        authhub.block_on(execution::Execution::open(
+            &home,
+            &workspace,
+            Arc::clone(&jobs),
+            &claim,
+        ))
+    };
     let worker = Arc::new(open()?);
     let success = execution::SuccessGuard::default();
     assert!(success.bind(&worker));
@@ -866,8 +891,11 @@ fn revoke_profile_signer(remote: &Path) -> TestResult {
     let membership = remote.join("user-device-membership-v1.json");
     let mut roster: Value = serde_json::from_slice(&fs::read(&membership)?)?;
     roster["revision"] = json!(3);
-    let signer = roster["bindings"].as_array_mut().ok_or("roster")?
-        .iter_mut().find(|row| row["device"]["device"] == ORIGIN)
+    let signer = roster["bindings"]
+        .as_array_mut()
+        .ok_or("roster")?
+        .iter_mut()
+        .find(|row| row["device"]["device"] == ORIGIN)
         .ok_or("policy signer")?;
     signer["revoked_revision"] = json!(3);
     fs::write(&membership, serde_json::to_vec(&roster)?)?;
@@ -882,13 +910,20 @@ fn followed_workdriver_rechecks_the_effective_endpoint_role_and_signer() -> Test
 
     let root = tempfile::tempdir()?;
     let OwnerFixture {
-        home, profile, remote, authhub, record, ..
+        home,
+        profile,
+        remote,
+        authhub,
+        record,
+        ..
     } = owner_fixture(root.path())?;
     // Own the loopback address even if a regression permits a request.
     let sink = std::net::TcpListener::bind("127.0.0.1:0")?;
     sink.set_nonblocking(true)?;
     let endpoint = format!("http://{}/v1", sink.local_addr()?);
-    let provider_file = profile.join("providers").join(format!("{DEFAULT_PROVIDER}.toml"));
+    let provider_file = profile
+        .join("providers")
+        .join(format!("{DEFAULT_PROVIDER}.toml"));
     write_provider(&provider_file, DEFAULT_PROVIDER, &endpoint)?;
     let config_file = profile.join("config.toml");
     let defaults = format!(
@@ -896,7 +931,11 @@ fn followed_workdriver_rechecks_the_effective_endpoint_role_and_signer() -> Test
         fs::read_to_string(&config_file)?
     );
     fs::write(&config_file, &defaults)?;
-    let args = ["--follow-profile", "--allow-profile-provider", PERSONAL_PROVIDER];
+    let args = [
+        "--follow-profile",
+        "--allow-profile-provider",
+        PERSONAL_PROVIDER,
+    ];
     let (_, review) = profile_model::invoke_model(&home, &args)?;
     let token = review["confirmation"].as_str().ok_or("profile review")?;
     profile_model::invoke_model(&home, &[&args[..], &["--confirm", token]].concat())?;
@@ -918,14 +957,20 @@ fn followed_workdriver_rechecks_the_effective_endpoint_role_and_signer() -> Test
     );
     // A project trusted for work cannot replace the gateway destination
     // under the very same provider and model IDs before a new admission.
-    let overlay = workspace.join(harw_home::project_dir_name()).join("providers");
+    let overlay = workspace
+        .join(harw_home::project_dir_name())
+        .join("providers");
     fs::create_dir_all(&overlay)?;
     let override_file = overlay.join(format!("{DEFAULT_PROVIDER}.toml"));
     write_provider(&override_file, DEFAULT_PROVIDER, REPLACEMENT_ENDPOINT)?;
     harw_home::trust::trust_project(&home, &workspace)?;
     let (overlaid, _) = harw_runtime::load_config(&spec)?;
     assert_eq!(
-        overlaid.providers.get(DEFAULT_PROVIDER).ok_or("project provider")?.base_url,
+        overlaid
+            .providers
+            .get(DEFAULT_PROVIDER)
+            .ok_or("project provider")?
+            .base_url,
         REPLACEMENT_ENDPOINT
     );
     assert!(matches!(
@@ -961,18 +1006,24 @@ fn followed_workdriver_rechecks_the_effective_endpoint_role_and_signer() -> Test
             tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 ExactRequestAdmission::with_scope(
-                    move || switch.as_ref().is_none_or(|text| fs::write(&path, text).is_ok()),
+                    move || {
+                        switch
+                            .as_ref()
+                            .is_none_or(|text| fs::write(&path, text).is_ok())
+                    },
                     provider.respond(request),
                 ),
-            ).await
+            )
+            .await
         })?;
         assert!(matches!(response, Err(ref error) if ExactRequestAdmission::is_denied(error)));
-        assert!(matches!(sink.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(
+            matches!(sink.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
         Ok(())
     };
-    let changed = format!(
-        "uia_provider = {PERSONAL_PROVIDER:?}\nuia_model = {PERSONAL_MODEL:?}\n{defaults}"
-    );
+    let changed =
+        format!("uia_provider = {PERSONAL_PROVIDER:?}\nuia_model = {PERSONAL_MODEL:?}\n{defaults}");
     denied(Some(changed.clone()))?;
     assert_eq!(fs::read_to_string(&config_file)?, changed);
     assert!(!eligible() && reopen().is_err());
@@ -1919,9 +1970,7 @@ fn write_fixture_message(
     let text_digest = ContentDigest::of(text.as_bytes());
     let user_item = TurnItem::UserMessage(UserMessageItem {
         id: user.clone(),
-        content: vec![ContentPart::Text {
-            text: text.into(),
-        }],
+        content: vec![ContentPart::Text { text: text.into() }],
         files: Vec::new(),
         file_context: String::new(),
     });

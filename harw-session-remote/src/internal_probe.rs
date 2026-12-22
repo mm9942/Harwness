@@ -22,8 +22,8 @@ mod memory;
 pub use memory::read_memory;
 mod peer_work;
 pub(crate) mod rollover;
-pub use rollover::{InternalRecipient, InternalRecipientStatus};
 pub use peer_work::deliver_peer_work;
+pub use rollover::{InternalRecipient, InternalRecipientStatus};
 #[cfg(all(unix, feature = "endpoint-credentials"))]
 mod runtime;
 #[cfg(all(unix, feature = "endpoint-credentials"))]
@@ -33,8 +33,8 @@ pub use runtime::AttemptChannel;
 mod child_info;
 #[cfg(all(unix, feature = "endpoint-credentials"))]
 pub use child_info::{
-    BrokerChildInfoSender, BrokerFetchedChildInfo, ChildInfoBrokerTarget, DirectChildInfoSender,
-    DirectChildInfoSendError,
+    BrokerChildInfoSender, BrokerFetchedChildInfo, ChildInfoBrokerTarget, DirectChildInfoSendError,
+    DirectChildInfoSender,
 };
 
 /// Failure stages are redacted; neither locators nor keys enter the display.
@@ -71,9 +71,11 @@ impl InternalProbeTarget {
         node: NodeId,
         public_key: Vec<u8>,
     ) -> Result<Self, InternalProbeError> {
-        let fingerprint = node_key_fingerprint(&public_key).ok_or(InternalProbeError::Configuration)?;
+        let fingerprint =
+            node_key_fingerprint(&public_key).ok_or(InternalProbeError::Configuration)?;
         let mut pins = PinnedPeers::new();
-        pins.pin(node.clone(), public_key).map_err(|_| InternalProbeError::Configuration)?;
+        pins.pin(node.clone(), public_key)
+            .map_err(|_| InternalProbeError::Configuration)?;
         Ok(Self {
             service,
             locator,
@@ -122,7 +124,8 @@ pub async fn probe_internal(
     if timeout.is_zero() || timeout > Duration::from_secs(120) {
         return Err(InternalProbeError::Configuration);
     }
-    let local = node_key_fingerprint(&identity.public_key).ok_or(InternalProbeError::Configuration)?;
+    let local =
+        node_key_fingerprint(&identity.public_key).ok_or(InternalProbeError::Configuration)?;
     if local == target.fingerprint || identity.node_id == target.node {
         return Err(InternalProbeError::Configuration);
     }
@@ -137,7 +140,8 @@ pub async fn probe_internal(
     label.extend_from_slice(&target.fingerprint);
     label.extend_from_slice(&target.locator.generation().get().to_be_bytes());
     label.extend_from_slice(target.service.as_str().as_bytes());
-    let scope = IsolationScope::from_label(&label).map_err(|_| InternalProbeError::Configuration)?;
+    let scope =
+        IsolationScope::from_label(&label).map_err(|_| InternalProbeError::Configuration)?;
 
     tokio::select! {
         biased;
@@ -189,22 +193,23 @@ async fn negotiate_probe(
     target: &InternalProbeTarget,
     capability: Option<(&'static str, &'static str)>,
 ) -> Result<InternalProbeReply, InternalProbeError> {
-    let mut request = Request::get(INTERNAL_PROBE_PATH)
-        .header(http::header::HOST, "localhost");
+    let mut request = Request::get(INTERNAL_PROBE_PATH).header(http::header::HOST, "localhost");
     if let Some((name, value)) = capability {
         request = request.header(name, value);
     }
     let request = request
         .body(empty_body())
         .map_err(|_| InternalProbeError::Response)?;
-    let reply = transport.send_request(request).await.map_err(|_| InternalProbeError::Response)?;
+    let reply = transport
+        .send_request(request)
+        .await
+        .map_err(|_| InternalProbeError::Response)?;
     if reply.status() != StatusCode::OK {
         return Err(InternalProbeError::Response);
     }
     if let Some((name, value)) = capability {
         let mut values = reply.headers().get_all(name).iter();
-        if values.next() != Some(&http::HeaderValue::from_static(value))
-            || values.next().is_some()
+        if values.next() != Some(&http::HeaderValue::from_static(value)) || values.next().is_some()
         {
             return Err(InternalProbeError::Response);
         }

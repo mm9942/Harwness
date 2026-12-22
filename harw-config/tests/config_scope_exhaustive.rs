@@ -1347,7 +1347,14 @@ fn test_field_table_exhaustive_admin_section() {
         restart_gateway,
         gateway_unit,
     } = harw_config::AdminSection::default();
-    let _ = (listen, public_url, public_endpoint, tenant, restart_gateway, gateway_unit);
+    let _ = (
+        listen,
+        public_url,
+        public_endpoint,
+        tenant,
+        restart_gateway,
+        gateway_unit,
+    );
     for field in [
         "listen",
         "public_url",

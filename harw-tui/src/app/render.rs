@@ -78,7 +78,9 @@ impl BodyRows {
             area.x,
             area.y.saturating_add(self.top_rows),
             area.width,
-            area.height.saturating_sub(self.footer_rows).saturating_sub(self.top_rows),
+            area.height
+                .saturating_sub(self.footer_rows)
+                .saturating_sub(self.top_rows),
         )
     }
 }
@@ -149,7 +151,13 @@ impl<'a> MissionContent<'a> {
         }
     }
 
-    fn render_work_driver(&self, app: &ChatApp, area: Rect, buf: &mut Buffer, focused: bool) -> bool {
+    fn render_work_driver(
+        &self,
+        app: &ChatApp,
+        area: Rect,
+        buf: &mut Buffer,
+        focused: bool,
+    ) -> bool {
         if !self.work_driver_body {
             return false;
         }
@@ -726,7 +734,8 @@ fn render_reasoning_window(
     let pinned = app.mission.pinned_agent.as_deref();
     let inner_width = area.width.saturating_sub(2);
     let viewport = usize::from(
-        area.height.saturating_sub(2 + u16::from(work_driver.is_some())),
+        area.height
+            .saturating_sub(2 + u16::from(work_driver.is_some())),
     );
     // Wie der Chat-Verlauf: umbrochene Zeilen zählen, der Versatz zählt vom
     // Ende (0 folgt der neuesten Zeile). `scroll_total` ist monoton (Zeilen
@@ -846,7 +855,8 @@ fn compose_side_or_summary(
         } else {
             None
         };
-        if app.panels.agents_visible && !app.panels.maximized
+        if app.panels.agents_visible
+            && !app.panels.maximized
             && let Some(activity) = content.work_driver.as_deref()
         {
             let mut summary = Line::styled(

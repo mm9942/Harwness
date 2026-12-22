@@ -51,6 +51,7 @@ use super::{
 use crate::{
     chat_work_driver::real_worker_tests as goal_worker,
     cli::{Cli, Command as CliCommand, UiaAction},
+    personal_uia_capabilities::goal_fixture,
     personal_uia_cycle::{
         instance,
         integration_tests::{
@@ -60,7 +61,6 @@ use crate::{
         },
         run_json_with_launcher,
     },
-    personal_uia_capabilities::goal_fixture,
     personal_uia_grant::Target,
     personal_uia_provision::{STORE, open_private},
     session_serve::STATE_DIR_NAME,
@@ -569,9 +569,7 @@ fn run_overlap_fixture_with_origin(
     // Warm both enrolled devices before starting the detached HTTP barrier.
     let visits = overlap
         .as_ref()
-        .map(|live| {
-            authhub.block_on(live.prepare_cycle(&instance, record.config_revision))
-        })
+        .map(|live| authhub.block_on(live.prepare_cycle(&instance, record.config_revision)))
         .transpose()?;
     let mut cutover = cutover_host
         .map(|host| signed_cutover::Cutover::start(&authhub, root.path(), &remote, &origin, host))

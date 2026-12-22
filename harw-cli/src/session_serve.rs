@@ -59,8 +59,8 @@ use harw_session_driver::{
     CoreDriverConfig, CoreSession, CoreSessionFactory, CoreTurnDriver, DriverBridgeError,
     SessionWiring,
 };
-use harw_session_host::driver::TurnDriver;
 use harw_session_host::HostConfig;
+use harw_session_host::driver::TurnDriver;
 use harw_session_store::{HolderKind, TranscriptStore};
 use harw_types::{ApprovalActor, IngressSurface, PermissionTier, SessionId, ThreadRef};
 use tokio::sync::watch;
@@ -132,16 +132,20 @@ impl SessionServeConfig {
         owner: Option<harw_runtime::dod_watch::DodOwnerHandle>,
         dispatch: &harw_config::DodDispatchSection,
     ) -> Self {
-        self.local_dod = owner.filter(|owner| dispatch.local_read && owner.as_local().is_some()).map(|owner| LocalDodMount {
-            owner,
-            allow_answer: dispatch.local_answer,
-        });
+        self.local_dod = owner
+            .filter(|owner| dispatch.local_read && owner.as_local().is_some())
+            .map(|owner| LocalDodMount {
+                owner,
+                allow_answer: dispatch.local_answer,
+            });
         self
     }
 
-    fn local_dod(&self, uid: u32, tenant: Option<harw_types::TenantId>)
-        -> Option<Arc<harw_session_host::dod_read::LocalDodService>>
-    {
+    fn local_dod(
+        &self,
+        uid: u32,
+        tenant: Option<harw_types::TenantId>,
+    ) -> Option<Arc<harw_session_host::dod_read::LocalDodService>> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (uid, tenant);
@@ -154,7 +158,12 @@ impl SessionServeConfig {
             let answer: Option<DodAnswerProvider> = mount.allow_answer.then(|| {
                 let owner = mount.owner.clone();
                 let provider: DodAnswerProvider = Arc::new(move |actor, request, current| {
-                    owner.answer(actor, request, || current(), |decision| current.decide(decision))
+                    owner.answer(
+                        actor,
+                        request,
+                        || current(),
+                        |decision| current.decide(decision),
+                    )
                 });
                 provider
             });
@@ -341,18 +350,24 @@ impl GatewayCoreFactory {
                 .unwrap_or_else(|| crate::runtime_entry::local_principal(IngressSurface::Tui)),
         );
         #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
-        let (spec, remote_dispatch) = crate::gateway::attach_remote_child(spec, session_id, admission, self.tier)
-            .map_err(runtime)?;
+        let (spec, remote_dispatch) =
+            crate::gateway::attach_remote_child(spec, session_id, admission, self.tier)
+                .map_err(runtime)?;
         // A hosted embedded UIA may have a narrower tool surface than
         // ordinary SessionHost. Its manifest remains an upper bound.
-        let registry_profile = spec.embedded.as_ref().map_or(
-            harw_registry_defaults::RegistryProfile::Full,
-            |agent| harw_runtime::EntryProfile::for_embedded(agent.rights()).registry_profile,
-        );
+        let registry_profile = spec
+            .embedded
+            .as_ref()
+            .map_or(harw_registry_defaults::RegistryProfile::Full, |agent| {
+                harw_runtime::EntryProfile::for_embedded(agent.rights()).registry_profile
+            });
         let builder = RuntimeAssembly::builder(spec);
         #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
         let builder = builder.remote_child_dispatch(remote_dispatch);
-        #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+        #[cfg(all(
+            target_os = "linux",
+            any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+        ))]
         let builder = builder.embedded_transport(crate::embedded_uia::profiled::gateway_profile());
         let assembly = builder
             .model(ModelSource::Override(Arc::clone(&self.model)))

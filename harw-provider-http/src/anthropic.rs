@@ -469,7 +469,9 @@ fn parse_anthropic_custom_headers(
         let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| ModelError::RequestFailed(INVALID_CUSTOM_HEADERS_ERROR.to_owned()))?;
         if super::transport_header(&name) {
-            return Err(ModelError::RequestFailed(INVALID_CUSTOM_HEADERS_ERROR.to_owned()));
+            return Err(ModelError::RequestFailed(
+                INVALID_CUSTOM_HEADERS_ERROR.to_owned(),
+            ));
         }
         let mut value = reqwest::header::HeaderValue::from_str(value)
             .map_err(|_| ModelError::RequestFailed(INVALID_CUSTOM_HEADERS_ERROR.to_owned()))?;
@@ -1292,10 +1294,11 @@ impl AnthropicMessagesProvider {
             && let Some(sink) = stream_sink
         {
             let mut accumulator = crate::sse::AnthropicStreamAccumulator::default();
-            let body_read = crate::sse::read_sse(response, Some(self.stream_idle_timeout), |frame| {
-                accumulator.push(&frame, Some(sink))
-            })
-            .await;
+            let body_read =
+                crate::sse::read_sse(response, Some(self.stream_idle_timeout), |frame| {
+                    accumulator.push(&frame, Some(sink))
+                })
+                .await;
             let outcome = match body_read {
                 Ok(()) => accumulator.finish()?,
                 // No automatic transport retry after a prefix was displayed.
@@ -3035,9 +3038,10 @@ mod tests {
                 "authorization",
             ),
         ] {
-            let builder = super::super::http_client_for_endpoint("https://api.anthropic.com/v1/messages")
-                .map_err(ctx("http_client"))?
-                .post("https://api.anthropic.com/v1/messages");
+            let builder =
+                super::super::http_client_for_endpoint("https://api.anthropic.com/v1/messages")
+                    .map_err(ctx("http_client"))?
+                    .post("https://api.anthropic.com/v1/messages");
             let request = apply_anthropic_credential(builder, &credential)
                 .map_err(ctx("credential header"))?
                 .build()
@@ -3218,7 +3222,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn respond_preserves_partial_anthropic_stream_without_fabricating_a_limit() -> TestResult {
+    async fn respond_preserves_partial_anthropic_stream_without_fabricating_a_limit() -> TestResult
+    {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::thread;
@@ -3282,7 +3287,10 @@ mod tests {
             assert_eq!(response.stop, expected);
             assert_eq!(response.message.as_deref(), Some("visible prefix"));
             assert_eq!(response.usage.input_tokens, 7);
-            assert_eq!(response.usage.output_tokens, if explicit_limit { 8 } else { 0 });
+            assert_eq!(
+                response.usage.output_tokens,
+                if explicit_limit { 8 } else { 0 }
+            );
             assert!(response.tool_calls.is_empty());
             assert!(response.reasoning.is_none());
         }

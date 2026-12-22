@@ -11,20 +11,22 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use harw_protocol::{
     ClientCaps, PortFuture, ProtocolVersion, RequestEnvelope, ResponseEnvelope,
-    channel::{ClientChannel, ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_CYCLE_START_FEATURE},
-    methods::{
-        METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START, METHOD_SESSION_HELLO,
-    },
+    channel::{ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_CYCLE_START_FEATURE, ClientChannel},
+    methods::{METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START, METHOD_SESSION_HELLO},
     session_wire::{HelloAck, HelloParams, SESSION_WIRE_MINOR},
     uia::{
-        AssistantCapability::{DelegateTasks, Discover, ObserveActivity, ReadConversation, SendMessage},
+        AssistantCapability::{
+            DelegateTasks, Discover, ObserveActivity, ReadConversation, SendMessage,
+        },
         AssistantCycleResult, AssistantCycleStartReply, AssistantCycleStartState,
-        AssistantPresentationSnapshot, AssistantSubmitOutcome, AssistantSubmitRequest, DefinitionRef,
+        AssistantPresentationSnapshot, AssistantSubmitOutcome, AssistantSubmitRequest,
+        DefinitionRef,
     },
 };
 use harw_session_host::{
-    AssistantDeliveryGuard, AssistantDeviceGrant, AssistantGrantAuthority, AssistantJobStatusProvider,
-    AssistantSubmitHorizon, AssistantTrust, HostConfig, HostConnection, HostError, SessionHost,
+    AssistantDeliveryGuard, AssistantDeviceGrant, AssistantGrantAuthority,
+    AssistantJobStatusProvider, AssistantSubmitHorizon, AssistantTrust, HostConfig, HostConnection,
+    HostError, SessionHost,
     approvals::MemoryApprovals,
     canonical_persistent_uia_user_message_id,
     driver::{CancelSignal, DriverFuture, EventSink, Setting, TurnDriver, TurnInput, TurnOutcome},
@@ -33,12 +35,15 @@ use harw_session_host::{
     uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute, PersonalUiaRecord},
     uia_grants::{AssistantMembershipGate, PersonalUiaGrantStore},
 };
-use harw_session_store::{TranscriptStore, trigger::{TriggerJobStatus, TriggerKey}};
+use harw_session_store::{
+    TranscriptStore,
+    trigger::{TriggerJobStatus, TriggerKey},
+};
 use harw_session_ws::{
     Ports, Role, WebSocketStream, WsLimits,
     codec::{Inbound, decode, encode_request},
-    dispatch::{AssistantPresentationPort, CarrierDecisionGate},
     conn::serve_scoped_connection_until,
+    dispatch::{AssistantPresentationPort, CarrierDecisionGate},
 };
 use harw_types::{ModelId, ProviderId, SessionId};
 use serde_json::{Value, json};
@@ -49,7 +54,11 @@ use crate::{PersonalUiaSubmitPort, assistant::Reader, assistant_submission::Moun
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Socket = WebSocketStream<tokio::io::DuplexStream>;
-const CAPS: ClientCaps = ClientCaps { observe: true, steer: true, ..ClientCaps::NONE };
+const CAPS: ClientCaps = ClientCaps {
+    observe: true,
+    steer: true,
+    ..ClientCaps::NONE
+};
 
 struct NoTurns;
 
@@ -58,12 +67,18 @@ impl TurnDriver for NoTurns {
         no_turn()
     }
     fn run_turn(
-        &self, _: TurnInput, _: CancelSignal, _: Arc<dyn EventSink>,
+        &self,
+        _: TurnInput,
+        _: CancelSignal,
+        _: Arc<dyn EventSink>,
     ) -> DriverFuture<'_, TurnOutcome> {
         no_turn()
     }
     fn resume_after_approval(
-        &self, _: &SessionId, _: CancelSignal, _: Arc<dyn EventSink>,
+        &self,
+        _: &SessionId,
+        _: CancelSignal,
+        _: Arc<dyn EventSink>,
     ) -> DriverFuture<'_, TurnOutcome> {
         no_turn()
     }
@@ -91,7 +106,7 @@ impl UserMembershipResolver for Member {
             && identity.device.as_ref() == Some(&member.device)
             && identity.authenticated_node.as_ref() == Some(&member.node)
             && identity.authenticated_key_fingerprint == Some(member.key_fingerprint))
-            .then(|| member.clone()))
+        .then(|| member.clone()))
     }
 }
 
@@ -140,14 +155,19 @@ fn identity(member: &VerifiedUserMembership) -> ClientIdentity {
     let owner = PermissionTier::Owner;
     ClientIdentity {
         principal: Principal::trusted_ingress(
-            PrincipalKind::Human, "device:phone", IngressSurface::Gateway, owner,
+            PrincipalKind::Human,
+            "device:phone",
+            IngressSurface::Gateway,
+            owner,
         ),
         tenant: Some(member.tenant.clone()),
         caps: caps_for_tier(owner),
         device: Some(member.device.clone()),
         authenticated_node: Some(member.node.clone()),
         authenticated_key_fingerprint: Some(member.key_fingerprint),
-        actor: ApprovalActor::Operator { id: "device:phone".into() },
+        actor: ApprovalActor::Operator {
+            id: "device:phone".into(),
+        },
         label: "phone".into(),
         zone: TrustZone::Remote,
         strength: AuthStrength::MutualTls,
@@ -194,10 +214,20 @@ impl Fixture {
             roster.clone(),
         )?);
         grants.grant(
-            &member, None, approved.expires_at,
-            &[Discover, ReadConversation, SendMessage, ObserveActivity, DelegateTasks],
+            &member,
+            None,
+            approved.expires_at,
+            &[
+                Discover,
+                ReadConversation,
+                SendMessage,
+                ObserveActivity,
+                DelegateTasks,
+            ],
         )?;
-        let grant = grants.current_grant(instance, &member)?.ok_or("missing grant")?;
+        let grant = grants
+            .current_grant(instance, &member)?
+            .ok_or("missing grant")?;
         host.install_user_memberships(roster)?;
         host.install_persistent_uia_admission(
             AssistantTrust {
@@ -214,25 +244,28 @@ impl Fixture {
             std::fs::DirBuilder::new().mode(0o700).create(path)?;
         }
         let catalog = Arc::new(PersonalUiaCatalog::open(&catalog_path)?);
-        catalog.compare_and_set(None, &PersonalUiaRecord {
-            created_at: None,
-            lifecycle: Default::default(),
-            instance: instance.key.clone(),
-            coordinator_node: instance.coordinator.node.clone(),
-            coordinator_key: instance.coordinator.key_fingerprint,
-            canonical_session: SessionId::new(),
-            definition: DefinitionRef {
-                id: "fixture".into(),
-                revision: NonZeroU64::MIN,
-                digest: ContentDigest::of(b"fixture"),
+        catalog.compare_and_set(
+            None,
+            &PersonalUiaRecord {
+                created_at: None,
+                lifecycle: Default::default(),
+                instance: instance.key.clone(),
+                coordinator_node: instance.coordinator.node.clone(),
+                coordinator_key: instance.coordinator.key_fingerprint,
+                canonical_session: SessionId::new(),
+                definition: DefinitionRef {
+                    id: "fixture".into(),
+                    revision: NonZeroU64::MIN,
+                    digest: ContentDigest::of(b"fixture"),
+                },
+                config_revision: approved.source.config_revision,
+                model_route: Some(PersonalUiaModelRoute {
+                    provider: ProviderId::try_from_str("fixture-provider")?,
+                    model: ModelId::try_from_str("fixture-model")?,
+                }),
+                profile_policy: None,
             },
-            config_revision: approved.source.config_revision,
-            model_route: Some(PersonalUiaModelRoute {
-                provider: ProviderId::try_from_str("fixture-provider")?,
-                model: ModelId::try_from_str("fixture-model")?,
-            }),
-            profile_policy: None,
-        })?;
+        )?;
         let transcript = Arc::new(TranscriptStore::new(&transcript_path));
         host.install_persistent_uia_writers(catalog, vec![(instance.clone(), transcript)])?;
         assert!(!host.persistent_uia_job_status_available());
@@ -258,14 +291,16 @@ impl Fixture {
         effect: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError> {
         gate(&mut || {
-            self.grants.with_current_delivery(
-                &self.grant.instance,
-                &self.grant.member,
-                self.grant.revision,
-                self.grant.expires_at,
-                DelegateTasks,
-                &mut || effect().map_err(|_| HostError::Revoked),
-            ).map_err(PortError::from)
+            self.grants
+                .with_current_delivery(
+                    &self.grant.instance,
+                    &self.grant.member,
+                    self.grant.revision,
+                    self.grant.expires_at,
+                    DelegateTasks,
+                    &mut || effect().map_err(|_| HostError::Revoked),
+                )
+                .map_err(PortError::from)
         })
     }
 }
@@ -274,7 +309,10 @@ impl Fixture {
 // The grant document alone must never suffice to admit it.
 impl PersonalUiaSubmitPort for Fixture {
     fn submit(
-        &self, _: Arc<HostConnection>, _: AssistantSubmitHorizon, _: AssistantSubmitRequest,
+        &self,
+        _: Arc<HostConnection>,
+        _: AssistantSubmitHorizon,
+        _: AssistantSubmitRequest,
     ) -> PortFuture<'_, AssistantSubmitOutcome> {
         Box::pin(async { Err(PortError::Revoked) })
     }
@@ -284,10 +322,14 @@ impl PersonalUiaSubmitPort for Fixture {
     }
 
     fn cycle_preview(
-        &self, connection: Arc<HostConnection>, source: AssistantOwnerWorkReference,
+        &self,
+        connection: Arc<HostConnection>,
+        source: AssistantOwnerWorkReference,
     ) -> PortFuture<'_, (AssistantCycleOffer, AssistantDeliveryGuard)> {
         Box::pin(async move {
-            self.approved.validate_for(&source).map_err(|_| PortError::NotFound)?;
+            self.approved
+                .validate_for(&source)
+                .map_err(|_| PortError::NotFound)?;
             let (_, guard) = connection.admit_personal_cycle(&source).await?;
             Ok((self.approved.clone(), guard))
         })
@@ -302,13 +344,20 @@ struct OfflinePort {
 
 impl OfflinePort {
     fn gate(&self) -> Result<CarrierDecisionGate, PortError> {
-        self.reader.delivery.as_ref().and_then(|slot| slot.get()).cloned()
+        self.reader
+            .delivery
+            .as_ref()
+            .and_then(|slot| slot.get())
+            .cloned()
             .ok_or(PortError::Revoked)
     }
 }
 
 impl AssistantPresentationPort for OfflinePort {
-    fn presentation(&self, _: AssistantInstanceId) -> PortFuture<'_, AssistantPresentationSnapshot> {
+    fn presentation(
+        &self,
+        _: AssistantInstanceId,
+    ) -> PortFuture<'_, AssistantPresentationSnapshot> {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
@@ -317,7 +366,8 @@ impl AssistantPresentationPort for OfflinePort {
     }
 
     fn cycle_preview(
-        &self, source: AssistantOwnerWorkReference,
+        &self,
+        source: AssistantOwnerWorkReference,
     ) -> PortFuture<'_, PrivateResponse<AssistantCyclePreview>> {
         Box::pin(async move {
             let visit = self.reader.cycle_proof.begin()?;
@@ -335,7 +385,8 @@ impl AssistantPresentationPort for OfflinePort {
     }
 
     fn cycle_start(
-        &self, preview: AssistantCyclePreview,
+        &self,
+        preview: AssistantCyclePreview,
     ) -> PortFuture<'_, PrivateResponse<AssistantCycleStartReply>> {
         Box::pin(async move {
             let offer = self.reader.cycle_proof.consume(&preview)?;
@@ -357,7 +408,9 @@ impl AssistantPresentationPort for OfflinePort {
             }
             Ok(PrivateResponse {
                 value: AssistantCycleStartReply { offer, state },
-                guard: PrivateResponseGuard::new(move |transmit| fixture.authorized(&gate, transmit)),
+                guard: PrivateResponseGuard::new(move |transmit| {
+                    fixture.authorized(&gate, transmit)
+                }),
             })
         })
     }
@@ -381,7 +434,9 @@ impl Client {
         let reader = Reader::new(
             session.clone(),
             fixture.host.clone(),
-            Some(Mount { port: fixture.clone() }),
+            Some(Mount {
+                port: fixture.clone(),
+            }),
             Some(gate.clone()),
         );
         let port: Arc<dyn AssistantPresentationPort> = match endpoint {
@@ -452,8 +507,13 @@ impl Client {
         Ok(client)
     }
 
-    async fn preview(&mut self, approved: &AssistantCycleOffer) -> TestResult<AssistantCyclePreview> {
-        let response = self.rpc("2", METHOD_ASSISTANT_CYCLE_PREVIEW, json!(approved.source)).await?;
+    async fn preview(
+        &mut self,
+        approved: &AssistantCycleOffer,
+    ) -> TestResult<AssistantCyclePreview> {
+        let response = self
+            .rpc("2", METHOD_ASSISTANT_CYCLE_PREVIEW, json!(approved.source))
+            .await?;
         let preview: AssistantCyclePreview =
             serde_json::from_value(response.result.ok_or("preview refused")?)?;
         assert!(preview.offer == *approved);
@@ -472,8 +532,17 @@ async fn cycle_websocket_requires_exact_hello_and_a_real_client_ingress() -> Tes
     let fixture = Fixture::new()?;
     for (caps, features) in [
         (ClientCaps::OBSERVE, vec![ASSISTANT_CYCLE_START_FEATURE]),
-        (ClientCaps { approve: true, ..CAPS }, vec![ASSISTANT_CYCLE_START_FEATURE]),
-        (CAPS, vec![ASSISTANT_CYCLE_START_FEATURE, ASSISTANT_ACTIVITY_FEATURE]),
+        (
+            ClientCaps {
+                approve: true,
+                ..CAPS
+            },
+            vec![ASSISTANT_CYCLE_START_FEATURE],
+        ),
+        (
+            CAPS,
+            vec![ASSISTANT_CYCLE_START_FEATURE, ASSISTANT_ACTIVITY_FEATURE],
+        ),
     ] {
         let mut client = Client::open(&fixture, Endpoint::UnboundReader).await?;
         assert!(client.hello(caps, &features).await?.error.is_some());
@@ -481,7 +550,11 @@ async fn cycle_websocket_requires_exact_hello_and_a_real_client_ingress() -> Tes
     }
     let mut client = Client::negotiated(&fixture, Endpoint::UnboundReader).await?;
     let result = client
-        .rpc("2", METHOD_ASSISTANT_CYCLE_PREVIEW, json!(fixture.approved.source))
+        .rpc(
+            "2",
+            METHOD_ASSISTANT_CYCLE_PREVIEW,
+            json!(fixture.approved.source),
+        )
         .await?;
     assert!(result.error.is_some() && result.result.is_none());
     assert_eq!(fixture.committed.load(Ordering::Acquire), 0);
@@ -496,16 +569,24 @@ async fn cycle_websocket_spends_one_exact_proof_on_its_issuing_carrier() -> Test
     let mut second = Client::negotiated(&fixture, Endpoint::Offline).await?;
     let other = second.preview(&fixture.approved).await?;
     assert!(preview.proof != other.proof);
-    let cross = second.rpc("3", METHOD_ASSISTANT_CYCLE_START, json!(preview)).await?;
+    let cross = second
+        .rpc("3", METHOD_ASSISTANT_CYCLE_START, json!(preview))
+        .await?;
     assert!(cross.error.is_some());
-    let spent = second.rpc("4", METHOD_ASSISTANT_CYCLE_START, json!(other)).await?;
+    let spent = second
+        .rpc("4", METHOD_ASSISTANT_CYCLE_START, json!(other))
+        .await?;
     assert!(spent.error.is_some());
     assert_eq!(fixture.committed.load(Ordering::Acquire), 0);
-    let result = first.rpc("3", METHOD_ASSISTANT_CYCLE_START, json!(preview)).await?;
+    let result = first
+        .rpc("3", METHOD_ASSISTANT_CYCLE_START, json!(preview))
+        .await?;
     let reply: AssistantCycleStartReply = serde_json::from_value(result.result.ok_or("start")?)?;
     reply.validate_for(&preview)?;
     assert!(reply.state == AssistantCycleStartState::Admitted);
-    let repeated = first.rpc("4", METHOD_ASSISTANT_CYCLE_START, json!(preview)).await?;
+    let repeated = first
+        .rpc("4", METHOD_ASSISTANT_CYCLE_START, json!(preview))
+        .await?;
     assert!(repeated.error.is_some());
     assert_eq!(fixture.committed.load(Ordering::Acquire), 1);
     first.disconnect().await?;
@@ -517,7 +598,9 @@ async fn cycle_websocket_does_not_transfer_a_committed_proof_after_lost_ack() ->
     let fixture = Fixture::new()?;
     let mut client = Client::negotiated(&fixture, Endpoint::LoseAck).await?;
     let preview = client.preview(&fixture.approved).await?;
-    client.send("3", METHOD_ASSISTANT_CYCLE_START, json!(preview)).await?;
+    client
+        .send("3", METHOD_ASSISTANT_CYCLE_START, json!(preview))
+        .await?;
     tokio::time::timeout(Duration::from_secs(5), fixture.before_ack.notified()).await?;
     drop(client.socket);
     fixture.release.notify_one();
@@ -526,7 +609,9 @@ async fn cycle_websocket_does_not_transfer_a_committed_proof_after_lost_ack() ->
 
     let mut fresh = Client::negotiated(&fixture, Endpoint::Offline).await?;
     let _fresh_preview = fresh.preview(&fixture.approved).await?;
-    let replay = fresh.rpc("3", METHOD_ASSISTANT_CYCLE_START, json!(preview)).await?;
+    let replay = fresh
+        .rpc("3", METHOD_ASSISTANT_CYCLE_START, json!(preview))
+        .await?;
     assert!(replay.error.is_some());
     assert_eq!(fixture.committed.load(Ordering::Acquire), 1);
     fresh.disconnect().await
@@ -537,8 +622,12 @@ async fn cycle_websocket_rechecks_the_device_grant_after_preview() -> TestResult
     let fixture = Fixture::new()?;
     let mut client = Client::negotiated(&fixture, Endpoint::Offline).await?;
     let preview = client.preview(&fixture.approved).await?;
-    fixture.grants.revoke(&fixture.grant.member.device, fixture.grant.revision)?;
-    let result = client.rpc("3", METHOD_ASSISTANT_CYCLE_START, json!(preview)).await?;
+    fixture
+        .grants
+        .revoke(&fixture.grant.member.device, fixture.grant.revision)?;
+    let result = client
+        .rpc("3", METHOD_ASSISTANT_CYCLE_START, json!(preview))
+        .await?;
     assert!(result.error.is_some() && result.result.is_none());
     assert_eq!(fixture.committed.load(Ordering::Acquire), 0);
     client.disconnect().await

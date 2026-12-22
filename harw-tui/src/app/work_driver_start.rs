@@ -190,7 +190,10 @@ impl StartState {
             );
             return true;
         }
-        if matches!(session.mode(), InteractionMode::Plan | InteractionMode::Explore) {
+        if matches!(
+            session.mode(),
+            InteractionMode::Plan | InteractionMode::Explore
+        ) {
             return changed;
         }
         let Some(spawn) = session.spawn_context() else {
@@ -200,9 +203,9 @@ impl StartState {
             return changed;
         }
         if !spawn
-                .sandbox
-                .permissions()
-                .contains(Permission::ExecuteProcess)
+            .sandbox
+            .permissions()
+            .contains(Permission::ExecuteProcess)
             || !matches!(
                 &spawn.approval_actor,
                 Some(actor @ ApprovalActor::Operator { .. })
@@ -211,7 +214,10 @@ impl StartState {
             || find_executor(session, &name).is_none()
         {
             if self.reviewed.take().is_some() {
-                app.push_line(Role::System, "WorkDriver approval is unavailable for this plan.");
+                app.push_line(
+                    Role::System,
+                    "WorkDriver approval is unavailable for this plan.",
+                );
                 return true;
             }
             return changed;
@@ -320,7 +326,9 @@ impl StartState {
         gateway: &mut dyn ChatGateway,
         key: crossterm::event::KeyEvent,
     ) -> bool {
-        let Some(pending) = self.pending.as_ref() else { return false };
+        let Some(pending) = self.pending.as_ref() else {
+            return false;
+        };
         if !approval_unobstructed(app) {
             return false;
         }
@@ -345,7 +353,9 @@ impl StartState {
         gateway: &mut dyn ChatGateway,
         decision: StartDecision,
     ) {
-        let Some(pending) = self.pending.take() else { return };
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
         app.pending_approval_dialog = None;
         let request = pending.prompt.request().clone();
         let call = pending.prompt.call().clone();
@@ -399,16 +409,25 @@ impl StartState {
             || session.id() != ctx.session_id()
             || !session.spawn_context().is_some_and(|spawn| {
                 &spawn.sandbox == ctx.sandbox()
-                    && spawn.sandbox.permissions().contains(Permission::ExecuteProcess)
+                    && spawn
+                        .sandbox
+                        .permissions()
+                        .contains(Permission::ExecuteProcess)
                     && matches!(&spawn.approval_actor, Some(actor @ ApprovalActor::Operator { .. })
                         if Some(actor) == pending.principal.approval_actor().as_ref())
             })
         {
             return;
         }
-        let Some(executor) = find_executor(session, &call.name) else { return };
-        let Some(launcher) = self.launcher.clone() else { return };
-        let Some(runtime) = local_runtime(app) else { return };
+        let Some(executor) = find_executor(session, &call.name) else {
+            return;
+        };
+        let Some(launcher) = self.launcher.clone() else {
+            return;
+        };
+        let Some(runtime) = local_runtime(app) else {
+            return;
+        };
         let review = runtime.op_context(
             ServiceSurface::ModelTool,
             ctx.session_id().clone(),

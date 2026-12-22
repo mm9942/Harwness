@@ -56,8 +56,7 @@ use harw_project_discovery::ProjectContext;
 use harw_registry_defaults::embedded_agents::builtin_agent_definitions;
 use harw_registry_defaults::profile::{
     HostPermitWiring, IdentityOverrides, InstructionSource, NamedInstruction,
-    assemble_registry_with_named_context,
-    composition_tools_for_role, profile_for_role, role_names,
+    assemble_registry_with_named_context, composition_tools_for_role, profile_for_role, role_names,
 };
 
 use crate::approval::ApprovalChain;
@@ -1209,12 +1208,20 @@ impl RuntimeChildRegistryFactory {
 
     #[cfg(test)]
     fn skill_context_for_role(&self, role: &str) -> Result<Vec<String>, AgentSpawnError> {
-        Ok(self.named_context_for_role(role)?.into_iter().map(|entry| entry.body).collect())
+        Ok(self
+            .named_context_for_role(role)?
+            .into_iter()
+            .map(|entry| entry.body)
+            .collect())
     }
 
     #[cfg(test)]
     fn skill_fragments_for_role(&self, role: &str) -> Result<Vec<String>, AgentSpawnError> {
-        Ok(self.named_skills_for_role(role)?.into_iter().map(|entry| entry.body).collect())
+        Ok(self
+            .named_skills_for_role(role)?
+            .into_iter()
+            .map(|entry| entry.body)
+            .collect())
     }
 
     /// PL-100 WP 1.5 (PL-97 §8.1): der Skill-Injektor einer Kind-Sitzung von
@@ -2355,10 +2362,12 @@ impl RuntimeChildRegistryFactory {
             // Instruktionsfragmente (leer ohne Skill-Katalog). Runde 7,
             // Teil M: rollenspezifische Regeln (Game Master) stehen davor.
             let mut fragments = self.named_context_for_role(role)?;
-            if let Some(prompt) =
-                harw_registry_defaults::embedded_agents::builtin_role_prompt(role)
+            if let Some(prompt) = harw_registry_defaults::embedded_agents::builtin_role_prompt(role)
             {
-                fragments.insert(0, NamedInstruction::new(InstructionSource::BuiltinRole, prompt.to_owned()));
+                fragments.insert(
+                    0,
+                    NamedInstruction::new(InstructionSource::BuiltinRole, prompt.to_owned()),
+                );
             }
             // Plan R9, Teil B: die Arbeitsanweisung eines
             // benutzerdefinierten Agenten (aus seiner IR:
@@ -2368,10 +2377,13 @@ impl RuntimeChildRegistryFactory {
                 .get(role)
                 .and_then(|wiring| wiring.instructions.as_deref())
             {
-                fragments.insert(0, NamedInstruction::new(
-                    InstructionSource::AgentInstructions,
-                    format!("# Arbeitsanweisung ({role})\n{instructions}"),
-                ));
+                fragments.insert(
+                    0,
+                    NamedInstruction::new(
+                        InstructionSource::AgentInstructions,
+                        format!("# Arbeitsanweisung ({role})\n{instructions}"),
+                    ),
+                );
             }
             // #22 Welle 1B: `job.goal_kind` und `spawn.workspace_hint`
             // der IR als Auftragsrahmen des Kindes.
@@ -2380,7 +2392,10 @@ impl RuntimeChildRegistryFactory {
                 .get(role)
                 .and_then(|ir| spawn_metadata_note(role, ir))
             {
-                fragments.push(NamedInstruction::new(InstructionSource::SpawnContract, note));
+                fragments.push(NamedInstruction::new(
+                    InstructionSource::SpawnContract,
+                    note,
+                ));
             }
             fragments
         };
@@ -2422,22 +2437,21 @@ impl RuntimeChildRegistryFactory {
         // benutzerdefinierten Agenten — mit den Rechten seines Manifests.
         // Ein reiner Schnitt: nie mehr als das Profil.
         let granted = self.granted_for(role, profile);
-        let assembled =
-            assemble_registry_with_named_context(
-                profile,
-                &self.project,
-                overrides,
-                child_chain.mode().clone(),
-                &granted,
-                None,
-                &self.sandbox_profile,
-                self.host_permit_wiring.clone(),
-                named_context,
-            )
-            .map_err(|error| AgentSpawnError {
-                kind: Default::default(),
-                message: format!("could not assemble child registry for role '{role}': {error}"),
-            })?;
+        let assembled = assemble_registry_with_named_context(
+            profile,
+            &self.project,
+            overrides,
+            child_chain.mode().clone(),
+            &granted,
+            None,
+            &self.sandbox_profile,
+            self.host_permit_wiring.clone(),
+            named_context,
+        )
+        .map_err(|error| AgentSpawnError {
+            kind: Default::default(),
+            message: format!("could not assemble child registry for role '{role}': {error}"),
+        })?;
         // `install_over_default`, nicht `install`:
         // `assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_and_permits`
         // hat die `DefaultApprovalPolicy` über `child_chain.mode()` bereits
@@ -3075,22 +3089,21 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
             ceiling,
         };
 
-        let assembled =
-            assemble_registry_with_named_context(
-                profile,
-                &self.project,
-                overrides,
-                child_chain.mode().clone(),
-                &profile.required_permissions(),
-                Some(access),
-                &harw_sandbox::SandboxProfile::Strict,
-                None,
-                named_context,
-            )
-            .map_err(|error| AgentSpawnError {
-                kind: Default::default(),
-                message: format!("could not assemble child registry for role '{role}': {error}"),
-            })?;
+        let assembled = assemble_registry_with_named_context(
+            profile,
+            &self.project,
+            overrides,
+            child_chain.mode().clone(),
+            &profile.required_permissions(),
+            Some(access),
+            &harw_sandbox::SandboxProfile::Strict,
+            None,
+            named_context,
+        )
+        .map_err(|error| AgentSpawnError {
+            kind: Default::default(),
+            message: format!("could not assemble child registry for role '{role}': {error}"),
+        })?;
         // `install_over_default`: siehe Begründung in `build_registry`.
         let registry_builder = self
             .with_deferred_job_submitter(child_chain.install_over_default(assembled.registry))
@@ -3441,7 +3454,9 @@ pub fn skill_instruction_fragments_with_index(
     skill_names: &[String],
 ) -> RuntimeResult<Vec<String>> {
     Ok(named_skills(config, skill_roots, index, skill_names)?
-        .into_iter().map(|entry| entry.body).collect())
+        .into_iter()
+        .map(|entry| entry.body)
+        .collect())
 }
 
 fn bound_skill(snapshot: &SkillRuntimeSnapshot) -> NamedInstruction {
@@ -3509,8 +3524,12 @@ pub fn root_skill_fragments(
     root_ir: Option<&ExecutableAgentIr>,
     legacy_agent: Option<&str>,
 ) -> RuntimeResult<Vec<String>> {
-    Ok(root_named_skills(config, skill_roots, index, root_ir, legacy_agent)?
-        .into_iter().map(|entry| entry.body).collect())
+    Ok(
+        root_named_skills(config, skill_roots, index, root_ir, legacy_agent)?
+            .into_iter()
+            .map(|entry| entry.body)
+            .collect(),
+    )
 }
 
 pub(crate) fn root_named_skills(

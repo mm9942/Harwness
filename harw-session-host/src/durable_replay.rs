@@ -143,7 +143,11 @@ impl DurableTranscripts {
 
 impl TranscriptSource for DurableTranscripts {
     fn session_file(
-        &self, session: &SessionId, item: &harw_types::ItemId, index: u32, head: u64,
+        &self,
+        session: &SessionId,
+        item: &harw_types::ItemId,
+        index: u32,
+        head: u64,
     ) -> Result<crate::replay::SessionFileOccurrence, HostError> {
         self.inner.session_file(session, item, index, head)
     }

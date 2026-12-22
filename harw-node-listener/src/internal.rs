@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::{Future, Ready, ready};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -490,7 +490,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn normal_upgraded_task_drop_wakes_all_carrier_waiters() -> Result<(), Box<dyn std::error::Error>> {
+    async fn normal_upgraded_task_drop_wakes_all_carrier_waiters()
+    -> Result<(), Box<dyn std::error::Error>> {
         let (task, lifetime) = watch::channel(());
         let lifetime = AdmissionLifetime::Upgraded(lifetime);
         assert!(lifetime.is_live());
@@ -499,7 +500,8 @@ mod tests {
                 tokio::task::yield_now().await;
                 drop(task);
             })
-        }).await?;
+        })
+        .await?;
         assert!(!lifetime.is_live());
         tokio::time::timeout(Duration::from_secs(2), lifetime.retired()).await?;
         Ok(())
@@ -524,7 +526,8 @@ mod tests {
                 assert!(!policy.admits(&node, [1; 32]));
                 allowed.store(true, Ordering::Release);
             });
-        }).await?;
+        })
+        .await?;
         assert!(!policy.admits(&node, [1; 32]));
         Ok(())
     }

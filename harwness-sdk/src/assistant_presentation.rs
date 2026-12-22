@@ -5,19 +5,19 @@ pub use dod_reader::DodReader;
 mod endpoint;
 mod session_context;
 pub use endpoint::EndpointVisit;
-mod persona_revision;
 mod inbox;
-mod permissions;
-mod setup;
-mod planning;
-mod outreach;
-mod scheduling;
-mod workbench;
 mod learning;
-mod memory;
-mod recovery;
 mod lifecycle;
+mod memory;
+mod outreach;
+mod permissions;
+mod persona_revision;
+mod planning;
+mod recovery;
+mod scheduling;
 mod settings;
+mod setup;
+mod workbench;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,10 +28,10 @@ use harw_session_remote::{
 };
 
 use crate::{
-    AssistantActivityReference, AssistantActivityStatus, AssistantConversation, AssistantWorkDriverReference, AssistantWorkDriverStatus,
-    AssistantHistoryReader, AssistantInstanceRef,
-    AssistantPresentationSnapshot, AssistantSubmitReceipt, AssistantSubmitStatus,
-    ConnectionProfile, DiscoveryPage, DiscoveryRequest, NodeContext,
+    AssistantActivityReference, AssistantActivityStatus, AssistantConversation,
+    AssistantHistoryReader, AssistantInstanceRef, AssistantPresentationSnapshot,
+    AssistantSubmitReceipt, AssistantSubmitStatus, AssistantWorkDriverReference,
+    AssistantWorkDriverStatus, ConnectionProfile, DiscoveryPage, DiscoveryRequest, NodeContext,
     PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind, RemoteConnectError,
     RemoteConnectErrorKind, SdkError,
 };
@@ -45,7 +45,11 @@ pub struct AssistantPresentationClient {
 
 impl AssistantPresentationClient {
     pub(crate) fn new(context: NodeContext, profile: ConnectionProfile) -> Self {
-        Self { context, profile, managed: None }
+        Self {
+            context,
+            profile,
+            managed: None,
+        }
     }
 
     /// Require the signed Client Onion route for this client and its existing
@@ -53,7 +57,10 @@ impl AssistantPresentationClient {
     pub fn with_managed_rollover(mut self, owner: Arc<MountedRollover>) -> crate::Result<Self> {
         if !owner.matches_profile(&self.profile.0)
             || !owner.matches_recipient(self.context.rollover_identity())
-            || self.managed.as_ref().is_some_and(|selected| !Arc::ptr_eq(selected, &owner))
+            || self
+                .managed
+                .as_ref()
+                .is_some_and(|selected| !Arc::ptr_eq(selected, &owner))
         {
             return Err(SdkError::from_rollover(crate::RolloverError::Scope));
         }
@@ -84,9 +91,13 @@ impl AssistantPresentationClient {
         let _stop = cancellation.clone().drop_guard();
         let channel = self.connect(expected, &cancellation).await?;
         if channel.coordinator_epoch() != expected.coordinator.epoch.get() {
-            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
+            return Err(SdkError::RemoteCall(
+                RemoteCallErrorKind::AssistantCoordinatorChanged,
+            ));
         }
-        channel.presentation(expected, &cancellation).await
+        channel
+            .presentation(expected, &cancellation)
+            .await
             .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
@@ -120,9 +131,9 @@ impl AssistantPresentationClient {
     }
 
     fn validate_target(&self, expected: &AssistantInstanceRef) -> crate::Result<()> {
-        expected.validate().map_err(|_| {
-            SdkError::invalid("assistant", "invalid selected Assistant reference")
-        })?;
+        expected
+            .validate()
+            .map_err(|_| SdkError::invalid("assistant", "invalid selected Assistant reference"))?;
         if expected.coordinator.node.as_str() != self.profile.node_id()
             || node_key_fingerprint(self.profile.public_key())
                 != Some(expected.coordinator.key_fingerprint)
@@ -139,9 +150,9 @@ impl AssistantPresentationClient {
         &self,
         selection: &'selection PersonalUiaSelection,
     ) -> crate::Result<AssistantHistoryReader<'selection>> {
-        let selected = selection.presentation().ok_or_else(|| {
-            SdkError::invalid("assistant", "no selected Assistant")
-        })?;
+        let selected = selection
+            .presentation()
+            .ok_or_else(|| SdkError::invalid("assistant", "no selected Assistant"))?;
         let (channel, stop) = self.history_channel(selected).await?;
         Ok(AssistantHistoryReader::new(channel, selected, stop))
     }
@@ -155,17 +166,22 @@ impl AssistantPresentationClient {
         &self,
         selection: &PersonalUiaSelection,
     ) -> crate::Result<crate::AssistantHistoryVisit> {
-        let selected = selection.presentation().ok_or_else(|| {
-            SdkError::invalid("assistant", "no selected Assistant")
-        })?;
+        let selected = selection
+            .presentation()
+            .ok_or_else(|| SdkError::invalid("assistant", "no selected Assistant"))?;
         let (channel, stop) = self.history_channel(selected).await?;
-        Ok(crate::AssistantHistoryVisit::new(channel, selection, selected, stop))
+        Ok(crate::AssistantHistoryVisit::new(
+            channel, selection, selected, stop,
+        ))
     }
 
     async fn history_channel(
         &self,
         selected: &AssistantPresentationSnapshot,
-    ) -> crate::Result<(harw_session_remote::AssistantHistoryConnection, ConnectCancellation)> {
+    ) -> crate::Result<(
+        harw_session_remote::AssistantHistoryConnection,
+        ConnectCancellation,
+    )> {
         self.validate_target(&selected.instance)?;
         let cancellation = ConnectCancellation::new();
         let stop = cancellation.clone().drop_guard();
@@ -184,7 +200,9 @@ impl AssistantPresentationClient {
             }
         };
         if channel.coordinator_epoch() != selected.instance.coordinator.epoch.get() {
-            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
+            return Err(SdkError::RemoteCall(
+                RemoteCallErrorKind::AssistantCoordinatorChanged,
+            ));
         }
         Ok((channel, stop.disarm()))
     }
@@ -195,9 +213,9 @@ impl AssistantPresentationClient {
         &self,
         selection: &'selection PersonalUiaSelection,
     ) -> crate::Result<AssistantConversation<'selection>> {
-        let selected = selection.presentation().ok_or_else(|| {
-            SdkError::invalid("assistant", "no selected Assistant")
-        })?;
+        let selected = selection
+            .presentation()
+            .ok_or_else(|| SdkError::invalid("assistant", "no selected Assistant"))?;
         self.validate_target(&selected.instance)?;
         let cancellation = ConnectCancellation::new();
         let stop = cancellation.clone().drop_guard();
@@ -216,9 +234,16 @@ impl AssistantPresentationClient {
             }
         };
         if channel.coordinator_epoch() != selected.instance.coordinator.epoch.get() {
-            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
+            return Err(SdkError::RemoteCall(
+                RemoteCallErrorKind::AssistantCoordinatorChanged,
+            ));
         }
-        Ok(AssistantConversation::new(channel, selected, selection.receipt_selection(), stop.disarm()))
+        Ok(AssistantConversation::new(
+            channel,
+            selected,
+            selection.receipt_selection(),
+            stop.disarm(),
+        ))
     }
 
     /// Fetch one owner-reviewed cycle offer for an original completed receipt
@@ -313,12 +338,15 @@ impl AssistantPresentationClient {
                 return Err(error);
             }
         };
-        channel.lookup_receipt(
-            &selected.instance,
-            selected.config_revision,
-            receipt.remote(),
-            &cancellation,
-        ).await.map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+        channel
+            .lookup_receipt(
+                &selected.instance,
+                selected.config_revision,
+                receipt.remote(),
+                &cancellation,
+            )
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
     /// Read one explicitly selected background-work occurrence over a fresh
@@ -485,7 +513,8 @@ impl AssistantPresentationClient {
             return Ok(PersonalUiaUpdate::Superseded);
         };
         match self.presentation(&expected).await {
-            Ok(snapshot) => selection.refresh(ticket, snapshot)
+            Ok(snapshot) => selection
+                .refresh(ticket, snapshot)
                 .map_err(|_| SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
             Err(error) => {
                 if loses_selection(&error) {

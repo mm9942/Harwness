@@ -62,9 +62,15 @@ impl NodeContext {
 
     /// Internal platform composition using an already enrolled transport signer.
     /// Remote pins and their verification are identical to the regular constructor.
-    #[cfg(any(feature = "operator-command-shared-carrier", feature = "terminal-shared-carrier"))]
+    #[cfg(any(
+        feature = "operator-command-shared-carrier",
+        feature = "terminal-shared-carrier"
+    ))]
     #[doc(hidden)]
-    pub fn from_transport_node(local: LocalNode, trusted_profiles: &[ConnectionProfile]) -> Result<Self> {
+    pub fn from_transport_node(
+        local: LocalNode,
+        trusted_profiles: &[ConnectionProfile],
+    ) -> Result<Self> {
         Self::new(NodeCredentials(local), trusted_profiles)
     }
 
@@ -78,7 +84,10 @@ impl NodeContext {
         Self::new(NodeCredentials(local), trusted_profiles)
     }
 
-    #[cfg(any(feature = "operator-command-shared-carrier", feature = "terminal-shared-carrier"))]
+    #[cfg(any(
+        feature = "operator-command-shared-carrier",
+        feature = "terminal-shared-carrier"
+    ))]
     pub(crate) fn shared_carrier_identity(&self) -> (&LocalNode, &dyn NodeVerifier) {
         (&self.local, self.verifier.as_ref())
     }
@@ -197,21 +206,31 @@ impl NodeContext {
     /// Select a pinned client-plane node for independently admitted human commands.
     /// The selected connection profile must declare an Onion locator and match the context pin.
     #[cfg(feature = "operator-command")]
-    pub fn operator_commands(&self, profile: &ConnectionProfile) -> Result<crate::OperatorCommandClient> {
+    pub fn operator_commands(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Result<crate::OperatorCommandClient> {
         if profile.0.onion().is_none() {
             return Err(SdkError::RemoteConnect(RemoteConnectError::new(
-                RemoteConnectStage::Configuration, RemoteConnectErrorKind::MissingRoute,
+                RemoteConnectStage::Configuration,
+                RemoteConnectErrorKind::MissingRoute,
             )));
         }
         DirectConnector::new(self.local.clone(), self.verifier.clone())
-            .validate_profile_pin(&profile.0).map_err(RemoteConnectError::from_remote)?;
+            .validate_profile_pin(&profile.0)
+            .map_err(RemoteConnectError::from_remote)?;
         let source = crate::operator_command::ReceiptSource::new(
             profile.node_id(),
             node_key_fingerprint(profile.public_key()).ok_or_else(pin_mismatch)?,
             self.local.node_id().as_str(),
             node_key_fingerprint(&self.local.identity.public_key).ok_or_else(pin_mismatch)?,
-        ).map_err(|_| pin_mismatch())?;
-        Ok(crate::operator_command::OperatorCommandClient::new(self.clone(), profile.clone(), source))
+        )
+        .map_err(|_| pin_mismatch())?;
+        Ok(crate::operator_command::OperatorCommandClient::new(
+            self.clone(),
+            profile.clone(),
+            source,
+        ))
     }
 
     /// Selects one pinned Onion node and this context's enrolled identity for
@@ -231,7 +250,10 @@ impl NodeContext {
         DirectConnector::new(self.local.clone(), self.verifier.clone())
             .validate_profile_pin(&profile.0)
             .map_err(RemoteConnectError::from_remote)?;
-        Ok(crate::terminal::TerminalClient::new(self.clone(), profile.clone()))
+        Ok(crate::terminal::TerminalClient::new(
+            self.clone(),
+            profile.clone(),
+        ))
     }
 
     /// Select an isolated DoD client for this reviewed Onion profile.
@@ -262,13 +284,17 @@ impl NodeContext {
     ) -> Result<crate::AssistantPresentationClient> {
         if profile.0.onion().is_none() {
             return Err(SdkError::RemoteConnect(RemoteConnectError::new(
-                RemoteConnectStage::Configuration, RemoteConnectErrorKind::MissingRoute,
+                RemoteConnectStage::Configuration,
+                RemoteConnectErrorKind::MissingRoute,
             )));
         }
         DirectConnector::new(self.local.clone(), self.verifier.clone())
             .validate_profile_pin(&profile.0)
             .map_err(RemoteConnectError::from_remote)?;
-        Ok(crate::AssistantPresentationClient::new(self.clone(), profile.clone()))
+        Ok(crate::AssistantPresentationClient::new(
+            self.clone(),
+            profile.clone(),
+        ))
     }
 
     /// Select a pinned Onion publisher for independently granted Cloud Files.
@@ -279,11 +305,13 @@ impl NodeContext {
     pub fn cloud_files(&self, profile: &ConnectionProfile) -> Result<crate::CloudFilesClient> {
         if profile.0.onion().is_none() {
             return Err(SdkError::RemoteConnect(RemoteConnectError::new(
-                RemoteConnectStage::Configuration, RemoteConnectErrorKind::MissingRoute,
+                RemoteConnectStage::Configuration,
+                RemoteConnectErrorKind::MissingRoute,
             )));
         }
         DirectConnector::new(self.local.clone(), self.verifier.clone())
-            .validate_profile_pin(&profile.0).map_err(RemoteConnectError::from_remote)?;
+            .validate_profile_pin(&profile.0)
+            .map_err(RemoteConnectError::from_remote)?;
         Ok(crate::CloudFilesClient::new(profile.clone(), self.clone()))
     }
 
@@ -296,12 +324,14 @@ impl NodeContext {
             ))
         })?;
         match runtime.as_ref() {
-            OnionRuntime::Configured { config, connector } => connector
-                .get_or_try_init(|| async {
-                    OnionConnector::launch(self.local.clone(), self.verifier.clone(), config)
-                        .map_err(RemoteConnectError::from_remote)
-                })
-                .await,
+            OnionRuntime::Configured { config, connector } => {
+                connector
+                    .get_or_try_init(|| async {
+                        OnionConnector::launch(self.local.clone(), self.verifier.clone(), config)
+                            .map_err(RemoteConnectError::from_remote)
+                    })
+                    .await
+            }
             #[cfg(all(unix, feature = "fleet", feature = "operator-command-shared-carrier"))]
             OnionRuntime::Existing(connector) => Ok(connector),
         }

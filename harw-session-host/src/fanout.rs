@@ -286,10 +286,16 @@ impl AttachmentQueue {
         incomplete_notice: FrameEnvelope,
         mut incomplete: bool,
     ) -> bool {
-        let (Some(ready), Some(notice)) = (Entry::initial(ready), Entry::initial(incomplete_notice)) else {
+        let (Some(ready), Some(notice)) =
+            (Entry::initial(ready), Entry::initial(incomplete_notice))
+        else {
             return false;
         };
-        let Some(mut after_tail) = trailing.into_iter().map(Entry::initial).collect::<Option<VecDeque<_>>>() else {
+        let Some(mut after_tail) = trailing
+            .into_iter()
+            .map(Entry::initial)
+            .collect::<Option<VecDeque<_>>>()
+        else {
             return false;
         };
         let trailing_count = after_tail.len() + 1;
@@ -547,7 +553,9 @@ impl AttachmentQueue {
     /// Frames queued and not yet delivered.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.lock().map_or(0, |state| state.initial.len() + state.queue.len())
+        self.inner
+            .lock()
+            .map_or(0, |state| state.initial.len() + state.queue.len())
     }
 
     /// True when no frame is waiting for delivery.
@@ -774,12 +782,23 @@ mod tests {
             1,
             [env(2, SessionFrame::ApprovalRequested(approval))?],
             [],
-            env(2, SessionFrame::Presence { attached: Vec::new() })?,
+            env(
+                2,
+                SessionFrame::Presence {
+                    attached: Vec::new()
+                }
+            )?,
             env(2, SessionFrame::Heartbeat)?,
             false,
         ));
-        assert_eq!(queue.push(env(3, SessionFrame::Heartbeat)?), PushOutcome::Queued);
-        assert_eq!(queue.push(env(4, SessionFrame::Heartbeat)?), PushOutcome::Lagged);
+        assert_eq!(
+            queue.push(env(3, SessionFrame::Heartbeat)?),
+            PushOutcome::Queued
+        );
+        assert_eq!(
+            queue.push(env(4, SessionFrame::Heartbeat)?),
+            PushOutcome::Lagged
+        );
         assert_eq!(next_live(&mut stream).await?.0, 1);
         assert!(matches!(
             next_live(&mut stream).await?.1,
@@ -803,12 +822,18 @@ mod tests {
         use harw_types::{ApprovalId, ReviewDecision, RiskLevel, WorkId};
         use std::collections::HashMap;
 
-        let (queue, mut stream) = attachment(sid()?, StreamProfile::Compact, QueueLimits::default());
+        let (queue, mut stream) =
+            attachment(sid()?, StreamProfile::Compact, QueueLimits::default());
         assert!(queue.finish_attach(
             0,
             [],
             [],
-            env(1, SessionFrame::Presence { attached: Vec::new() })?,
+            env(
+                1,
+                SessionFrame::Presence {
+                    attached: Vec::new()
+                }
+            )?,
             env(1, SessionFrame::Heartbeat)?,
             false,
         ));
@@ -818,7 +843,10 @@ mod tests {
             work_id: WorkId::new(),
             kind: ApprovalKind::Patch {
                 turn_id: tid("turn-large-approval")?,
-                changes: HashMap::from([("notes.txt".into(), "x".repeat(MAX_ATTACH_ENVELOPE_BYTES))]),
+                changes: HashMap::from([(
+                    "notes.txt".into(),
+                    "x".repeat(MAX_ATTACH_ENVELOPE_BYTES),
+                )]),
             },
             summary: "Review the proposed patch".into(),
             risk: RiskLevel::Medium,
@@ -830,10 +858,19 @@ mod tests {
         assert!(frame_bytes(&oversized) > MAX_ATTACH_ENVELOPE_BYTES);
         assert!(frame_bytes(&oversized) < QueueLimits::default().max_bytes);
         assert_eq!(queue.push(oversized), PushOutcome::Queued);
-        assert_eq!(queue.push(env(3, SessionFrame::Heartbeat)?), PushOutcome::Queued);
+        assert_eq!(
+            queue.push(env(3, SessionFrame::Heartbeat)?),
+            PushOutcome::Queued
+        );
 
-        assert!(matches!(next_live(&mut stream).await?.1, SessionFrame::Presence { .. }));
-        let notice = stream.recv().await.ok_or("incomplete approval notice missing")?;
+        assert!(matches!(
+            next_live(&mut stream).await?.1,
+            SessionFrame::Presence { .. }
+        ));
+        let notice = stream
+            .recv()
+            .await
+            .ok_or("incomplete approval notice missing")?;
         assert_eq!(notice.session_id, sid()?);
         assert_eq!(notice.cursor, at(2));
         assert!(frame_bytes(&notice) <= MAX_ATTACH_ENVELOPE_BYTES);
@@ -842,7 +879,10 @@ mod tests {
             SessionFrame::Session(SessionEvent::SessionError { session_id, message, retryable: true })
                 if session_id == notice.session_id && message == APPROVAL_REPLAY_INCOMPLETE_NOTICE
         ));
-        assert!(matches!(next_live(&mut stream).await?, (3, SessionFrame::Heartbeat)));
+        assert!(matches!(
+            next_live(&mut stream).await?,
+            (3, SessionFrame::Heartbeat)
+        ));
         assert!(!queue.is_closed());
         Ok(())
     }

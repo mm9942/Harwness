@@ -151,7 +151,11 @@ pub(super) fn live_reasoning_lines(
         .collect()
 }
 
-pub(super) fn handle_turn_event(app: &mut ChatApp, state: &mut TurnEventState, event: TurnEvent) -> bool {
+pub(super) fn handle_turn_event(
+    app: &mut ChatApp,
+    state: &mut TurnEventState,
+    event: TurnEvent,
+) -> bool {
     crate::i18n::with_language(app.language, || handle_turn_event_scoped(app, state, event))
 }
 
@@ -431,7 +435,8 @@ pub(super) fn handle_turn_event_scoped(
                 threshold_tokens,
                 reserve_tokens,
             );
-            app.session_controller.record_request_diagnostics(diagnostics);
+            app.session_controller
+                .record_request_diagnostics(diagnostics);
             // Die Werte der Statuszeile liest weiterhin der Agenten-Monitor
             // (Bus); hier nur ein Redraw-Anstoß.
             app.drain_agent_events();
@@ -470,7 +475,10 @@ pub(super) fn handle_turn_event_scoped(
             state.last_commentary_text = Some(text);
             true
         }
-        TurnEvent::ItemAdded { item: TurnItem::BackgroundResult(item), .. } => {
+        TurnEvent::ItemAdded {
+            item: TurnItem::BackgroundResult(item),
+            ..
+        } => {
             app.push_background_result(&item.result);
             true
         }

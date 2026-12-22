@@ -3,8 +3,8 @@
 use harw_protocol::e2ee::child_info::SealedChildInfo;
 use harw_session_remote::endpoint_credentials::{
     ChildInfoDestination as SealedChildInfoAdmission, ChildInfoTranscriptReference,
-    EndpointCredentialError, SealedControlOpenError, SealedDeliveryError,
-    SealedDeliveryLedger, SealedRecipientKey, authenticate_child_info,
+    EndpointCredentialError, SealedControlOpenError, SealedDeliveryError, SealedDeliveryLedger,
+    SealedRecipientKey, authenticate_child_info,
 };
 use harw_types::{ContentDigest, SessionId};
 
@@ -56,7 +56,13 @@ pub(super) fn receive_sealed_child_info(
 ) -> Result<(), SealedChildInfoDeliveryError> {
     use SealedChildInfoDeliveryError::{Invalid, NotAdmitted, Uncertain};
 
-    let SealedChildInfoIngress { bytes, admitted, key, deliveries, now_ms } = ingress;
+    let SealedChildInfoIngress {
+        bytes,
+        admitted,
+        key,
+        deliveries,
+        now_ms,
+    } = ingress;
     if !current_grant() {
         return Err(NotAdmitted);
     }
@@ -124,7 +130,13 @@ pub(super) fn recover_sealed_child_info(
 ) -> Result<(), SealedChildInfoDeliveryError> {
     use SealedChildInfoDeliveryError::{Invalid, NotAdmitted};
 
-    let SealedChildInfoIngress { bytes, admitted, key, deliveries, now_ms } = ingress;
+    let SealedChildInfoIngress {
+        bytes,
+        admitted,
+        key,
+        deliveries,
+        now_ms,
+    } = ingress;
     if !current_grant() {
         return Err(NotAdmitted);
     }

@@ -4,7 +4,9 @@ use std::io;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{AuthorizationBody, Denial, WARDEN_PROTOCOL_VERSION, WardenAction, WardenReply, WardenResponse};
+use crate::{
+    AuthorizationBody, Denial, WARDEN_PROTOCOL_VERSION, WardenAction, WardenReply, WardenResponse,
+};
 use harw_types::ApprovalActor;
 use jiff::Timestamp;
 
@@ -36,7 +38,9 @@ impl FreezeReceiptQuery {
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         check_length(bytes)?;
         let query: Self = serde_json::from_slice(bytes).map_err(invalid)?;
-        query.expected().ok_or_else(|| invalid("invalid Warden receipt scope"))?;
+        query
+            .expected()
+            .ok_or_else(|| invalid("invalid Warden receipt scope"))?;
         Ok(query)
     }
 

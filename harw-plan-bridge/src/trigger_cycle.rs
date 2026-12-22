@@ -497,7 +497,10 @@ mod tests {
             if !self.allowed || !self.origin.active {
                 return Err(TriggerCycleError::Authority);
             }
-            let schedule = self.triggers.get(key)?.ok_or(TriggerCycleError::Authority)?;
+            let schedule = self
+                .triggers
+                .get(key)?
+                .ok_or(TriggerCycleError::Authority)?;
             if schedule.occurrence_id().as_ref() != Some(work_id) {
                 return Err(TriggerCycleError::Authority);
             }
@@ -732,7 +735,11 @@ mod tests {
 
         let reopened = TriggerAdmissionStore::new(root.path());
         let personal = PersonalTriggerCycles::new(&approvals, &reopened, &jobs);
-        let mut observation = Observation { origin: &authority, triggers: &reopened, allowed: false };
+        let mut observation = Observation {
+            origin: &authority,
+            triggers: &reopened,
+            allowed: false,
+        };
         let key = &review.schedule().key;
         assert!(matches!(
             personal.status(&observation, key, &work_id),

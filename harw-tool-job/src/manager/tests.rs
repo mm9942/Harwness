@@ -2588,7 +2588,11 @@ mod cgroup_proof {
         assert_eq!(Some(&fresh), meta.identity.as_ref());
         let mut reused = identity(path);
         reused.start_ticks = 8;
-        assert!(carry_cgroup_proof(meta.identity.as_ref(), reused).dedicated_cgroup.is_none());
+        assert!(
+            carry_cgroup_proof(meta.identity.as_ref(), reused)
+                .dedicated_cgroup
+                .is_none()
+        );
         // A process that leaves and returns cannot recover its old proof.
         meta.identity = Some(carry_cgroup_proof(
             meta.identity.as_ref(),

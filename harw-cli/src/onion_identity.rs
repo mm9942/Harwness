@@ -1,10 +1,10 @@
 //! Fixed Onion identities. The publisher validates a service-specific V3
 //! backup and independently retained generation before admitting traffic.
 
-#[cfg(target_os = "linux")]
-pub(crate) mod publication_fence;
 #[cfg(all(unix, feature = "onion"))]
 pub(crate) mod client;
+#[cfg(target_os = "linux")]
+pub(crate) mod publication_fence;
 #[cfg(all(unix, feature = "onion"))]
 pub(crate) mod sealed;
 
@@ -20,12 +20,18 @@ pub(crate) const KEY_FILE: &str = "ks_hs_id.ed25519_expanded_private";
 
 #[cfg(all(test, unix, feature = "onion"))]
 fn key_path(dir: &Path) -> PathBuf {
-    dir.join("state").join("keystore").join("hss").join(NICKNAME).join(KEY_FILE)
+    dir.join("state")
+        .join("keystore")
+        .join("hss")
+        .join(NICKNAME)
+        .join(KEY_FILE)
 }
 
 /// Sicherungsordner neben dem Onion-Ordner: `<onion_dir>.identity-backup`.
 pub(crate) fn backup_dir(onion_dir: &Path) -> PathBuf {
-    let mut name = onion_dir.file_name().map_or_else(|| "onion".into(), std::ffi::OsString::from);
+    let mut name = onion_dir
+        .file_name()
+        .map_or_else(|| "onion".into(), std::ffi::OsString::from);
     name.push(".identity-backup");
     onion_dir.with_file_name(name)
 }
@@ -95,10 +101,18 @@ pub(crate) mod workspace {
         let mut current = root.try_clone()?;
         for part in ["state", "keystore", "hss", NICKNAME] {
             if part == NICKNAME {
-                require(read_dir_names(current.as_fd())?.iter().all(|n| n.as_os_str() == OsStr::new(NICKNAME)))?;
+                require(
+                    read_dir_names(current.as_fd())?
+                        .iter()
+                        .all(|n| n.as_os_str() == OsStr::new(NICKNAME)),
+                )?;
             }
-            let Some(next) = child(&current, Path::new(part), create)? else { return Ok(None) };
-            if part == "state" && let Some(runtime) = child(&next, Path::new("hss"), false)? {
+            let Some(next) = child(&current, Path::new(part), create)? else {
+                return Ok(None);
+            };
+            if part == "state"
+                && let Some(runtime) = child(&next, Path::new("hss"), false)?
+            {
                 require(entry_type_at(runtime.as_fd(), Path::new(super::NICKNAME))?.is_none())?;
                 let _slot = child(&runtime, Path::new(NICKNAME), false)?;
             }
@@ -119,38 +133,64 @@ pub(crate) mod workspace {
         let mut bytes = Zeroizing::new(Vec::with_capacity(max + 1));
         (&file).take(max as u64 + 1).read_to_end(&mut bytes)?;
         let after = file.metadata()?;
-        require(after.nlink() == 1 && bytes.len() as u64 == before.len() && before.len() == after.len()
-            && before.ctime() == after.ctime() && before.ctime_nsec() == after.ctime_nsec()
-            && same_file_at(dir.as_fd(), path, &file)?)?;
+        require(
+            after.nlink() == 1
+                && bytes.len() as u64 == before.len()
+                && before.len() == after.len()
+                && before.ctime() == after.ctime()
+                && before.ctime_nsec() == after.ctime_nsec()
+                && same_file_at(dir.as_fd(), path, &file)?,
+        )?;
         Ok(Some(bytes))
     }
 
     fn write_new(dir: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
         let outcome = write_atomic_at_checked(
-            dir.as_fd(), OsStr::new(name), bytes, AtomicWriteOptions::private(),
+            dir.as_fd(),
+            OsStr::new(name),
+            bytes,
+            AtomicWriteOptions::private(),
             || require(entry_type_at(dir.as_fd(), Path::new(name))?.is_none()),
         )?;
         require(matches!(outcome, AtomicWriteOutcome::Committed))
     }
 
     fn parse_locator(bytes: &[u8]) -> io::Result<OnionLocator> {
-        std::str::from_utf8(bytes).map_err(|_| invalid())?.trim().parse().map_err(|_| invalid())
+        std::str::from_utf8(bytes)
+            .map_err(|_| invalid())?
+            .trim()
+            .parse()
+            .map_err(|_| invalid())
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Operation { Restore, Inspect, Backup }
+    enum Operation {
+        Restore,
+        Inspect,
+        Backup,
+    }
 
     fn check(path: &Path, op: Operation) -> io::Result<(bool, Option<OnionLocator>)> {
         require(path.file_name() == Some(OsStr::new(DIRECTORY)))?;
         let anchor = open_dir_nofollow(Path::new("/"))?;
-        let relative = path.parent().ok_or_else(invalid)?.strip_prefix("/").map_err(|_| invalid())?;
+        let relative = path
+            .parent()
+            .ok_or_else(invalid)?
+            .strip_prefix("/")
+            .map_err(|_| invalid())?;
         let parent = open_beneath(anchor.as_fd(), relative, OpenMode::read_only())?;
         ensure_owned_directory(&parent)?;
         let root = child(&parent, Path::new(DIRECTORY), false)?.ok_or_else(invalid)?;
         let _cache = child(&root, Path::new("cache"), false)?;
         let slot = key_directory(&root, false)?;
-        let live = slot.as_ref().map(|dir| read(dir, KEY_FILE, MAX_KEY)).transpose()?.flatten();
-        let mut locator = read(&root, "locator", 128)?.map(|bytes| parse_locator(&bytes)).transpose()?;
+        let live = slot
+            .as_ref()
+            .map(|dir| read(dir, KEY_FILE, MAX_KEY))
+            .transpose()?
+            .flatten();
+        let mut locator = read(&root, "locator", 128)?
+            .map(|bytes| parse_locator(&bytes))
+            .transpose()?;
         let sibling = backup_dir(path);
         let name = Path::new(sibling.file_name().ok_or_else(invalid)?);
         let backup = child(&parent, name, false)?;
@@ -159,14 +199,21 @@ pub(crate) mod workspace {
         // A single atomic record binds the pin and key. A legacy pair of loose
         // files, an empty backup or a damaged record must never look like first use.
         if let Some(dir) = backup {
-            require(read_dir_names(dir.as_fd())?.iter().all(|n| n.as_os_str() == OsStr::new(RECORD)))?;
+            require(
+                read_dir_names(dir.as_fd())?
+                    .iter()
+                    .all(|n| n.as_os_str() == OsStr::new(RECORD)),
+            )?;
             let saved = read(&dir, RECORD, MAX_KEY + 160)?.ok_or_else(invalid)?;
             let (digest, body) = saved.split_at_checked(32).ok_or_else(invalid)?;
             require(digest == blake3::hash(body).as_bytes())?;
             let split = body.iter().position(|c| *c == b'\n').ok_or_else(invalid)?;
             let pin = parse_locator(&body[..split])?;
             let key = &body[split + 1..];
-            require((1..=MAX_KEY).contains(&key.len()) && locator.as_ref().is_none_or(|value| value == &pin))?;
+            require(
+                (1..=MAX_KEY).contains(&key.len())
+                    && locator.as_ref().is_none_or(|value| value == &pin),
+            )?;
             locator = Some(pin);
             if let Some(bytes) = live {
                 require(bytes.as_slice() == key)?;
@@ -191,7 +238,9 @@ pub(crate) mod workspace {
                 if let Some(pin) = &locator {
                     config.virtual_port = pin.port();
                 }
-                let actual = OnionServer::stored_identity(&config).map_err(|_| invalid())?.ok_or_else(invalid)?;
+                let actual = OnionServer::stored_identity(&config)
+                    .map_err(|_| invalid())?
+                    .ok_or_else(invalid)?;
                 require(locator.as_ref().is_none_or(|pin| pin == &actual))?;
             }
             if op == Operation::Backup {
@@ -212,15 +261,21 @@ pub(crate) mod workspace {
     }
 
     pub(crate) fn restore_if_missing(path: &Path) -> Result<bool, String> {
-        check(path, Operation::Restore).map(|result| result.0).map_err(|_| INVALID.into())
+        check(path, Operation::Restore)
+            .map(|result| result.0)
+            .map_err(|_| INVALID.into())
     }
 
     pub(crate) fn expected_locator(path: &Path) -> Result<Option<OnionLocator>, String> {
-        check(path, Operation::Inspect).map(|result| result.1).map_err(|_| INVALID.into())
+        check(path, Operation::Inspect)
+            .map(|result| result.1)
+            .map_err(|_| INVALID.into())
     }
 
     pub(crate) fn backup_now(path: &Path) -> Result<bool, String> {
-        check(path, Operation::Backup).map(|result| result.0).map_err(|_| INVALID.into())
+        check(path, Operation::Backup)
+            .map(|result| result.0)
+            .map_err(|_| INVALID.into())
     }
 
     #[cfg(test)]
@@ -241,7 +296,9 @@ pub(crate) mod workspace {
         }
 
         fn key(path: &Path) -> PathBuf {
-            path.join("state/keystore/hss").join(NICKNAME).join(KEY_FILE)
+            path.join("state/keystore/hss")
+                .join(NICKNAME)
+                .join(KEY_FILE)
         }
 
         #[test]

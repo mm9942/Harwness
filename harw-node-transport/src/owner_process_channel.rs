@@ -163,5 +163,7 @@ pub fn owner_process_channel_binding_of<B>(
     request: &Request<B>,
 ) -> Option<OwnerProcessChannelBinding> {
     let binding = &request.extensions().get::<ServerOwnerProcessBinding>()?.0;
-    binding.verified_peer_key_fingerprint().map(|_| binding.clone())
+    binding
+        .verified_peer_key_fingerprint()
+        .map(|_| binding.clone())
 }

@@ -371,7 +371,8 @@ impl Session {
         if text.trim().is_empty() && images.is_empty() {
             return Err(SdkError::invalid("text", "must not be empty"));
         }
-        let token = self.assembly
+        let token = self
+            .assembly
             .admit_turn_for_input(&text, !images.is_empty())
             .map_err(SdkError::from_runtime)?;
         if token.is_cancelled() {

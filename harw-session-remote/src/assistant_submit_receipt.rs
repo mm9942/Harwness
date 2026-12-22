@@ -13,8 +13,7 @@ use harw_protocol::channel::{
 use harw_protocol::methods::METHOD_ASSISTANT_SUBMIT_STATUS;
 use harw_protocol::uia::{
     AssistantHistoricalReceiptWitness, AssistantInstanceRef, AssistantOwnerWorkReference,
-    AssistantSubmitStatusReply,
-    AssistantSubmitStatusRequest,
+    AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
 };
 use harw_types::{ContentDigest, ItemId};
 use serde::{Deserialize, Serialize};
@@ -258,9 +257,11 @@ impl AssistantSubmitReceiptHandle {
     #[must_use]
     pub fn is_recoverable(&self) -> bool {
         !self.0.retired.is_cancelled()
-            && self.0.binding.lock().is_ok_and(|binding| {
-                binding.as_ref().is_some_and(|binding| binding.attempted)
-            })
+            && self
+                .0
+                .binding
+                .lock()
+                .is_ok_and(|binding| binding.as_ref().is_some_and(|binding| binding.attempted))
     }
 
     /// Encode the exact prepared or attempted identity before platform
@@ -375,7 +376,9 @@ impl AssistantSubmitReceiptHandle {
         let Ok(mut guard) = self.0.binding.lock() else {
             return false;
         };
-        let Some(binding) = guard.as_mut() else { return false };
+        let Some(binding) = guard.as_mut() else {
+            return false;
+        };
         if self.0.retired.is_cancelled() || binding.attempted || binding.lookup_only {
             return false;
         }
@@ -490,7 +493,10 @@ fn retire_on_refusal<T>(
     receipt: &AssistantSubmitReceiptHandle,
     error: PortError,
 ) -> Result<T, PortError> {
-    if matches!(error, PortError::Denied(_) | PortError::Revoked | PortError::NotFound) {
+    if matches!(
+        error,
+        PortError::Denied(_) | PortError::Revoked | PortError::NotFound
+    ) {
         receipt.purge();
     }
     Err(error)

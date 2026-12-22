@@ -512,12 +512,21 @@ impl BwrapExecutor {
                 || !is_absolute_normal(program)
                 || !matches!(policy.network, NetworkPolicy::Deny)
                 || policy.filesystem.read_only.len() != 1
-                || policy.filesystem.read_only.first().map(PathBuf::as_path) != Some(workspace_root)
+                || policy.filesystem.read_only.first().map(PathBuf::as_path)
+                    != Some(workspace_root)
                 || !policy.filesystem.exec.iter().any(|path| path == program)
-                || policy.filesystem.exec.iter().any(|path| path != program
-                    && !matches!(path.to_str(), Some("/lib" | "/lib64" | "/usr/lib" | "/usr/lib64")))
-                || policy.filesystem.read_write.iter().any(|path|
-                    !matches!(path.to_str(), Some("/tmp" | "/dev/null" | "/dev/zero"))))
+                || policy.filesystem.exec.iter().any(|path| {
+                    path != program
+                        && !matches!(
+                            path.to_str(),
+                            Some("/lib" | "/lib64" | "/usr/lib" | "/usr/lib64")
+                        )
+                })
+                || policy
+                    .filesystem
+                    .read_write
+                    .iter()
+                    .any(|path| !matches!(path.to_str(), Some("/tmp" | "/dev/null" | "/dev/zero"))))
         {
             return Err(BwrapExecutorError::Unsupported {
                 dimension: Dimension::Filesystem,

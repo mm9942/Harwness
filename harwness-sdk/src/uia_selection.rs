@@ -196,7 +196,9 @@ impl PersonalUiaSelection {
     }
 
     #[cfg(feature = "onion")]
-    pub(crate) fn receipt_selection(&self) -> &crate::assistant_submit_receipt::AssistantReceiptSelection {
+    pub(crate) fn receipt_selection(
+        &self,
+    ) -> &crate::assistant_submit_receipt::AssistantReceiptSelection {
         &self.receipts
     }
 }
@@ -309,8 +311,7 @@ mod tests {
     #[cfg(feature = "onion")]
     #[test]
     fn reauthorization_advances_only_the_same_coordinator_epoch()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let initial = snapshot()?;
         let mut later = initial.clone();
         later.instance.coordinator.epoch = NonZeroU64::new(2).ok_or("later epoch")?;

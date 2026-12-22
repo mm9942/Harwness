@@ -115,7 +115,10 @@ pub(super) struct BusyDispatch {
 impl BusyDispatch {
     /// Führt eine `/command`-Zeile aus und liefert ihren Anzeigetext.
     async fn command_text(&self, raw: &str) -> Result<OpOutput, String> {
-        let sandbox = self.sandbox.as_ref().ok_or("local workspace authority is unavailable")?;
+        let sandbox = self
+            .sandbox
+            .as_ref()
+            .ok_or("local workspace authority is unavailable")?;
         #[cfg(test)]
         {
             if let (None, Some(controller)) = (&self.runtime, &self.test_controller) {
@@ -149,7 +152,10 @@ impl BusyDispatch {
 
     /// Führt eine `/command`-Zeile als Datenabruf aus.
     async fn fetch(&self, raw: &str) -> Result<OpOutput, String> {
-        let sandbox = self.sandbox.as_ref().ok_or("local workspace authority is unavailable")?;
+        let sandbox = self
+            .sandbox
+            .as_ref()
+            .ok_or("local workspace authority is unavailable")?;
         #[cfg(test)]
         {
             if let (None, Some(controller)) = (&self.runtime, &self.test_controller) {

@@ -329,8 +329,14 @@ async fn a_finished_worker_reaches_the_parent_as_a_notice_with_an_auto_turn() ->
     );
     assert!(take_auto_turn(&mut fx.app));
     assert!(!take_auto_turn(&mut fx.app));
-    assert!(pending_notices(&fx.app).is_empty(), "the spawner still owns delivery");
-    let records = fx.spawner.background_children().peek_notices(fx.session.id());
+    assert!(
+        pending_notices(&fx.app).is_empty(),
+        "the spawner still owns delivery"
+    );
+    let records = fx
+        .spawner
+        .background_children()
+        .peek_notices(fx.session.id());
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].child, child);
     Ok(())
@@ -426,10 +432,19 @@ async fn a_finished_background_agent_starts_an_auto_turn_when_idle() -> TestResu
                 && agent.summary.as_deref().is_some_and(|text| text.contains("fertig"))
     )));
     assert!(take_auto_turn(&mut fx.app));
-    let records = fx.spawner.background_children().peek_notices(fx.session.id());
-    let record = records.first().and_then(BackgroundNotice::record)
+    let records = fx
+        .spawner
+        .background_children()
+        .peek_notices(fx.session.id());
+    let record = records
+        .first()
+        .and_then(BackgroundNotice::record)
         .ok_or(TestError::Missing("producer result"))?;
-    assert!(record.body().starts_with("[Hintergrund-Agent root-orchestrator"));
+    assert!(
+        record
+            .body()
+            .starts_with("[Hintergrund-Agent root-orchestrator")
+    );
     assert!(record.body().contains("Ergebnis des Orchestrators"));
     assert!(!take_auto_turn(&mut fx.app));
     Ok(())
@@ -440,14 +455,33 @@ fn a_notice_for_another_session_cannot_queue_or_start_a_turn() -> TestResult {
     use harw_types::{ItemId, background_result::BackgroundSource};
     let mut fx = fixture(false)?;
     let own = fx.app.session_id().clone();
-    let make = |recipient| BackgroundResult::capture(
-        recipient, BackgroundSource::OperatorShell { request: ItemId::new() }, "result".to_owned(),
-    ).unwrap();
-    assert!(!enqueue_background_notice(&mut fx.app, make(SessionId::new()), true));
+    let make = |recipient| {
+        BackgroundResult::capture(
+            recipient,
+            BackgroundSource::OperatorShell {
+                request: ItemId::new(),
+            },
+            "result".to_owned(),
+        )
+        .unwrap()
+    };
+    assert!(!enqueue_background_notice(
+        &mut fx.app,
+        make(SessionId::new()),
+        true
+    ));
     assert!(!take_auto_turn(&mut fx.app));
     let record = make(own);
-    assert!(enqueue_background_notice(&mut fx.app, record.clone(), false));
-    assert!(!enqueue_background_notice(&mut fx.app, record.clone(), true));
+    assert!(enqueue_background_notice(
+        &mut fx.app,
+        record.clone(),
+        false
+    ));
+    assert!(!enqueue_background_notice(
+        &mut fx.app,
+        record.clone(),
+        true
+    ));
     assert_eq!(pending_notices(&fx.app), vec![record]);
     assert!(!take_auto_turn(&mut fx.app));
     Ok(())
@@ -776,7 +810,8 @@ fn notice_first_line_names_the_child_model_route() -> TestResult {
     let child = SessionId::from_str("child-1");
     assert!(registry.register(&child, &SessionId::new(), "matrix-game-master", None));
     registry.set_model_route(&child, Some("anthropic/claude-opus-5-5".to_owned()));
-    let mut notice = registry.finish(&child, BackgroundStatus::Failed, "failed".to_owned())
+    let mut notice = registry
+        .finish(&child, BackgroundStatus::Failed, "failed".to_owned())
         .ok_or(TestError::Missing("terminal result"))?;
     notice.elapsed = Duration::from_secs(81);
     let text = format_notice(&notice);
@@ -799,9 +834,12 @@ fn export_preserves_literal_notice_like_user_input_and_separate_typed_notice() -
     fx.app.push_line(Role::User, text);
     let result = BackgroundResult::capture(
         fx.app.session_id().clone(),
-        BackgroundSource::OperatorShell { request: ItemId::new() },
+        BackgroundSource::OperatorShell {
+            request: ItemId::new(),
+        },
         "a background output".into(),
-    ).ok_or(TestError::Missing("background result"))?;
+    )
+    .ok_or(TestError::Missing("background result"))?;
     fx.app.push_background_result(&result);
     assert!(fx.app.export_entries.ends_with(&[
         ExportEntry::User(text.to_owned()),

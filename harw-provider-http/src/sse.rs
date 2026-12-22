@@ -436,7 +436,8 @@ impl AnthropicStreamAccumulator {
             }
             "error" => {
                 use harw_core::model::StopReason;
-                let error_type = event.pointer("/error/type")
+                let error_type = event
+                    .pointer("/error/type")
                     .and_then(Value::as_str)
                     .and_then(crate::bounded_reason);
                 if self.has_text() {
@@ -447,7 +448,10 @@ impl AnthropicStreamAccumulator {
                     });
                     return Ok(true);
                 }
-                let message = format!("Anthropic stream error: {}", error_type.unwrap_or("unknown"));
+                let message = format!(
+                    "Anthropic stream error: {}",
+                    error_type.unwrap_or("unknown")
+                );
                 return Err(match error_type {
                     Some("overloaded_error") => ModelError::Transient {
                         status: None,
@@ -801,7 +805,10 @@ impl ChatStreamAccumulator {
         let chunk: Value = serde_json::from_str(data)?;
         if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
             use harw_core::model::StopReason;
-            let code = error.get("code").and_then(Value::as_str).and_then(crate::bounded_reason);
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .and_then(crate::bounded_reason);
             self.stream_failure = Some(match code {
                 Some("content_filter") => StopReason::ContentFilter,
                 Some("context_length_exceeded") => StopReason::ContextWindowExceeded,
@@ -980,9 +987,8 @@ impl ChatStreamAccumulator {
         if self.finish_reason.is_some() || self.stream_failure.is_some() {
             return Some(self.finish());
         }
-        (!self.visible_prefix().trim().is_empty()).then(|| {
-            self.interrupted(harw_core::model::StopReason::StreamTransportInterrupted)
-        })
+        (!self.visible_prefix().trim().is_empty())
+            .then(|| self.interrupted(harw_core::model::StopReason::StreamTransportInterrupted))
     }
 
     /// A bare EOF or an explicit stream error does not authorize tool
@@ -1075,13 +1081,16 @@ impl ResponsesPartialText {
     const MAX_BYTES: usize = 1024 * 1024;
 
     pub(crate) fn observe(&mut self, event: &Value) {
-        if self.clipped || event.get("type").and_then(Value::as_str) != Some("response.output_text.delta") {
+        if self.clipped
+            || event.get("type").and_then(Value::as_str) != Some("response.output_text.delta")
+        {
             return;
         }
         if let Some(delta) = event.get("delta").and_then(Value::as_str) {
             let remaining = Self::MAX_BYTES.saturating_sub(self.text.len());
             if delta.len() > remaining {
-                self.text.push_str(&delta[..delta.floor_char_boundary(remaining)]);
+                self.text
+                    .push_str(&delta[..delta.floor_char_boundary(remaining)]);
                 self.clipped = true;
             } else {
                 self.text.push_str(delta);
@@ -1231,8 +1240,7 @@ impl ResponsesPartialText {
         if matches!(
             body.get("status").and_then(Value::as_str),
             Some("failed" | "cancelled" | "incomplete")
-        )
-            && self.has_text()
+        ) && self.has_text()
             && crate::extract_assistant_text(&body).is_none()
         {
             let message = serde_json::json!({
@@ -1417,15 +1425,33 @@ mod tests {
                     }));
                 }
                 for event in events {
-                    assert!(!acc.push(&SseFrame { event: None, data: event.to_string() }, None)?);
+                    assert!(!acc.push(
+                        &SseFrame {
+                            event: None,
+                            data: event.to_string()
+                        },
+                        None
+                    )?);
                 }
                 match acc.finish()? {
                     NativeStreamOutcome::Completed(body) if explicit_limit => {
-                        assert_eq!(crate::anthropic::extract_anthropic_stop_reason(&body), StopReason::MaxTokens);
-                        assert_eq!(crate::anthropic::extract_anthropic_text(&body).as_deref(), Some("Visible prefix"));
+                        assert_eq!(
+                            crate::anthropic::extract_anthropic_stop_reason(&body),
+                            StopReason::MaxTokens
+                        );
+                        assert_eq!(
+                            crate::anthropic::extract_anthropic_text(&body).as_deref(),
+                            Some("Visible prefix")
+                        );
                         assert!(crate::anthropic::extract_anthropic_tool_calls(&body)?.is_empty());
-                        assert!(crate::anthropic::extract_anthropic_reasoning(&body, "fixture").is_none());
-                        assert_eq!(crate::anthropic::extract_anthropic_usage(&body).output_tokens, 8);
+                        assert!(
+                            crate::anthropic::extract_anthropic_reasoning(&body, "fixture")
+                                .is_none()
+                        );
+                        assert_eq!(
+                            crate::anthropic::extract_anthropic_usage(&body).output_tokens,
+                            8
+                        );
                     }
                     NativeStreamOutcome::Interrupted(partial) if !explicit_limit => {
                         assert_eq!(partial.stop, StopReason::StreamInterrupted);
@@ -1670,8 +1696,8 @@ mod tests {
 
     #[test]
     fn chat_progress_can_outlive_the_request_without_counting_duplicate_metadata() -> TestResult {
-        use serde_json::json;
         use SseControl::{Continue, DrainUsage, Finish, Progress};
+        use serde_json::json;
 
         let limit = Duration::from_secs(10);
         let mut now = Instant::now();
@@ -1772,8 +1798,7 @@ mod tests {
 
     #[test]
     fn empty_chat_stream_has_an_interruption_without_fabricated_content() -> TestResult {
-        let NativeStreamOutcome::Interrupted(partial) =
-            ChatStreamAccumulator::default().finish()
+        let NativeStreamOutcome::Interrupted(partial) = ChatStreamAccumulator::default().finish()
         else {
             return Err("empty stream had no terminal event".into());
         };

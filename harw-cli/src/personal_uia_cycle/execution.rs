@@ -339,13 +339,7 @@ impl Prepared {
             || input.workspace_root.as_deref() != Some(scope.canonical_root())
             || input.learning_root.is_some()
             || TriggerAdmissionStore::new(&target.instance_dir())
-                .read_existing_job(
-                    &self.schedule,
-                    &job.scope,
-                    &job.job.kind,
-                    &job.job.id,
-                    jobs,
-                )
+                .read_existing_job(&self.schedule, &job.scope, &job.job.kind, &job.job.id, jobs)
                 .map_err(as_host_error)?
                 .is_none()
         {
@@ -801,7 +795,9 @@ pub(crate) fn destination(
 
 #[cfg(test)]
 mod tests {
-    use harw_protocol::uia::{AssistantInstanceId, AssistantInstanceKey, AssistantScope, DefinitionRef};
+    use harw_protocol::uia::{
+        AssistantInstanceId, AssistantInstanceKey, AssistantScope, DefinitionRef,
+    };
     use harw_session_store::{TriggerFence, TriggerKey};
     use harw_types::{NodeId, ProviderId, SessionId, TenantId};
 
@@ -1011,9 +1007,9 @@ mod tests {
 
     #[tokio::test]
     async fn revoked_during_provider_call_drops_the_late_read_proposal() -> TestResult {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use harw_core::{ConversationHistory, ModelResponse};
         use harw_extension_api::LoadedInstructions;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         struct DelayedReadProposal {
             current: Arc<AtomicBool>,

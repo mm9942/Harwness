@@ -44,8 +44,7 @@ impl AssistantSettingsConnection {
     }
 
     pub(crate) fn take_channel(&self) -> Result<AssistantPresentationConnection, PortError> {
-        self
-            .channel
+        self.channel
             .lock()
             .map_err(|_| PortError::Transport("settings visit unavailable".into()))?
             .take()

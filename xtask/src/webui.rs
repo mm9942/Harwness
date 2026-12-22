@@ -337,7 +337,10 @@ fn extract_routes_from_source(source: &str) -> Vec<WebRouteDescriptor> {
     // Most operations declare their Web surface on a proc-macro. Never
     // derive its method or approval from command/model_tool attributes.
     for (offset, _) in source.match_indices("#[operation") {
-        if test_ranges.iter().any(|(start, end)| (*start..=*end).contains(&offset)) {
+        if test_ranges
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&offset))
+        {
             continue;
         }
         let tail = source[offset + "#[operation".len()..].trim_start();
@@ -435,14 +438,20 @@ fn operation_attribute(source: &str) -> Option<WebRouteDescriptor> {
     fn value(fields: &[&str], key: &str) -> Option<String> {
         fields.iter().find_map(|field| {
             let (name, literal) = field.split_once('=')?;
-            if name.trim() != key { return None; }
+            if name.trim() != key {
+                return None;
+            }
             let text = literal.trim().strip_prefix('"')?.strip_suffix('"')?;
             Some(text.replace("\\\"", "\"").replace("\\\\", "\\"))
         })
     }
     let fields = attribute_fields(source);
     let web = fields.iter().find_map(|field| {
-        field.strip_prefix("web")?.trim_start().strip_prefix('(')?.strip_suffix(')')
+        field
+            .strip_prefix("web")?
+            .trim_start()
+            .strip_prefix('(')?
+            .strip_suffix(')')
     })?;
     let web = attribute_fields(web);
     let method = match value(&web, "method")?.as_str() {
@@ -1100,7 +1109,8 @@ impl Operation for SessionListOp {
 
     #[test]
     fn test_web_macro_uses_only_declared_web_fields() {
-        let routes = extract_routes_from_source(r#"
+        let routes = extract_routes_from_source(
+            r#"
             #[operation(
                 name = "assistant.client", permission = "operator",
                 summary = "Mit (Name, Revision) verbinden.",
@@ -1114,10 +1124,14 @@ impl Operation for SessionListOp {
                 #[operation(name = "private", permission = "owner", web(path = "/other", method = "get"))]
                 fn test_only() {}
             }
-        "#);
+        "#,
+        );
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].operation, "assistant.client");
-        assert_eq!(routes[0].summary.as_deref(), Some("Mit (Name, Revision) verbinden."));
+        assert_eq!(
+            routes[0].summary.as_deref(),
+            Some("Mit (Name, Revision) verbinden.")
+        );
         assert_eq!(routes[0].permission, "Operator");
         assert_eq!(routes[0].method, "POST");
         assert_eq!(routes[0].path, "/api/assistant");

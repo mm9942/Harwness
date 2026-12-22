@@ -28,8 +28,8 @@ use std::fmt;
 use std::str::FromStr;
 mod error;
 mod publication;
-mod scope;
 pub mod rotation;
+mod scope;
 
 pub use publication::{OnionPlane, OnionPublication, OnionServiceId};
 
@@ -46,16 +46,16 @@ mod server;
 pub use client::vpn::{ProtectedOnionClient, RelaySocketProtector};
 #[cfg(feature = "stream-retirement")]
 mod relay_stream;
-#[cfg(feature = "stream-retirement")]
-pub use relay_stream::scope_onion_stream;
 #[cfg(feature = "client")]
 pub use client::{OnionClient, OnionClientConfig};
+#[cfg(feature = "stream-retirement")]
+pub use relay_stream::scope_onion_stream;
 #[cfg(feature = "service")]
 pub use server::{
     AcceptLimits, DEFAULT_NICKNAME, IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec,
-    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateReservation, OnionCandidateTurn, OnionPublisherStatus,
-    OnionServer, OnionServerConfig, OnionServiceManager, OnionServiceSpec, OnionServiceStatus,
-    OnionSupervisor, PublisherBudget,
+    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateReservation, OnionCandidateTurn,
+    OnionPublisherStatus, OnionServer, OnionServerConfig, OnionServiceManager, OnionServiceSpec,
+    OnionServiceStatus, OnionSupervisor, PublisherBudget,
 };
 
 #[cfg(all(unix, feature = "protected-service"))]
@@ -266,13 +266,19 @@ pub struct DialedIsolatedOnionStream {
 
 impl DialedIsolatedOnionStream {
     #[must_use]
-    pub fn locator(&self) -> &OnionLocator { &self.locator }
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
 
     #[must_use]
-    pub fn scope(&self) -> IsolationScope { self.scope }
+    pub fn scope(&self) -> IsolationScope {
+        self.scope
+    }
 
     #[must_use]
-    pub fn into_io(self) -> OnionStream { self.io }
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
 }
 
 /// Created exclusively by the dedicated DoD-purpose Arti dial.

@@ -106,7 +106,11 @@ mod tests {
             IsolationScope::DOD,
             owner_status_scope()?,
         ] {
-            assert!(assistant.join_same_type(&ServiceIsolation(locator.clone(), separate)).is_none());
+            assert!(
+                assistant
+                    .join_same_type(&ServiceIsolation(locator.clone(), separate))
+                    .is_none()
+            );
         }
         assert!(assistant.join_same_type(&assistant).is_some());
         Ok(())

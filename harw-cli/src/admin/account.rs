@@ -77,14 +77,17 @@ pub(crate) fn admin_dir(home: &Path) -> PathBuf {
 /// Legt das Verzeichnis mit Modus 0700 an.
 pub(crate) fn ensure_admin_dir(home: &Path) -> Result<PathBuf, String> {
     let dir = admin_dir(home);
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| format!("Admin-Verzeichnis {} nicht anlegbar: {error}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        format!(
+            "Admin-Verzeichnis {} nicht anlegbar: {error}",
+            dir.display()
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(
-            |error| format!("Rechte von {} nicht setzbar: {error}", dir.display()),
-        )?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Rechte von {} nicht setzbar: {error}", dir.display()))?;
     }
     Ok(dir)
 }
@@ -172,8 +175,10 @@ pub(crate) fn check_username(name: &str) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
-        Err("Der Benutzername muss 3 bis 64 Zeichen aus A-Z, a-z, 0-9, '.', '_' und '-' enthalten."
-            .to_owned())
+        Err(
+            "Der Benutzername muss 3 bis 64 Zeichen aus A-Z, a-z, 0-9, '.', '_' und '-' enthalten."
+                .to_owned(),
+        )
     }
 }
 
@@ -230,7 +235,8 @@ impl Account {
     pub(crate) fn save(&mut self, home: &Path) -> Result<(), String> {
         ensure_admin_dir(home)?;
         self.updated = now_unix();
-        let json = serde_json::to_vec_pretty(self).map_err(|_| "Konto nicht kodierbar".to_owned())?;
+        let json =
+            serde_json::to_vec_pretty(self).map_err(|_| "Konto nicht kodierbar".to_owned())?;
         write_private_atomic(&Self::path(home), &json)
     }
 

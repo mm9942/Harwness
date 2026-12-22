@@ -102,7 +102,11 @@ impl Dialer {
         timeout: Duration,
     ) -> Result<OnionStream, ConnectFailure> {
         match self {
-            Self::Onion(client) => client.dial_isolated_retaining_client(locator, group, timeout).await,
+            Self::Onion(client) => {
+                client
+                    .dial_isolated_retaining_client(locator, group, timeout)
+                    .await
+            }
             #[cfg(all(feature = "onion-vpn", unix))]
             Self::Protected(client) => client.dial_hub_isolated(locator, group, timeout).await,
         }

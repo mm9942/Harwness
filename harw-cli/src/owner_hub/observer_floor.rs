@@ -15,10 +15,8 @@ use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, open_beneath, write_atomic_at_with_outcome,
 };
 use harw_onion::OnionLocator;
+use harw_protocol::onion_rollover::hub_observer::{HubObserverCheckpoint, HubObserverScope};
 use harw_protocol::onion_rollover::{Digest, ML_DSA_87_SIGNATURE_BYTES, digest};
-use harw_protocol::onion_rollover::hub_observer::{
-    HubObserverCheckpoint, HubObserverScope,
-};
 use harw_session_remote::rollover::VerifiedHubClientHistory;
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +52,9 @@ impl SignedHubObserverCheckpoint {
     ) -> Result<Digest> {
         let authority = observer_authority(scope, key)?;
         let digest = verify_signed(scope, &authority, self)?;
-        history.matches_latest(scope, &self.checkpoint).map_err(|_| STALE)?;
+        history
+            .matches_latest(scope, &self.checkpoint)
+            .map_err(|_| STALE)?;
         Ok(digest)
     }
 }
@@ -111,19 +111,29 @@ impl HubObserverFloor {
         }
         let authority = observer_authority(&scope, key)?;
         verify_signed(&scope, &authority, initial)?;
-        history.matches_latest(&scope, &initial.checkpoint).map_err(|_| STALE)?;
-        proof.authorizes(&scope, &initial.checkpoint).map_err(|_| STALE)?;
+        history
+            .matches_latest(&scope, &initial.checkpoint)
+            .map_err(|_| STALE)?;
+        proof
+            .authorizes(&scope, &initial.checkpoint)
+            .map_err(|_| STALE)?;
         let floor = Self::open(runtime, retention, scope, authority, LockMode::Create)?;
         floor.install_initial(initial, || {
-            proof.authorizes(&floor.scope, &initial.checkpoint).map_err(|_| STALE)
+            proof
+                .authorizes(&floor.scope, &initial.checkpoint)
+                .map_err(|_| STALE)
         })?;
         Ok(floor)
     }
 
     /// Read the existing committed route only against that exact independent
     /// Client history. A newer Client head fences this route until CAS.
-    pub(crate) fn current(&self, history: &VerifiedHubClientHistory) -> Result<HubObserverCheckpoint> {
-        self.current_signed(history).map(|(record, _)| record.checkpoint)
+    pub(crate) fn current(
+        &self,
+        history: &VerifiedHubClientHistory,
+    ) -> Result<HubObserverCheckpoint> {
+        self.current_signed(history)
+            .map(|(record, _)| record.checkpoint)
     }
 
     pub(super) fn current_signed(
@@ -133,7 +143,9 @@ impl HubObserverFloor {
         let active = self.active.lock().map_err(|_| STORAGE)?;
         let id = active.ok_or(STORAGE)?;
         let record = self.load_exact(id)?;
-        history.matches_latest(&self.scope, &record.checkpoint).map_err(|_| STALE)?;
+        history
+            .matches_latest(&self.scope, &record.checkpoint)
+            .map_err(|_| STALE)?;
         Ok((record, id))
     }
 
@@ -149,7 +161,9 @@ impl HubObserverFloor {
     ) -> Result<()> {
         self.commit_successor(expected, next, |old, candidate| {
             history.contains(&self.scope, old).map_err(|_| STALE)?;
-            history.matches_latest(&self.scope, candidate).map_err(|_| STALE)?;
+            history
+                .matches_latest(&self.scope, candidate)
+                .map_err(|_| STALE)?;
             proof.authorizes(&self.scope, candidate).map_err(|_| STALE)
         })
     }
@@ -181,13 +195,20 @@ impl HubObserverFloor {
             },
             LockMode::Existing => OpenMode::read_write(),
         };
-        let writer = open_beneath(retention.dir.as_fd(), Path::new(LOCK), options)
-            .map_err(|_| STORAGE)?;
+        let writer =
+            open_beneath(retention.dir.as_fd(), Path::new(LOCK), options).map_err(|_| STORAGE)?;
         retention.require_file(&writer)?;
         writer.try_lock().map_err(|_| STORAGE)?;
         writer.sync_all().map_err(|_| STORAGE)?;
         retention.dir.sync_all().map_err(|_| STORAGE)?;
-        let floor = Self { runtime, retention, writer, scope, authority, active: Mutex::new(None) };
+        let floor = Self {
+            runtime,
+            retention,
+            writer,
+            scope,
+            authority,
+            active: Mutex::new(None),
+        };
         floor.authorize()?;
         Ok(floor)
     }
@@ -198,7 +219,8 @@ impl HubObserverFloor {
         require_fresh: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut active = self.active.lock().map_err(|_| STORAGE)?;
-        if active.is_some() || initial.checkpoint.prior.is_some()
+        if active.is_some()
+            || initial.checkpoint.prior.is_some()
             || self.retention.file(RECORD)?.is_some()
         {
             return Err(STALE);
@@ -223,7 +245,9 @@ impl HubObserverFloor {
         }
         let old = self.load_exact(expected)?;
         let id = verify_signed(&self.scope, &self.authority, next)?;
-        next.checkpoint.follows(&old.checkpoint, &self.scope).map_err(|_| STALE)?;
+        next.checkpoint
+            .follows(&old.checkpoint, &self.scope)
+            .map_err(|_| STALE)?;
         self.authorize()?;
         require_fresh(&old.checkpoint, &next.checkpoint)?;
         if let Err(error) = self.write_record(next) {
@@ -256,7 +280,10 @@ impl HubObserverFloor {
         self.authorize()?;
         let file = self.retention.file(RECORD)?.ok_or(STORAGE)?;
         let mut bytes = Vec::new();
-        (&file).take(RECORD_LIMIT + 1).read_to_end(&mut bytes).map_err(|_| STORAGE)?;
+        (&file)
+            .take(RECORD_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| STORAGE)?;
         if bytes.len() as u64 > RECORD_LIMIT {
             return Err(STORAGE);
         }
@@ -304,7 +331,11 @@ fn verify_signed(
     signed: &SignedHubObserverCheckpoint,
 ) -> Result<Digest> {
     let checkpoint = &signed.checkpoint;
-    let locator = checkpoint.owner_route.locator.parse::<OnionLocator>().map_err(|_| STALE)?;
+    let locator = checkpoint
+        .owner_route
+        .locator
+        .parse::<OnionLocator>()
+        .map_err(|_| STALE)?;
     let hub = scope.hub_onion.parse::<OnionLocator>().map_err(|_| STALE)?;
     if locator.to_string() != checkpoint.owner_route.locator
         || hub.to_string() != scope.hub_onion
@@ -313,7 +344,9 @@ fn verify_signed(
         return Err(STALE);
     }
     let transcript = checkpoint.transcript(scope).map_err(|_| STALE)?;
-    authority.verify_sig(&transcript, &signed.signature).map_err(|_| STALE)?;
+    authority
+        .verify_sig(&transcript, &signed.signature)
+        .map_err(|_| STALE)?;
     Ok(digest(&transcript))
 }
 
@@ -348,9 +381,13 @@ mod tests {
             let runtime = root.path().join("runtime");
             let retention = root.path().join("retention");
             for path in [&runtime, &retention] {
-                fs::DirBuilder::new().mode(0o700).create(path).map_err(ctx("fixture directory"))?;
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(path)
+                    .map_err(ctx("fixture directory"))?;
             }
-            let signer = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).map_err(ctx("observer signer"))?;
+            let signer =
+                PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).map_err(ctx("observer signer"))?;
             let scope = HubObserverScope {
                 deployment: "deployment".into(),
                 client_scope: [1; 32],
@@ -365,7 +402,13 @@ mod tests {
                 observer_authority_version: 1,
                 observer_authority_key: digest(signer.public_key().as_ref()),
             };
-            Ok(Self { _root: root, runtime, retention, scope, signer })
+            Ok(Self {
+                _root: root,
+                runtime,
+                retention,
+                scope,
+                signer,
+            })
         }
 
         fn checkpoint(&self, prior: Option<Digest>) -> TestResult<SignedHubObserverCheckpoint> {
@@ -380,31 +423,52 @@ mod tests {
                 client_record: if prior.is_some() { [8; 32] } else { [7; 32] },
             };
             let mut signature = vec![0; ML_DSA_87_SIGNATURE_BYTES];
-            let message = checkpoint.transcript(&self.scope).map_err(ctx("checkpoint transcript"))?;
-            let size = self.signer.sign(&message, &mut signature).map_err(ctx("checkpoint signature"))?;
+            let message = checkpoint
+                .transcript(&self.scope)
+                .map_err(ctx("checkpoint transcript"))?;
+            let size = self
+                .signer
+                .sign(&message, &mut signature)
+                .map_err(ctx("checkpoint signature"))?;
             signature.truncate(size);
-            Ok(SignedHubObserverCheckpoint { checkpoint, signature })
+            Ok(SignedHubObserverCheckpoint {
+                checkpoint,
+                signature,
+            })
         }
 
         fn seed(&self, initial: &SignedHubObserverCheckpoint) -> TestResult<HubObserverFloor> {
             let authority = observer_authority(&self.scope, self.signer.public_key().as_ref())
                 .map_err(ctx("fixture authority"))?;
             let floor = HubObserverFloor::open(
-                &self.runtime, &self.retention, self.scope.clone(), authority, LockMode::Create,
-            ).map_err(ctx("floor seed lock"))?;
-            floor.install_initial(initial, || Ok(())).map_err(ctx("floor seed"))?;
+                &self.runtime,
+                &self.retention,
+                self.scope.clone(),
+                authority,
+                LockMode::Create,
+            )
+            .map_err(ctx("floor seed lock"))?;
+            floor
+                .install_initial(initial, || Ok(()))
+                .map_err(ctx("floor seed"))?;
             Ok(floor)
         }
 
         fn reopen(&self, expected: Digest) -> Result<HubObserverFloor> {
             HubObserverFloor::open_existing(
-                &self.runtime, &self.retention, self.scope.clone(),
-                self.signer.public_key().as_ref(), expected,
+                &self.runtime,
+                &self.retention,
+                self.scope.clone(),
+                self.signer.public_key().as_ref(),
+                expected,
             )
         }
 
         fn id(&self, signed: &SignedHubObserverCheckpoint) -> TestResult<Digest> {
-            signed.checkpoint.commitment(&self.scope).map_err(ctx("checkpoint id"))
+            signed
+                .checkpoint
+                .commitment(&self.scope)
+                .map_err(ctx("checkpoint id"))
         }
     }
 
@@ -443,14 +507,27 @@ mod tests {
         let floor = fixture.seed(&initial)?;
         let next = fixture.checkpoint(Some(id))?;
         let next_id = fixture.id(&next)?;
-        assert!(floor.commit_successor(id, &next, |_, _| Err("fresh proof unavailable")).is_err());
+        assert!(
+            floor
+                .commit_successor(id, &next, |_, _| Err("fresh proof unavailable"))
+                .is_err()
+        );
         assert!(floor.load().map_err(ctx("unchanged floor"))?.0.checkpoint == initial.checkpoint);
-        floor.commit_successor(id, &next, |_, _| Ok(())).map_err(ctx("advance floor"))?;
+        floor
+            .commit_successor(id, &next, |_, _| Ok(()))
+            .map_err(ctx("advance floor"))?;
         assert!(floor.commit_successor(id, &next, |_, _| Ok(())).is_err());
         drop(floor);
         assert!(fixture.reopen(id).is_err());
         let floor = fixture.reopen(next_id).map_err(ctx("reopen exact floor"))?;
-        assert!(floor.load().map_err(ctx("retained checkpoint"))?.0.checkpoint == next.checkpoint);
+        assert!(
+            floor
+                .load()
+                .map_err(ctx("retained checkpoint"))?
+                .0
+                .checkpoint
+                == next.checkpoint
+        );
         Ok(())
     }
 
@@ -461,7 +538,10 @@ mod tests {
         let id = fixture.id(&initial)?;
         let floor = fixture.seed(&initial)?;
         drop(floor);
-        *initial.signature.first_mut().ok_or(TestError::Missing("fixture signature"))? ^= 1;
+        *initial
+            .signature
+            .first_mut()
+            .ok_or(TestError::Missing("fixture signature"))? ^= 1;
         let bytes = serde_json::to_vec(&initial).map_err(ctx("invalid floor encoding"))?;
         fs::write(fixture.retention.join(RECORD), bytes).map_err(ctx("corrupt floor"))?;
         assert!(fixture.reopen(id).is_err());

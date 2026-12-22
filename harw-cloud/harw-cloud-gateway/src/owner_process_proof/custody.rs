@@ -12,7 +12,10 @@ use harw_node_transport::{ML_DSA_65_SIGNATURE_LEN, OwnerProcessChannelBinding};
 use harw_session_host::{HostConnection, OwnerObservationScope, OwnerProcessPin};
 use tokio::sync::Semaphore;
 
-use super::{DOMAIN, RESERVED_DOMAIN, DestinationProcessKeyPin, NONCE_BYTES, ProcessProofError, observation_transcript};
+use super::{
+    DOMAIN, DestinationProcessKeyPin, NONCE_BYTES, ProcessProofError, RESERVED_DOMAIN,
+    observation_transcript,
+};
 use crate::owner_directory::valid_id;
 use crate::route_admission::{CallerGrant, OwnerFence};
 
@@ -112,7 +115,8 @@ impl OwnerProcessCustody {
         policy: LocalOwnerObservePolicy<'_>,
         challenge: &[u8],
     ) -> Result<[u8; ML_DSA_65_SIGNATURE_LEN], ProcessProofError> {
-        self.sign_bound_observe(channel, host_pin, caller, policy, challenge, None).await
+        self.sign_bound_observe(channel, host_pin, caller, policy, challenge, None)
+            .await
     }
 
     /// Sign only after the actual owner-side reservation was claimed.
@@ -125,7 +129,15 @@ impl OwnerProcessCustody {
         challenge: &[u8],
         reservation: [u8; 32],
     ) -> Result<[u8; ML_DSA_65_SIGNATURE_LEN], ProcessProofError> {
-        self.sign_bound_observe(channel, host_pin, caller, policy, challenge, Some(reservation)).await
+        self.sign_bound_observe(
+            channel,
+            host_pin,
+            caller,
+            policy,
+            challenge,
+            Some(reservation),
+        )
+        .await
     }
 
     async fn sign_bound_observe(
@@ -138,10 +150,14 @@ impl OwnerProcessCustody {
         reservation: Option<[u8; 32]>,
     ) -> Result<[u8; ML_DSA_65_SIGNATURE_LEN], ProcessProofError> {
         let begin = Instant::now();
-        let deadline = begin.checked_add(LOCAL_DEADLINE)
-            .ok_or(ProcessProofError::Unavailable)?.min(policy.expires_at);
+        let deadline = begin
+            .checked_add(LOCAL_DEADLINE)
+            .ok_or(ProcessProofError::Unavailable)?
+            .min(policy.expires_at);
         ensure_before(deadline)?;
-        let _capacity = SIGNING_CAPACITY.try_acquire().map_err(|_| ProcessProofError::Unavailable)?;
+        let _capacity = SIGNING_CAPACITY
+            .try_acquire()
+            .map_err(|_| ProcessProofError::Unavailable)?;
         self.pin.ensure_live()?;
         let fence = policy.fence;
         let grant = policy.grant;
@@ -159,14 +175,26 @@ impl OwnerProcessCustody {
         if challenge.len() > MAX_TRANSCRIPT_BYTES {
             return Err(ProcessProofError::Scope);
         }
-        let nonce: [u8; NONCE_BYTES] = challenge.strip_prefix(if reservation.is_some() { RESERVED_DOMAIN } else { DOMAIN })
+        let nonce: [u8; NONCE_BYTES] = challenge
+            .strip_prefix(if reservation.is_some() {
+                RESERVED_DOMAIN
+            } else {
+                DOMAIN
+            })
             .and_then(|fields| fields.get(..NONCE_BYTES))
             .and_then(|raw| raw.try_into().ok())
             .ok_or(ProcessProofError::Scope)?;
         if nonce == [0; NONCE_BYTES] {
             return Err(ProcessProofError::Scope);
         }
-        let expected = observation_transcript(&nonce, binding, fence, grant, policy.active_epoch, reservation)?;
+        let expected = observation_transcript(
+            &nonce,
+            binding,
+            fence,
+            grant,
+            policy.active_epoch,
+            reservation,
+        )?;
         if challenge != expected.as_slice() {
             return Err(ProcessProofError::Scope);
         }
@@ -183,9 +211,10 @@ impl OwnerProcessCustody {
         tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             host_pin.authorize(caller, authorized_scope()),
-        ).await
-            .map_err(|_| ProcessProofError::Expired)?
-            .map_err(|_| ProcessProofError::Scope)?;
+        )
+        .await
+        .map_err(|_| ProcessProofError::Expired)?
+        .map_err(|_| ProcessProofError::Scope)?;
         ensure_before(deadline)?;
         self.pin.ensure_live()?;
         if self.accepted_binding(channel)? != binding {
@@ -195,7 +224,9 @@ impl OwnerProcessCustody {
         let mut signature = [0; ML_DSA_65_SIGNATURE_LEN];
         // Sign our canonical reconstruction, not received bytes, after all
         // exact membership, incarnation, channel and policy comparisons.
-        let written = self.key.sign(&expected, &mut signature)
+        let written = self
+            .key
+            .sign(&expected, &mut signature)
             .map_err(|_| ProcessProofError::Unavailable)?;
         if written != signature.len() {
             return Err(ProcessProofError::Unavailable);
@@ -205,9 +236,10 @@ impl OwnerProcessCustody {
         tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             host_pin.authorize(caller, authorized_scope()),
-        ).await
-            .map_err(|_| ProcessProofError::Expired)?
-            .map_err(|_| ProcessProofError::Scope)?;
+        )
+        .await
+        .map_err(|_| ProcessProofError::Expired)?
+        .map_err(|_| ProcessProofError::Scope)?;
         ensure_before(deadline)?;
         self.pin.ensure_live()?;
         if self.accepted_binding(channel)? != binding {
@@ -306,7 +338,9 @@ impl OwnerProcessCustody {
     ) -> Result<[u8; ML_DSA_65_SIGNATURE_LEN], ProcessProofError> {
         use super::hub_observer::{checkpoint_for_pin, peer_binding, proof_transcript};
 
-        let _capacity = SIGNING_CAPACITY.try_acquire().map_err(|_| ProcessProofError::Unavailable)?;
+        let _capacity = SIGNING_CAPACITY
+            .try_acquire()
+            .map_err(|_| ProcessProofError::Unavailable)?;
         if self.hub_node != policy.scope.hub_node || !policy.is_current() {
             return Err(ProcessProofError::Scope);
         }
@@ -314,35 +348,62 @@ impl OwnerProcessCustody {
         if checkpoint != requested_checkpoint {
             return Err(ProcessProofError::Scope);
         }
-        let binding = peer_binding(channel, false, &policy.scope.hub_node, policy.scope.hub_transport_key)?;
-        let transcript = proof_transcript(&self.pin, &nonce, &binding, &policy.candidate.scope, &checkpoint)?;
+        let binding = peer_binding(
+            channel,
+            false,
+            &policy.scope.hub_node,
+            policy.scope.hub_transport_key,
+        )?;
+        let transcript = proof_transcript(
+            &self.pin,
+            &nonce,
+            &binding,
+            &policy.candidate.scope,
+            &checkpoint,
+        )?;
         self.claim_nonce(nonce)?;
         let mut signature = [0; ML_DSA_65_SIGNATURE_LEN];
-        let written = self.key.sign(&transcript, &mut signature).map_err(|_| ProcessProofError::Unavailable)?;
+        let written = self
+            .key
+            .sign(&transcript, &mut signature)
+            .map_err(|_| ProcessProofError::Unavailable)?;
         if written != signature.len() {
             return Err(ProcessProofError::Unavailable);
         }
         self.pin.ensure_live()?;
         if !policy.is_current()
-            || peer_binding(channel, false, &policy.scope.hub_node, policy.scope.hub_transport_key)? != binding
+            || peer_binding(
+                channel,
+                false,
+                &policy.scope.hub_node,
+                policy.scope.hub_transport_key,
+            )? != binding
         {
             return Err(ProcessProofError::Scope);
         }
         Ok(signature)
     }
 
-    fn accepted_binding(&self, channel: &OwnerProcessChannelBinding) -> Result<[u8; 32], ProcessProofError> {
+    fn accepted_binding(
+        &self,
+        channel: &OwnerProcessChannelBinding,
+    ) -> Result<[u8; 32], ProcessProofError> {
         let peer = channel.peer();
         if channel.is_dialer() || peer.node_id.as_str() != self.hub_node {
             return Err(ProcessProofError::Scope);
         }
-        channel.export_for_peer(&peer.node_id).filter(|value| *value != [0; 32])
+        channel
+            .export_for_peer(&peer.node_id)
+            .filter(|value| *value != [0; 32])
             .ok_or(ProcessProofError::Scope)
     }
 
     fn claim_nonce(&self, nonce: [u8; NONCE_BYTES]) -> Result<(), ProcessProofError> {
         let now = Instant::now();
-        let mut recent = self.recent.try_lock().map_err(|_| ProcessProofError::Unavailable)?;
+        let mut recent = self
+            .recent
+            .try_lock()
+            .map_err(|_| ProcessProofError::Unavailable)?;
         recent.retain(|_, expires| now < *expires);
         if recent.contains_key(&nonce) {
             return Err(ProcessProofError::Scope);
@@ -350,7 +411,11 @@ impl OwnerProcessCustody {
         if recent.len() >= MAX_RECENT_CHALLENGES {
             return Err(ProcessProofError::Unavailable);
         }
-        recent.insert(nonce, now.checked_add(REPLAY_RETENTION).ok_or(ProcessProofError::Unavailable)?);
+        recent.insert(
+            nonce,
+            now.checked_add(REPLAY_RETENTION)
+                .ok_or(ProcessProofError::Unavailable)?,
+        );
         Ok(())
     }
 }

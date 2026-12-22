@@ -416,7 +416,7 @@ mod tests {
             "--instance",
             "test-personal-uia",
         ]))
-            .map_err(ctx("explicit read and send grant"))?;
+        .map_err(ctx("explicit read and send grant"))?;
         Ok(())
     }
 }

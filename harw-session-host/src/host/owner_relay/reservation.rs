@@ -84,12 +84,17 @@ impl HostConnection {
 
     fn require_reservation_connection(&self) -> Result<(), HostError> {
         let binding = self.direct_owner_status.as_ref().ok_or_else(unavailable)?;
-        if !self.fenced_direct_owner_status_negotiated.load(Ordering::Acquire)
+        if !self
+            .fenced_direct_owner_status_negotiated
+            .load(Ordering::Acquire)
             || !self.granted().map_err(|_| unavailable())?.observe
             || self.host.is_draining()
             || self.host.direct_owner_placement.get().is_none()
             || !binding.is_live()
-            || !binding.connection.get().is_some_and(|weak| std::ptr::eq(weak.as_ptr(), self))
+            || !binding
+                .connection
+                .get()
+                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), self))
         {
             return Err(unavailable());
         }
@@ -111,22 +116,41 @@ impl HostConnection {
             owner_epoch: NonZeroU64::new(owner.epoch).ok_or_else(unavailable)?,
             session,
             tenant: self.identity.tenant.clone().ok_or_else(unavailable)?,
-            caller_node: self.identity.authenticated_node.clone().ok_or_else(unavailable)?,
+            caller_node: self
+                .identity
+                .authenticated_node
+                .clone()
+                .ok_or_else(unavailable)?,
             caller_device: self.identity.device.clone().ok_or_else(unavailable)?,
-            caller_key_fingerprint: self.identity.authenticated_key_fingerprint.ok_or_else(unavailable)?,
+            caller_key_fingerprint: self
+                .identity
+                .authenticated_key_fingerprint
+                .ok_or_else(unavailable)?,
         };
         // This is the existing exact durable creator and current enrolled
         // membership check, not membership alone. It receives no claimed IDs.
-        tokio::time::timeout(PREFLIGHT_TIMEOUT, binding.pin.authorize(self, scope.borrowed()))
-            .await.map_err(|_| unavailable())??;
+        tokio::time::timeout(
+            PREFLIGHT_TIMEOUT,
+            binding.pin.authorize(self, scope.borrowed()),
+        )
+        .await
+        .map_err(|_| unavailable())??;
         self.require_reservation_connection()?;
-        let mut entries = self.host.owner_observation_reservations.0.try_lock()
+        let mut entries = self
+            .host
+            .owner_observation_reservations
+            .0
+            .try_lock()
             .map_err(|_| unavailable())?;
         let now = Instant::now();
         entries.retain(|_, row| now < row.expires_at && row.connection.strong_count() != 0);
         if entries.len() >= MAX_RESERVATIONS
-            || entries.values().filter(|row| row.connection.ptr_eq(original))
-                .take(MAX_PER_CONNECTION).count() >= MAX_PER_CONNECTION
+            || entries
+                .values()
+                .filter(|row| row.connection.ptr_eq(original))
+                .take(MAX_PER_CONNECTION)
+                .count()
+                >= MAX_PER_CONNECTION
         {
             return Err(unavailable());
         }
@@ -138,10 +162,16 @@ impl HostConnection {
             return Err(unavailable());
         }
         self.require_reservation_connection()?;
-        entries.insert(bytes, Reservation {
-            connection: original.clone(), scope, expires_at, phase: Phase::Reserved,
-            managed_stamp: binding.managed_stamp(),
-        });
+        entries.insert(
+            bytes,
+            Reservation {
+                connection: original.clone(),
+                scope,
+                expires_at,
+                phase: Phase::Reserved,
+                managed_stamp: binding.managed_stamp(),
+            },
+        );
         Ok(OwnerObservationReservationReceipt::new(id))
     }
 
@@ -152,11 +182,17 @@ impl HostConnection {
     ) -> Result<([u8; 32], Instant), HostError> {
         self.require_reservation_connection()?;
         let bytes = *id.as_bytes();
-        let mut entries = self.host.owner_observation_reservations.0.try_lock()
+        let mut entries = self
+            .host
+            .owner_observation_reservations
+            .0
+            .try_lock()
             .map_err(|_| unavailable())?;
         let row = entries.get(&bytes).ok_or_else(unavailable)?;
-        if !std::ptr::eq(row.connection.as_ptr(), self) || row.phase != Phase::Signed
-            || Instant::now() >= row.expires_at || row.scope.borrowed() != expected
+        if !std::ptr::eq(row.connection.as_ptr(), self)
+            || row.phase != Phase::Signed
+            || Instant::now() >= row.expires_at
+            || row.scope.borrowed() != expected
         {
             return Err(unavailable());
         }
@@ -220,7 +256,9 @@ impl ClaimedOwnerObservation {
         tokio::time::timeout_at(
             tokio::time::Instant::from_std(self.expires_at),
             self.pin.authorize(&self.connection, self.scope.borrowed()),
-        ).await.map_err(|_| unavailable())??;
+        )
+        .await
+        .map_err(|_| unavailable())??;
         self.require_current()
     }
 
@@ -250,7 +288,12 @@ impl ClaimedOwnerObservation {
     fn mark_signed_if(mut self, proof_current: impl FnOnce() -> bool) -> Result<(), HostError> {
         self.require_current()?;
         {
-            let mut entries = self.connection.host.owner_observation_reservations.0.try_lock()
+            let mut entries = self
+                .connection
+                .host
+                .owner_observation_reservations
+                .0
+                .try_lock()
                 .map_err(|_| unavailable())?;
             let row = entries.get_mut(&self.key).ok_or_else(unavailable)?;
             if row.phase != Phase::Signing
@@ -275,9 +318,11 @@ impl Drop for ClaimedOwnerObservation {
     fn drop(&mut self) {
         if !self.signed
             && let Ok(mut entries) = self.connection.host.owner_observation_reservations.0.lock()
-            && entries.get(&self.key).is_some_and(|row| row.phase == Phase::Signing
-                && row.expires_at == self.expires_at
-                && std::ptr::eq(row.connection.as_ptr(), self.connection.as_ref()))
+            && entries.get(&self.key).is_some_and(|row| {
+                row.phase == Phase::Signing
+                    && row.expires_at == self.expires_at
+                    && std::ptr::eq(row.connection.as_ptr(), self.connection.as_ref())
+            })
         {
             entries.remove(&self.key);
         }
@@ -315,10 +360,15 @@ impl SessionHost {
     ) -> Result<ClaimedOwnerObservation, HostError> {
         let stamp = managed.map(|(stamp, _)| stamp);
         let key = *id.as_bytes();
-        let mut entries = self.inner.owner_observation_reservations.0.try_lock()
+        let mut entries = self
+            .inner
+            .owner_observation_reservations
+            .0
+            .try_lock()
             .map_err(|_| unavailable())?;
         let row = entries.get_mut(&key).ok_or_else(unavailable)?;
-        if row.phase != Phase::Reserved || Instant::now() >= row.expires_at
+        if row.phase != Phase::Reserved
+            || Instant::now() >= row.expires_at
             || row.scope.borrowed() != expected
         {
             return Err(unavailable());

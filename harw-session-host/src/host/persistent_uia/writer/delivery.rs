@@ -1,16 +1,20 @@
 //! Held authority for releasing one already authorized personal response.
 
 mod cycle;
-mod settings;
 mod permissions;
+mod review;
+mod settings;
 mod setup;
 mod workbench;
-mod review;
-pub use review::{AssistantLearningProvider, AssistantMemoryProvider, AssistantPlanningProvider, AssistantOutreachProvider, AssistantSchedulingProvider};
-pub use workbench::{AssistantWorkbenchProjection, AssistantWorkbenchProvider};
-pub use setup::{
-    AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
+pub use review::{
+    AssistantLearningProvider, AssistantMemoryProvider, AssistantOutreachProvider,
+    AssistantPlanningProvider, AssistantSchedulingProvider,
 };
+pub use setup::{
+    AssistantNotebookDeliveryGuard, AssistantNotebookWitness, AssistantSetupProjection,
+    AssistantSetupProvider,
+};
+pub use workbench::{AssistantWorkbenchProjection, AssistantWorkbenchProvider};
 mod inbox;
 pub use inbox::AssistantInboxDeliveryGuard;
 mod lifecycle;
@@ -217,7 +221,9 @@ impl HostConnection {
     ) -> Result<Poll<T>, HostError> {
         self.try_with_ordered_catalog(admission, capability, carrier, |catalog| {
             catalog.with_current_delivery(&admission.instance, binding, || {
-                if capability == AssistantCapability::DelegateTasks && !catalog.current_turn_route(binding) {
+                if capability == AssistantCapability::DelegateTasks
+                    && !catalog.current_turn_route(binding)
+                {
                     return Err(HostError::Revoked);
                 }
                 if Timestamp::now() >= admission.expires_at {

@@ -118,7 +118,9 @@ impl MemoryApprovals {
     pub fn issue(&self, session: &SessionId, request: ApprovalRequest) -> Result<(), HostError> {
         let mut entries = self.lock()?;
         if entries.contains_key(&request.id) {
-            return Err(HostError::Protocol("approval request already issued".into()));
+            return Err(HostError::Protocol(
+                "approval request already issued".into(),
+            ));
         }
         entries.insert(
             request.id.clone(),
@@ -174,7 +176,9 @@ impl ApprovalBackend for MemoryApprovals {
             return Ok(ResolveOutcome::NotFound);
         };
         match entry {
-            Entry::Resolved { timed_out: true, .. } => Ok(ResolveOutcome::Expired),
+            Entry::Resolved {
+                timed_out: true, ..
+            } => Ok(ResolveOutcome::Expired),
             Entry::Resolved { by, .. } => Ok(ResolveOutcome::AlreadyResolved { by: by.clone() }),
             Entry::Pending {
                 session,
@@ -206,25 +210,38 @@ impl ApprovalBackend for MemoryApprovals {
     ) -> Result<bool, HostError> {
         let mut entries = self.lock()?;
         match entries.get(&request.id) {
-            Some(Entry::Pending { session: owner, request: pending })
-                if owner == session && same_approval(pending, request) && pending.is_expired(now) =>
+            Some(Entry::Pending {
+                session: owner,
+                request: pending,
+            }) if owner == session
+                && same_approval(pending, request)
+                && pending.is_expired(now) =>
             {
-                entries.insert(request.id.clone(), Entry::Resolved {
-                    session: session.clone(),
-                    by: "approval timeout".into(),
-                    timed_out: true,
-                });
+                entries.insert(
+                    request.id.clone(),
+                    Entry::Resolved {
+                        session: session.clone(),
+                        by: "approval timeout".into(),
+                        timed_out: true,
+                    },
+                );
                 Ok(true)
             }
-            Some(Entry::Resolved { session: owner, timed_out: true, .. }) => Ok(owner == session),
+            Some(Entry::Resolved {
+                session: owner,
+                timed_out: true,
+                ..
+            }) => Ok(owner == session),
             _ => Ok(false),
         }
     }
 }
 
 pub(crate) fn same_approval(left: &ApprovalRequest, right: &ApprovalRequest) -> bool {
-    left.id == right.id && left.work_id == right.work_id
-        && left.requested_at == right.requested_at && left.timeout_at == right.timeout_at
+    left.id == right.id
+        && left.work_id == right.work_id
+        && left.requested_at == right.requested_at
+        && left.timeout_at == right.timeout_at
 }
 
 /// Decode the reply for the exact question payload stored by the host.

@@ -74,7 +74,10 @@ fn parse_xml_call(body: &str, tools: &[Value]) -> Option<ParsedCall> {
             None => (value_part, ""),
         };
         if !key.is_empty() {
-            args.insert(key.clone(), parse_value(raw_value, is_string_param(tools, &name, &key)));
+            args.insert(
+                key.clone(),
+                parse_value(raw_value, is_string_param(tools, &name, &key)),
+            );
         }
         cursor = next;
     }
@@ -98,7 +101,12 @@ fn is_string_param(tools: &[Value], tool: &str, key: &str) -> bool {
         .iter()
         .filter_map(|t| t.get("function"))
         .find(|f| f.get("name").and_then(Value::as_str) == Some(tool))
-        .and_then(|f| f.get("parameters")?.get("properties")?.get(key)?.get("type"))
+        .and_then(|f| {
+            f.get("parameters")?
+                .get("properties")?
+                .get(key)?
+                .get("type")
+        })
         .and_then(Value::as_str)
         == Some("string")
 }
@@ -124,6 +132,12 @@ mod tests {
     fn parses_json_dialect() {
         let raw = "<tool_call>\n{\"name\":\"a\",\"arguments\":{\"x\":1}}\n</tool_call>";
         let calls = parse_tool_calls(raw, &[]);
-        assert_eq!(calls, vec![ParsedCall { name: "a".into(), arguments: json!({"x":1}) }]);
+        assert_eq!(
+            calls,
+            vec![ParsedCall {
+                name: "a".into(),
+                arguments: json!({"x":1})
+            }]
+        );
     }
 }

@@ -84,8 +84,8 @@ impl ManagedOnionRollover {
                 fingerprint: Some(enrollment.scope.transport_fingerprint),
             };
             super::super::finish_terminal(client, peer, Some(locator.generation()), cancellation)
-            .await
-            .map_err(RolloverError::from)
+                .await
+                .map_err(RolloverError::from)
         };
         let result = tokio::select! {
             biased;

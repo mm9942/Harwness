@@ -20,7 +20,7 @@ use harw_protocol::items::{ContentPart, TurnItem};
 use harw_protocol::media::{ImageDetail, MediaRef};
 use harw_protocol::session_wire::{
     ArchiveRowLocatorV1, ArchiveVerifiedRowV1, ArchiveVisibleRoleV1, ArchivedDisplayedPrefixV1,
-    DisplayedForkRoleV1, DisplayedForkRowV1, DISPLAYED_FORK_MAX_ROWS, archived_displayed_prefix_v1,
+    DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1, DisplayedForkRowV1, archived_displayed_prefix_v1,
     displayed_fork_body_with_files_v1,
 };
 use harw_session_store::{
@@ -100,7 +100,9 @@ enum ExportMessageV1 {
         #[serde(skip_serializing_if = "String::is_empty")]
         file_context: String,
     },
-    Assistant { text: Vec<String> },
+    Assistant {
+        text: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -220,7 +222,8 @@ pub(crate) fn capture_previous_rewrite_v1(
     published_next: NonZeroU64,
     older_than: Option<NonZeroU64>,
 ) -> Result<Option<(RetainedRewriteV1, ArchivedCheckpointV1)>, ArchivedForkError> {
-    let Some((boundary, fence)) = find_retained_rewrite_v1(store, source, published_next, older_than)?
+    let Some((boundary, fence)) =
+        find_retained_rewrite_v1(store, source, published_next, older_than)?
     else {
         return Ok(None);
     };
@@ -266,7 +269,10 @@ pub(crate) fn page_checkpoint_v1(
     if source != &checkpoint.source {
         return Err(ArchivedForkError::WrongSource);
     }
-    let row_horizon = checkpoint.before_rewrite.unwrap_or(checkpoint.committed_next).get();
+    let row_horizon = checkpoint
+        .before_rewrite
+        .unwrap_or(checkpoint.committed_next)
+        .get();
     let before = before.unwrap_or(row_horizon);
     if before > row_horizon || !(1..=64).contains(&limit) {
         return Err(ArchivedForkError::ExceedsLimit);
@@ -353,18 +359,28 @@ pub(crate) fn media_in_checkpoint_v1(
         return Err(ArchivedForkError::WrongSource);
     }
     let revision = read_revision(
-        store, source, checkpoint.committed_next, checkpoint.before_rewrite,
+        store,
+        source,
+        checkpoint.committed_next,
+        checkpoint.before_rewrite,
     )?;
     if revision.digest != checkpoint.digest || revision.thread != checkpoint.thread {
         return Err(ArchivedForkError::Changed);
     }
-    let media = revision.items.iter()
+    let media = revision
+        .items
+        .iter()
         .find(|item| item.sequence == row.sequence && item.id() == &row.item_id)
         .and_then(|item| match &item.item {
-            TurnItem::UserMessage(message) => message.content.iter().filter_map(|part| match part {
-                ContentPart::Media { media, .. } => Some(media),
-                _ => None,
-            }).nth(attachment_index).cloned(),
+            TurnItem::UserMessage(message) => message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Media { media, .. } => Some(media),
+                    _ => None,
+                })
+                .nth(attachment_index)
+                .cloned(),
             _ => None,
         })
         .ok_or(ArchivedForkError::ClickNotVisible)?;
@@ -411,7 +427,12 @@ pub(crate) fn export_inclusive_guarded_v1(
     if authorized_source != &checkpoint.source {
         return Err(ArchivedForkError::WrongSource);
     }
-    if clicked.sequence >= checkpoint.before_rewrite.unwrap_or(checkpoint.committed_next).get() {
+    if clicked.sequence
+        >= checkpoint
+            .before_rewrite
+            .unwrap_or(checkpoint.committed_next)
+            .get()
+    {
         return Err(ArchivedForkError::ClickNotVisible);
     }
     let revision = read_revision(
@@ -474,7 +495,11 @@ impl ArchivedPrefixV1 {
         if !(1..=DISPLAYED_FORK_MAX_ROWS).contains(&count) {
             return Err(ArchivedForkError::ExceedsLimit);
         }
-        let start = self.rows.len().checked_sub(count).ok_or(ArchivedForkError::Changed)?;
+        let start = self
+            .rows
+            .len()
+            .checked_sub(count)
+            .ok_or(ArchivedForkError::Changed)?;
         let mut visible = Vec::with_capacity(count);
         for row in &self.rows[start..] {
             let mut refs = Vec::new();
@@ -549,22 +574,24 @@ impl ArchivedPrefixV1 {
     pub(crate) fn into_seed(self) -> impl ExactSizeIterator<Item = (jiff::Timestamp, TurnItem)> {
         self.rows.into_iter().map(|row| {
             let item = match row.message {
-                ExportMessageV1::User { content, files, file_context } => {
-                    TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
-                        files,
-                        file_context,
-                        id: row.id,
-                        content: content
-                            .into_iter()
-                            .map(|part| match part {
-                                ExportUserPartV1::Text { text } => ContentPart::Text { text },
-                                ExportUserPartV1::StoredMedia { media, detail } => {
-                                    ContentPart::Media { media, detail }
-                                }
-                            })
-                            .collect(),
-                    })
-                }
+                ExportMessageV1::User {
+                    content,
+                    files,
+                    file_context,
+                } => TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
+                    files,
+                    file_context,
+                    id: row.id,
+                    content: content
+                        .into_iter()
+                        .map(|part| match part {
+                            ExportUserPartV1::Text { text } => ContentPart::Text { text },
+                            ExportUserPartV1::StoredMedia { media, detail } => {
+                                ContentPart::Media { media, detail }
+                            }
+                        })
+                        .collect(),
+                }),
                 ExportMessageV1::Assistant { text } => {
                     TurnItem::AssistantMessage(harw_protocol::items::AssistantMessageItem {
                         id: row.id,
@@ -592,12 +619,12 @@ impl RecordedItem {
         self.item.id()
     }
 
-
     fn has_visible_row(&self) -> bool {
         match &self.item {
-            TurnItem::UserMessage(user) => user.content.iter().any(|part| {
-                matches!(part, ContentPart::Text { .. } | ContentPart::Media { .. })
-            }),
+            TurnItem::UserMessage(user) => user
+                .content
+                .iter()
+                .any(|part| matches!(part, ContentPart::Text { .. } | ContentPart::Media { .. })),
             TurnItem::AssistantMessage(assistant) => assistant
                 .content
                 .iter()
@@ -623,7 +650,14 @@ impl RecordedItem {
                 if content.is_empty() {
                     return None;
                 }
-                (user.id, ExportMessageV1::User { content, files: user.files, file_context: user.file_context })
+                (
+                    user.id,
+                    ExportMessageV1::User {
+                        content,
+                        files: user.files,
+                        file_context: user.file_context,
+                    },
+                )
             }
             TurnItem::AssistantMessage(assistant) => {
                 let text: Vec<_> = assistant
@@ -824,24 +858,36 @@ fn unique_item_ids(items: &[RecordedItem]) -> bool {
 }
 
 fn verified_rewind_target(previous: &[RecordedItem], replacement: &Replacement) -> bool {
-    let Some(target) = &replacement.explicit_target else { return false; };
-    let Some(index) = previous.iter().position(|item| {
-        matches!(&item.item, TurnItem::UserMessage(user) if &user.id == target)
-    }) else { return false; };
+    let Some(target) = &replacement.explicit_target else {
+        return false;
+    };
+    let Some(index) = previous
+        .iter()
+        .position(|item| matches!(&item.item, TurnItem::UserMessage(user) if &user.id == target))
+    else {
+        return false;
+    };
     // Legacy edits committed the prefix alone, then appended. Exact edits
     // publish the same prefix plus a fresh replacement user in one frame.
     match replacement.items.len().checked_sub(index) {
         Some(0) => {}
-        Some(1) if matches!(replacement.items.last(), Some(RecordedItem { item: TurnItem::UserMessage(user), .. })
+        Some(1)
+            if matches!(replacement.items.last(), Some(RecordedItem { item: TurnItem::UserMessage(user), .. })
             if previous.iter().all(|old| old.id() != &user.id)) => {}
         _ => return false,
     }
-    previous[..index].iter().zip(&replacement.items).all(|(old, new)| {
-        match (serde_json::to_value(&old.item), serde_json::to_value(&new.item)) {
-            (Ok(old), Ok(new)) => old == new,
-            _ => false,
-        }
-    })
+    previous[..index]
+        .iter()
+        .zip(&replacement.items)
+        .all(|(old, new)| {
+            match (
+                serde_json::to_value(&old.item),
+                serde_json::to_value(&new.item),
+            ) {
+                (Ok(old), Ok(new)) => old == new,
+                _ => false,
+            }
+        })
 }
 
 fn frame_item_count(record: &TranscriptRecord) -> Result<usize, ArchivedForkError> {

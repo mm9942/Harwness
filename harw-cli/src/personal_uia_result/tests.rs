@@ -7,7 +7,9 @@ use std::{
     sync::Arc,
 };
 
-use harw_authority::{Permission, PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry};
+use harw_authority::{
+    Permission, PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry,
+};
 use harw_core::cancel::CancelToken;
 use harw_job_runtime::{JobOutcome, LeaseToken};
 use harw_job_store::{RecordStore, StoreError};

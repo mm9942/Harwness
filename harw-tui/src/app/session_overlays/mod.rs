@@ -108,7 +108,10 @@ impl ChatApp {
     /// Vorauswahl) als auch vom `/uia-worker-model`-Trigger (zur Auflösung
     /// des effektiven UIA-Providers) verwendet.
     #[must_use]
-    pub(super) fn active_or_default_provider(&self, config: &harw_config::ResolvedConfig) -> Option<String> {
+    pub(super) fn active_or_default_provider(
+        &self,
+        config: &harw_config::ResolvedConfig,
+    ) -> Option<String> {
         self.session_controller
             .snapshot()
             .active_provider

@@ -30,9 +30,13 @@ pub(super) async fn read(
         HostSubmitStatus::UserCommitted { user_message } => {
             AssistantSubmitStatus::UserCommitted { user_message }
         }
-        HostSubmitStatus::Completed { user_message, assistant_message } => {
-            AssistantSubmitStatus::Completed { user_message, assistant_message }
-        }
+        HostSubmitStatus::Completed {
+            user_message,
+            assistant_message,
+        } => AssistantSubmitStatus::Completed {
+            user_message,
+            assistant_message,
+        },
     };
     Ok(PrivateResponse {
         value: AssistantSubmitStatusReply {

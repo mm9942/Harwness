@@ -21,8 +21,8 @@ use harw_fsutil::{
 use harw_protocol::onion_rollover::hub_observer::{HubObserverCheckpoint, HubObserverScope};
 use serde::{Deserialize, Serialize};
 
-use super::*;
 use super::archive::DecisionArchive;
+use super::*;
 
 const STATE: &str = "routes-v1.json";
 const WRITE_AHEAD: &str = "transition-v1.pending";
@@ -358,9 +358,10 @@ impl RoutePinStore {
 
         let mut suffix = chain;
         if let Some((first_offer, first_decision)) = chain.first()
-            && let Some(start) = document.history.iter().position(|known| {
-                &known.offer == first_offer && &known.decision == first_decision
-            })
+            && let Some(start) = document
+                .history
+                .iter()
+                .position(|known| &known.offer == first_offer && &known.decision == first_decision)
         {
             for known in &document.history[start..] {
                 let Some(((offer, decision), rest)) = suffix.split_first() else {
@@ -387,7 +388,10 @@ impl RoutePinStore {
             for (offer, decision) in suffix {
                 let pending = document.pending.take();
                 document.internal_stage = None;
-                if pending.as_ref().is_some_and(|known| known.offer != offer.offer) {
+                if pending
+                    .as_ref()
+                    .is_some_and(|known| known.offer != offer.offer)
+                {
                     return Err(RolloverError::Conflict);
                 }
                 document.history.push(Completed {
@@ -410,26 +414,31 @@ impl RoutePinStore {
         fence: impl FnOnce(),
     ) -> Result<PinSnapshot> {
         let now = now_ms()?;
-        self.edit_recovery(expected, true, |document, _| {
-            if document.recovery.as_ref().is_some_and(|recovery| {
-                suffix.len() < recovery.len() || !matches_recovery_overlap(recovery, suffix)
-            }) {
-                return Err(RolloverError::Conflict);
-            }
-            if suffix.len() > HISTORY_LIMIT - document.history.len() {
-                return Err(RolloverError::Capacity);
-            }
-            for (offer, decision) in suffix {
-                self.enrollment.verify_offer(offer)?;
-                self.enrollment.verify_decision(offer, decision)?;
-                check_decision_time(decision, now)?;
-            }
-            document.recovery = Some(recovery_rows(suffix));
-            Ok(())
-        }, |_| {
-            fence();
-            Ok(())
-        })
+        self.edit_recovery(
+            expected,
+            true,
+            |document, _| {
+                if document.recovery.as_ref().is_some_and(|recovery| {
+                    suffix.len() < recovery.len() || !matches_recovery_overlap(recovery, suffix)
+                }) {
+                    return Err(RolloverError::Conflict);
+                }
+                if suffix.len() > HISTORY_LIMIT - document.history.len() {
+                    return Err(RolloverError::Capacity);
+                }
+                for (offer, decision) in suffix {
+                    self.enrollment.verify_offer(offer)?;
+                    self.enrollment.verify_decision(offer, decision)?;
+                    check_decision_time(decision, now)?;
+                }
+                document.recovery = Some(recovery_rows(suffix));
+                Ok(())
+            },
+            |_| {
+                fence();
+                Ok(())
+            },
+        )
     }
 
     #[cfg(feature = "onion")]
@@ -444,7 +453,9 @@ impl RoutePinStore {
             return Err(RolloverError::Stale);
         }
         let recovery = document.recovery.ok_or(RolloverError::Stale)?;
-        recovery.into_iter().rev()
+        recovery
+            .into_iter()
+            .rev()
             .find(|row| matches!(row.decision.decision.kind, DecisionKind::Commit { .. }))
             .map(|row| (row.offer, row.decision))
             .ok_or(RolloverError::Invalid)
@@ -493,17 +504,20 @@ impl RoutePinStore {
     }
 
     pub(crate) fn last_internal_commit(
-        &self, expected: PinRevision,
-    ) -> Result<(SignedOffer,SignedDecision)> {
+        &self,
+        expected: PinRevision,
+    ) -> Result<(SignedOffer, SignedDecision)> {
         let _guard = self.lock()?;
         self.require_clean()?;
-        let (doc,_,snapshot) = self.load()?;
+        let (doc, _, snapshot) = self.load()?;
         if snapshot.revision != expected || snapshot.is_recovering() || snapshot.pending.is_some() {
             return Err(RolloverError::Stale);
         }
-        doc.history.into_iter().rev()
+        doc.history
+            .into_iter()
+            .rev()
             .find(|row| matches!(row.decision.decision.kind, DecisionKind::Commit { .. }))
-            .map(|row| (row.offer,row.decision))
+            .map(|row| (row.offer, row.decision))
             .ok_or(RolloverError::Stale)
     }
 
@@ -514,11 +528,17 @@ impl RoutePinStore {
         expected: PinRevision,
         response: harw_protocol::onion_rollover::CandidateResponse,
     ) -> Result<PinSnapshot> {
-        self.edit(expected, |doc,_| {
-            if doc.internal_stage.is_some() { return Err(RolloverError::Conflict); }
-            doc.internal_stage = Some(response);
-            Ok(())
-        }, |_| Ok(()))
+        self.edit(
+            expected,
+            |doc, _| {
+                if doc.internal_stage.is_some() {
+                    return Err(RolloverError::Conflict);
+                }
+                doc.internal_stage = Some(response);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
     }
 
     #[cfg(feature = "onion")]
@@ -527,7 +547,12 @@ impl RoutePinStore {
         expected: PinRevision,
         before_write: impl FnOnce(&PinSnapshot) -> Result<()>,
     ) -> Result<PinSnapshot> {
-        self.edit_recovery(expected, true, |document, _| install_recovery(document), before_write)
+        self.edit_recovery(
+            expected,
+            true,
+            |document, _| install_recovery(document),
+            before_write,
+        )
     }
 
     #[cfg(feature = "onion")]
@@ -697,9 +722,17 @@ impl RoutePinStore {
         if encode(&document)? != contents || document.root != self.enrollment.root_digest {
             return Err(RolloverError::Invalid);
         }
-        std::mem::take(&mut document.archive).restore(&self.dir, document.root, &mut document.history)?;
+        std::mem::take(&mut document.archive).restore(
+            &self.dir,
+            document.root,
+            &mut document.history,
+        )?;
         if let Some(recovery) = document.recovery.as_mut() {
-            std::mem::take(&mut document.recovery_archive).restore(&self.dir, document.root, recovery)?;
+            std::mem::take(&mut document.recovery_archive).restore(
+                &self.dir,
+                document.root,
+                recovery,
+            )?;
         } else if !document.recovery_archive.is_empty() {
             return Err(RolloverError::Invalid);
         }
@@ -761,9 +794,11 @@ impl RoutePinStore {
                 || challenge.rotation_id != offer.rotation_id
                 || challenge.probe_nonce != offer.probe_nonce
                 || challenge.staged_checkpoint != offer.staged_checkpoint(enrollment.root_digest)?
-                || challenge.challenge == [0;32]
+                || challenge.challenge == [0; 32]
                 || proof.publication_generation == 0
-            { return Err(RolloverError::Invalid); }
+            {
+                return Err(RolloverError::Invalid);
+            }
         }
         retains |= retained.is_some_and(|value| value == replay.checkpoint());
         if !retains && let Some(floor) = retained {
@@ -774,7 +809,9 @@ impl RoutePinStore {
         if let Some((recovery, forecast)) = doc.recovery.as_ref().zip(forecast.as_mut()) {
             if recovery.len() > HISTORY_LIMIT - doc.history.len()
                 || doc.pending.as_ref().is_some_and(|pending| {
-                    recovery.first().is_none_or(|first| first.offer.offer != pending.offer)
+                    recovery
+                        .first()
+                        .is_none_or(|first| first.offer.offer != pending.offer)
                 })
             {
                 return Err(RolloverError::Invalid);
@@ -862,7 +899,11 @@ impl RoutePinStore {
     pub(crate) fn lease_carrier_snapshot(&self, reconcile: bool) -> Result<(File, PinSnapshot)> {
         let lease = self.lease_carrier()?;
         // A competing mount must fail before clearing an uncertain write.
-        let snapshot = if reconcile { self.reconcile()? } else { self.current()? };
+        let snapshot = if reconcile {
+            self.reconcile()?
+        } else {
+            self.current()?
+        };
         Ok((lease, snapshot))
     }
 
@@ -921,18 +962,25 @@ impl RoutePinStore {
 }
 
 #[cfg(feature = "onion")]
-fn matches_recovery_overlap(recovery: &[Completed], chain: &[(SignedOffer, SignedDecision)]) -> bool {
-    recovery.iter().zip(chain).all(|(stored, (offer, decision))| {
-        &stored.offer == offer && &stored.decision == decision
-    })
+fn matches_recovery_overlap(
+    recovery: &[Completed],
+    chain: &[(SignedOffer, SignedDecision)],
+) -> bool {
+    recovery
+        .iter()
+        .zip(chain)
+        .all(|(stored, (offer, decision))| &stored.offer == offer && &stored.decision == decision)
 }
 
 #[cfg(feature = "onion")]
 fn recovery_rows(chain: &[(SignedOffer, SignedDecision)]) -> Vec<Completed> {
-    chain.iter().map(|(offer, decision)| Completed {
-        offer: offer.clone(),
-        decision: decision.clone(),
-    }).collect()
+    chain
+        .iter()
+        .map(|(offer, decision)| Completed {
+            offer: offer.clone(),
+            decision: decision.clone(),
+        })
+        .collect()
 }
 
 #[cfg(feature = "onion")]
@@ -948,15 +996,23 @@ fn recovery_checkpoint(before: PinCheckpoint, after: PinCheckpoint) -> PinCheckp
     let mut transcript = b"harw:onion-rollover:recovery-checkpoint:v1\0".to_vec();
     transcript.extend(before.retained_bytes());
     transcript.extend(after.retained_bytes());
-    PinCheckpoint { root: before.root, commitment: digest(&transcript) }
+    PinCheckpoint {
+        root: before.root,
+        commitment: digest(&transcript),
+    }
 }
 
 fn retains_installed_recovery(completed: &[(PinCheckpoint, usize)], floor: PinCheckpoint) -> bool {
-    completed.iter().enumerate().any(|(start, &(before, before_commits))| {
-        completed[start + 1..].iter().any(|&(after, after_commits)| {
-            after_commits > before_commits && recovery_checkpoint(before, after) == floor
+    completed
+        .iter()
+        .enumerate()
+        .any(|(start, &(before, before_commits))| {
+            completed[start + 1..]
+                .iter()
+                .any(|&(after, after_commits)| {
+                    after_commits > before_commits && recovery_checkpoint(before, after) == floor
+                })
         })
-    })
 }
 
 fn check_decision_time(decision: &SignedDecision, now_ms: u64) -> Result<()> {
@@ -1113,24 +1169,30 @@ impl RolloverEnrollment {
     /// active record stays on the last Commit across any number of Aborts.
     pub fn verify_client_publication<'a>(
         &self,
-        history: impl IntoIterator<Item=(&'a SignedOffer,&'a SignedDecision)>,
+        history: impl IntoIterator<Item = (&'a SignedOffer, &'a SignedDecision)>,
         pending: Option<&SignedOffer>,
-    ) -> Result<(Digest,RouteVersion)> {
-        let now=now_ms()?;
-        let mut replay=Replay::new(self)?;
-        let mut active=self.root.clone();
-        for (index,(offer,decision)) in history.into_iter().enumerate() {
-            if index>=HISTORY_LIMIT { return Err(RolloverError::Capacity); }
-            check_decision_time(decision,now)?;
-            replay.reserve(self,offer)?;
-            replay.decide(self,offer,decision)?;
+    ) -> Result<(Digest, RouteVersion)> {
+        let now = now_ms()?;
+        let mut replay = Replay::new(self)?;
+        let mut active = self.root.clone();
+        for (index, (offer, decision)) in history.into_iter().enumerate() {
+            if index >= HISTORY_LIMIT {
+                return Err(RolloverError::Capacity);
+            }
+            check_decision_time(decision, now)?;
+            replay.reserve(self, offer)?;
+            replay.decide(self, offer, decision)?;
             if matches!(decision.decision.kind, DecisionKind::Commit { .. }) {
                 active.clone_from(&offer.offer.candidate);
             }
         }
-        if let Some(offer)=pending { replay.reserve(self,offer)?; }
-        if replay.active.generation()<self.minimum_observed {return Err(RolloverError::Stale);}
-        Ok((replay.record,active))
+        if let Some(offer) = pending {
+            replay.reserve(self, offer)?;
+        }
+        if replay.active.generation() < self.minimum_observed {
+            return Err(RolloverError::Stale);
+        }
+        Ok((replay.record, active))
     }
 
     /// Read-only signed replay for a separate Hub observer. The Client
@@ -1191,10 +1253,8 @@ mod recovery_tests {
     use crate::rollover::tests::{TestResult, fixture, sign, signed_offer};
     use harw_protocol::onion_rollover::RouteDecision;
 
-    const INTERMEDIATE: &str =
-        "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443";
-    const TERMINAL: &str =
-        "ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqoyyd.onion:443";
+    const INTERMEDIATE: &str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443";
+    const TERMINAL: &str = "ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqoyyd.onion:443";
 
     fn signed_commit(
         offer: &SignedOffer,
@@ -1208,7 +1268,9 @@ mod recovery_tests {
             candidate_generation: offer.offer.candidate.generation,
             decided_at_ms,
             decision_epoch: offer.offer.candidate.generation,
-            kind: DecisionKind::Commit { drain_until_ms: decided_at_ms + 25 },
+            kind: DecisionKind::Commit {
+                drain_until_ms: decided_at_ms + 25,
+            },
         };
         Ok(SignedDecision {
             signature: sign(signer, &decision.transcript()?)?,
@@ -1232,7 +1294,9 @@ mod recovery_tests {
             let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA3_256, &material);
             address.extend_from_slice(&hash.as_ref()[..2]);
             address.push(3);
-            let host = data_encoding::BASE32_NOPAD.encode(&address).to_ascii_lowercase();
+            let host = data_encoding::BASE32_NOPAD
+                .encode(&address)
+                .to_ascii_lowercase();
             let offer = signed_offer(
                 &enrollment,
                 &prior,
@@ -1279,7 +1343,11 @@ mod recovery_tests {
         drop(recovered);
         let page = std::fs::read_dir(&path)?
             .filter_map(std::result::Result::ok)
-            .find(|file| file.file_name().to_string_lossy().starts_with("signed-history-v1-"))
+            .find(|file| {
+                file.file_name()
+                    .to_string_lossy()
+                    .starts_with("signed-history-v1-")
+            })
             .ok_or("missing signed page")?;
         std::fs::rename(page.path(), path.join("withheld"))?;
         assert!(RoutePinStore::open(&path, enrollment, floor).is_err());
@@ -1299,11 +1367,8 @@ mod recovery_tests {
         let successor = commit.decision.commitment()?;
         let staged = store.stage_at(genesis.revision(), first.clone(), 150)?;
         assert_eq!(staged.committed_records, vec![genesis.active_record()]);
-        let recovering = store.stage_recovery(
-            staged.revision(),
-            &[(first.clone(), commit.clone())],
-            || {},
-        )?;
+        let recovering =
+            store.stage_recovery(staged.revision(), &[(first.clone(), commit.clone())], || {})?;
         assert_eq!(recovering.committed_records, vec![genesis.active_record()]);
 
         let committed_path = parent.path().join("installed");
@@ -1318,7 +1383,10 @@ mod recovery_tests {
         let aborted = committed_store.abort_at(staged.revision(), abort, 301)?;
         let reopened = RoutePinStore::open(&committed_path, enrollment, aborted.checkpoint())?;
         let reopened = reopened.current()?;
-        assert_eq!(reopened.committed_records, vec![genesis.active_record(), successor]);
+        assert_eq!(
+            reopened.committed_records,
+            vec![genesis.active_record(), successor]
+        );
         assert!(!reopened.committed_records.contains(&reopened.lineage()));
         Ok(())
     }
@@ -1333,10 +1401,15 @@ mod recovery_tests {
         let offer = signed_offer(&enrollment, &genesis, 2, INTERMEDIATE, &signer)?;
         let staged = store.stage_at(genesis.revision(), offer.clone(), 150)?;
         let before = std::fs::read(path.join(STATE))?;
-        let result = store.finish(staged.revision(), signed_commit(&offer, &signer)?, 150, |previous| {
-            assert!(previous.checkpoint() == staged.checkpoint());
-            Err(RolloverError::Checkpoint)
-        });
+        let result = store.finish(
+            staged.revision(),
+            signed_commit(&offer, &signer)?,
+            150,
+            |previous| {
+                assert!(previous.checkpoint() == staged.checkpoint());
+                Err(RolloverError::Checkpoint)
+            },
+        );
         assert!(matches!(result, Err(RolloverError::Checkpoint)));
         assert_eq!(std::fs::read(path.join(STATE))?, before);
         assert!(store.read_marker()?.is_none());
@@ -1363,10 +1436,17 @@ mod recovery_tests {
         let genesis = store.current()?;
         let first = signed_offer(&enrollment, &genesis, 2, INTERMEDIATE, signer)?;
         let first_commit = signed_commit(&first, signer)?;
-        let older_state = older.edit(older.current()?.revision(), |document, _| {
-            document.history.push(Completed { offer: first.clone(), decision: first_commit.clone() });
-            Ok(())
-        }, |_| Ok(()))?;
+        let older_state = older.edit(
+            older.current()?.revision(),
+            |document, _| {
+                document.history.push(Completed {
+                    offer: first.clone(),
+                    decision: first_commit.clone(),
+                });
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
         let terminal = signed_offer(&enrollment, &older_state, 3, TERMINAL, signer)?;
         let terminal_commit = signed_commit(&terminal, signer)?;
         let chain = [(first, first_commit), (terminal.clone(), terminal_commit)];
@@ -1399,7 +1479,11 @@ mod recovery_tests {
         assert!(terminal_transition == chain[1]);
         let floor = staged.checkpoint();
         assert!(floor != first_floor);
-        assert!(store.recovery_suffix(staged.revision(), &chain[..1])?.is_empty());
+        assert!(
+            store
+                .recovery_suffix(staged.revision(), &chain[..1])?
+                .is_empty()
+        );
         assert!(matches!(
             store.stage_recovery(staged.revision(), &chain[..1], || {}),
             Err(RolloverError::Conflict)
@@ -1444,7 +1528,10 @@ mod recovery_tests {
         // Model the completed WAL image before the independent owner records
         // the new active checkpoint. The actual path also requires live proof.
         let installed = restarted.edit_recovery(
-            pending.revision(), true, |document, _| install_recovery(document), |_| Ok(()),
+            pending.revision(),
+            true,
+            |document, _| install_recovery(document),
+            |_| Ok(()),
         )?;
         assert!(!installed.is_recovering());
         let old_owner = RoutePinStore::open(&path, enrollment.clone(), first_floor)?.current()?;

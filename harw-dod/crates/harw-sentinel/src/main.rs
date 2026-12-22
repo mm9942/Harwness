@@ -1222,7 +1222,11 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // erhält er `timing.lookback_for(<Vorgabe>)` — siehe `PollTiming`.
     let sensor_list = sensors::build_sensors(&sensor_roots);
     if let Some(health) = health.as_mut() {
-        health.register_sensors(sensor_list.iter().map(|sensor| sensor.handle().id().as_str()));
+        health.register_sensors(
+            sensor_list
+                .iter()
+                .map(|sensor| sensor.handle().id().as_str()),
+        );
     }
     tracing::info!(
         sensor_count = sensor_list.len(),
@@ -2169,9 +2173,10 @@ fn drain_external_events(
         // keine cgroup (PL-97 E4, siehe `cgroup_resolve`).
         // Die Kernel-ID bleibt für diesen Zyklus neben dem Pfad erhalten
         // (`cgroup_kid` der Befunde, PL-100 WP0.4/WP0.9).
-        let kid = item.event.actor.as_mut().and_then(|actor| {
-            cgroup_resolve::resolve_actor_cgroup(actor, resolver.as_deref_mut())
-        });
+        let kid =
+            item.event.actor.as_mut().and_then(|actor| {
+                cgroup_resolve::resolve_actor_cgroup(actor, resolver.as_deref_mut())
+            });
         if let Some(kid) = kid {
             if let Some(path) = item
                 .event
@@ -4164,7 +4169,9 @@ egress_allow_cidrs = []
             None,
         )?;
         assert_eq!(first.written(), 0, "the first start only learns");
-        let prior = stored_listener_history(home.path())?.to_json().map_err(ctx("prior listener history"))?;
+        let prior = stored_listener_history(home.path())?
+            .to_json()
+            .map_err(ctx("prior listener history"))?;
         assert!(
             listener_state_path(home.path()).is_file(),
             "the learning cycle is persisted at once"

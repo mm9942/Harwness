@@ -46,17 +46,24 @@
 
 pub mod admission;
 pub mod args;
-#[cfg(all(target_os = "linux", any(feature = "eop-agent-outbound", feature = "eop-agent-peer", feature = "eop-dual-plane")))]
-mod network_worker;
 #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
 mod brokered_child;
-#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-mod worker_model;
 mod child;
 mod child_protocol;
 pub mod context;
 pub mod error;
 pub mod job_child_backend;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "eop-agent-outbound",
+        feature = "eop-agent-peer",
+        feature = "eop-dual-plane"
+    )
+))]
+mod network_worker;
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+mod worker_model;
 
 pub mod capabilities;
 pub mod iface;
@@ -314,10 +321,20 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
         tracing::warn!(item = %finding.item, "admitted degraded: {finding}");
     }
 
-    #[cfg(all(target_os = "linux", any(feature = "eop-agent-outbound", feature = "eop-agent-peer", feature = "eop-dual-plane")))]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            feature = "eop-agent-outbound",
+            feature = "eop-agent-peer",
+            feature = "eop-dual-plane"
+        )
+    ))]
     if agent.transport().is_some_and(|manifest| {
         use harw_runtime::deployment::TransportProfile;
-        matches!(manifest.profile, TransportProfile::AgentOutbound | TransportProfile::AgentPeer)
+        matches!(
+            manifest.profile,
+            TransportProfile::AgentOutbound | TransportProfile::AgentPeer
+        )
     }) {
         return match network_worker::run(agent, bundle, args) {
             Ok(code) => code,

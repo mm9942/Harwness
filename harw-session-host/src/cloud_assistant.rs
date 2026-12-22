@@ -16,14 +16,15 @@ use chacha20poly1305::{
 };
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
-    ensure_private_regular, open_beneath, open_dir_nofollow, open_nofollow, write_atomic_with_outcome,
+    ensure_private_regular, open_beneath, open_dir_nofollow, open_nofollow,
+    write_atomic_with_outcome,
 };
 use harw_protocol::{
     ClientCaps,
     session_wire::{
-        CloudAssistantModelSubmitV1, CloudAssistantRecallSubmit, CloudAssistantSnapshot, CloudAssistantStatus,
+        CloudAssistantModelSubmitV1, CloudAssistantRecallSubmit, CloudAssistantSnapshot,
+        CloudAssistantStatus, CloudAssistantSubmit, CloudAssistantTurn,
         valid_cloud_assistant_model_route,
-        CloudAssistantSubmit, CloudAssistantTurn,
     },
 };
 use harw_types::{AuthStrength, PrincipalKind, TrustZone};
@@ -55,15 +56,28 @@ type Scope = [u8; 32];
 /// Receives a bounded chronological context selected in the same room, plus
 /// this message. Production does not give it tools, sessions or other stores.
 pub trait CloudAssistantModel: Send + Sync {
-    fn answer<'a>(&'a self, turns: &'a [CloudAssistantTurn], text: &'a str) -> DriverFuture<'a, String>;
+    fn answer<'a>(
+        &'a self,
+        turns: &'a [CloudAssistantTurn],
+        text: &'a str,
+    ) -> DriverFuture<'a, String>;
 
-    fn model_choices(&self) -> Vec<String> { Vec::new() }
+    fn model_choices(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     fn answer_selected<'a>(
-        &'a self, turns: &'a [CloudAssistantTurn], text: &'a str, model: Option<&'a str>,
+        &'a self,
+        turns: &'a [CloudAssistantTurn],
+        text: &'a str,
+        model: Option<&'a str>,
     ) -> DriverFuture<'a, String> {
         if model.is_some() {
-            return Box::pin(async { Err(HostError::Denied("Explicit Assistant model unavailable".into())) });
+            return Box::pin(async {
+                Err(HostError::Denied(
+                    "Explicit Assistant model unavailable".into(),
+                ))
+            });
         }
         self.answer(turns, text)
     }
@@ -150,7 +164,9 @@ fn storage() -> HostError {
 }
 
 fn scope_denied() -> HostError {
-    HostError::Denied("Cloud Assistant requires an enrolled remote device and active profile".into())
+    HostError::Denied(
+        "Cloud Assistant requires an enrolled remote device and active profile".into(),
+    )
 }
 
 impl CloudAssistant {
@@ -162,7 +178,11 @@ impl CloudAssistant {
         profile: String,
         model: Arc<dyn CloudAssistantModel>,
     ) -> Result<Self> {
-        if !root.is_absolute() || !key_file.is_absolute() || profile.is_empty() || profile.len() > 128 {
+        if !root.is_absolute()
+            || !key_file.is_absolute()
+            || profile.is_empty()
+            || profile.len() > 128
+        {
             return Err(storage());
         }
         let key_file = open_nofollow(key_file, OpenMode::read_only()).map_err(|_| storage())?;
@@ -171,7 +191,10 @@ impl CloudAssistant {
             return Err(storage());
         }
         let mut key = Zeroizing::new(Vec::with_capacity(33));
-        key_file.take(33).read_to_end(&mut key).map_err(|_| storage())?;
+        key_file
+            .take(33)
+            .read_to_end(&mut key)
+            .map_err(|_| storage())?;
         if key.len() != 32 || key.iter().all(|&b| b == 0) {
             return Err(storage());
         }
@@ -181,14 +204,26 @@ impl CloudAssistant {
         if directory.metadata().map_err(|_| storage())?.mode() & 0o077 != 0 {
             return Err(storage());
         }
-        let owner = open_beneath(directory.as_fd(), Path::new(".owner.lock"), OpenMode {
-            create: true, ..OpenMode::read_write()
-        }).map_err(|_| storage())?;
+        let owner = open_beneath(
+            directory.as_fd(),
+            Path::new(".owner.lock"),
+            OpenMode {
+                create: true,
+                ..OpenMode::read_write()
+            },
+        )
+        .map_err(|_| storage())?;
         check_private(&owner)?;
         owner.try_lock().map_err(|_| storage())?;
         Ok(Self {
-            root, directory, _owner: owner, profile, cipher, model,
-            transaction: Mutex::new(()), authority: Arc::new(()),
+            root,
+            directory,
+            _owner: owner,
+            profile,
+            cipher,
+            model,
+            transaction: Mutex::new(()),
+            authority: Arc::new(()),
             active: Mutex::new(HashMap::new()),
             limit: tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS),
         })
@@ -201,10 +236,14 @@ impl CloudAssistant {
     fn owner_fields(identity: &ClientIdentity, caps: ClientCaps) -> Option<[&str; 4]> {
         if identity.zone != TrustZone::Remote
             || identity.strength != AuthStrength::MutualTls
-            || identity.authenticated_key_fingerprint.is_none_or(|key| key == [0; 32])
+            || identity
+                .authenticated_key_fingerprint
+                .is_none_or(|key| key == [0; 32])
             || identity.agent.is_some()
             || identity.principal.kind() != PrincipalKind::Human
-            || !caps.observe || !caps.steer {
+            || !caps.observe
+            || !caps.steer
+        {
             return None;
         }
         let device = identity.device.as_ref()?.as_str();
@@ -218,14 +257,21 @@ impl CloudAssistant {
             device,
             identity.authenticated_node.as_ref()?.as_str(),
         ];
-        scope.iter().all(|s| !s.is_empty() && s.len() <= 256).then_some(scope)
+        scope
+            .iter()
+            .all(|s| !s.is_empty() && s.len() <= 256)
+            .then_some(scope)
     }
 
     fn scope(&self, identity: &ClientIdentity, caps: ClientCaps) -> Result<Scope> {
         let fields = Self::owner_fields(identity, caps).ok_or_else(scope_denied)?;
         let mut digest = Sha256::new();
         digest.update(DOMAIN);
-        digest.update(identity.authenticated_key_fingerprint.ok_or_else(scope_denied)?);
+        digest.update(
+            identity
+                .authenticated_key_fingerprint
+                .ok_or_else(scope_denied)?,
+        );
         for field in std::iter::once(self.profile.as_str()).chain(fields) {
             digest.update((field.len() as u64).to_be_bytes());
             digest.update(field.as_bytes());
@@ -234,7 +280,9 @@ impl CloudAssistant {
     }
 
     pub(crate) fn grant(
-        &self, identity: &ClientIdentity, caps: ClientCaps,
+        &self,
+        identity: &ClientIdentity,
+        caps: ClientCaps,
         reauthorize: impl Fn() -> Result<()> + Send + Sync + 'static,
     ) -> Result<CloudAssistantGrant> {
         let grant = CloudAssistantGrant {
@@ -248,53 +296,68 @@ impl CloudAssistant {
         Ok(grant)
     }
 
-    pub(crate) async fn status(self: &Arc<Self>, grant: CloudAssistantGrant) -> Result<CloudAssistantSnapshot> {
+    pub(crate) async fn status(
+        self: &Arc<Self>,
+        grant: CloudAssistantGrant,
+    ) -> Result<CloudAssistantSnapshot> {
         let disk_grant = grant.clone();
-        let result = self.disk(move |store| {
-            disk_grant.require_live(store)?;
-            Ok(snapshot(store.load(&disk_grant.scope)?))
-        }).await?;
+        let result = self
+            .disk(move |store| {
+                disk_grant.require_live(store)?;
+                Ok(snapshot(store.load(&disk_grant.scope)?))
+            })
+            .await?;
         grant.require_live(self)?;
         Ok(result)
     }
 
-    pub(crate) async fn provision(self: &Arc<Self>, grant: CloudAssistantGrant) -> Result<CloudAssistantSnapshot> {
+    pub(crate) async fn provision(
+        self: &Arc<Self>,
+        grant: CloudAssistantGrant,
+    ) -> Result<CloudAssistantSnapshot> {
         let disk_grant = grant.clone();
-        let result = self.disk(move |store| {
-            disk_grant.require_live(store)?;
-            if let Some(room) = store.load(&disk_grant.scope)? {
-                return Ok(snapshot(Some(room)));
-            }
-            let room = Room {
-                revoked: false,
-                attempts: Vec::new(),
-                turns: Vec::new(),
-                recalls: Vec::new(),
-                model_receipts: BTreeMap::new(),
-                shared: None,
-            };
-            store.save(&disk_grant, &room, None)?;
-            Ok(snapshot(Some(room)))
-        }).await?;
-        grant.require_live(self)?;
-        Ok(result)
-    }
-
-    pub(crate) async fn revoke(self: &Arc<Self>, grant: CloudAssistantGrant) -> Result<CloudAssistantSnapshot> {
-        let disk_grant = grant.clone();
-        let result = self.disk(move |store| {
-            disk_grant.require_live(store)?;
-            let mut room = store.load(&disk_grant.scope)?.ok_or(HostError::NotFound)?;
-            disk_grant.require_live(store)?;
-            // Cancel only this sealed room, even if the following tombstone
-            // write is uncertain. The caller gets an error, not false success.
-            store.cancel_scope(disk_grant.scope);
-            if !room.revoked {
-                room.revoked = true;
+        let result = self
+            .disk(move |store| {
+                disk_grant.require_live(store)?;
+                if let Some(room) = store.load(&disk_grant.scope)? {
+                    return Ok(snapshot(Some(room)));
+                }
+                let room = Room {
+                    revoked: false,
+                    attempts: Vec::new(),
+                    turns: Vec::new(),
+                    recalls: Vec::new(),
+                    model_receipts: BTreeMap::new(),
+                    shared: None,
+                };
                 store.save(&disk_grant, &room, None)?;
-            }
-            Ok(snapshot(Some(room)))
-        }).await?;
+                Ok(snapshot(Some(room)))
+            })
+            .await?;
+        grant.require_live(self)?;
+        Ok(result)
+    }
+
+    pub(crate) async fn revoke(
+        self: &Arc<Self>,
+        grant: CloudAssistantGrant,
+    ) -> Result<CloudAssistantSnapshot> {
+        let disk_grant = grant.clone();
+        let result = self
+            .disk(move |store| {
+                disk_grant.require_live(store)?;
+                let mut room = store.load(&disk_grant.scope)?.ok_or(HostError::NotFound)?;
+                disk_grant.require_live(store)?;
+                // Cancel only this sealed room, even if the following tombstone
+                // write is uncertain. The caller gets an error, not false success.
+                store.cancel_scope(disk_grant.scope);
+                if !room.revoked {
+                    room.revoked = true;
+                    store.save(&disk_grant, &room, None)?;
+                }
+                Ok(snapshot(Some(room)))
+            })
+            .await?;
         grant.require_live(self)?;
         Ok(result)
     }
@@ -312,28 +375,52 @@ impl CloudAssistant {
         !self.allowed_models().is_empty()
     }
 
-    pub(crate) async fn models(self: &Arc<Self>, grant: CloudAssistantGrant) -> Result<Vec<String>> {
+    pub(crate) async fn models(
+        self: &Arc<Self>,
+        grant: CloudAssistantGrant,
+    ) -> Result<Vec<String>> {
         grant.require_live(self)?;
         self.disk(move |store| {
             grant.require_authorized(store)?;
             store.ready_room(&grant)?;
             Ok(store.allowed_models())
-        }).await
+        })
+        .await
     }
 
     pub(crate) async fn submit_model(
-        self: &Arc<Self>, grant: CloudAssistantGrant, params: CloudAssistantModelSubmitV1,
+        self: &Arc<Self>,
+        grant: CloudAssistantGrant,
+        params: CloudAssistantModelSubmitV1,
     ) -> Result<CloudAssistantSnapshot> {
         grant.require_live(self)?;
-        let CloudAssistantModelSubmitV1 { client_message_id, text, model, mut recall_message_ids } = params;
+        let CloudAssistantModelSubmitV1 {
+            client_message_id,
+            text,
+            model,
+            mut recall_message_ids,
+        } = params;
         if grant.shared.is_some() || !self.allowed_models().contains(&model) {
-            return Err(HostError::Denied("Selected Assistant model unavailable".into()));
+            return Err(HostError::Denied(
+                "Selected Assistant model unavailable".into(),
+            ));
         }
         recall_message_ids.sort_unstable();
         if !recall_message_ids.is_empty() && !valid_recall_ids(&recall_message_ids) {
-            return Err(HostError::Protocol("Invalid Cloud Assistant recall selection".into()));
+            return Err(HostError::Protocol(
+                "Invalid Cloud Assistant recall selection".into(),
+            ));
         }
-        self.submit_pinned(grant, CloudAssistantSubmit { client_message_id, text }, recall_message_ids, Some(model)).await
+        self.submit_pinned(
+            grant,
+            CloudAssistantSubmit {
+                client_message_id,
+                text,
+            },
+            recall_message_ids,
+            Some(model),
+        )
+        .await
     }
 
     pub(crate) async fn submit(
@@ -349,20 +436,32 @@ impl CloudAssistant {
         grant: CloudAssistantGrant,
         params: CloudAssistantRecallSubmit,
     ) -> Result<CloudAssistantSnapshot> {
-        let CloudAssistantRecallSubmit { client_message_id, text, mut recall_message_ids } = params;
+        let CloudAssistantRecallSubmit {
+            client_message_id,
+            text,
+            mut recall_message_ids,
+        } = params;
         if !(1..=MAX_RECALLED_TURNS).contains(&recall_message_ids.len()) {
-            return Err(HostError::Protocol("Invalid Cloud Assistant recall selection".into()));
+            return Err(HostError::Protocol(
+                "Invalid Cloud Assistant recall selection".into(),
+            ));
         }
         recall_message_ids.sort_unstable();
         if !valid_recall_ids(&recall_message_ids) {
-            return Err(HostError::Protocol("Invalid Cloud Assistant recall selection".into()));
+            return Err(HostError::Protocol(
+                "Invalid Cloud Assistant recall selection".into(),
+            ));
         }
         self.submit_pinned(
             grant,
-            CloudAssistantSubmit { client_message_id, text },
+            CloudAssistantSubmit {
+                client_message_id,
+                text,
+            },
             recall_message_ids,
             None,
-        ).await
+        )
+        .await
     }
 
     async fn submit_pinned(
@@ -374,18 +473,25 @@ impl CloudAssistant {
     ) -> Result<CloudAssistantSnapshot> {
         grant.require_live(self)?;
         if !valid_id(&params.client_message_id) || !valid_text(&params.text, MAX_MESSAGE_BYTES) {
-            return Err(HostError::Protocol("Invalid Cloud Assistant message".into()));
+            return Err(HostError::Protocol(
+                "Invalid Cloud Assistant message".into(),
+            ));
         }
         let _slot = self.limit.try_acquire().map_err(|_| busy())?;
         let mut active = self.claim(&grant)?;
-        let CloudAssistantSubmit { client_message_id: id, text } = params;
-        let prepared = self.disk({
-            let (id, text) = (id.clone(), text.clone());
-            let disk_grant = grant.clone();
-            let revoked = active.revoked.clone();
-            let model = model.clone();
-            move |store| store.prepare(&disk_grant, &revoked, id, &text, selected, model)
-        }).await?;
+        let CloudAssistantSubmit {
+            client_message_id: id,
+            text,
+        } = params;
+        let prepared = self
+            .disk({
+                let (id, text) = (id.clone(), text.clone());
+                let disk_grant = grant.clone();
+                let revoked = active.revoked.clone();
+                let model = model.clone();
+                move |store| store.prepare(&disk_grant, &revoked, id, &text, selected, model)
+            })
+            .await?;
         grant.require_live(self)?;
         active.require_live()?;
         let turns = match prepared {
@@ -409,23 +515,31 @@ impl CloudAssistant {
             ) => result.map_err(|_| HostError::Driver("Cloud Assistant model timed out".into()))??,
         };
         if !valid_text(&answer, MAX_ANSWER_BYTES) {
-            return Err(HostError::Driver("Cloud Assistant model returned no complete answer".into()));
+            return Err(HostError::Driver(
+                "Cloud Assistant model returned no complete answer".into(),
+            ));
         }
         grant.require_live(self)?;
         active.require_live()?;
         let disk_grant = grant.clone();
         let revoked = active.revoked.clone();
-        let result = self.disk(move |store| {
-            disk_grant.require_authorized(store)?;
-            require_running(Some(&revoked))?;
-            let mut room = store.ready_room(&disk_grant)?;
-            if room.attempts.last() != Some(&id) {
-                return Err(storage());
-            }
-            room.turns.push(CloudAssistantTurn { client_message_id: id, text, answer });
-            store.save(&disk_grant, &room, Some(&revoked))?;
-            Ok(snapshot(Some(room)))
-        }).await?;
+        let result = self
+            .disk(move |store| {
+                disk_grant.require_authorized(store)?;
+                require_running(Some(&revoked))?;
+                let mut room = store.ready_room(&disk_grant)?;
+                if room.attempts.last() != Some(&id) {
+                    return Err(storage());
+                }
+                room.turns.push(CloudAssistantTurn {
+                    client_message_id: id,
+                    text,
+                    answer,
+                });
+                store.save(&disk_grant, &room, Some(&revoked))?;
+                Ok(snapshot(Some(room)))
+            })
+            .await?;
         grant.require_live(self)?;
         active.require_live()?;
         Ok(result)
@@ -438,16 +552,25 @@ impl CloudAssistant {
             return Err(busy());
         }
         let (revoke, revoked) = watch::channel(false);
-        active.insert(grant.scope, ActiveTurn {
-            connection: grant.connection,
-            revoke,
-            shared_device: grant.shared.as_ref().map(|access| access.proof.clone()),
-        });
-        Ok(InFlight { store: self, scope: grant.scope, revoked })
+        active.insert(
+            grant.scope,
+            ActiveTurn {
+                connection: grant.connection,
+                revoke,
+                shared_device: grant.shared.as_ref().map(|access| access.proof.clone()),
+            },
+        );
+        Ok(InFlight {
+            store: self,
+            scope: grant.scope,
+            revoked,
+        })
     }
 
     fn cancel_scope(&self, scope: Scope) {
-        if let Ok(active) = self.active.lock() && let Some(turn) = active.get(&scope) {
+        if let Ok(active) = self.active.lock()
+            && let Some(turn) = active.get(&scope)
+        {
             turn.revoke.send_replace(true);
         }
     }
@@ -485,43 +608,68 @@ impl CloudAssistant {
         tokio::task::spawn_blocking(move || {
             let _guard = store.transaction.lock().map_err(|_| storage())?;
             op(&store)
-        }).await.map_err(|_| storage())?
+        })
+        .await
+        .map_err(|_| storage())?
     }
 
     fn prepare(
-        &self, grant: &CloudAssistantGrant, revoked: &watch::Receiver<bool>,
-        id: String, text: &str, selected: Vec<String>, model: Option<String>,
+        &self,
+        grant: &CloudAssistantGrant,
+        revoked: &watch::Receiver<bool>,
+        id: String,
+        text: &str,
+        selected: Vec<String>,
+        model: Option<String>,
     ) -> Result<Prepared> {
         grant.require_authorized(self)?;
         require_running(Some(revoked))?;
         let mut room = self.ready_room(grant)?;
         if room.attempts.contains(&id) && room.model_receipts.get(&id) != model.as_ref() {
-            return Err(HostError::Protocol("Cloud Assistant message ID reused with different model".into()));
+            return Err(HostError::Protocol(
+                "Cloud Assistant message ID reused with different model".into(),
+            ));
         }
-        let previous_selection = room.recalls.iter().find(|receipt| receipt.message_id == id)
+        let previous_selection = room
+            .recalls
+            .iter()
+            .find(|receipt| receipt.message_id == id)
             .map_or(&[][..], |receipt| receipt.selected.as_slice());
         if room.attempts.contains(&id) && previous_selection != selected.as_slice() {
-            return Err(HostError::Protocol("Cloud Assistant message ID reused with different recall".into()));
+            return Err(HostError::Protocol(
+                "Cloud Assistant message ID reused with different recall".into(),
+            ));
         }
         if let Some(turn) = room.turns.iter().find(|turn| turn.client_message_id == id) {
             if turn.text != text {
-                return Err(HostError::Protocol("Cloud Assistant message ID reused".into()));
+                return Err(HostError::Protocol(
+                    "Cloud Assistant message ID reused".into(),
+                ));
             }
             return Ok(Prepared::Done(snapshot(Some(room))));
         }
         if room.attempts.contains(&id) {
             // A timeout, disconnect or uncertain persistence cannot imply a
             // second billable request. The user may explicitly send again.
-            return Err(HostError::Busy("Cloud Assistant delivery was not confirmed; reload before sending again".into()));
+            return Err(HostError::Busy(
+                "Cloud Assistant delivery was not confirmed; reload before sending again".into(),
+            ));
         }
-        if room.turns.len() >= MAX_TURNS || room.attempts.len() >= MAX_ATTEMPTS
-            || room_bytes(&room) + text.len() + MAX_ANSWER_BYTES > MAX_ROOM_BYTES {
-            return Err(HostError::Storage("Cloud Assistant room reached its retention limit".into()));
+        if room.turns.len() >= MAX_TURNS
+            || room.attempts.len() >= MAX_ATTEMPTS
+            || room_bytes(&room) + text.len() + MAX_ANSWER_BYTES > MAX_ROOM_BYTES
+        {
+            return Err(HostError::Storage(
+                "Cloud Assistant room reached its retention limit".into(),
+            ));
         }
         // Resolve authority and capacity before writing an attempt or invoking the provider.
         let context = model_context(&room.turns, &selected)?;
         if !selected.is_empty() {
-            room.recalls.push(RecallAttempt { message_id: id.clone(), selected });
+            room.recalls.push(RecallAttempt {
+                message_id: id.clone(),
+                selected,
+            });
         }
         if let Some(model) = model {
             room.model_receipts.insert(id.clone(), model);
@@ -533,11 +681,15 @@ impl CloudAssistant {
 
     fn ready_room(&self, grant: &CloudAssistantGrant) -> Result<Room> {
         let room = self.load(&grant.scope)?.ok_or(HostError::NotFound)?;
-        if room.revoked { return Err(HostError::Revoked); }
+        if room.revoked {
+            return Err(HostError::Revoked);
+        }
         match (&room.shared, &grant.shared) {
             (None, None) => Ok(room),
             (Some(acl), Some(access)) if acl.admits(&access.proof) => Ok(room),
-            _ => Err(HostError::Denied("Cloud Assistant room access not granted".into())),
+            _ => Err(HostError::Denied(
+                "Cloud Assistant room access not granted".into(),
+            )),
         }
     }
 
@@ -551,7 +703,11 @@ impl CloudAssistant {
     }
 
     fn load(&self, scope: &Scope) -> Result<Option<Room>> {
-        let file = match open_beneath(self.directory.as_fd(), &Self::path(scope), OpenMode::read_only()) {
+        let file = match open_beneath(
+            self.directory.as_fd(),
+            &Self::path(scope),
+            OpenMode::read_only(),
+        ) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(storage()),
@@ -562,24 +718,38 @@ impl CloudAssistant {
             return Err(storage());
         }
         let mut bytes = Vec::with_capacity(length as usize);
-        file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes).map_err(|_| storage())?;
+        file.take(MAX_FILE as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| storage())?;
         if bytes.len() as u64 != length {
             return Err(storage());
         }
-        let (nonce, wire) = bytes.strip_prefix(MAGIC)
-            .and_then(|bytes| bytes.split_at_checked(24)).ok_or_else(storage)?;
+        let (nonce, wire) = bytes
+            .strip_prefix(MAGIC)
+            .and_then(|bytes| bytes.split_at_checked(24))
+            .ok_or_else(storage)?;
         let nonce: [u8; 24] = nonce.try_into().map_err(|_| storage())?;
-        let plain = Zeroizing::new(self.cipher.decrypt(
-            &XNonce::from(nonce),
-            Payload { msg: wire, aad: &Self::aad(scope) },
-        ).map_err(|_| storage())?);
+        let plain = Zeroizing::new(
+            self.cipher
+                .decrypt(
+                    &XNonce::from(nonce),
+                    Payload {
+                        msg: wire,
+                        aad: &Self::aad(scope),
+                    },
+                )
+                .map_err(|_| storage())?,
+        );
         let room: Room = serde_json::from_slice(&plain).map_err(|_| storage())?;
         validate_room(&room)?;
         Ok(Some(room))
     }
 
     fn save(
-        &self, grant: &CloudAssistantGrant, room: &Room, revoked: Option<&watch::Receiver<bool>>,
+        &self,
+        grant: &CloudAssistantGrant,
+        room: &Room,
+        revoked: Option<&watch::Receiver<bool>>,
     ) -> Result<()> {
         grant.require_authorized(self)?;
         require_running(revoked)?;
@@ -591,10 +761,16 @@ impl CloudAssistant {
         let plain = Zeroizing::new(serde_json::to_vec(room).map_err(|_| storage())?);
         let mut nonce = [0; 24];
         getrandom::fill(&mut nonce).map_err(|_| storage())?;
-        let wire = self.cipher.encrypt(
-            &XNonce::from(nonce),
-            Payload { msg: &plain, aad: &Self::aad(scope) },
-        ).map_err(|_| storage())?;
+        let wire = self
+            .cipher
+            .encrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: &plain,
+                    aad: &Self::aad(scope),
+                },
+            )
+            .map_err(|_| storage())?;
         let record = [MAGIC.as_slice(), nonce.as_slice(), &wire].concat();
         if record.len() > MAX_FILE {
             return Err(storage());
@@ -603,13 +779,20 @@ impl CloudAssistant {
         let opened = File::from(open_dir_nofollow(&self.root).map_err(|_| storage())?);
         ensure_owned_directory(&opened).map_err(|_| storage())?;
         let actual = opened.metadata().map_err(|_| storage())?;
-        if (pinned.dev(), pinned.ino()) != (actual.dev(), actual.ino()) || actual.mode() & 0o077 != 0 {
+        if (pinned.dev(), pinned.ino()) != (actual.dev(), actual.ino())
+            || actual.mode() & 0o077 != 0
+        {
             return Err(storage());
         }
         grant.require_authorized(self)?;
         require_running(revoked)?;
-        match write_atomic_with_outcome(&self.root.join(Self::path(scope)), &record, AtomicWriteOptions::private())
-            .map_err(|_| storage())? {
+        match write_atomic_with_outcome(
+            &self.root.join(Self::path(scope)),
+            &record,
+            AtomicWriteOptions::private(),
+        )
+        .map_err(|_| storage())?
+        {
             AtomicWriteOutcome::Committed => self.directory.sync_all().map_err(|_| storage()),
             AtomicWriteOutcome::DurabilityUncertain(_) => Err(storage()),
         }
@@ -651,17 +834,26 @@ impl Drop for InFlight<'_> {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn valid_text(text: &str, max_bytes: usize) -> bool {
-    !text.trim().is_empty() && text.len() <= max_bytes
-        && !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    !text.trim().is_empty()
+        && text.len() <= max_bytes
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 fn room_bytes(room: &Room) -> usize {
-    room.turns.iter().map(|turn| turn.text.len() + turn.answer.len()).sum()
+    room.turns
+        .iter()
+        .map(|turn| turn.text.len() + turn.answer.len())
+        .sum()
 }
 
 fn valid_recall_ids(sorted: &[String]) -> bool {
@@ -676,42 +868,68 @@ fn turn_bytes(turn: &CloudAssistantTurn) -> usize {
 
 /// Preselect explicit same-room pairs, then fill the remaining budget with the
 /// ordinary contiguous latest tail. The model gets one chronological union.
-fn model_context(turns: &[CloudAssistantTurn], selected: &[String]) -> Result<Vec<CloudAssistantTurn>> {
+fn model_context(
+    turns: &[CloudAssistantTurn],
+    selected: &[String],
+) -> Result<Vec<CloudAssistantTurn>> {
     let mut admitted = HashSet::new();
     let mut bytes = 0usize;
     for chosen in selected {
-        let Some((ordinal, turn)) = turns.iter().enumerate().find(|(_, turn)| turn.client_message_id == *chosen) else {
-            return Err(HostError::Denied("Cloud Assistant recall selection is not available in this room".into()));
+        let Some((ordinal, turn)) = turns
+            .iter()
+            .enumerate()
+            .find(|(_, turn)| turn.client_message_id == *chosen)
+        else {
+            return Err(HostError::Denied(
+                "Cloud Assistant recall selection is not available in this room".into(),
+            ));
         };
         bytes += turn_bytes(turn);
         if bytes > MAX_RECALLED_BYTES {
-            return Err(HostError::Protocol("Cloud Assistant recall selection exceeds its context budget".into()));
+            return Err(HostError::Protocol(
+                "Cloud Assistant recall selection exceeds its context budget".into(),
+            ));
         }
         admitted.insert(ordinal);
     }
     for (ordinal, turn) in turns.iter().enumerate().rev() {
-        if admitted.contains(&ordinal) { continue; }
+        if admitted.contains(&ordinal) {
+            continue;
+        }
         let n = turn_bytes(turn);
-        if n > MAX_CONTEXT_BYTES - bytes { break; }
+        if n > MAX_CONTEXT_BYTES - bytes {
+            break;
+        }
         bytes += n;
         admitted.insert(ordinal);
     }
-    Ok(turns.iter().enumerate().filter(|(ordinal, _)| admitted.contains(ordinal))
-        .map(|(_, turn)| turn.clone()).collect())
+    Ok(turns
+        .iter()
+        .enumerate()
+        .filter(|(ordinal, _)| admitted.contains(ordinal))
+        .map(|(_, turn)| turn.clone())
+        .collect())
 }
 
 fn validate_room(room: &Room) -> Result<()> {
-    if let Some(acl) = &room.shared { acl.validate()?; }
+    if let Some(acl) = &room.shared {
+        acl.validate()?;
+    }
     let ids: HashSet<_> = room.attempts.iter().map(String::as_str).collect();
     let mut completed = HashSet::new();
-    if room.turns.len() > MAX_TURNS || room.attempts.len() > MAX_ATTEMPTS
-        || ids.len() != room.attempts.len() || room_bytes(room) > MAX_ROOM_BYTES
+    if room.turns.len() > MAX_TURNS
+        || room.attempts.len() > MAX_ATTEMPTS
+        || ids.len() != room.attempts.len()
+        || room_bytes(room) > MAX_ROOM_BYTES
         || !room.attempts.iter().all(|id| valid_id(id))
         || !room.turns.iter().all(|turn| {
             let id = turn.client_message_id.as_str();
-            ids.contains(id) && completed.insert(id) && valid_text(&turn.text, MAX_MESSAGE_BYTES)
+            ids.contains(id)
+                && completed.insert(id)
+                && valid_text(&turn.text, MAX_MESSAGE_BYTES)
                 && valid_text(&turn.answer, MAX_ANSWER_BYTES)
-        }) {
+        })
+    {
         return Err(storage());
     }
     if room.model_receipts.len() > room.attempts.len()
@@ -722,15 +940,25 @@ fn validate_room(room: &Room) -> Result<()> {
         return Err(storage());
     }
     let mut recall_receipts = HashSet::new();
-    if room.recalls.len() > room.attempts.len() || !room.recalls.iter().all(|receipt| {
-        if !recall_receipts.insert(receipt.message_id.as_str()) || !valid_recall_ids(&receipt.selected) {
-            return false;
-        }
-        let Some(at) = room.attempts.iter().position(|id| *id == receipt.message_id) else { return false; };
-        receipt.selected.iter().all(|chosen| {
-            completed.contains(chosen.as_str()) && room.attempts[..at].contains(chosen)
+    if room.recalls.len() > room.attempts.len()
+        || !room.recalls.iter().all(|receipt| {
+            if !recall_receipts.insert(receipt.message_id.as_str())
+                || !valid_recall_ids(&receipt.selected)
+            {
+                return false;
+            }
+            let Some(at) = room
+                .attempts
+                .iter()
+                .position(|id| *id == receipt.message_id)
+            else {
+                return false;
+            };
+            receipt.selected.iter().all(|chosen| {
+                completed.contains(chosen.as_str()) && room.attempts[..at].contains(chosen)
+            })
         })
-    }) {
+    {
         return Err(storage());
     }
     Ok(())
@@ -761,9 +989,14 @@ mod tests {
 
     struct Echo(AtomicUsize);
     impl CloudAssistantModel for Echo {
-        fn model_choices(&self) -> Vec<String> { vec!["api/model-a".into(), "api/model-b".into()] }
+        fn model_choices(&self) -> Vec<String> {
+            vec!["api/model-a".into(), "api/model-b".into()]
+        }
         fn answer_selected<'a>(
-            &'a self, turns: &'a [CloudAssistantTurn], text: &'a str, model: Option<&'a str>,
+            &'a self,
+            turns: &'a [CloudAssistantTurn],
+            text: &'a str,
+            model: Option<&'a str>,
         ) -> DriverFuture<'a, String> {
             match model {
                 Some(model) => {
@@ -774,7 +1007,9 @@ mod tests {
             }
         }
         fn answer<'a>(
-            &'a self, _: &'a [CloudAssistantTurn], _: &'a str,
+            &'a self,
+            _: &'a [CloudAssistantTurn],
+            _: &'a str,
         ) -> DriverFuture<'a, String> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok("Only this scoped room".into()) })
@@ -810,35 +1045,98 @@ mod tests {
             client_message_id: "message-one".into(),
             text: "Private message".into(),
         };
-        assert_eq!(assistant.status(grant(&assistant, owner)).await?.status, CloudAssistantStatus::Unprovisioned);
-        assert!(matches!(assistant.submit(grant(&assistant, owner), submit()).await, Err(HostError::NotFound)));
-        assert_eq!(assistant.provision(grant(&assistant, owner)).await?.status, CloudAssistantStatus::Ready);
+        assert_eq!(
+            assistant.status(grant(&assistant, owner)).await?.status,
+            CloudAssistantStatus::Unprovisioned
+        );
+        assert!(matches!(
+            assistant.submit(grant(&assistant, owner), submit()).await,
+            Err(HostError::NotFound)
+        ));
+        assert_eq!(
+            assistant.provision(grant(&assistant, owner)).await?.status,
+            CloudAssistantStatus::Ready
+        );
         for _ in 0..2 {
-            assert_eq!(assistant.submit(grant(&assistant, owner), submit()).await?.turns.len(), 1);
+            assert_eq!(
+                assistant
+                    .submit(grant(&assistant, owner), submit())
+                    .await?
+                    .turns
+                    .len(),
+                1
+            );
         }
         assert_eq!(model.0.load(Ordering::SeqCst), 1);
         let select = |model: &str| CloudAssistantModelSubmitV1 {
-            client_message_id: "message-model".into(), text: "Choose a model".into(),
-            model: model.into(), recall_message_ids: Vec::new(),
+            client_message_id: "message-model".into(),
+            text: "Choose a model".into(),
+            model: model.into(),
+            recall_message_ids: Vec::new(),
         };
-        assert_eq!(assistant.models(grant(&assistant, owner)).await?, vec!["api/model-a", "api/model-b"]);
-        assert!(assistant.submit_model(grant(&assistant, owner), select("api/not-allowed")).await.is_err());
-        assert_eq!(assistant.submit_model(grant(&assistant, owner), select("api/model-a")).await?.turns[1].answer, "api/model-a");
-        assert_eq!(assistant.submit_model(grant(&assistant, owner), select("api/model-a")).await?.turns.len(), 2);
-        assert!(assistant.submit_model(grant(&assistant, owner), select("api/model-b")).await.is_err());
+        assert_eq!(
+            assistant.models(grant(&assistant, owner)).await?,
+            vec!["api/model-a", "api/model-b"]
+        );
+        assert!(
+            assistant
+                .submit_model(grant(&assistant, owner), select("api/not-allowed"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            assistant
+                .submit_model(grant(&assistant, owner), select("api/model-a"))
+                .await?
+                .turns[1]
+                .answer,
+            "api/model-a"
+        );
+        assert_eq!(
+            assistant
+                .submit_model(grant(&assistant, owner), select("api/model-a"))
+                .await?
+                .turns
+                .len(),
+            2
+        );
+        assert!(
+            assistant
+                .submit_model(grant(&assistant, owner), select("api/model-b"))
+                .await
+                .is_err()
+        );
         assert_eq!(model.0.load(Ordering::SeqCst), 2);
-        assert!(assistant.status(grant(&assistant, other)).await?.turns.is_empty());
-        assert!(!std::fs::read(root.join(CloudAssistant::path(&owner)))?
-            .windows("Private message".len()).any(|window| window == b"Private message"));
-        assert_eq!(assistant.revoke(grant(&assistant, owner)).await?.status, CloudAssistantStatus::Revoked);
+        assert!(
+            assistant
+                .status(grant(&assistant, other))
+                .await?
+                .turns
+                .is_empty()
+        );
+        assert!(
+            !std::fs::read(root.join(CloudAssistant::path(&owner)))?
+                .windows("Private message".len())
+                .any(|window| window == b"Private message")
+        );
+        assert_eq!(
+            assistant.revoke(grant(&assistant, owner)).await?.status,
+            CloudAssistantStatus::Revoked
+        );
         drop(assistant);
 
         let assistant = open()?;
         let revoked = assistant.provision(grant(&assistant, owner)).await?;
         assert_eq!(revoked.status, CloudAssistantStatus::Revoked);
         assert!(revoked.turns.is_empty());
-        assert!(matches!(assistant.submit(grant(&assistant, owner), submit()).await, Err(HostError::Revoked)));
-        assert_eq!(assistant.status(grant(&assistant, other)).await?.status, CloudAssistantStatus::Unprovisioned);
+        assert!(matches!(
+            assistant.submit(grant(&assistant, owner), submit()).await,
+            Err(HostError::Revoked)
+        ));
+        assert_eq!(
+            assistant.status(grant(&assistant, other)).await?.status,
+            CloudAssistantStatus::Unprovisioned
+        );
         assert_eq!(model.0.load(Ordering::SeqCst), 2);
         Ok(())
     }

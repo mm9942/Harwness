@@ -34,8 +34,8 @@ pub use error::RemoteToolError;
 pub use executor::{RemoteToolExecutor, refusal_message};
 mod scoped;
 
-pub use scoped::{ScopedToolClient, ScopedToolTarget};
 pub use provider::RemoteToolProvider;
+pub use scoped::{ScopedToolClient, ScopedToolTarget};
 mod workspace;
 pub use workspace::RemoteWorkspaceProvider;
 

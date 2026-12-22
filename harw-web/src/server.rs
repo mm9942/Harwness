@@ -737,8 +737,10 @@ async fn handle(
                 let (Some(http), Some(identity)) =
                     (ctx.service::<crate::assistant::AssistantHttp>(), resolved)
                 else {
-                    return Ok(json_response(StatusCode::NOT_IMPLEMENTED,
-                        &serde_json::json!({"error":"assistant_unsupported"})));
+                    return Ok(json_response(
+                        StatusCode::NOT_IMPLEMENTED,
+                        &serde_json::json!({"error":"assistant_unsupported"}),
+                    ));
                 };
                 if !http.bind(&headers, peer, identity.principal_id(), ctx.tenant()) {
                     return Ok(forbidden_response("assistant_origin"));
@@ -747,7 +749,9 @@ async fn handle(
                 // activity signal or a cacheable response.
                 let mut response = op_result_response(route.invoke(&ctx, args).await);
                 http.finish(response.headers_mut());
-                response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
+                response
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
                 return Ok(response);
             }
             let operation_name = route.operation_name().to_owned();

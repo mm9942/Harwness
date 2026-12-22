@@ -538,13 +538,15 @@ impl MarkerDir {
             }
             // The installed, setgid readback cache lives within the existing
             // writable tree. Never descend into it or exempt a symlink.
-            if name == b"readback" && rustix::fs::statat(
-                &self.dir, "readback", AtFlags::SYMLINK_NOFOLLOW,
-            ).is_ok_and(|stat| {
-                FileType::from_raw_mode(stat.st_mode) == FileType::Directory
-                    && stat.st_uid == rustix::process::geteuid().as_raw()
-                    && stat.st_mode & 0o7777 == 0o2750
-            }) {
+            if name == b"readback"
+                && rustix::fs::statat(&self.dir, "readback", AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
+                    |stat| {
+                        FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                            && stat.st_uid == rustix::process::geteuid().as_raw()
+                            && stat.st_mode & 0o7777 == 0o2750
+                    },
+                )
+            {
                 continue;
             }
             if seen >= MAX_INDEX_ENTRIES {
@@ -1037,7 +1039,11 @@ impl ContainmentStore {
                 reason: "current containment state has not been persisted",
             });
         }
-        Ok(state.current.iter().find(|entry| entry.target.kernel_id == kernel_id).cloned())
+        Ok(state
+            .current
+            .iter()
+            .find(|entry| entry.target.kernel_id == kernel_id)
+            .cloned())
     }
 
     /// Returns all records of the current boot.

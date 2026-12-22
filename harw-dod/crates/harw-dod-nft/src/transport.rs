@@ -62,8 +62,8 @@
 //! Antworten entscheidet `crate::reply::ReplyTracker`.
 
 use crate::batch::{
-    Batch, IsolationMarker, get_table_request, isolate_at, isolate_batch, release_all_batch, release_at,
-    release_chains_batch,
+    Batch, IsolationMarker, get_table_request, isolate_at, isolate_batch, release_all_batch,
+    release_at, release_chains_batch,
 };
 use crate::error::{NftError, NftResult};
 use crate::readback::{Expected, Query};
@@ -232,7 +232,9 @@ impl<T: Transport> Session<T> {
     ) -> NftResult<u32> {
         let before = self.isolation_readback(rule)?;
         if before.marker.is_some() {
-            return verify_target().then_some(before.generation).ok_or(NftError::TargetChanged);
+            return verify_target()
+                .then_some(before.generation)
+                .ok_or(NftError::TargetChanged);
         }
         let batch = isolate_at(rule, self.next_seq, Some((before.generation, marker)))?;
         let mutation = self.transact(&batch, Intent::Isolate)?;
@@ -273,7 +275,14 @@ impl<T: Transport> Session<T> {
         let mutation = self.transact(&batch, Intent::Release)?;
         let after = self.isolation_readback(rule);
         match (mutation, after) {
-            (Ok(_), Ok(Readback { generation, marker: None, .. })) => Ok(generation),
+            (
+                Ok(_),
+                Ok(Readback {
+                    generation,
+                    marker: None,
+                    ..
+                }),
+            ) => Ok(generation),
             (Err(error), Ok(result)) if result.marker == before.marker => Err(error),
             _ => Err(readback_error("isolation release readback inconclusive")),
         }
@@ -412,8 +421,10 @@ impl<T: Transport> Session<T> {
             None => release_all_batch(self.next_seq)?,
         };
         let outcome = self.transact(&batch, Intent::Release)?;
-        if matches!(&outcome, Err(NftError::NoReply | NftError::MalformedReply { .. }))
-            && self.table_absent(&mut vec![0_u8; RECV_BUFFER_LEN]) == Ok(true)
+        if matches!(
+            &outcome,
+            Err(NftError::NoReply | NftError::MalformedReply { .. })
+        ) && self.table_absent(&mut vec![0_u8; RECV_BUFFER_LEN]) == Ok(true)
         {
             return Ok(Outcome::TableAbsent);
         }

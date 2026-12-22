@@ -158,10 +158,7 @@ pub(super) fn assert_corrected_projection(payload: &Value) -> TestResult {
 async fn forget_retries_an_interrupted_correction_draft_without_revision_churn() -> TestResult {
     use std::os::unix::fs::MetadataExt as _;
 
-    use crate::{
-        personal_uia_grant::Target,
-        personal_uia_provision::INVALID_CONFIRMATION,
-    };
+    use crate::{personal_uia_grant::Target, personal_uia_provision::INVALID_CONFIRMATION};
 
     fn token(report: &Value) -> TestResult<&str> {
         Ok(report["confirmation"]

@@ -7,7 +7,10 @@ use harw_protocol::session_wire::HelloAck;
 use super::*;
 
 pub(super) fn offered(params: &HelloParams) -> bool {
-    params.features.iter().any(|name| name == ASSISTANT_CYCLE_START_FEATURE)
+    params
+        .features
+        .iter()
+        .any(|name| name == ASSISTANT_CYCLE_START_FEATURE)
 }
 
 pub(super) fn unavailable(id: String) -> ResponseEnvelope {
@@ -32,10 +35,13 @@ pub(super) async fn hello(
     if ack.granted != ASSISTANT_SUBMIT_CAPS || !carrier.reader.cycle_start_available() {
         return Err(denied());
     }
-    carrier.features.set(AssistantFeatures {
-        cycle_start: true,
-        ..AssistantFeatures::default()
-    }).map_err(|_| denied())?;
+    carrier
+        .features
+        .set(AssistantFeatures {
+            cycle_start: true,
+            ..AssistantFeatures::default()
+        })
+        .map_err(|_| denied())?;
     ack.features = vec![ASSISTANT_CYCLE_START_FEATURE.to_owned()];
     Ok(ack)
 }
@@ -75,11 +81,13 @@ impl Visit {
         method: &str,
         params: Value,
     ) -> Dispatched {
-        let invalid = |id| Dispatched::Response(error_response(
-            id,
-            error_codes::INVALID_PARAMS,
-            "invalid Assistant cycle request",
-        ));
+        let invalid = |id| {
+            Dispatched::Response(error_response(
+                id,
+                error_codes::INVALID_PARAMS,
+                "invalid Assistant cycle request",
+            ))
+        };
         if method == METHOD_ASSISTANT_CYCLE_PREVIEW {
             if !self.advance(Step::Preview, Step::Preparing) || !reader.cycle_start_available() {
                 return Dispatched::Response(unavailable(id));
@@ -95,7 +103,8 @@ impl Visit {
                 preview.offer.validate_for(&source).is_ok()
             });
             if let Dispatched::GuardedResponse { response, guard } = response {
-                if !reader.cycle_start_available() || !self.advance(Step::Preparing, Step::Confirm) {
+                if !reader.cycle_start_available() || !self.advance(Step::Preparing, Step::Confirm)
+                {
                     return Dispatched::Response(unavailable(response.id));
                 }
                 return Dispatched::GuardedResponse { response, guard };
@@ -129,9 +138,13 @@ fn private_reply<T: Serialize>(
     let PrivateResponse { value, guard } = match reply {
         Ok(reply) if valid(&reply.value) => reply,
         Ok(_) => return Dispatched::Response(port_error(id, &PortError::NotFound)),
-        Err(error) => return Dispatched::Response(error_response(
-            id, error.code(), "Assistant cycle unavailable",
-        )),
+        Err(error) => {
+            return Dispatched::Response(error_response(
+                id,
+                error.code(),
+                "Assistant cycle unavailable",
+            ));
+        }
     };
     let response = encode(id, Ok(value));
     if response.error.is_none()

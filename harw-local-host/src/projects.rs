@@ -11,8 +11,7 @@ use harw_protocol::session_wire::{PageParams, ProjectSummary, ProjectsParams};
 use harw_session_host::HostError;
 use harw_session_host::index::{
     ProfileIndex, ProfilePage, ProfileRow, ProfileSessionSelection, ProjectPage, ResolvedProject,
-    ThreadOrigin,
-    decode_cursor, encode_cursor,
+    ThreadOrigin, decode_cursor, encode_cursor,
 };
 use harw_session_store::{TranscriptStore, meta};
 use harw_types::SessionId;
@@ -80,10 +79,15 @@ impl FolderProfileIndex {
             return None;
         }
         // Do not decode internal prompts to derive row titles.
-        match TranscriptStore::new(&self.sessions_root).catalog_session_purpose(id).ok()? {
+        match TranscriptStore::new(&self.sessions_root)
+            .catalog_session_purpose(id)
+            .ok()?
+        {
             Some(purpose) => {
                 let archived = meta::load(&self.sessions_root, id)
-                    .ok().flatten().is_some_and(|saved| saved.archived);
+                    .ok()
+                    .flatten()
+                    .is_some_and(|saved| saved.archived);
                 let updated_at = Timestamp::try_from(md.modified().ok()?).ok()?;
                 return ProfileRow::system_metadata(id.clone(), updated_at, archived, purpose);
             }
@@ -107,7 +111,8 @@ impl FolderProfileIndex {
             session_id: id.clone(),
             title: session_meta.display_title(),
             stored_title: (session_meta.title_source != harw_session_store::TitleSource::Fallback)
-                .then(|| session_meta.title.clone()).flatten(),
+                .then(|| session_meta.title.clone())
+                .flatten(),
             project_label: project_key.clone(),
             project_key,
             updated_at,
@@ -245,7 +250,8 @@ impl ProfileIndex for FolderProfileIndex {
 
     fn page(&self, params: &PageParams) -> Result<ProfilePage, HostError> {
         let mut rows = self.rows(
-            params.include_archived, ProfileSessionSelection::from_page(params)?,
+            params.include_archived,
+            ProfileSessionSelection::from_page(params)?,
         )?;
         if let Some(wanted) = params.project_key.as_deref() {
             if wanted.is_empty() {
@@ -343,17 +349,27 @@ impl ProfileIndex for FolderProfileIndex {
         true
     }
 
-    fn resolve_existing_project(&self, project_key: &str) -> Result<Option<ResolvedProject>, HostError> {
+    fn resolve_existing_project(
+        &self,
+        project_key: &str,
+    ) -> Result<Option<ResolvedProject>, HostError> {
         if !is_safe_slug(project_key) {
             return Ok(None);
         }
-        let Some(parent) = self.canonical_projects_root() else { return Ok(None) };
+        let Some(parent) = self.canonical_projects_root() else {
+            return Ok(None);
+        };
         let target = parent.join(project_key);
         if !std::fs::symlink_metadata(&target).is_ok_and(|md| md.file_type().is_dir()) {
             return Ok(None);
         }
-        let Ok(canonical) = std::fs::canonicalize(&target) else { return Ok(None) };
-        if canonical.parent() != Some(parent.as_path()) || canonical != target || !canonical.is_dir() {
+        let Ok(canonical) = std::fs::canonicalize(&target) else {
+            return Ok(None);
+        };
+        if canonical.parent() != Some(parent.as_path())
+            || canonical != target
+            || !canonical.is_dir()
+        {
             return Ok(None);
         }
         Ok(Some(ResolvedProject {
@@ -427,29 +443,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_dream_metadata_is_opt_in_only()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn embedded_dream_metadata_is_opt_in_only() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let id = SessionId::from_str("embedded-dream");
         let directory = root.path().join("sessions");
         TranscriptStore::new(&directory).ensure_session_purpose(
-            &id, &ThreadRef::from_str("gateway-dream:embedded-dream"), SessionPurpose::Dream,
+            &id,
+            &ThreadRef::from_str("gateway-dream:embedded-dream"),
+            SessionPurpose::Dream,
         )?;
         let index = FolderProfileIndex::new(directory, root.path().join("projects"));
         assert!(index.page(&PageParams::default())?.rows.is_empty());
         assert!(index.newest(100)?.is_empty());
         assert!(index.row(&id)?.is_none());
-        assert!(index.projects(&ProjectsParams::default())?.projects.is_empty());
-        let rows = index.page(&PageParams {
-            include_dreams: true, ..PageParams::default()
-        })?.rows;
+        assert!(
+            index
+                .projects(&ProjectsParams::default())?
+                .projects
+                .is_empty()
+        );
+        let rows = index
+            .page(&PageParams {
+                include_dreams: true,
+                ..PageParams::default()
+            })?
+            .rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].session_id, id);
         assert!(rows[0].is_dream() && rows[0].first_message.is_none());
-        let system = index.page(&PageParams {
-            include_system: true, ..PageParams::default()
-        })?.rows;
+        let system = index
+            .page(&PageParams {
+                include_system: true,
+                ..PageParams::default()
+            })?
+            .rows;
         assert_eq!(system, rows);
         Ok(())
     }

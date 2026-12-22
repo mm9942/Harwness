@@ -16,8 +16,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AssistantAdmission, AssistantDeliveryGuard, AssistantTurnWriter, HostConnection,
-    WriterHead, encoded_bytes,
+    AssistantAdmission, AssistantDeliveryGuard, AssistantTurnWriter, HostConnection, WriterHead,
+    encoded_bytes,
     history::{MAX_TRANSCRIPT_BYTES, reader_permit},
     transcript_full, valid_item,
 };
@@ -365,7 +365,9 @@ impl HostConnection {
                         return Err(not_current());
                     }
                     match historical_digest {
-                        Some(digest) => historical_status(inspection, user, config_revision, digest)?,
+                        Some(digest) => {
+                            historical_status(inspection, user, config_revision, digest)?
+                        }
                         None => status_from_inspection(inspection, user, config_revision)?,
                     }
                 }

@@ -481,7 +481,11 @@ impl ClientHandshake {
         now_ms: u64,
     ) -> Result<ClientPending, HandshakeError> {
         self.on_server_hello_with_key_fingerprint(
-            server_hello, channel_binding, verifier, policy, now_ms,
+            server_hello,
+            channel_binding,
+            verifier,
+            policy,
+            now_ms,
         )
         .map(|(pending, _)| pending)
     }

@@ -22,9 +22,9 @@ pub mod config;
 pub mod contributors;
 pub mod deployment;
 pub mod diary_wiring;
-pub mod dream_run;
 #[cfg(target_os = "linux")]
 pub mod dod_watch;
+pub mod dream_run;
 // #22 Welle 3A: eingebettete Agenten-Artefakte (`EntryKind::CompiledAgent`).
 pub mod embedded;
 pub mod error;
@@ -61,13 +61,13 @@ pub mod uia_worker_routing;
 mod test_support;
 
 pub use approval::ApprovalChain;
-pub use assembly::{personal_persona, personal_recall};
 pub use assembly::{
-    PersonalContextDisclosure,
-    PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
-    PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder,
-    RuntimeNarrowing, RuntimeStores, SessionLifecycleHook, TurnLimits, default_approval_mode,
+    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture,
+    PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer, RootSession,
+    RuntimeAssembly, RuntimeAssemblyBuilder, RuntimeNarrowing, RuntimeStores, SessionLifecycleHook,
+    TurnLimits, default_approval_mode,
 };
+pub use assembly::{personal_persona, personal_recall};
 // Runde 5, Teil E.
 pub use auto_classifier::{AutoModeHandle, ModelClassifierBackend, PrefilterContext};
 pub use budget::child_limits;
@@ -83,7 +83,6 @@ pub use contributors::{
 };
 pub use embedded::{EffectiveRights, EmbeddedAgent, RightsFlags};
 pub use error::{RuntimeError, RuntimeResult};
-pub use harw_provider_http::SecretResolver;
 pub use guard_wiring::{
     DriftTracer, MemoryPitfallAdvisor, guard_policy_from_config, role_effort_weights_from_config,
     spawn_child_reaper,
@@ -92,6 +91,7 @@ pub use handoff::{
     HANDOFF_MAX_BYTES, HandoffContextProvider, HandoffWriter, SessionHandoff, handoff_path,
     read_handoff,
 };
+pub use harw_provider_http::SecretResolver;
 pub use memory_wiring::{MemoryCaptureObserver, MemoryConsolidationHook, spawn_startup_sweep};
 pub use model::{ModelSource, build_root_model, build_root_model_with_resolver};
 // Runde 5, Teil E.

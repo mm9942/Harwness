@@ -15,10 +15,12 @@ mod protected;
 mod supervisor;
 
 pub use health::OnionServiceStatus;
-pub use isolation_plan::{IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, PublisherBudget};
+pub use isolation_plan::{
+    IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, PublisherBudget,
+};
 pub use manager::{
-    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateReservation, OnionCandidateTurn, OnionServiceManager,
-    OnionServiceSpec,
+    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateReservation, OnionCandidateTurn,
+    OnionServiceManager, OnionServiceSpec,
 };
 #[cfg(all(unix, feature = "protected-service"))]
 pub use protected::{
@@ -214,7 +216,10 @@ async fn launch_service<R: tor_rtcompat::Runtime>(
     client: &arti_client::TorClient<R>,
     config: OnionServiceConfig,
 ) -> Result<(Arc<RunningOnionService>, RendezvousRequests), OnionError> {
-    client.bootstrap().await.map_err(|error| map_arti_error(error, OnionStage::Bootstrap))?;
+    client
+        .bootstrap()
+        .await
+        .map_err(|error| map_arti_error(error, OnionStage::Bootstrap))?;
     let (service, requests) = client
         .launch_onion_service(config)
         .map_err(|error| map_arti_error(error, OnionStage::Service))?
@@ -234,13 +239,19 @@ enum LaunchNetwork {
 impl LaunchNetwork {
     fn client(&self, config: &OnionServerConfig) -> Result<PublisherClient, OnionError> {
         match self {
-            Self::Ordinary => create_client(&config.state_dir, &config.cache_dir).map(PublisherClient::Ordinary),
+            Self::Ordinary => {
+                create_client(&config.state_dir, &config.cache_dir).map(PublisherClient::Ordinary)
+            }
             #[cfg(all(unix, feature = "protected-service"))]
-            Self::Protected { protector, outbound } => crate::client::vpn::protected_publisher_client(
+            Self::Protected {
+                protector,
+                outbound,
+            } => crate::client::vpn::protected_publisher_client(
                 &crate::OnionClientConfig::new(config.state_dir.clone(), config.cache_dir.clone()),
                 Arc::clone(protector),
                 outbound.lifetime().clone(),
-            ).map(PublisherClient::Protected),
+            )
+            .map(PublisherClient::Protected),
         }
     }
 
@@ -374,7 +385,17 @@ impl OnionServer {
         H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::launch_scoped(config, id, plane, locator_generation, progress, handler, None, None).await
+        Self::launch_scoped(
+            config,
+            id,
+            plane,
+            locator_generation,
+            progress,
+            handler,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn launch_scoped<P, H, F>(
@@ -393,9 +414,17 @@ impl OnionServer {
         F: Future<Output = ()> + Send + 'static,
     {
         Self::launch_on_network(
-            config, id, plane, locator_generation, on_progress, handler, reservation, stop,
+            config,
+            id,
+            plane,
+            locator_generation,
+            on_progress,
+            handler,
+            reservation,
+            stop,
             LaunchNetwork::Ordinary,
-        ).await
+        )
+        .await
     }
 
     async fn launch_on_network<P, H, F>(
@@ -504,7 +533,9 @@ impl OnionServer {
                 plane,
                 locator,
                 locator_generation,
-                reservation.as_deref().map(manager::Reservation::publication_claim),
+                reservation
+                    .as_deref()
+                    .map(manager::Reservation::publication_claim),
                 #[cfg(all(unix, feature = "protected-service"))]
                 network.lifetime(),
             )?;

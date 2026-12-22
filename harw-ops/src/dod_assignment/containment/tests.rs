@@ -339,27 +339,42 @@ fn checks_authoritative_binding_freshness_and_live_target_confirmation() -> Test
     };
     for (binding, observed_at, expected) in [
         (
-            ContainmentBinding { source: &changed_epoch, ..fixture.binding() },
+            ContainmentBinding {
+                source: &changed_epoch,
+                ..fixture.binding()
+            },
             fixture.now,
             CoverageError::BindingMismatch,
         ),
         (
-            ContainmentBinding { source: &another_node, ..fixture.binding() },
+            ContainmentBinding {
+                source: &another_node,
+                ..fixture.binding()
+            },
             fixture.now,
             CoverageError::BindingMismatch,
         ),
         (
-            ContainmentBinding { target: reused_target, ..fixture.binding() },
+            ContainmentBinding {
+                target: reused_target,
+                ..fixture.binding()
+            },
             fixture.now,
             CoverageError::BindingMismatch,
         ),
         (
-            ContainmentBinding { incident: &different_incident, ..fixture.binding() },
+            ContainmentBinding {
+                incident: &different_incident,
+                ..fixture.binding()
+            },
             fixture.now,
             CoverageError::BindingMismatch,
         ),
         (
-            ContainmentBinding { boot_id: "0b4dac99-8300-42da-bb65-c44740a638d4", ..fixture.binding() },
+            ContainmentBinding {
+                boot_id: "0b4dac99-8300-42da-bb65-c44740a638d4",
+                ..fixture.binding()
+            },
             fixture.now,
             CoverageError::BindingMismatch,
         ),
@@ -375,7 +390,11 @@ fn checks_authoritative_binding_freshness_and_live_target_confirmation() -> Test
         ),
     ] {
         let result = fixture.project(ContainmentEvidence {
-            live_target: Some(ContainmentSample { binding, observed_at, observation: () }),
+            live_target: Some(ContainmentSample {
+                binding,
+                observed_at,
+                observation: (),
+            }),
             ..ContainmentEvidence::default()
         });
         assert!(matches!(result, Err(error) if error == expected));
@@ -404,7 +423,10 @@ fn checks_authoritative_binding_freshness_and_live_target_confirmation() -> Test
             ..ContainmentEvidence::default()
         })
         .map_err(ctx("project verified live coverage"))?;
-    assert!(matches!(projection.network, NetworkCoverage::VerifiedRules(_)));
+    assert!(matches!(
+        projection.network,
+        NetworkCoverage::VerifiedRules(_)
+    ));
     assert_eq!(projection.execution.kernel_frozen, Some(true));
     assert_eq!(projection.execution.freeze_requested, None);
     Ok(())

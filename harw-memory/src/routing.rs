@@ -8,8 +8,8 @@ use harw_types::{ModelId, ProviderId};
 
 use crate::FactScope;
 
-pub mod mounted_facts;
 pub mod federation;
+pub mod mounted_facts;
 
 /// Residency and kind of the authoritative memory store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,9 +111,14 @@ pub fn validate_memory_processing(
         DestinationDenied, InvalidBinding, LocalProcessingOnly, LocalStorageBoundary,
     };
 
-    if [source.owner, source.space, source.storage_node, execution_node]
-        .into_iter()
-        .any(|binding| binding.trim().is_empty())
+    if [
+        source.owner,
+        source.space,
+        source.storage_node,
+        execution_node,
+    ]
+    .into_iter()
+    .any(|binding| binding.trim().is_empty())
     {
         return Err(InvalidBinding);
     }
@@ -195,7 +200,10 @@ mod tests {
         assert_eq!(check(DEVICE, processor, Some(&authority)), Ok(()));
         assert_eq!(
             check(
-                MemorySpaceRef { owner: "owner-b", ..DEVICE },
+                MemorySpaceRef {
+                    owner: "owner-b",
+                    ..DEVICE
+                },
                 processor,
                 Some(&authority),
             ),
@@ -204,7 +212,10 @@ mod tests {
         assert_eq!(
             check(
                 DEVICE,
-                RemoteProcessor { route: "processor-a:2", ..processor },
+                RemoteProcessor {
+                    route: "processor-a:2",
+                    ..processor
+                },
                 Some(&authority),
             ),
             Err(MemoryProcessingDenial::DestinationDenied)

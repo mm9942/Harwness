@@ -4,8 +4,8 @@ use std::fs::File;
 use std::io::Read as _;
 use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use harw_authority::{WorkspaceRegistration, WorkspaceRegistry};
@@ -78,7 +78,9 @@ impl Publication {
     }
 
     fn lock_directory(&self, remote: &Path) -> Result<(PathBuf, Arc<File>), String> {
-        let remote = remote.canonicalize().map_err(|_| "agent Onion directory is unavailable")?;
+        let remote = remote
+            .canonicalize()
+            .map_err(|_| "agent Onion directory is unavailable")?;
         let dir = remote.join(match self {
             Self::Legacy => LEGACY_PUBLICATION,
             Self::Workspace { .. } => WORKSPACE_PUBLICATION,
@@ -97,31 +99,39 @@ impl Publication {
                     Err(_) => return Err(unavailable.into()),
                 }
             }
-            let chat = prefix.canonicalize().map_err(|_| unavailable)?
+            let chat = prefix
+                .canonicalize()
+                .map_err(|_| unavailable)?
                 .join(chat.strip_prefix(prefix).map_err(|_| unavailable)?);
             let chat_backup = onion_identity::backup_dir(&chat);
             let backup = onion_identity::backup_dir(&dir);
             if [&dir, &backup].into_iter().any(|path| {
-                [&chat, &chat_backup].into_iter().any(|other| {
-                    path.starts_with(other) || other.starts_with(path)
-                })
+                [&chat, &chat_backup]
+                    .into_iter()
+                    .any(|other| path.starts_with(other) || other.starts_with(path))
             }) {
                 return Err("agent Onion state must be separate from human Onion state".into());
             }
         }
         private_dir(&dir)?;
         let lock = Arc::new(private_directory(&dir)?);
-        lock.try_lock().map_err(|_| "workspace agent Onion publication is already in use")?;
+        lock.try_lock()
+            .map_err(|_| "workspace agent Onion publication is already in use")?;
         Ok((dir, lock))
     }
 
     fn service(
-        &self, dir: &Path, authority: &Authority,
+        &self,
+        dir: &Path,
+        authority: &Authority,
     ) -> Result<(OnionServiceSpec, Option<client::Prepared>), String> {
         if matches!(self, Self::Legacy) {
             let pin = client::prepare(
                 dir.parent().ok_or("missing agent custody root")?,
-                dir, authority, client::Service::Agent, client::Operation::Startup,
+                dir,
+                authority,
+                client::Service::Agent,
+                client::Operation::Startup,
             )?;
             let spec = OnionServiceSpec {
                 id: OnionServiceId::new(workspace::NICKNAME).map_err(|error| error.to_string())?,
@@ -150,19 +160,26 @@ impl Publication {
             (Some(pin), Some(actual)) if pin == actual => pin,
             (Some(_), _) => return Err("workspace agent Onion identity changed".into()),
             (None, Some(actual)) => actual,
-            (None, None) => OnionServer::provision_identity(&config)
-                .map_err(|error| error.to_string())?,
+            (None, None) => {
+                OnionServer::provision_identity(&config).map_err(|error| error.to_string())?
+            }
         });
-        Ok((OnionServiceSpec {
-            id: OnionServiceId::new(workspace::NICKNAME).map_err(|error| error.to_string())?,
-            plane: OnionPlane::Internal,
-            locator_generation: LocatorGeneration::FIRST,
-            config,
-        }, None))
+        Ok((
+            OnionServiceSpec {
+                id: OnionServiceId::new(workspace::NICKNAME).map_err(|error| error.to_string())?,
+                plane: OnionPlane::Internal,
+                locator_generation: LocatorGeneration::FIRST,
+                config,
+            },
+            None,
+        ))
     }
 
     fn record(
-        &self, dir: &Path, locator: &OnionLocator, fixed: Option<&client::Prepared>,
+        &self,
+        dir: &Path,
+        locator: &OnionLocator,
+        fixed: Option<&client::Prepared>,
     ) -> Result<(), String> {
         match (self, fixed) {
             (Self::Legacy, Some(pin)) => pin.require_locator(locator),
@@ -177,15 +194,18 @@ impl Publication {
 }
 
 pub(crate) fn legacy_identity(
-    remote: &Path, config: &harw_config::ResolvedConfig, action: client::Operation,
+    remote: &Path,
+    config: &harw_config::ResolvedConfig,
+    action: client::Operation,
 ) -> Result<(), String> {
-    let policy: AgentToolPolicy = toml::from_str(&read_private_policy(remote)?)
-        .map_err(|_| "invalid R18 owner policy")?;
+    let policy: AgentToolPolicy =
+        toml::from_str(&read_private_policy(remote)?).map_err(|_| "invalid R18 owner policy")?;
     if policy.service_nickname.is_some() {
         return Err("select the original legacy R18 identity policy first".into());
     }
     let authority = Authority::resolve(config, NODE_IDENTITY_NAMESPACE, &policy.listener_node)?;
-    let pin = decode_hex(&policy.listener_fingerprint_hex).ok_or("invalid agent listener key pin")?;
+    let pin =
+        decode_hex(&policy.listener_fingerprint_hex).ok_or("invalid agent listener key pin")?;
     if !authority.matches(&pin) {
         return Err("agent listener authority changed".into());
     }
@@ -246,15 +266,22 @@ impl ConfiguredAgentTools {
         startup: crate::session_listener::InitialOnionDispatch,
     ) -> Result<Self, String> {
         let text = read_private_policy(remote)?;
-        let policy: AgentToolPolicy = toml::from_str(&text)
-            .map_err(|_| format!("invalid {POLICY}"))?;
+        let policy: AgentToolPolicy =
+            toml::from_str(&text).map_err(|_| format!("invalid {POLICY}"))?;
         let publication = Publication::select(policy.service_nickname.as_deref(), human_onion)?;
-        if policy.agent_id.is_empty() || policy.agent_id.len() > 128
-            || !policy.agent_id.bytes().all(|byte|
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-            || policy.listener_node == policy.agent_node || policy.tools.is_empty()
+        if policy.agent_id.is_empty()
+            || policy.agent_id.len() > 128
+            || !policy
+                .agent_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            || policy.listener_node == policy.agent_node
+            || policy.tools.is_empty()
             || policy.tools.len() > 2
-            || !policy.tools.iter().all(|tool| matches!(tool.as_str(), "fs.read" | "fs.list"))
+            || !policy
+                .tools
+                .iter()
+                .all(|tool| matches!(tool.as_str(), "fs.read" | "fs.list"))
         {
             return Err("invalid agent tool scope".into());
         }
@@ -265,17 +292,19 @@ impl ConfiguredAgentTools {
         let expected_local: [u8; 32] = decode_hex(&policy.listener_fingerprint_hex)
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or("invalid agent listener key fingerprint")?;
-        let agent_public_key = decode_hex(&policy.agent_public_key_hex)
-            .ok_or("invalid workspace agent public key")?;
-        let agent_fingerprint = node_key_fingerprint(&agent_public_key)
-            .ok_or("invalid workspace agent public key")?;
+        let agent_public_key =
+            decode_hex(&policy.agent_public_key_hex).ok_or("invalid workspace agent public key")?;
+        let agent_fingerprint =
+            node_key_fingerprint(&agent_public_key).ok_or("invalid workspace agent public key")?;
         let key = KeyRef::latest(NODE_IDENTITY_NAMESPACE, policy.listener_node.as_str())
             .map_err(|_| "invalid agent listener AuthHub key reference")?;
-        let public_key = client.public_key(&key).await
+        let public_key = client
+            .public_key(&key)
+            .await
             .map_err(|_| "agent listener public key is unavailable")?
             .into_vec();
-        let local_fingerprint = node_key_fingerprint(&public_key)
-            .ok_or("invalid agent listener public key")?;
+        let local_fingerprint =
+            node_key_fingerprint(&public_key).ok_or("invalid agent listener public key")?;
         if local_fingerprint != expected_local || local_fingerprint == agent_fingerprint {
             return Err("agent listener and agent pins must match their independent keys".into());
         }
@@ -284,7 +313,10 @@ impl ConfiguredAgentTools {
             .map_err(|_| "could not bind the agent listener AuthHub signer")?;
         let local = LocalNode::new(
             NodeIdentity {
-                key_ref: format!("{NODE_IDENTITY_NAMESPACE}/{}", policy.listener_node.as_str()),
+                key_ref: format!(
+                    "{NODE_IDENTITY_NAMESPACE}/{}",
+                    policy.listener_node.as_str()
+                ),
                 node_id: policy.listener_node,
                 public_key,
             },
@@ -315,21 +347,34 @@ impl ConfiguredAgentTools {
         })
     }
 
-    pub(super) fn tool_host(&self, host_dir: &Path, gateway_workspace: &Path) -> Result<ToolHost, String> {
-        let record = RecordStore::new(host_dir).load(&self.scope.session)
+    pub(super) fn tool_host(
+        &self,
+        host_dir: &Path,
+        gateway_workspace: &Path,
+    ) -> Result<ToolHost, String> {
+        let record = RecordStore::new(host_dir)
+            .load(&self.scope.session)
             .map_err(|_| "could not verify the configured hosted agent session")?
             .ok_or("the explicitly configured hosted agent session does not exist")?;
         if record.state.is_terminal()
             || record.tenant.as_ref() != Some(&self.scope.tenant)
             || record.workspace.as_deref() != Some(self.scope.workspace.as_str())
         {
-            return Err("hosted agent session does not match the configured tenant and workspace".into());
+            return Err(
+                "hosted agent session does not match the configured tenant and workspace".into(),
+            );
         }
-        let registry = WorkspaceRegistry::build(gateway_workspace, [WorkspaceRegistration {
-            tenant: self.scope.tenant.clone(),
-            workspace: self.scope.workspace.clone(),
-            root: self.workspace_root.clone(),
-        }]).map_err(|_| "configured agent workspace is outside the gateway workspace or unavailable")?;
+        let registry = WorkspaceRegistry::build(
+            gateway_workspace,
+            [WorkspaceRegistration {
+                tenant: self.scope.tenant.clone(),
+                workspace: self.scope.workspace.clone(),
+                root: self.workspace_root.clone(),
+            }],
+        )
+        .map_err(
+            |_| "configured agent workspace is outside the gateway workspace or unavailable",
+        )?;
         let policy = Arc::clone(&self.policy);
         let tool_host = ToolHost::read_only_workspace(self.scope.clone(), registry)
             .and_then(|host| host.with_workspace_policy(move || policy.current()))
@@ -353,28 +398,47 @@ impl ConfiguredAgentTools {
             || !human_pins.current()
             || !devices.rejected.is_empty()
             || agent_nodes.contains(&human.node_id())
-            || node_key_fingerprint(&human.identity.public_key).is_none_or(|key| agent_keys.contains(&key))
-            || human_pins.fingerprints.iter().any(|(node, key)|
-                agent_nodes.iter().any(|agent| agent.as_str() == node.as_str()) || agent_keys.contains(key))
-            || devices.records.iter().any(|record| agent_nodes.contains(&&record.node_id))
+            || node_key_fingerprint(&human.identity.public_key)
+                .is_none_or(|key| agent_keys.contains(&key))
+            || human_pins.fingerprints.iter().any(|(node, key)| {
+                agent_nodes
+                    .iter()
+                    .any(|agent| agent.as_str() == node.as_str())
+                    || agent_keys.contains(key)
+            })
+            || devices
+                .records
+                .iter()
+                .any(|record| agent_nodes.contains(&&record.node_id))
         {
-            return Err("agent tool pins overlap the human listener, or owner policy is unavailable".into());
+            return Err(
+                "agent tool pins overlap the human listener, or owner policy is unavailable".into(),
+            );
         }
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).map_err(|_| "cannot issue a workspace agent credential")?;
         let credential = AgentCredential::new(blake3::hash(&secret).to_hex().to_string())
             .map_err(|_| "cannot issue a workspace agent credential")?;
-        host.agents().enroll_uia(
-            credential.clone(),
-            &self.scope.agent_id,
-            Some(self.scope.tenant.clone()),
-            &self.scope.grant_ceiling,
-        ).map_err(|error| error.to_string())?;
+        host.agents()
+            .enroll_uia(
+                credential.clone(),
+                &self.scope.agent_id,
+                Some(self.scope.tenant.clone()),
+                &self.scope.grant_ceiling,
+            )
+            .map_err(|error| error.to_string())?;
         host.bind_tool_agent(&self.scope.session, &self.scope.agent_id)
             .map_err(|error| error.to_string())?;
-        let intake = Arc::new(AgentToolIntake::with_authhub_peer(
-            self.local.clone(), self.agent.clone(), credential, host, WsLimits::default(),
-        ).map_err(|error| error.to_string())?);
+        let intake = Arc::new(
+            AgentToolIntake::with_authhub_peer(
+                self.local.clone(),
+                self.agent.clone(),
+                credential,
+                host,
+                WsLimits::default(),
+            )
+            .map_err(|error| error.to_string())?,
+        );
 
         let (dir, lock) = self.publication.lock_directory(&self.policy.remote)?;
         let authority = Authority::client(&self.local.identity)?;
@@ -397,7 +461,8 @@ impl ConfiguredAgentTools {
                     let _lock = lock;
                     let (io, ingress) = stream.into_parts();
                     let publication = ingress.publication();
-                    if !ready || !publication.is_live()
+                    if !ready
+                        || !publication.is_live()
                         || publication.plane() != OnionPlane::Internal
                         || publication.service_id().as_str() != workspace::NICKNAME
                     {
@@ -409,14 +474,16 @@ impl ConfiguredAgentTools {
                 }
             }
         };
-        let supervisor = manager.start(&id, |_| {}, handler)
+        let supervisor = manager
+            .start(&id, |_| {}, handler)
             .map_err(|error| format!("agent Onion publication: {error}"))?;
         let published: Result<(), String> = async {
             let publication = supervisor
                 .wait_published(ONION_STARTUP_TIMEOUT)
                 .await
                 .ok_or("workspace agent Onion service could not publish")?;
-            self.publication.record(&dir, publication.locator(), fixed.as_ref())?;
+            self.publication
+                .record(&dir, publication.locator(), fixed.as_ref())?;
             if !self.policy.current() {
                 return Err("workspace agent policy changed during publication".into());
             }
@@ -445,7 +512,9 @@ impl ConfiguredAgentTools {
                     _ = tick.tick() => {}
                 }
                 if !policy.current() {
-                    tracing::warn!("workspace agent publication retired after owner policy changed");
+                    tracing::warn!(
+                        "workspace agent publication retired after owner policy changed"
+                    );
                     break;
                 }
             }
@@ -509,7 +578,8 @@ fn private_directory(path: &Path) -> Result<File, String> {
 }
 
 fn read_private_policy(remote: &Path) -> Result<String, String> {
-    let unavailable = || format!("read a bounded owner-private {POLICY} before enabling workspace agent tools");
+    let unavailable =
+        || format!("read a bounded owner-private {POLICY} before enabling workspace agent tools");
     let dir = private_directory(remote)?;
     let name = Path::new(POLICY);
     let file = harw_fsutil::open_beneath(dir.as_fd(), name, harw_fsutil::OpenMode::read_only())
@@ -520,10 +590,16 @@ fn read_private_policy(remote: &Path) -> Result<String, String> {
         return Err(unavailable());
     }
     let mut text = String::new();
-    (&file).take(MAX_POLICY_BYTES + 1).read_to_string(&mut text).map_err(|_| unavailable())?;
+    (&file)
+        .take(MAX_POLICY_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| unavailable())?;
     let after = file.metadata().map_err(|_| unavailable())?;
-    if text.len() as u64 != before.len() || before.len() != after.len() || after.nlink() != 1
-        || before.ctime() != after.ctime() || before.ctime_nsec() != after.ctime_nsec()
+    if text.len() as u64 != before.len()
+        || before.len() != after.len()
+        || after.nlink() != 1
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
         || !harw_fsutil::same_file_at(dir.as_fd(), name, &file).map_err(|_| unavailable())?
     {
         return Err(unavailable());
@@ -560,7 +636,9 @@ mod tests {
         let alias = remote.join("alias");
         std::os::unix::fs::symlink(&remote, &alias)?;
         for overlap in [
-            dir.clone(), dir.join("chat"), onion_identity::backup_dir(&dir),
+            dir.clone(),
+            dir.join("chat"),
+            onion_identity::backup_dir(&dir),
             alias.join(WORKSPACE_PUBLICATION).join("new-chat"),
         ] {
             let selected = Publication::select(Some("harw-workspace"), Some(overlap))?;
@@ -574,8 +652,18 @@ mod tests {
     #[test]
     fn standalone_workspace_restores_only_its_selected_identity() -> TestResult {
         for (setting, folder, nickname, other) in [
-            (None, LEGACY_PUBLICATION, "harw-session", WORKSPACE_PUBLICATION),
-            (Some("harw-workspace"), WORKSPACE_PUBLICATION, "harw-workspace", LEGACY_PUBLICATION),
+            (
+                None,
+                LEGACY_PUBLICATION,
+                "harw-session",
+                WORKSPACE_PUBLICATION,
+            ),
+            (
+                Some("harw-workspace"),
+                WORKSPACE_PUBLICATION,
+                "harw-workspace",
+                LEGACY_PUBLICATION,
+            ),
         ] {
             let root = tempfile::tempdir()?;
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
@@ -587,7 +675,11 @@ mod tests {
             assert_eq!(service.config.nickname, nickname);
             assert_eq!(service.config.limits.max_circuits, 64);
             assert_eq!(service.config.limits.max_streams, 64);
-            let locator = service.config.expected_locator.as_ref().ok_or("missing pin")?;
+            let locator = service
+                .config
+                .expected_locator
+                .as_ref()
+                .ok_or("missing pin")?;
             selected.record(&dir, locator, fixed.as_ref())?;
             drop(fixed);
             drop(lock);
@@ -596,12 +688,18 @@ mod tests {
             let (dir, _lock) = selected.lock_directory(root.path())?;
             let (restored, fixed) = selected.service(&dir, &Authority::fixture(91))?;
             assert_eq!(restored.config.expected_locator.as_ref(), Some(locator));
-            assert_eq!(OnionServer::stored_identity(&restored.config)?.as_ref(), Some(locator));
+            assert_eq!(
+                OnionServer::stored_identity(&restored.config)?.as_ref(),
+                Some(locator)
+            );
             let mismatched = OnionLocator::new(locator.host(), 9443)?;
             write_locator(&dir.join("locator"), &mismatched)?;
             drop(fixed);
             assert!(selected.service(&dir, &Authority::fixture(91)).is_err());
-            assert_eq!(OnionServer::stored_identity(&restored.config)?.as_ref(), Some(locator));
+            assert_eq!(
+                OnionServer::stored_identity(&restored.config)?.as_ref(),
+                Some(locator)
+            );
             assert!(!root.path().join(other).exists());
             assert!(!onion_identity::backup_dir(&root.path().join(other)).exists());
         }
@@ -610,7 +708,9 @@ mod tests {
 
     #[test]
     fn workspace_and_chat_reserve_the_process_budget_before_launch() -> TestResult {
-        fn reserve(spec: OnionServiceSpec) -> Result<harw_onion::OnionSupervisor, harw_onion::OnionError> {
+        fn reserve(
+            spec: OnionServiceSpec,
+        ) -> Result<harw_onion::OnionSupervisor, harw_onion::OnionError> {
             let id = spec.id.clone();
             OnionServiceManager::new(DUAL_LIMITS, [spec])?.start(&id, |_| {}, |_| async {})
         }

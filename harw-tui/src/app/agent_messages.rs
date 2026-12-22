@@ -186,7 +186,8 @@ mod tests {
     }
 
     #[test]
-    fn a_question_preserves_the_original_child_and_has_no_embedded_tool_instruction() -> TestResult {
+    fn a_question_preserves_the_original_child_and_has_no_embedded_tool_instruction() -> TestResult
+    {
         let root = SessionId::new();
         let (mut app, spawner) = app_with_spawner(&root)?;
         let child = SessionId::new();
@@ -231,8 +232,14 @@ mod tests {
 
         comms.drop_question(&child, question_id);
         assert!(!collect_parent_messages(&mut app), "no duplicate display");
-        assert!(take_auto_turn(&mut app), "the separate completion remains armed");
-        assert!(!take_auto_turn(&mut app), "the expired question no longer triggers");
+        assert!(
+            take_auto_turn(&mut app),
+            "the separate completion remains armed"
+        );
+        assert!(
+            !take_auto_turn(&mut app),
+            "the expired question no longer triggers"
+        );
         assert_eq!(comms.pending_results(&root), vec![original]);
         Ok(())
     }

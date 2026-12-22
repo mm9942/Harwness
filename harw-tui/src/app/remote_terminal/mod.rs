@@ -182,7 +182,8 @@ impl Surface {
         let mut in_flight = VecDeque::new();
         let mut paste_queued = false;
         loop {
-            self.send_standalone(connection, &mut in_flight, &mut paste_queued).await?;
+            self.send_standalone(connection, &mut in_flight, &mut paste_queued)
+                .await?;
             guard
                 .terminal()
                 .draw(|frame| self.draw(frame))
@@ -247,12 +248,17 @@ impl Surface {
             return Ok(());
         }
         if self.desired_size != self.attempted_size
-            && !in_flight.iter().any(|(pending, _)| matches!(pending, Pending::Resize))
+            && !in_flight
+                .iter()
+                .any(|(pending, _)| matches!(pending, Pending::Resize))
         {
             if in_flight.is_empty() {
                 Action::Resize(self.desired_size).send(connection).await?;
             } else if connection.can_send_immediate_resize() {
-                connection.send_immediate_resize(self.desired_size).await.map_err(|error| error.to_string())?;
+                connection
+                    .send_immediate_resize(self.desired_size)
+                    .await
+                    .map_err(|error| error.to_string())?;
             } else {
                 return Ok(());
             }
@@ -267,15 +273,27 @@ impl Surface {
         }
         let immediate = !*paste_queued && connection.can_send_immediate_input(sent);
         if immediate {
-            connection.send_immediate_input(&self.input).await.map_err(|error| error.to_string())?;
+            connection
+                .send_immediate_input(&self.input)
+                .await
+                .map_err(|error| error.to_string())?;
         } else if in_flight.is_empty() {
-            connection.send_input(&self.input).await.map_err(|error| error.to_string())?;
+            connection
+                .send_input(&self.input)
+                .await
+                .map_err(|error| error.to_string())?;
         } else {
             return Ok(());
         }
         self.input.clear();
         *paste_queued = false;
-        in_flight.push_back((Pending::Input { sent, retained: false }, !immediate));
+        in_flight.push_back((
+            Pending::Input {
+                sent,
+                retained: false,
+            },
+            !immediate,
+        ));
         Ok(())
     }
 

@@ -93,12 +93,20 @@ pub(super) struct Journal {
 
 impl Journal {
     pub(super) fn new(directory: File) -> Self {
-        Self { directory, audit_pending: Cell::new(true) }
+        Self {
+            directory,
+            audit_pending: Cell::new(true),
+        }
     }
 
     pub(super) fn publish_audit(&self, publisher: &mut harw_escalator_audit::AuditPublisher<'_>) {
         if self.audit_pending.get() {
-            if self.directory.sync_all().and_then(|()| publisher.publish_current()).is_ok() {
+            if self
+                .directory
+                .sync_all()
+                .and_then(|()| publisher.publish_current())
+                .is_ok()
+            {
                 self.audit_pending.set(false);
             } else {
                 eprintln!("harw-escalator: outcome audit export unavailable");

@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harw_fsutil::{
-    OpenMode, ensure_private_regular, entry_type_at, open_beneath, open_dir_nofollow,
-    same_file_at, unlink_at,
+    OpenMode, ensure_private_regular, entry_type_at, open_beneath, open_dir_nofollow, same_file_at,
+    unlink_at,
 };
 use harw_observe::{DispatchMetrics, RoutingSink, TelemetrySink as _};
 use harw_observe_file::FileSink;
@@ -37,8 +37,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 
 use super::{
-    DodRoute, DodWatch, HOST_OWNER, HOST_PARENT, Header, MAX_STATE, Namespace, STATE,
-    denied, invalid, private, snapshot, source::check_directory, unavailable,
+    DodRoute, DodWatch, HOST_OWNER, HOST_PARENT, Header, MAX_STATE, Namespace, STATE, denied,
+    invalid, private, snapshot, source::check_directory, unavailable,
 };
 use harw_dod_dispatch::{DispatchConfig, Dispatcher};
 
@@ -127,7 +127,11 @@ impl DodOwnerHandle {
                 inbox.receipt
             }
         };
-        if !current() || receipt.as_ref().is_some_and(|receipt| &receipt.request != request) {
+        if !current()
+            || receipt
+                .as_ref()
+                .is_some_and(|receipt| &receipt.request != request)
+        {
             return Err(denied());
         }
         Ok(receipt)
@@ -196,7 +200,12 @@ enum Request {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "type", content = "body", deny_unknown_fields)]
+#[serde(
+    rename_all = "snake_case",
+    tag = "type",
+    content = "body",
+    deny_unknown_fields
+)]
 enum Reply {
     Snapshot(Box<wire::Snapshot>),
     Prepared(Lease),
@@ -349,8 +358,10 @@ fn socket_parent(socket: &Path, uid: u32) -> io::Result<()> {
 
 fn socket_metadata(path: &Path, uid: u32) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
-    if !meta.file_type().is_socket() || meta.uid() != uid
-        || meta.mode() & 0o077 != 0 || meta.nlink() != 1
+    if !meta.file_type().is_socket()
+        || meta.uid() != uid
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
     {
         return Err(refused("DoD owner socket is not private"));
     }
@@ -358,7 +369,9 @@ fn socket_metadata(path: &Path, uid: u32) -> io::Result<()> {
 }
 
 fn connect(path: &Path) -> io::Result<UnixStream> {
-    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
 
     let fd = socket_with(
         AddressFamily::UNIX,
@@ -375,11 +388,15 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 impl RemoteDodOwner {
     fn load(config: &Path) -> io::Result<Self> {
         if rustix::process::geteuid().as_raw() != 0 || rustix::process::getuid().as_raw() != 0 {
-            return Err(refused("DoD owner client requires the root gateway account"));
+            return Err(refused(
+                "DoD owner client requires the root gateway account",
+            ));
         }
         let parent = directory(config.parent().ok_or_else(invalid)?, 0)?;
         if !canonical_absolute(config) {
-            return Err(refused("DoD owner configuration must have a canonical absolute path"));
+            return Err(refused(
+                "DoD owner configuration must have a canonical absolute path",
+            ));
         }
         let file = open_beneath(
             parent.as_fd(),
@@ -405,8 +422,11 @@ impl RemoteDodOwner {
         loop {
             match remote.open() {
                 Ok(_) => return Ok(remote),
-                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
-                    && Instant::now() < deadline =>
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) && Instant::now() < deadline =>
                 {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -437,7 +457,10 @@ impl RemoteDodOwner {
     ) -> Result<wire::Snapshot, PortError> {
         request.validate()?;
         let (mut stream, _) = self.open().map_err(|_| unavailable())?;
-        let query = Request::Snapshot { request: request.clone(), options };
+        let query = Request::Snapshot {
+            request: request.clone(),
+            options,
+        };
         send(&mut stream, &query, MAX_REQUEST).map_err(|_| unavailable())?;
         match receive(&mut stream, MAX_REPLY).map_err(|_| unavailable())? {
             Reply::Snapshot(snapshot) => {
@@ -465,7 +488,9 @@ impl RemoteDodOwner {
         let (mut stream, generation) = self.open().map_err(|_| unavailable())?;
         let guard = self.decisions.try_lock().map_err(|_| unavailable())?;
         let query = Request::Prepare {
-            generation: generation.clone(), actor: actor.to_owned(), request: request.clone(),
+            generation: generation.clone(),
+            actor: actor.to_owned(),
+            request: request.clone(),
         };
         send(&mut stream, &query, MAX_REQUEST).map_err(|_| unavailable())?;
         let lease = match receive(&mut stream, MAX_REPLY).map_err(|_| unavailable())? {
@@ -474,7 +499,9 @@ impl RemoteDodOwner {
             Reply::Error(error) => return Err(error.into()),
             _ => return Err(PortError::Protocol("unexpected DoD prepare reply".into())),
         };
-        if !lease.valid() || lease.generation != generation || lease.actor != actor
+        if !lease.valid()
+            || lease.generation != generation
+            || lease.actor != actor
             || lease.receipt.request != request
         {
             return Err(PortError::Protocol("DoD answer lease mismatch".into()));
@@ -485,8 +512,14 @@ impl RemoteDodOwner {
         drop(guard);
         // Apply is only a wake-up. After a decision, a disconnect is an
         // uncertain transport outcome recoverable by the exact actor/request.
-        send(&mut stream, &Request::Apply { lease_id: lease.lease_id.clone() }, MAX_REQUEST)
-            .map_err(|_| unknown_answer())?;
+        send(
+            &mut stream,
+            &Request::Apply {
+                lease_id: lease.lease_id.clone(),
+            },
+            MAX_REQUEST,
+        )
+        .map_err(|_| unknown_answer())?;
         match receive(&mut stream, MAX_REPLY).map_err(|_| unknown_answer())? {
             Reply::Receipt(receipt) if receipt == lease.receipt => check_receipt(receipt, &request),
             _ => Err(unknown_answer()),
@@ -513,7 +546,10 @@ fn commit_prepared(
     // Keep the cross-process journal lock through directory sync, outside the
     // listener/carrier/policy fence. An interrupted sync is reconciled from
     // decision.json under this same lock before applying the checkpoint.
-    decisions.directory.sync_all().map_err(|_| unknown_answer())?;
+    decisions
+        .directory
+        .sync_all()
+        .map_err(|_| unknown_answer())?;
     decisions.confirm_lock(lock).map_err(|_| unknown_answer())
 }
 
@@ -527,12 +563,16 @@ fn check_prepared_peer(stream: &UnixStream) -> Result<(), PortError> {
     match recv(stream, &mut byte, RecvFlags::DONTWAIT | RecvFlags::PEEK) {
         Err(Errno::AGAIN) => Ok(()),
         Ok((0, _)) | Err(_) => Err(unavailable()),
-        Ok(_) => Err(PortError::Protocol("unexpected reply before DoD answer decision".into())),
+        Ok(_) => Err(PortError::Protocol(
+            "unexpected reply before DoD answer decision".into(),
+        )),
     }
 }
 
 fn unknown_answer() -> PortError {
-    PortError::Busy("DoD answer outcome unknown; retry the exact request or read its receipt".into())
+    PortError::Busy(
+        "DoD answer outcome unknown; retry the exact request or read its receipt".into(),
+    )
 }
 
 fn check_receipt(
@@ -582,21 +622,34 @@ impl DecisionLog {
         let meta = directory.metadata()?;
         if meta.mode() & 0o7777 != 0o2750
             || meta.gid() == 0
-            || (rustix::process::geteuid().as_raw() != 0 && meta.gid() != rustix::process::getegid().as_raw())
+            || (rustix::process::geteuid().as_raw() != 0
+                && meta.gid() != rustix::process::getegid().as_raw())
         {
-            return Err(refused("DoD owner decision directory requires its protected service group"));
+            return Err(refused(
+                "DoD owner decision directory requires its protected service group",
+            ));
         }
-        let log = Self { directory, path: path.to_path_buf() };
+        let log = Self {
+            directory,
+            path: path.to_path_buf(),
+        };
         log.lock_file()?;
         Ok(log)
     }
 
     fn file(&self, name: &str) -> io::Result<File> {
-        let file = open_beneath(self.directory.as_fd(), Path::new(name), OpenMode::read_only())?;
+        let file = open_beneath(
+            self.directory.as_fd(),
+            Path::new(name),
+            OpenMode::read_only(),
+        )?;
         let meta = file.metadata()?;
         let directory = self.directory.metadata()?;
-        if !meta.is_file() || meta.uid() != directory.uid() || meta.gid() != directory.gid()
-            || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o640
+        if !meta.is_file()
+            || meta.uid() != directory.uid()
+            || meta.gid() != directory.gid()
+            || meta.nlink() != 1
+            || meta.mode() & 0o7777 != 0o640
         {
             return Err(refused("DoD owner decision file is not protected"));
         }
@@ -635,7 +688,9 @@ impl DecisionLog {
         let deadline = Instant::now() + IO_TIMEOUT;
         loop {
             match self.try_lock() {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 result => return result,
@@ -676,7 +731,10 @@ impl DecisionLog {
             Err(error) => return Err(error),
         }
         let mut file = open_beneath(dir, path, OpenMode::write_create_new(0o600))?;
-        let staged = StagedDecision { directory: &self.directory, renamed: false };
+        let staged = StagedDecision {
+            directory: &self.directory,
+            renamed: false,
+        };
         file.write_all(&bytes)?;
         file.set_permissions(fs::Permissions::from_mode(0o640))?;
         file.sync_all()?;
@@ -750,7 +808,10 @@ pub(super) fn recover_answer(
         return Err(invalid());
     }
     let bytes = bounded_read(&file, MAX_STATE + MAX_REQUEST + 1)?;
-    let split = bytes.iter().position(|byte| *byte == b'\n').ok_or_else(invalid)?;
+    let split = bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or_else(invalid)?;
     if split > MAX_REQUEST || bytes.len() - split - 1 > MAX_STATE {
         return Err(invalid());
     }
@@ -762,7 +823,8 @@ pub(super) fn recover_answer(
 
     if decision.as_ref() == Some(&lease) {
         let matches = |row: &super::Receipt| {
-            row.actor == lease.actor && row.result.request.request_id == lease.receipt.request.request_id
+            row.actor == lease.actor
+                && row.result.request.request_id == lease.receipt.request.request_id
         };
         if let Some(prior) = header.receipts.iter().find(|row| matches(row)) {
             if prior.result != lease.receipt {
@@ -770,12 +832,16 @@ pub(super) fn recover_answer(
             }
             // State already committed. Only remove the staged record.
         } else {
-            let (candidate_header, candidate) = Namespace::decode(checkpoint, header.sentinel_uid, config)?;
+            let (candidate_header, candidate) =
+                Namespace::decode(checkpoint, header.sentinel_uid, config)?;
             if lease.previous_journal_head != header.journal_head
                 || candidate_header.journal_head <= header.journal_head
                 || candidate_header.epoch != header.epoch
                 || candidate_header.source != header.source
-                || !candidate_header.receipts.iter().any(|row| matches(row) && row.result == lease.receipt)
+                || !candidate_header
+                    .receipts
+                    .iter()
+                    .any(|row| matches(row) && row.result == lease.receipt)
             {
                 return Err(invalid());
             }
@@ -806,7 +872,10 @@ fn serve_answer(
             return Err(denied());
         }
         let now = sampled.unix_timestamp();
-        let expiry = live.dispatcher.pending_questions(now).into_iter()
+        let expiry = live
+            .dispatcher
+            .pending_questions(now)
+            .into_iter()
             .find(|question| {
                 question.ticket.finding_id == request.ticket.finding_id
                     && question.ticket.record_digest == request.ticket.record_digest
@@ -878,7 +947,9 @@ fn bind(path: &Path, uid: u32) -> io::Result<UnixListener> {
     socket_parent(path, uid)?;
     match socket_metadata(path, uid) {
         Ok(()) => match connect(path) {
-            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(path)?,
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                fs::remove_file(path)?
+            }
             _ => return Err(refused("DoD owner socket already has a listener")),
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -922,22 +993,45 @@ fn serve(
         }
         match receive::<Request>(&mut stream, MAX_REQUEST) {
             Ok(Request::Snapshot { request, options }) => {
-                let reply = request.validate().and_then(|()| {
-                    if options.actor.as_ref().is_some_and(|actor| !valid_digest(actor)) {
-                        return Err(denied());
-                    }
-                    snapshot::snapshot(home, request, options, Some(watch))
-                }).map_or_else(
-                    |error| Reply::Error(error.into()),
-                    |snapshot| Reply::Snapshot(Box::new(snapshot)),
-                );
+                let reply = request
+                    .validate()
+                    .and_then(|()| {
+                        if options
+                            .actor
+                            .as_ref()
+                            .is_some_and(|actor| !valid_digest(actor))
+                        {
+                            return Err(denied());
+                        }
+                        snapshot::snapshot(home, request, options, Some(watch))
+                    })
+                    .map_or_else(
+                        |error| Reply::Error(error.into()),
+                        |snapshot| Reply::Snapshot(Box::new(snapshot)),
+                    );
                 let _ = send(&mut stream, &reply, MAX_REPLY);
             }
-            Ok(Request::Prepare { generation: expected, actor, request }) if expected == generation => {
-                serve_answer(watch, decisions, &mut stream, &generation, &actor, request, &source_current)?;
+            Ok(Request::Prepare {
+                generation: expected,
+                actor,
+                request,
+            }) if expected == generation => {
+                serve_answer(
+                    watch,
+                    decisions,
+                    &mut stream,
+                    &generation,
+                    &actor,
+                    request,
+                    &source_current,
+                )?;
             }
             Ok(_) => {
-                let _ = send(&mut stream, &Reply::Error(ServiceError::InvalidRequest), MAX_REPLY);
+                let _ = send(
+                    &mut stream,
+                    &Reply::Error(ServiceError::InvalidRequest),
+                    MAX_REPLY,
+                );
             }
             Err(_) => (),
         }
@@ -950,28 +1044,40 @@ fn serve(
 pub fn serve_notify_owner(socket: &Path, decision_dir: &Path) -> io::Result<()> {
     let uid = rustix::process::geteuid().as_raw();
     if uid == 0 || rustix::process::getuid().as_raw() != uid {
-        return Err(refused("DoD owner requires a dedicated nonroot service account"));
+        return Err(refused(
+            "DoD owner requires a dedicated nonroot service account",
+        ));
     }
     let decisions = DecisionLog::open(decision_dir)?;
-    let mut watch = DodWatch::open_inner(None, DodRoute::Notify(NOTIFY), 1, None, Some(&decisions))?;
+    let mut watch =
+        DodWatch::open_inner(None, DodRoute::Notify(NOTIFY), 1, None, Some(&decisions))?;
     let home = Path::new(HOST_PARENT).join(HOST_OWNER);
     if harw_fsutil::mkdir_at(watch.ns.dod.as_fd(), Path::new("telemetry"), 0o700)? {
         watch.ns.dod.sync_all()?;
     }
     let telemetry = harw_fsutil::open_dir_at(watch.ns.dod.as_fd(), Path::new("telemetry"))?;
     private(&telemetry)?;
-    let sink = FileSink::open(&home.join("telemetry"), 8 * 1024 * 1024)
-        .map_err(io::Error::other)?;
+    let sink =
+        FileSink::open(&home.join("telemetry"), 8 * 1024 * 1024).map_err(io::Error::other)?;
     let (routing, metrics) =
         DispatchMetrics::install(RoutingSink::new(Arc::new(sink))).map_err(io::Error::other)?;
     watch.metrics = Some(Arc::new(metrics));
 
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_time().build()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_time()
+        .build()?;
     let listener = bind(socket, uid)?;
     let watch = Arc::new(watch);
     let cancel = CancelToken::new();
     let worker = runtime.spawn(Arc::clone(&watch).run(cancel.clone()));
-    let result = serve(listener, &watch, &decisions, &home, 0, DodWatch::answer_source_current);
+    let result = serve(
+        listener,
+        &watch,
+        &decisions,
+        &home,
+        0,
+        DodWatch::answer_source_current,
+    );
     cancel.cancel(CancelReason::Shutdown);
     let joined = runtime.block_on(worker);
     routing.flush();

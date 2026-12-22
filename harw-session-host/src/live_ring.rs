@@ -162,9 +162,15 @@ impl LiveRing {
     pub(crate) fn diagnostic_progress(&self) -> Option<harw_protocol::endpoint::DiagnosticStage> {
         use harw_protocol::endpoint::DiagnosticStage;
         match &self.slots.back()?.frame {
-            SessionFrame::Turn(TurnEvent::AssistantDelta { .. }) => Some(DiagnosticStage::AnswerProgress),
-            SessionFrame::Turn(TurnEvent::ReasoningDelta { .. }) => Some(DiagnosticStage::ReasoningProgress),
-            SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => Some(DiagnosticStage::TurnCompleted),
+            SessionFrame::Turn(TurnEvent::AssistantDelta { .. }) => {
+                Some(DiagnosticStage::AnswerProgress)
+            }
+            SessionFrame::Turn(TurnEvent::ReasoningDelta { .. }) => {
+                Some(DiagnosticStage::ReasoningProgress)
+            }
+            SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => {
+                Some(DiagnosticStage::TurnCompleted)
+            }
             SessionFrame::Turn(TurnEvent::TurnAborted { .. }) => Some(DiagnosticStage::TurnAborted),
             SessionFrame::Turn(TurnEvent::TurnFailed { .. }) => Some(DiagnosticStage::TurnFailed),
             _ => None,
@@ -200,9 +206,15 @@ impl LiveRing {
 
     /// Latest redacted observations for the active snapshot, in their original order.
     pub(crate) fn snapshot_context(&self) -> impl Iterator<Item = SessionFrame> + '_ {
-        let mut observations = [self.context_round.as_ref(), self.context_compaction.as_ref()];
+        let mut observations = [
+            self.context_round.as_ref(),
+            self.context_compaction.as_ref(),
+        ];
         observations.sort_by_key(|event| event.map(|(index, _)| *index));
-        observations.into_iter().flatten().map(|(_, event)| SessionFrame::Turn(event.clone()))
+        observations
+            .into_iter()
+            .flatten()
+            .map(|(_, event)| SessionFrame::Turn(event.clone()))
     }
 
     /// Turn ended: clear buffered frames, keep the counter, no active turn.
@@ -265,19 +277,28 @@ impl LiveRing {
                 self.context_round = Some((self.next, event.clone()));
             }
             SessionFrame::Turn(TurnEvent::CompactionApplied {
-                turn_id: Some(turn_id), items_before, items_after, tokens_before, tokens_after,
-                summarized, elided_results, ..
+                turn_id: Some(turn_id),
+                items_before,
+                items_after,
+                tokens_before,
+                tokens_after,
+                summarized,
+                elided_results,
+                ..
             }) if turn_id == active => {
-                self.context_compaction = Some((self.next, TurnEvent::CompactionApplied {
-                    turn_id: Some(turn_id.clone()),
-                    reason: "retained context compaction".into(),
-                    items_before: *items_before,
-                    items_after: *items_after,
-                    tokens_before: *tokens_before,
-                    tokens_after: *tokens_after,
-                    summarized: *summarized,
-                    elided_results: *elided_results,
-                }));
+                self.context_compaction = Some((
+                    self.next,
+                    TurnEvent::CompactionApplied {
+                        turn_id: Some(turn_id.clone()),
+                        reason: "retained context compaction".into(),
+                        items_before: *items_before,
+                        items_after: *items_after,
+                        tokens_before: *tokens_before,
+                        tokens_after: *tokens_after,
+                        summarized: *summarized,
+                        elided_results: *elided_results,
+                    },
+                ));
             }
             SessionFrame::Turn(TurnEvent::AssistantDelta { turn_id, text })
                 if turn_id == active =>
@@ -285,7 +306,9 @@ impl LiveRing {
                 self.assistant_text.push_str(text);
                 trim_to_tail(&mut self.assistant_text, MAX_SNAPSHOT_TEXT_BYTES);
             }
-            SessionFrame::Turn(TurnEvent::ReasoningDelta { turn_id, text }) if turn_id == active => {
+            SessionFrame::Turn(TurnEvent::ReasoningDelta { turn_id, text })
+                if turn_id == active =>
+            {
                 self.reasoning_seen = true;
                 self.reasoning_text.push_str(text);
                 trim_to_tail(&mut self.reasoning_text, MAX_VISIBLE_REASONING_BYTES);
@@ -352,7 +375,11 @@ mod tests {
         let active = turn("active")?;
         let stale = turn("stale")?;
         ring.begin_turn(active.clone());
-        for (turn_id, text) in [(active.clone(), "Visible "), (stale, "not active"), (active, "text")] {
+        for (turn_id, text) in [
+            (active.clone(), "Visible "),
+            (stale, "not active"),
+            (active, "text"),
+        ] {
             ring.push(SessionFrame::Turn(TurnEvent::ReasoningDelta {
                 turn_id,
                 text: text.into(),
@@ -363,7 +390,13 @@ mod tests {
             Some(SessionFrame::Snapshot { reasoning_text: Some(ref text), .. }) if text == "Visible text"
         ));
         ring.begin_turn(turn("next")?);
-        assert!(matches!(ring.snapshot(), Some(SessionFrame::Snapshot { reasoning_text: None, .. })));
+        assert!(matches!(
+            ring.snapshot(),
+            Some(SessionFrame::Snapshot {
+                reasoning_text: None,
+                ..
+            })
+        ));
         Ok(())
     }
 
@@ -511,16 +544,18 @@ mod tests {
         let mut ring = LiveRing::new(1, DEFAULT_MAX_BYTES);
         let current = turn("context-current")?;
         let prior = turn("context-prior")?;
-        let round = |turn_id, used_tokens| SessionFrame::Turn(TurnEvent::ContextUpdated {
-            turn_id,
-            used_tokens,
-            window_tokens: 8192,
-            history_items_dropped: 0,
-            estimated_next_tokens: None,
-            threshold_tokens: None,
-            reserve_tokens: None,
-            diagnostics: None,
-        });
+        let round = |turn_id, used_tokens| {
+            SessionFrame::Turn(TurnEvent::ContextUpdated {
+                turn_id,
+                used_tokens,
+                window_tokens: 8192,
+                history_items_dropped: 0,
+                estimated_next_tokens: None,
+                threshold_tokens: None,
+                reserve_tokens: None,
+                diagnostics: None,
+            })
+        };
         ring.begin_turn(current.clone());
         ring.push(round(current.clone(), 42));
         ring.push(SessionFrame::Turn(TurnEvent::CompactionApplied {

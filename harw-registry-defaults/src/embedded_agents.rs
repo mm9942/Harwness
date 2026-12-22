@@ -1090,12 +1090,12 @@ fn builtin_irs(
         if !names.contains(name) {
             continue;
         }
-        let ir = parsed.compile(id, now).map_err(|diagnostics| {
-            RegistryDefaultsError::AgentIr {
+        let ir = parsed
+            .compile(id, now)
+            .map_err(|diagnostics| RegistryDefaultsError::AgentIr {
                 name: (*name).to_owned(),
                 diagnostics: Box::new(diagnostics),
-            }
-        })?;
+            })?;
         irs.insert((*name).to_owned(), ir);
     }
     Ok(irs)

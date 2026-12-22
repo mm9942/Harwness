@@ -36,7 +36,13 @@ pub trait OwnerPlacementProofExchange: Send + Sync {
     fn open<'a>(
         &'a self,
         plan: &'a DirectOwnerStatusPlan,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn OwnerPlacementProofLink>, HubIngressError>> + Send + 'a>>;
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Box<dyn OwnerPlacementProofLink>, HubIngressError>>
+                + Send
+                + 'a,
+        >,
+    >;
 
     /// Prepare a transport for an already verified Owner report. This grants no status access.
     #[cfg(feature = "hub-owner-onion")]
@@ -44,7 +50,8 @@ pub trait OwnerPlacementProofExchange: Send + Sync {
         &self,
         _link: Arc<crate::owner_direct_link::ConfiguredOwnerDirectLink>,
         _listener_live: Arc<AtomicBool>,
-    ) {}
+    ) {
+    }
 }
 
 /// Owns the actual narrow proof connection. Its sealed witness must match
@@ -83,8 +90,10 @@ struct PairRequest {
 }
 
 pub(crate) fn decode_request(bytes: &[u8]) -> Result<(String, [u8; 32]), HubIngressError> {
-    let request: PairRequest = serde_json::from_slice(bytes).map_err(|_| HubIngressError::InvalidReport)?;
-    if request.schema != "harw.owner-placement-pair-request" || request.version != 2
+    let request: PairRequest =
+        serde_json::from_slice(bytes).map_err(|_| HubIngressError::InvalidReport)?;
+    if request.schema != "harw.owner-placement-pair-request"
+        || request.version != 2
         || request.reservation == [0; 32]
         || !crate::owner_directory::valid_id(&request.session)
     {
@@ -133,7 +142,9 @@ where
         #[cfg(feature = "hub-owner-onion")]
         managed_onion: false,
     };
-    transport.serve_with_shutdown(listener, service, shutdown).await
+    transport
+        .serve_with_shutdown(listener, service, shutdown)
+        .await
 }
 
 /// Serve the identical fixed read-only routes on an independently pinned
@@ -156,13 +167,19 @@ where
     A: HubSessionGrants + 'static,
     F: Future<Output = ()>,
 {
-    use std::time::Duration;
     use harw_onion::{AcceptedOnionStream, OnionError, OnionServer, OnionSupervisor};
+    use std::time::Duration;
 
     if config.virtual_port != expected.port() {
-        return Err(OnionError::Service("owner Hub Onion port does not match the pin".to_owned()));
+        return Err(OnionError::Service(
+            "owner Hub Onion port does not match the pin".to_owned(),
+        ));
     }
-    if config.expected_locator.as_ref().is_some_and(|pin| pin != expected) {
+    if config
+        .expected_locator
+        .as_ref()
+        .is_some_and(|pin| pin != expected)
+    {
         return Err(OnionError::Identity("conflicting owner Hub Onion pins"));
     }
     config.expected_locator = Some(expected.clone());
@@ -220,7 +237,12 @@ async fn owner_publisher_ended(
     use harw_onion::{OnionError, OnionPublisherStatus};
 
     let stopped = status
-        .wait_for(|state| matches!(state, OnionPublisherStatus::Failed(_) | OnionPublisherStatus::Stopped))
+        .wait_for(|state| {
+            matches!(
+                state,
+                OnionPublisherStatus::Failed(_) | OnionPublisherStatus::Stopped
+            )
+        })
         .await;
     match stopped.as_deref() {
         Ok(OnionPublisherStatus::Failed(stage)) => {

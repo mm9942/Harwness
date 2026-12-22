@@ -23,7 +23,9 @@ pub enum ModelMessage {
         images: Vec<crate::media::ModelImage>,
     },
     /// Previously committed, guarded background data independent of user input.
-    BackgroundData { text: String },
+    BackgroundData {
+        text: String,
+    },
     Assistant {
         text: String,
     },
@@ -390,15 +392,21 @@ impl ConversationHistory {
                 });
                 true
             }
-            TurnItem::ToolCall(_) | TurnItem::Reasoning(_) | TurnItem::Error(_)
+            TurnItem::ToolCall(_)
+            | TurnItem::Reasoning(_)
+            | TurnItem::Error(_)
             | TurnItem::BackgroundResult(_) => false,
         }
     }
 
     /// Verify and render one immutable result as guarded Data at the provider boundary.
     #[must_use]
-    pub fn render_background_data(item: &harw_protocol::items::BackgroundResultItem) -> Option<String> {
-        item.result.is_valid().then(|| crate::context_budget::background_result_data(item.result.body()))
+    pub fn render_background_data(
+        item: &harw_protocol::items::BackgroundResultItem,
+    ) -> Option<String> {
+        item.result
+            .is_valid()
+            .then(|| crate::context_budget::background_result_data(item.result.body()))
     }
 
     /// Projiziert den Verlauf auf die provider-neutrale [`ModelMessage`]-Sicht.
@@ -419,11 +427,14 @@ impl ConversationHistory {
         let mut history = self.clone();
         let scope = std::cell::OnceCell::new();
         for item in &mut history.items {
-            let TurnItem::UserMessage(message) = item else { continue };
+            let TurnItem::UserMessage(message) = item else {
+                continue;
+            };
             let data = &message.file_context;
             let legacy = message.files.is_empty() && data.starts_with('[');
             if crate::attachments::scoped(data) || legacy {
-                let access = scope.get_or_init(|| crate::attachments::WorkspaceFileAccess::current(session));
+                let access =
+                    scope.get_or_init(|| crate::attachments::WorkspaceFileAccess::current(session));
                 message.file_context = crate::attachments::replay(access.as_ref(), data)
                     .unwrap_or_else(|| crate::attachments::WITHHELD.to_owned());
             }
@@ -1629,7 +1640,9 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&history)?)?;
         let messages = restored.to_model_messages();
         let [ModelMessage::User { text, .. }] = messages.as_slice() else {
-            return Err(TestError::Unexpected("expected one user message".to_owned()));
+            return Err(TestError::Unexpected(
+                "expected one user message".to_owned(),
+            ));
         };
         assert!(text.starts_with("read @notes.md\n\n"));
         assert!(text.contains(harw_instructions::DATA_BLOCK_NOTICE));

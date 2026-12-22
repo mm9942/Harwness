@@ -210,21 +210,26 @@ async fn actual_internal_receipt_requires_the_registered_running_attempt() -> Te
         }
     })?;
     let result: TestResult = async {
-        let active = publisher.wait_published(startup_budget).await.ok_or_else(|| {
-            use harw_onion::OnionPublisherStatus as Status;
+        let active = publisher
+            .wait_published(startup_budget)
+            .await
+            .ok_or_else(|| {
+                use harw_onion::OnionPublisherStatus as Status;
 
-            // Report only the supervisor stage. A publication includes a locator.
-            let state = publisher.status().borrow().clone();
-            let phase = match state {
-                Status::Failed(stage) => return format!("receipt publisher failed at {stage:?}"),
-                Status::Stopped => return "receipt publisher stopped".to_owned(),
-                Status::Starting => "starting",
-                Status::Publishing(_) => "publishing descriptor",
-                Status::Recovering => "recovering",
-                Status::Published(_) => "publication changed",
-            };
-            format!("receipt publication unavailable after up to {startup_budget:?} ({phase})")
-        })?;
+                // Report only the supervisor stage. A publication includes a locator.
+                let state = publisher.status().borrow().clone();
+                let phase = match state {
+                    Status::Failed(stage) => {
+                        return format!("receipt publisher failed at {stage:?}");
+                    }
+                    Status::Stopped => return "receipt publisher stopped".to_owned(),
+                    Status::Starting => "starting",
+                    Status::Publishing(_) => "publishing descriptor",
+                    Status::Recovering => "recovering",
+                    Status::Published(_) => "publication changed",
+                };
+                format!("receipt publication unavailable after up to {startup_budget:?} ({phase})")
+            })?;
         // Match the signed cutover fixture's startup order.
         let client = OnionClient::launch(&OnionClientConfig::new(
             root.path().join("dial/state"),

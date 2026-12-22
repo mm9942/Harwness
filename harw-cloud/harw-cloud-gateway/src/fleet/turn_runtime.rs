@@ -124,8 +124,11 @@ impl FleetRuntime {
             instance,
             onion,
         };
-        host.install_fleet_turns(owner.clone(), Arc::new(WorkerAuthority(Arc::downgrade(self))))
-            .map_err(|_| FleetError::Unavailable)?;
+        host.install_fleet_turns(
+            owner.clone(),
+            Arc::new(WorkerAuthority(Arc::downgrade(self))),
+        )
+        .map_err(|_| FleetError::Unavailable)?;
         let live: FleetTurnCurrent = Arc::new(move || dispatch() && live());
         self.hosted_turn_host
             .set(HostedTurnMount { host, live, owner })
@@ -179,7 +182,10 @@ impl FleetRuntime {
                 }
             }
             HOSTED_TURN_LOOKUP_PATH => {
-                let Some(worker) = self.authenticate_service(&ingress, Role::Worker, false).await else {
+                let Some(worker) = self
+                    .authenticate_service(&ingress, Role::Worker, false)
+                    .await
+                else {
                     return refusal();
                 };
                 match decode(body, CONTROL_LIMIT).await {

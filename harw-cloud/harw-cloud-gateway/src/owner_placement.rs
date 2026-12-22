@@ -4,9 +4,9 @@
 //! No listener, provisioning, automatic dial, redirect, or retry.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 #[cfg(feature = "hub-owner-onion")]
 use std::sync::Arc;
-use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use harw_node_transport::{
@@ -18,7 +18,9 @@ use http::{Method, Request, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
-pub use harw_protocol::owner_placement::{OwnerPlacementLookupId, OwnerPlacementLookupPair, OwnerPlacementLookupPhase};
+pub use harw_protocol::owner_placement::{
+    OwnerPlacementLookupId, OwnerPlacementLookupPair, OwnerPlacementLookupPhase,
+};
 
 use crate::owner_directory::valid_id;
 use crate::owner_ingress::HubIngressError;
@@ -51,7 +53,8 @@ struct LookupRequest {
 }
 
 pub(crate) fn decode_request(bytes: &[u8]) -> Result<OwnerPlacementLookupId, HubIngressError> {
-    let request: LookupRequest = serde_json::from_slice(bytes).map_err(|_| HubIngressError::InvalidReport)?;
+    let request: LookupRequest =
+        serde_json::from_slice(bytes).map_err(|_| HubIngressError::InvalidReport)?;
     if request.schema != REQUEST_SCHEMA || request.version != 1 {
         return Err(HubIngressError::WrongProtocol);
     }
@@ -119,11 +122,22 @@ impl OwnerPlacementLookup {
     }
 
     fn valid_for(&self, local: &LocalNode) -> bool {
-        self.schema == RESPONSE_SCHEMA && self.version == 2 && self.reservation_id != [0; 32]
+        self.schema == RESPONSE_SCHEMA
+            && self.version == 2
+            && self.reservation_id != [0; 32]
             && self.node == local.node_id().as_str()
-            && self.read_correlation != [0; 32] && self.caller_key_fingerprint != [0; 32]
-            && [&self.tenant, &self.session, &self.instance, &self.node, &self.caller_node, &self.caller_device]
-                .into_iter().all(|field| valid_id(field))
+            && self.read_correlation != [0; 32]
+            && self.caller_key_fingerprint != [0; 32]
+            && [
+                &self.tenant,
+                &self.session,
+                &self.instance,
+                &self.node,
+                &self.caller_node,
+                &self.caller_device,
+            ]
+            .into_iter()
+            .all(|field| valid_id(field))
     }
 }
 
@@ -267,7 +281,8 @@ impl OwnerPlacementLookupClient {
         local: LocalNode,
         hub: NodeIdentity,
     ) -> Result<Self, OwnerPlacementLookupError> {
-        let hub_key = node_key_fingerprint(&hub.public_key).ok_or(OwnerPlacementLookupError::Configuration)?;
+        let hub_key = node_key_fingerprint(&hub.public_key)
+            .ok_or(OwnerPlacementLookupError::Configuration)?;
         if !valid_id(hub.node_id.as_str())
             || !valid_id(local.node_id().as_str())
             || local.node_id() == &hub.node_id
@@ -276,9 +291,15 @@ impl OwnerPlacementLookupClient {
             return Err(OwnerPlacementLookupError::Configuration);
         }
         let mut selected = PinnedPeers::new();
-        selected.pin_identity(&hub).map_err(|_| OwnerPlacementLookupError::Configuration)?;
+        selected
+            .pin_identity(&hub)
+            .map_err(|_| OwnerPlacementLookupError::Configuration)?;
         Ok(Self {
-            transport, local, hub, hub_key, verifier: TranscriptWrappedVerifier::new(selected),
+            transport,
+            local,
+            hub,
+            hub_key,
+            verifier: TranscriptWrappedVerifier::new(selected),
             #[cfg(feature = "hub-owner-onion")]
             idle_onion: std::sync::Mutex::new(IdleOnion::default()),
         })
@@ -293,8 +314,13 @@ impl OwnerPlacementLookupClient {
         let started = Instant::now();
         let connection = match &self.transport {
             HubPlacementTransport::LoopbackLab(address) => NodeTransportClient::connect(
-                *address, &self.local, &self.hub.node_id, &self.verifier,
-            ).await.map_err(|_| OwnerPlacementLookupError::Unavailable),
+                *address,
+                &self.local,
+                &self.hub.node_id,
+                &self.verifier,
+            )
+            .await
+            .map_err(|_| OwnerPlacementLookupError::Unavailable),
             #[cfg(feature = "hub-owner-onion")]
             HubPlacementTransport::Onion { client, locator } => {
                 let cached = self
@@ -311,9 +337,14 @@ impl OwnerPlacementLookupClient {
                     .await
                     .map_err(|_| OwnerPlacementLookupError::Unavailable)?;
                 NodeTransportClient::connect_over(
-                    stream, &self.local, &self.hub.node_id, &self.verifier,
+                    stream,
+                    &self.local,
+                    &self.hub.node_id,
+                    &self.verifier,
                     &harw_node_transport::ClientOptions::default(),
-                ).await.map_err(|_| OwnerPlacementLookupError::Unavailable)
+                )
+                .await
+                .map_err(|_| OwnerPlacementLookupError::Unavailable)
             }
         }?;
         Ok((started, connection))
@@ -332,21 +363,38 @@ impl OwnerPlacementLookupClient {
         drop((started, client));
     }
 
-    #[cfg(all(feature = "hub-owner-placement-listener", feature = "hub-owner-process-custody"))]
-    pub(crate) fn accepts_hub_channel(&self, channel: &harw_node_transport::OwnerProcessChannelBinding) -> bool {
-        !channel.is_dialer() && channel.peer().node_id == self.hub.node_id
+    #[cfg(all(
+        feature = "hub-owner-placement-listener",
+        feature = "hub-owner-process-custody"
+    ))]
+    pub(crate) fn accepts_hub_channel(
+        &self,
+        channel: &harw_node_transport::OwnerProcessChannelBinding,
+    ) -> bool {
+        !channel.is_dialer()
+            && channel.peer().node_id == self.hub.node_id
             && channel.verified_peer_key_fingerprint() == Some(self.hub_key)
     }
 
-    #[cfg(all(feature = "hub-owner-placement-listener", feature = "hub-owner-process-custody"))]
+    #[cfg(all(
+        feature = "hub-owner-placement-listener",
+        feature = "hub-owner-process-custody"
+    ))]
     pub(crate) async fn fetch_presign_once(
         &self,
         selector: [u8; 32],
     ) -> Result<crate::owner_proof_exchange::OwnerPresignPolicy, HubIngressError> {
-        self.fetch_presign_at(selector, crate::owner_proof_exchange::OWNER_PRESIGN_PATH, |bytes| {
-            let policy = serde_json::from_slice(bytes).map_err(|_| HubIngressError::InvalidReport)?;
-            Ok((policy, ()))
-        }).await.map(|(policy, ())| policy)
+        self.fetch_presign_at(
+            selector,
+            crate::owner_proof_exchange::OWNER_PRESIGN_PATH,
+            |bytes| {
+                let policy =
+                    serde_json::from_slice(bytes).map_err(|_| HubIngressError::InvalidReport)?;
+                Ok((policy, ()))
+            },
+        )
+        .await
+        .map(|(policy, ())| policy)
     }
 
     #[cfg(all(feature = "hub-owner-onion", feature = "hub-owner-process-custody"))]
@@ -358,42 +406,87 @@ impl OwnerPlacementLookupClient {
         if !matches!(self.transport, HubPlacementTransport::Onion { .. }) {
             return Err(HubIngressError::Forbidden);
         }
-        let (policy, stamp) = self.fetch_presign_at(selector, MANAGED_OWNER_PRESIGN_PATH, |bytes| {
-            let ManagedPresignReply { policy, stamp } = serde_json::from_slice(bytes)
-                .map_err(|_| HubIngressError::InvalidReport)?;
-            stamp.canonical_bytes().map_err(|_| HubIngressError::InvalidReport)?;
-            Ok((policy, stamp))
-        }).await?;
+        let (policy, stamp) = self
+            .fetch_presign_at(selector, MANAGED_OWNER_PRESIGN_PATH, |bytes| {
+                let ManagedPresignReply { policy, stamp } =
+                    serde_json::from_slice(bytes).map_err(|_| HubIngressError::InvalidReport)?;
+                stamp
+                    .canonical_bytes()
+                    .map_err(|_| HubIngressError::InvalidReport)?;
+                Ok((policy, stamp))
+            })
+            .await?;
         Ok(ManagedPresignReply { policy, stamp })
     }
 
-    #[cfg(all(feature = "hub-owner-placement-listener", feature = "hub-owner-process-custody"))]
+    #[cfg(all(
+        feature = "hub-owner-placement-listener",
+        feature = "hub-owner-process-custody"
+    ))]
     async fn fetch_presign_at<T>(
         &self,
         selector: [u8; 32],
         path: &'static str,
-        decode: impl FnOnce(&[u8]) -> Result<(crate::owner_proof_exchange::OwnerPresignPolicy, T), HubIngressError>,
+        decode: impl FnOnce(
+            &[u8],
+        ) -> Result<
+            (crate::owner_proof_exchange::OwnerPresignPolicy, T),
+            HubIngressError,
+        >,
     ) -> Result<(crate::owner_proof_exchange::OwnerPresignPolicy, T), HubIngressError> {
-        use crate::owner_proof_exchange::{POLICY_LIMIT, PRESIGN_LIMIT, PresignRequest, json_request};
-        let _permit = CLIENT_SLOTS.try_acquire().map_err(|_| HubIngressError::Busy)?;
+        use crate::owner_proof_exchange::{
+            POLICY_LIMIT, PRESIGN_LIMIT, PresignRequest, json_request,
+        };
+        let _permit = CLIENT_SLOTS
+            .try_acquire()
+            .map_err(|_| HubIngressError::Busy)?;
         let attempt = async {
-            if selector == [0; 32] { return Err(HubIngressError::Forbidden); }
-            let (started, mut client) = self.connect_once(HubRequest::OneUse).await
+            if selector == [0; 32] {
+                return Err(HubIngressError::Forbidden);
+            }
+            let (started, mut client) = self
+                .connect_once(HubRequest::OneUse)
+                .await
                 .map_err(|_| HubIngressError::Unavailable)?;
-            let binding = client.owner_process_channel_binding()
-                .filter(|binding| binding.is_dialer()
-                    && binding.verified_peer_key_fingerprint() == Some(self.hub_key))
+            let binding = client
+                .owner_process_channel_binding()
+                .filter(|binding| {
+                    binding.is_dialer()
+                        && binding.verified_peer_key_fingerprint() == Some(self.hub_key)
+                })
                 .ok_or(HubIngressError::Unauthenticated)?;
-            let request = json_request(path, &PresignRequest { version: 1, presign: selector }, PRESIGN_LIMIT)?;
-            let mut response = client.send_request(request).await.map_err(|_| HubIngressError::Unavailable)?;
-            if response.status() != StatusCode::OK { return Err(HubIngressError::Forbidden); }
+            let request = json_request(
+                path,
+                &PresignRequest {
+                    version: 1,
+                    presign: selector,
+                },
+                PRESIGN_LIMIT,
+            )?;
+            let mut response = client
+                .send_request(request)
+                .await
+                .map_err(|_| HubIngressError::Unavailable)?;
+            if response.status() != StatusCode::OK {
+                return Err(HubIngressError::Forbidden);
+            }
             let len = json_len(response.headers(), POLICY_LIMIT)?;
             let bytes = read_json(response.body_mut(), len, POLICY_LIMIT).await?;
             let (policy, value) = decode(&bytes)?;
-            if policy.version != 1 || policy.node != self.local.node_id().as_str()
-                || policy.caller_key == [0; 32] || policy.reservation == [0; 32]
-                || ![&policy.node, &policy.instance, &policy.tenant, &policy.session, &policy.caller_node, &policy.caller_device]
-                    .into_iter().all(|value| valid_id(value))
+            if policy.version != 1
+                || policy.node != self.local.node_id().as_str()
+                || policy.caller_key == [0; 32]
+                || policy.reservation == [0; 32]
+                || ![
+                    &policy.node,
+                    &policy.instance,
+                    &policy.tenant,
+                    &policy.session,
+                    &policy.caller_node,
+                    &policy.caller_device,
+                ]
+                .into_iter()
+                .all(|value| valid_id(value))
                 || binding.verified_peer_key_fingerprint() != Some(self.hub_key)
             {
                 return Err(HubIngressError::Forbidden);
@@ -401,7 +494,9 @@ impl OwnerPlacementLookupClient {
             self.recycle(started, client);
             Ok((policy, value))
         };
-        tokio::time::timeout(CLIENT_DEADLINE, attempt).await.map_err(|_| HubIngressError::Expired)?
+        tokio::time::timeout(CLIENT_DEADLINE, attempt)
+            .await
+            .map_err(|_| HubIngressError::Expired)?
     }
 
     /// Offer one exact locally confirmed hosted assignment to the pinned
@@ -422,26 +517,36 @@ impl OwnerPlacementLookupClient {
         V: std::future::Future<Output = bool>,
     {
         static REPORT_SLOTS: Semaphore = Semaphore::const_new(4);
-        let _permit = REPORT_SLOTS.try_acquire().map_err(|_| OwnerPlacementLookupError::Unavailable)?;
+        let _permit = REPORT_SLOTS
+            .try_acquire()
+            .map_err(|_| OwnerPlacementLookupError::Unavailable)?;
         if fence.owner_epoch == 0 || fence.node_id != self.local.node_id().as_str() {
             return Err(OwnerPlacementLookupError::Denied);
         }
         let payload = encode(fence).map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
         tokio::time::timeout(REPORT_DEADLINE, async {
             let (started, mut client) = self.connect_once(HubRequest::Report).await?;
-            let binding = client.owner_process_channel_binding()
-                .filter(|binding| binding.is_dialer()
-                    && binding.verified_peer_key_fingerprint() == Some(self.hub_key))
+            let binding = client
+                .owner_process_channel_binding()
+                .filter(|binding| {
+                    binding.is_dialer()
+                        && binding.verified_peer_key_fingerprint() == Some(self.hub_key)
+                })
                 .ok_or(OwnerPlacementLookupError::Denied)?;
             if !authorize().await || binding.verified_peer_key_fingerprint() != Some(self.hub_key) {
                 return Err(OwnerPlacementLookupError::Denied);
             }
-            let request = Request::builder().method(Method::POST).uri(OWNER_REPORT_PATH)
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(OWNER_REPORT_PATH)
                 .header(HOST, "localhost")
                 .header(CONTENT_TYPE, "application/json")
                 .header(CONTENT_LENGTH, payload.len().to_string())
-                .body(full_body(payload)).map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
-            let response = client.send_request(request).await
+                .body(full_body(payload))
+                .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
+            let response = client
+                .send_request(request)
+                .await
                 .map_err(|_| OwnerPlacementLookupError::Unavailable)?;
             if response.status() != StatusCode::NO_CONTENT
                 || binding.verified_peer_key_fingerprint() != Some(self.hub_key)
@@ -451,7 +556,9 @@ impl OwnerPlacementLookupClient {
             drop(response);
             self.recycle(started, client);
             Ok(())
-        }).await.map_err(|_| OwnerPlacementLookupError::Deadline)?
+        })
+        .await
+        .map_err(|_| OwnerPlacementLookupError::Deadline)?
     }
 
     /// One bounded attempt using one fixed path to one authenticated Hub.
@@ -462,9 +569,12 @@ impl OwnerPlacementLookupClient {
         ticket: OwnerPlacementLookupId,
     ) -> Result<OwnerPlacementLookup, OwnerPlacementLookupError> {
         self.lookup_at(&ticket, OWNER_PLACEMENT_PATH, RESPONSE_LIMIT, |bytes| {
-            let lookup = serde_json::from_slice(bytes).map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
+            let lookup = serde_json::from_slice(bytes)
+                .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
             Ok((lookup, ()))
-        }).await.map(|(lookup, ())| lookup)
+        })
+        .await
+        .map(|(lookup, ())| lookup)
     }
 
     #[cfg(feature = "hub-owner-onion")]
@@ -475,12 +585,22 @@ impl OwnerPlacementLookupClient {
         if !matches!(self.transport, HubPlacementTransport::Onion { .. }) {
             return Err(OwnerPlacementLookupError::Configuration);
         }
-        let (lookup, stamp) = self.lookup_at(ticket, MANAGED_OWNER_PLACEMENT_PATH, MANAGED_LOOKUP_LIMIT, |bytes| {
-            let ManagedOwnerPlacementLookup { lookup, stamp } = serde_json::from_slice(bytes)
-                .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
-            stamp.canonical_bytes().map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
-            Ok((lookup, stamp))
-        }).await?;
+        let (lookup, stamp) = self
+            .lookup_at(
+                ticket,
+                MANAGED_OWNER_PLACEMENT_PATH,
+                MANAGED_LOOKUP_LIMIT,
+                |bytes| {
+                    let ManagedOwnerPlacementLookup { lookup, stamp } =
+                        serde_json::from_slice(bytes)
+                            .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
+                    stamp
+                        .canonical_bytes()
+                        .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
+                    Ok((lookup, stamp))
+                },
+            )
+            .await?;
         Ok(ManagedOwnerPlacementLookup { lookup, stamp })
     }
 
@@ -491,31 +611,46 @@ impl OwnerPlacementLookupClient {
         limit: usize,
         decode: impl FnOnce(&[u8]) -> Result<(OwnerPlacementLookup, T), OwnerPlacementLookupError>,
     ) -> Result<(OwnerPlacementLookup, T), OwnerPlacementLookupError> {
-        let _permit = CLIENT_SLOTS.try_acquire().map_err(|_| OwnerPlacementLookupError::Unavailable)?;
+        let _permit = CLIENT_SLOTS
+            .try_acquire()
+            .map_err(|_| OwnerPlacementLookupError::Unavailable)?;
         tokio::time::timeout(CLIENT_DEADLINE, async {
             let (started, mut client) = self.connect_once(HubRequest::OneUse).await?;
-            let binding = client.owner_process_channel_binding()
-                .filter(|binding| binding.is_dialer()
-                    && binding.verified_peer_key_fingerprint() == Some(self.hub_key))
+            let binding = client
+                .owner_process_channel_binding()
+                .filter(|binding| {
+                    binding.is_dialer()
+                        && binding.verified_peer_key_fingerprint() == Some(self.hub_key)
+                })
                 .ok_or(OwnerPlacementLookupError::Denied)?;
             let payload = serde_json::to_vec(&LookupRequest {
-                schema: REQUEST_SCHEMA.to_owned(), version: 1, id: *ticket.as_bytes(),
-            }).map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
+                schema: REQUEST_SCHEMA.to_owned(),
+                version: 1,
+                id: *ticket.as_bytes(),
+            })
+            .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
             if payload.len() > REQUEST_LIMIT {
                 return Err(OwnerPlacementLookupError::WrongProtocol);
             }
-            let request = Request::builder().method(Method::POST).uri(path)
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
                 .header(HOST, "localhost")
                 .header(CONTENT_TYPE, "application/json")
                 .header(CONTENT_LENGTH, payload.len().to_string())
-                .body(full_body(payload)).map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
-            let mut response = client.send_request(request).await
+                .body(full_body(payload))
+                .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
+            let mut response = client
+                .send_request(request)
+                .await
                 .map_err(|_| OwnerPlacementLookupError::Unavailable)?;
             if response.status() != StatusCode::OK {
                 return Err(OwnerPlacementLookupError::Denied);
             }
-            let length = json_len(response.headers(), limit).map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
-            let bytes = read_json(response.body_mut(), length, limit).await
+            let length = json_len(response.headers(), limit)
+                .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
+            let bytes = read_json(response.body_mut(), length, limit)
+                .await
                 .map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
             let (result, value) = decode(&bytes)?;
             if !result.valid_for(&self.local)
@@ -525,10 +660,11 @@ impl OwnerPlacementLookupClient {
             }
             self.recycle(started, client);
             Ok((result, value))
-        }).await.map_err(|_| OwnerPlacementLookupError::Deadline)?
+        })
+        .await
+        .map_err(|_| OwnerPlacementLookupError::Deadline)?
     }
 }
-
 
 #[cfg(feature = "hub-owner-local-host")]
 impl harw_session_host::DirectOwnerPlacementAuthority for OwnerPlacementLookupClient {
@@ -537,7 +673,11 @@ impl harw_session_host::DirectOwnerPlacementAuthority for OwnerPlacementLookupCl
         id: OwnerPlacementLookupId,
     ) -> harw_protocol::PortFuture<'_, harw_session_host::CurrentOwnerPlacement> {
         Box::pin(async move {
-            host_placement(self.lookup_once(id).await.map_err(|_| unavailable_placement())?)
+            host_placement(
+                self.lookup_once(id)
+                    .await
+                    .map_err(|_| unavailable_placement())?,
+            )
         })
     }
 
@@ -547,12 +687,21 @@ impl harw_session_host::DirectOwnerPlacementAuthority for OwnerPlacementLookupCl
     }
 
     #[cfg(feature = "hub-owner-onion")]
-    fn lookup_managed(&self, id: OwnerPlacementLookupId) -> harw_protocol::PortFuture<'_, (
-        harw_session_host::CurrentOwnerPlacement,
-        harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp,
-    )> {
+    fn lookup_managed(
+        &self,
+        id: OwnerPlacementLookupId,
+    ) -> harw_protocol::PortFuture<
+        '_,
+        (
+            harw_session_host::CurrentOwnerPlacement,
+            harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp,
+        ),
+    > {
         Box::pin(async move {
-            let managed = self.lookup_managed_once(&id).await.map_err(|_| unavailable_placement())?;
+            let managed = self
+                .lookup_managed_once(&id)
+                .await
+                .map_err(|_| unavailable_placement())?;
             Ok((host_placement(managed.lookup)?, managed.stamp))
         })
     }
@@ -564,17 +713,34 @@ fn unavailable_placement() -> harw_protocol::PortError {
 }
 
 #[cfg(feature = "hub-owner-local-host")]
-fn host_placement(current: OwnerPlacementLookup) -> Result<harw_session_host::CurrentOwnerPlacement, harw_protocol::PortError> {
+fn host_placement(
+    current: OwnerPlacementLookup,
+) -> Result<harw_session_host::CurrentOwnerPlacement, harw_protocol::PortError> {
     Ok(harw_session_host::CurrentOwnerPlacement {
-        tenant: current.tenant.try_into().map_err(|_| unavailable_placement())?,
-        session: current.session.try_into().map_err(|_| unavailable_placement())?,
-        owner_node: current.node.try_into().map_err(|_| unavailable_placement())?,
+        tenant: current
+            .tenant
+            .try_into()
+            .map_err(|_| unavailable_placement())?,
+        session: current
+            .session
+            .try_into()
+            .map_err(|_| unavailable_placement())?,
+        owner_node: current
+            .node
+            .try_into()
+            .map_err(|_| unavailable_placement())?,
         owner_instance: current.instance,
         owner_epoch: current.owner_epoch,
         placement_generation: current.generation,
         activation_epoch: current.activation_epoch,
-        caller_node: current.caller_node.try_into().map_err(|_| unavailable_placement())?,
-        caller_device: current.caller_device.try_into().map_err(|_| unavailable_placement())?,
+        caller_node: current
+            .caller_node
+            .try_into()
+            .map_err(|_| unavailable_placement())?,
+        caller_device: current
+            .caller_device
+            .try_into()
+            .map_err(|_| unavailable_placement())?,
         caller_key_fingerprint: current.caller_key_fingerprint,
         read_correlation: current.read_correlation,
         reservation_id: current.reservation_id,

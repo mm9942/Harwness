@@ -1,6 +1,9 @@
 //! Read only the selected attachment in the authoritative session/profile.
 //! A transfer never accepts a filesystem path, URL, or client-supplied digest.
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -9,14 +12,12 @@ use harw_protocol::{
     MediaRef,
     items::{ContentPart, TurnItem},
     session_wire::{
-        MAX_MEDIA_GET_BYTES, MEDIA_PREVIEW_MAX_BYTES, MEDIA_PREVIEW_PART_BYTES,
-        MediaGetParams, MediaGetResult, SessionMediaModeV1, SessionMediaPreviewReplyV1 as Reply,
+        MAX_MEDIA_GET_BYTES, MEDIA_PREVIEW_MAX_BYTES, MEDIA_PREVIEW_PART_BYTES, MediaGetParams,
+        MediaGetResult, SessionMediaModeV1, SessionMediaPreviewReplyV1 as Reply,
         SessionMediaPreviewV1, SessionMediaSourceV1,
     },
 };
-use harw_session_store::{
-    RecordKind, SessionStoreError, TranscriptReader, TranscriptStore,
-};
+use harw_session_store::{RecordKind, SessionStoreError, TranscriptReader, TranscriptStore};
 use harw_types::{ItemId, SessionId, TenantId, ThreadRef};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -143,15 +144,20 @@ enum Selector<'a> {
 impl HostConnection {
     fn media_scope(&self, session: &SessionId) -> Result<Scope, HostError> {
         if self.identity.agent.is_some() {
-            return Err(HostError::Denied("media is unavailable for this client".into()));
+            return Err(HostError::Denied(
+                "media is unavailable for this client".into(),
+            ));
         }
         // Previews are for an already observed chat. Do not accidentally
         // kick off the uncapped profile replay/head discovery for a new ID.
         let granted = self.granted()?;
         let slot = self.host.loaded_slot(session).ok_or(HostError::NotFound)?;
         let share = match self.host.share() {
-            Some(_) => Some(self.host.share_for(self.identity.tenant.as_ref())
-                .ok_or(HostError::NotFound)?),
+            Some(_) => Some(
+                self.host
+                    .share_for(self.identity.tenant.as_ref())
+                    .ok_or(HostError::NotFound)?,
+            ),
             None => None,
         };
         let (generation, tenant, owner, ephemeral, active) = {
@@ -161,8 +167,10 @@ impl HostConnection {
                 state.record.tenant.clone(),
                 state.record.owner_principal.clone(),
                 state.ephemeral,
-                matches!(state.record.state, HostedState::Running | HostedState::Queued { .. })
-                    || state.parked,
+                matches!(
+                    state.record.state,
+                    HostedState::Running | HostedState::Queued { .. }
+                ) || state.parked,
             )
         };
         admit(&self.identity, granted, tenant.as_ref(), Need::Observe)?;
@@ -171,23 +179,36 @@ impl HostConnection {
         if let Some(share) = share
             && root != std::fs::canonicalize(share.index.sessions_root())?
         {
-            return Err(HostError::Denied("media source is outside this profile".into()));
+            return Err(HostError::Denied(
+                "media source is outside this profile".into(),
+            ));
         }
         if ephemeral {
             let share = share.ok_or(HostError::NotFound)?;
             let store = TranscriptStore::new(&root);
             let metadata = std::fs::symlink_metadata(store.transcript_path(session)?)?;
-            if !metadata.is_file() || metadata.len() > MAX_SCAN_BYTES
+            if !metadata.is_file()
+                || metadata.len() > MAX_SCAN_BYTES
                 || share.index.row(session)?.is_none()
             {
                 return Err(HostError::NotFound);
             }
         }
-        let published_next = self.host.driver.archive_published_head(session)?
+        let published_next = self
+            .host
+            .driver
+            .archive_published_head(session)?
             .map(std::num::NonZeroU64::get);
         Ok(Scope {
-            slot, generation, tenant, owner, ephemeral, root, thread: binding.thread,
-            published_next, active,
+            slot,
+            generation,
+            tenant,
+            owner,
+            ephemeral,
+            root,
+            thread: binding.thread,
+            published_next,
+            active,
         })
     }
 
@@ -198,12 +219,15 @@ impl HostConnection {
         match &request.source {
             SessionMediaSourceV1::Canonical { .. } => Ok(None),
             SessionMediaSourceV1::Archive { checkpoint_id, .. } => self
-                .archive_preview_checkpoint(&request.session_id, checkpoint_id).await.map(Some),
+                .archive_preview_checkpoint(&request.session_id, checkpoint_id)
+                .await
+                .map(Some),
         }
     }
 
     pub(super) async fn preview_session_media(
-        &self, params: SessionMediaPreviewV1,
+        &self,
+        params: SessionMediaPreviewV1,
     ) -> Result<Reply, HostError> {
         self.granted()?;
         if !self.media_preview.negotiated.load(Ordering::Acquire) {
@@ -216,7 +240,10 @@ impl HostConnection {
         let checkpoint = self.media_checkpoint(&params).await?;
 
         if params.continuation.is_some() {
-            let mut lease = self.media_preview.lease.lock()
+            let mut lease = self
+                .media_preview
+                .lease
+                .lock()
                 .map_err(|_| HostError::Storage("media preview state unavailable".into()))?;
             let Some(transfer) = lease.as_mut() else {
                 return Ok(Reply::Busy);
@@ -242,9 +269,14 @@ impl HostConnection {
 
         // A fresh request may replace a previous transfer on this same
         // connection. Mobile serializes requests for a visible image.
-        self.media_preview.lease.lock()
-            .map_err(|_| HostError::Storage("media preview state unavailable".into()))?.take();
-        let Ok(permit) = ADMISSION.try_acquire() else { return Ok(Reply::Busy); };
+        self.media_preview
+            .lease
+            .lock()
+            .map_err(|_| HostError::Storage("media preview state unavailable".into()))?
+            .take();
+        let Ok(permit) = ADMISSION.try_acquire() else {
+            return Ok(Reply::Busy);
+        };
         let driver = Arc::clone(&self.host.driver);
         let read_scope = scope;
         let query = params.clone();
@@ -263,7 +295,10 @@ impl HostConnection {
                 Some(store.load(&image.media).map_err(media_failure)?)
             };
             Ok::<_, Reply>((read_scope, image, bytes, permit))
-        }).await.map_err(|_| HostError::Storage("media preview reader stopped".into()))? {
+        })
+        .await
+        .map_err(|_| HostError::Storage("media preview reader stopped".into()))?
+        {
             Ok(resolved) => resolved,
             Err(status) => {
                 self.media_scope(&params.session_id)?;
@@ -279,17 +314,28 @@ impl HostConnection {
         {
             return Ok(Reply::Busy);
         }
-        let Some(bytes) = bytes else { return Ok(Reply::OpenRequired); };
+        let Some(bytes) = bytes else {
+            return Ok(Reply::OpenRequired);
+        };
         let ticket = SessionId::new().as_str().to_owned();
         let expires = tokio::time::Instant::now() + TRANSFER_LIFETIME;
         let mut transfer = Transfer {
             source: params,
-            scope, checkpoint, image, bytes, next: 0, expires, ticket: ticket.clone(),
+            scope,
+            checkpoint,
+            image,
+            bytes,
+            next: 0,
+            expires,
+            ticket: ticket.clone(),
             _permit: permit,
         };
         let reply = transfer.reply();
         if transfer.next < transfer.bytes.len() {
-            *self.media_preview.lease.lock()
+            *self
+                .media_preview
+                .lease
+                .lock()
                 .map_err(|_| HostError::Storage("media preview state unavailable".into()))? =
                 Some(transfer);
             let slot = Arc::downgrade(&self.media_preview.lease);
@@ -316,7 +362,8 @@ impl HostConnection {
         if params.media.bytes() > MAX_MEDIA_GET_BYTES {
             return Err(HostError::Protocol("image too large for media.get".into()));
         }
-        let permit = ADMISSION.try_acquire()
+        let permit = ADMISSION
+            .try_acquire()
             .map_err(|_| HostError::Busy("media reader busy".into()))?;
         let driver = Arc::clone(&self.host.driver);
         let query = params.clone();
@@ -324,19 +371,24 @@ impl HostConnection {
             let _permit = permit;
             let image = scan_canonical(&scope, &query.session_id, Selector::Legacy(&query.media))
                 .map_err(|failure| match failure {
-                    Reply::Busy => HostError::Busy("media source changed".into()),
-                    Reply::Missing => HostError::NotFound,
-                    _ => HostError::Denied("no verified media in this session".into()),
-                })?;
-            let store = driver.archive_media_store().ok_or(HostError::NotImplemented("session media"))?;
+                Reply::Busy => HostError::Busy("media source changed".into()),
+                Reply::Missing => HostError::NotFound,
+                _ => HostError::Denied("no verified media in this session".into()),
+            })?;
+            let store = driver
+                .archive_media_store()
+                .ok_or(HostError::NotImplemented("session media"))?;
             let bytes = store.load(&image.media).map_err(|err| match err {
                 MediaError::NotFound => HostError::NotFound,
                 _ => HostError::Storage("session media is unreadable".into()),
             })?;
             Ok::<_, HostError>((scope, image, bytes))
-        }).await.map_err(|_| HostError::Storage("media reader stopped".into()))??;
+        })
+        .await
+        .map_err(|_| HostError::Storage("media reader stopped".into()))??;
         let now = self.media_scope(&params.session_id)?;
-        if !scope.same_authority(&now) || !scope.same_canonical_revision(&now)
+        if !scope.same_authority(&now)
+            || !scope.same_canonical_revision(&now)
             || !image.fence.valid(&scope.root, &params.session_id)
         {
             return Err(HostError::Busy("media source changed".into()));
@@ -362,35 +414,56 @@ fn resolve_preview(
 ) -> Result<Image, Reply> {
     let index = usize::try_from(query.attachment_index).map_err(|_| Reply::Missing)?;
     match (&query.source, checkpoint) {
-        (SessionMediaSourceV1::Canonical { item_id }, None) => {
-            scan_canonical(scope, &query.session_id, Selector::Occurrence(item_id, index))
-        }
+        (SessionMediaSourceV1::Canonical { item_id }, None) => scan_canonical(
+            scope,
+            &query.session_id,
+            Selector::Occurrence(item_id, index),
+        ),
         (SessionMediaSourceV1::Archive { row, .. }, Some(proof)) => {
             let (media, fence) = media_in_checkpoint_v1(
-                &TranscriptStore::new(&scope.root), &query.session_id, proof, row, index,
-            ).map_err(|err| match err {
-                ArchivedForkError::ClickNotVisible | ArchivedForkError::Unavailable => Reply::Missing,
+                &TranscriptStore::new(&scope.root),
+                &query.session_id,
+                proof,
+                row,
+                index,
+            )
+            .map_err(|err| match err {
+                ArchivedForkError::ClickNotVisible | ArchivedForkError::Unavailable => {
+                    Reply::Missing
+                }
                 ArchivedForkError::Changed => Reply::Busy,
                 _ => Reply::Unreadable,
             })?;
-            Ok(Image { media, fence: Fence::Archive(fence) })
+            Ok(Image {
+                media,
+                fence: Fence::Archive(fence),
+            })
         }
         _ => Err(Reply::Unreadable),
     }
 }
 
-fn scan_canonical(scope: &Scope, source: &SessionId, selector: Selector<'_>) -> Result<Image, Reply> {
+fn scan_canonical(
+    scope: &Scope,
+    source: &SessionId,
+    selector: Selector<'_>,
+) -> Result<Image, Reply> {
     if scope.published_next.is_none() && scope.active {
         return Err(Reply::Busy);
     }
-    if scope.published_next.is_some_and(|head| head > MAX_SCAN_RECORDS as u64) {
+    if scope
+        .published_next
+        .is_some_and(|head| head > MAX_SCAN_RECORDS as u64)
+    {
         return Err(Reply::Unreadable);
     }
     let store = TranscriptStore::new(&scope.root);
-    let mut reader = store.snapshot_reader(source, MAX_SCAN_BYTES).map_err(|err| match err {
-        SessionStoreError::NotFound { .. } => Reply::Missing,
-        _ => Reply::Unreadable,
-    })?;
+    let mut reader = store
+        .snapshot_reader(source, MAX_SCAN_BYTES)
+        .map_err(|err| match err {
+            SessionStoreError::NotFound { .. } => Reply::Missing,
+            _ => Reply::Unreadable,
+        })?;
     // Only retain a candidate for the selected row, not every decoded
     // message. Keep markers for positional legacy replace-footer semantics.
     let mut matches: Vec<Option<Option<MediaRef>>> = Vec::new();
@@ -401,7 +474,9 @@ fn scan_canonical(scope: &Scope, source: &SessionId, selector: Selector<'_>) -> 
     let mut seen = 0;
     let records = reader.by_ref();
     while scope.published_next.is_none_or(|head| seen < head) {
-        let Some(record) = records.next() else { break; };
+        let Some(record) = records.next() else {
+            break;
+        };
         if seen >= MAX_SCAN_RECORDS as u64 {
             return Err(Reply::Unreadable);
         }
@@ -414,11 +489,19 @@ fn scan_canonical(scope: &Scope, source: &SessionId, selector: Selector<'_>) -> 
             return Err(Reply::Unreadable);
         }
         let marker = (record.kind == RecordKind::Lifecycle)
-            .then(|| record.payload.get("marker").and_then(serde_json::Value::as_str))
+            .then(|| {
+                record
+                    .payload
+                    .get("marker")
+                    .and_then(serde_json::Value::as_str)
+            })
             .flatten();
         match marker {
             Some("history_replace_started") => {
-                if frame.replace((matches.len(), frame_count(&record.payload)?)).is_some() {
+                if frame
+                    .replace((matches.len(), frame_count(&record.payload)?))
+                    .is_some()
+                {
                     return Err(Reply::Unreadable);
                 }
             }
@@ -459,7 +542,10 @@ fn scan_canonical(scope: &Scope, source: &SessionId, selector: Selector<'_>) -> 
     if frame.is_some() || scope.published_next.is_some_and(|head| head != seen) {
         return Err(Reply::Busy);
     }
-    if !store.snapshot_is_current(source, &reader).map_err(|_| Reply::Unreadable)? {
+    if !store
+        .snapshot_is_current(source, &reader)
+        .map_err(|_| Reply::Unreadable)?
+    {
         return Err(Reply::Busy);
     }
     let mut candidates = matches.into_iter().flatten();
@@ -470,11 +556,16 @@ fn scan_canonical(scope: &Scope, source: &SessionId, selector: Selector<'_>) -> 
         return Err(Reply::Unreadable);
     }
     let media = found.ok_or(Reply::Missing)?;
-    Ok(Image { media, fence: Fence::Canonical(reader) })
+    Ok(Image {
+        media,
+        fence: Fence::Canonical(reader),
+    })
 }
 
 fn frame_count(payload: &serde_json::Value) -> Result<usize, Reply> {
-    payload.get("item_count").and_then(serde_json::Value::as_u64)
+    payload
+        .get("item_count")
+        .and_then(serde_json::Value::as_u64)
         .filter(|count| *count <= MAX_SCAN_RECORDS as u64)
         .map(|count| count as usize)
         .ok_or(Reply::Unreadable)

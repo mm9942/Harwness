@@ -64,7 +64,8 @@ impl ManagedStatusEvidence {
         trust: &OwnerProcessTrustSet,
         link: Option<&ConfiguredOwnerDirectLink>,
     ) -> bool {
-        let Some((locator, owner, _)) = link.and_then(ConfiguredOwnerDirectLink::onion_target) else {
+        let Some((locator, owner, _)) = link.and_then(ConfiguredOwnerDirectLink::onion_target)
+        else {
             return false;
         };
         let Ok(pin) = trust.select(reported) else {
@@ -553,13 +554,15 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = PrivateTestDir::create()?;
         let directory = OwnerDirectory::provision(&dir.0.join("owners"))?;
-        let assign = |node, tenant| directory.assign_initial(InitialOwner {
-            tenant,
-            session_id: node,
-            node_id: node,
-            host_instance: "owner",
-            owner_epoch: 1,
-        });
+        let assign = |node, tenant| {
+            directory.assign_initial(InitialOwner {
+                tenant,
+                session_id: node,
+                node_id: node,
+                host_instance: "owner",
+                owner_epoch: 1,
+            })
+        };
         let managed = assign("managed", "tenant")?;
         let plain = assign("static", "other-tenant")?;
         let routes = HubOwnerRoutes::new(directory, |_: &str| Some(NonZeroU64::MIN));
@@ -589,14 +592,17 @@ mod tests {
                 may_observe: true,
                 may_control: false,
             };
-            let admission = ingress
-                .routes
-                .admit(&fence.session_id, AttachKind::Observe, Some(&grant));
+            let admission =
+                ingress
+                    .routes
+                    .admit(&fence.session_id, AttachKind::Observe, Some(&grant));
             if fence == &managed {
                 assert!(withdrawn.0.swap(false, Ordering::AcqRel));
                 assert_eq!(
                     result,
-                    Err(HubIngressError::OwnerReport(OwnerReportError::FenceMismatch))
+                    Err(HubIngressError::OwnerReport(
+                        OwnerReportError::FenceMismatch
+                    ))
                 );
                 assert!(matches!(admission, Err(RouteRefusal::OwnerUnavailable)));
             } else {

@@ -60,8 +60,12 @@ pub(super) struct Submission {
 
 impl Submission {
     pub(super) fn ready(&self, revision: NonZeroU64) -> bool {
-        self.record.is_active() && self.record.config_revision == revision
-            && self.follow.as_ref().is_none_or(|guard| guard.current(&self.record))
+        self.record.is_active()
+            && self.record.config_revision == revision
+            && self
+                .follow
+                .as_ref()
+                .is_none_or(|guard| guard.current(&self.record))
     }
 
     pub(super) fn current(&self, record: &PersonalUiaRecord) -> bool {
@@ -70,12 +74,17 @@ impl Submission {
 
     pub(super) fn still_mounted(&self) -> bool {
         self.ready(self.record.config_revision)
-            && self.catalog.read(&self.record.instance).is_ok_and(|record| record.as_ref() == Some(&self.record))
+            && self
+                .catalog
+                .read(&self.record.instance)
+                .is_ok_and(|record| record.as_ref() == Some(&self.record))
     }
 
     pub(super) fn destination_current(&self) -> bool {
         self.follow.as_ref().is_none_or(|guard| {
-            self.processor.load().is_ok_and(|config| guard.matches(&self.record, &config))
+            self.processor
+                .load()
+                .is_ok_and(|config| guard.matches(&self.record, &config))
         })
     }
 
@@ -99,11 +108,18 @@ impl Submission {
         let resolver =
             crate::secret_store::open_personal_uia_secret_resolver(home, config, &route.provider)?
                 .map(|resolver| Arc::new(resolver) as Arc<dyn SecretResolver + Send + Sync>);
-        let processor = Arc::new(ProcessorRoutePolicy::new(home, profile)
-            .map_err(|_| "Personal UIA processor profile is unavailable")?);
+        let processor = Arc::new(
+            ProcessorRoutePolicy::new(home, profile)
+                .map_err(|_| "Personal UIA processor profile is unavailable")?,
+        );
         let composer = build_personal_uia_composer(
-            instance, record, processor.spec().clone(), ModelSource::Configured, resolver,
-        ).map_err(|error| error.to_string())?;
+            instance,
+            record,
+            processor.spec().clone(),
+            ModelSource::Configured,
+            resolver,
+        )
+        .map_err(|error| error.to_string())?;
         if follow.is_some() {
             let approved = harw_runtime::personal_recall::processor_route_for_config(
                 config,
@@ -171,7 +187,8 @@ impl PersonalUiaSubmitPort for Submission {
                 text: request.text,
             };
             let preference = crate::personal_uia_persona::learning::Signal::parse(
-                &message.text, &message.client_message_id,
+                &message.text,
+                &message.client_message_id,
             );
             let recall = crate::personal_uia_recall::for_message(
                 &self.recall_directory,
@@ -193,18 +210,26 @@ impl PersonalUiaSubmitPort for Submission {
             let recall = match recall {
                 Some(input) => {
                     let processor = Arc::clone(&self.processor);
-                    Some(tokio::task::spawn_blocking(move || input.open(processor))
-                        .await
-                        .map_err(|_| PortError::Denied("personal recall unavailable".into()))??)
+                    Some(
+                        tokio::task::spawn_blocking(move || input.open(processor))
+                            .await
+                            .map_err(|_| {
+                                PortError::Denied("personal recall unavailable".into())
+                            })??,
+                    )
                 }
                 None => None,
             };
             let persona = match persona {
                 Some(input) => {
                     let processor = Arc::clone(&self.processor);
-                    Some(tokio::task::spawn_blocking(move || input.open_persona(processor))
-                        .await
-                        .map_err(|_| PortError::Denied("personal persona disclosure unavailable".into()))??)
+                    Some(
+                        tokio::task::spawn_blocking(move || input.open_persona(processor))
+                            .await
+                            .map_err(|_| {
+                                PortError::Denied("personal persona disclosure unavailable".into())
+                            })??,
+                    )
                 }
                 None => None,
             };
@@ -242,9 +267,14 @@ impl PersonalUiaSubmitPort for Submission {
                 let processor = Arc::clone(&self.processor);
                 let record = self.record.clone();
                 harw_provider_http::ExactRequestAdmission::with_scope(
-                    move || processor.load().is_ok_and(|config| guard.matches(&record, &config)),
+                    move || {
+                        processor
+                            .load()
+                            .is_ok_and(|config| guard.matches(&record, &config))
+                    },
                     turn,
-                ).await
+                )
+                .await
             } else {
                 turn.await
             };
@@ -267,13 +297,15 @@ impl PersonalUiaSubmitPort for Submission {
             Ok(match result {
                 Ok(Some(receipt)) => {
                     if let Some(preference) = preference {
-                        preference.after_commit(
-                            self.processor.spec().home.clone(),
-                            admission.clone(),
-                            request.config_revision,
-                            receipt.user_message.clone(),
-                            receipt.assistant_message.clone(),
-                        ).await;
+                        preference
+                            .after_commit(
+                                self.processor.spec().home.clone(),
+                                admission.clone(),
+                                request.config_revision,
+                                receipt.user_message.clone(),
+                                receipt.assistant_message.clone(),
+                            )
+                            .await;
                         connection.revalidate_persistent_uia(&admission).await?;
                     }
                     AssistantSubmitOutcome::Completed {

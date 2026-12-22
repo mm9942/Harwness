@@ -116,11 +116,7 @@ pub fn verify_observed_drop_rule(
 
     let [sreg, op, data] = fields(
         cmp,
-        [
-            leaf(NFTA_CMP_SREG),
-            leaf(NFTA_CMP_OP),
-            nest(NFTA_CMP_DATA),
-        ],
+        [leaf(NFTA_CMP_SREG), leaf(NFTA_CMP_OP), nest(NFTA_CMP_DATA)],
         None,
     )?;
     check_u32(sreg, NFT_REG_1)?;
@@ -154,11 +150,8 @@ fn expression<'a>(list: &mut &'a [u8], name: &str) -> NftResult<&'a [u8]> {
     if !nest(NFTA_LIST_ELEM).matches(tag) {
         return Err(invalid());
     }
-    let [reported_name, data] = fields(
-        payload,
-        [leaf(NFTA_EXPR_NAME), nest(NFTA_EXPR_DATA)],
-        None,
-    )?;
+    let [reported_name, data] =
+        fields(payload, [leaf(NFTA_EXPR_NAME), nest(NFTA_EXPR_DATA)], None)?;
     check_name(required(reported_name)?, name)?;
     required(data)
 }
@@ -204,7 +197,10 @@ impl Field {
 }
 
 fn leaf(kind: u16) -> Field {
-    Field { kind, nested: false }
+    Field {
+        kind,
+        nested: false,
+    }
 }
 
 fn nest(kind: u16) -> Field {
@@ -244,9 +240,13 @@ fn attribute<'a>(bytes: &mut &'a [u8]) -> NftResult<(u16, &'a [u8])> {
     let (tag, rest) = word::<2>(rest)?;
     let length = usize::from(u16::from_ne_bytes(length));
     let payload_len = length.checked_sub(4).ok_or_else(invalid)?;
-    let aligned = length.checked_next_multiple_of(NLA_ALIGNTO).ok_or_else(invalid)?;
+    let aligned = length
+        .checked_next_multiple_of(NLA_ALIGNTO)
+        .ok_or_else(invalid)?;
     let (payload, following) = rest.split_at_checked(payload_len).ok_or_else(invalid)?;
-    let (padding, tail) = following.split_at_checked(aligned - length).ok_or_else(invalid)?;
+    let (padding, tail) = following
+        .split_at_checked(aligned - length)
+        .ok_or_else(invalid)?;
     if padding.iter().any(|byte| *byte != 0) {
         return Err(invalid());
     }

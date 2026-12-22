@@ -103,13 +103,18 @@ pub(crate) struct WakeCall<'a> {
 
 #[cfg(feature = "onion-files")]
 impl WakeCall<'_> {
-    pub(crate) fn accept(mut self, query: &WakeRequest, reply: &WakeReply) -> Result<(), PortError> {
+    pub(crate) fn accept(
+        mut self,
+        query: &WakeRequest,
+        reply: &WakeReply,
+    ) -> Result<(), PortError> {
         reply.validate_for(query)?;
         if matches!(query, WakeRequest::Inspect) {
             *self.slot = Some(reply.clone());
         } else {
             let inspected = self.inspected.as_ref().ok_or(PortError::Revoked)?;
-            reply.validate_change_after(inspected, matches!(query, WakeRequest::Register { .. }))?;
+            reply
+                .validate_change_after(inspected, matches!(query, WakeRequest::Register { .. }))?;
         }
         Ok(())
     }

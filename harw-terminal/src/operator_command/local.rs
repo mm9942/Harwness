@@ -59,7 +59,13 @@ pub(crate) struct Prepared {
     socket: UnixStream,
 }
 
-fn connect(path: &Path, uid: u32, scope: ExecutionScope, op: u8, profile: &[u8; 32]) -> io::Result<UnixStream> {
+fn connect(
+    path: &Path,
+    uid: u32,
+    scope: ExecutionScope,
+    op: u8,
+    profile: &[u8; 32],
+) -> io::Result<UnixStream> {
     let mut socket = local::connect(path, uid, scope)?;
     socket.write_all(MAGIC)?;
     socket.write_all(&[op])?;
@@ -67,7 +73,12 @@ fn connect(path: &Path, uid: u32, scope: ExecutionScope, op: u8, profile: &[u8; 
     Ok(socket)
 }
 
-pub(crate) fn probe(path: &Path, uid: u32, scope: ExecutionScope, profile: &[u8; 32]) -> io::Result<[u8; 32]> {
+pub(crate) fn probe(
+    path: &Path,
+    uid: u32,
+    scope: ExecutionScope,
+    profile: &[u8; 32],
+) -> io::Result<[u8; 32]> {
     let mut socket = connect(path, uid, scope, PROBE, profile)?;
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
     local::receive_ready(&mut socket)?;

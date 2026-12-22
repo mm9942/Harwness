@@ -280,19 +280,33 @@ impl DispatchOrigin {
     #[must_use]
     pub fn from_events(events: &[&SecurityEvent]) -> Option<Self> {
         let sensor = agreed(events.iter().map(|event| event.sensor.as_str()))?;
-        if sensor.is_empty() || sensor.len() > 64
-            || !sensor.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        if sensor.is_empty()
+            || sensor.len() > 64
+            || !sensor
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
             return None;
         }
-        let uid = agreed(events.iter().map(|event| event.actor.as_ref().map(|actor| actor.uid))).flatten();
+        let uid = agreed(
+            events
+                .iter()
+                .map(|event| event.actor.as_ref().map(|actor| actor.uid)),
+        )
+        .flatten();
         // True only when every trigger is an actual loopback egress event.
         // Never derive an exemption from an evidence card's partial fields.
         let loopback = events.iter().all(|event| match &event.kind {
-            EventKind::EgressFlow { destination, .. } => destination.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+            EventKind::EgressFlow { destination, .. } => destination
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
             _ => false,
         });
-        Some(Self { sensor: sensor.to_owned(), uid, loopback })
+        Some(Self {
+            sensor: sensor.to_owned(),
+            uid,
+            loopback,
+        })
     }
 }
 
@@ -435,13 +449,25 @@ impl EvidenceCard {
         .filter(|path| !path.is_empty());
         let process = agreed(events.iter().filter_map(|event| {
             let process = event.actor.as_ref()?.process.as_ref()?;
-            Some((process.pid, process.comm.as_deref(),process.start_boottime_ns))
+            Some((
+                process.pid,
+                process.comm.as_deref(),
+                process.start_boottime_ns,
+            ))
         }))
         .map(|(pid, comm, start)| EvidenceProcess {
             pid,
-            start_boottime_ns: start.filter(|value| *value != 0 && pid != 0 && uid.is_some()
-                && events.iter().all(|event| event.actor.as_ref().is_some_and(|actor|
-                    actor.process.is_some() && actor.cgroup.is_some()))),
+            start_boottime_ns: start.filter(|value| {
+                *value != 0
+                    && pid != 0
+                    && uid.is_some()
+                    && events.iter().all(|event| {
+                        event
+                            .actor
+                            .as_ref()
+                            .is_some_and(|actor| actor.process.is_some() && actor.cgroup.is_some())
+                    })
+            }),
             comm: escape_line(comm.unwrap_or_default(), MAX_EVIDENCE_COMM_CHARS),
         });
         let mut card = Self {
@@ -596,7 +622,11 @@ fn encode_attributed(
     let scope = sanitize_scope(fields.scope);
     let scope_obfuscated = scope.is_none() && fields.scope.is_some_and(|raw| !raw.is_empty());
     let line = ExportLine {
-        schema_version: if fields.dispatch.is_some() { DISPATCH_SCHEMA_VERSION } else { EXPORT_SCHEMA_VERSION },
+        schema_version: if fields.dispatch.is_some() {
+            DISPATCH_SCHEMA_VERSION
+        } else {
+            EXPORT_SCHEMA_VERSION
+        },
         finding_id: fields.finding_id,
         host,
         rule_id: fields.rule_id,
@@ -617,7 +647,9 @@ fn encode_attributed(
         evidence_card: fields.evidence_card,
         dispatch: fields.dispatch,
         config_digest: revisions.config,
-        listener_history_digest: revisions.listener_history.filter(|_| fields.rule_id == "listener-new"),
+        listener_history_digest: revisions
+            .listener_history
+            .filter(|_| fields.rule_id == "listener-new"),
         scope_boot: scope_boot.filter(|_| {
             fields.dispatch.is_some()
                 && scope.is_some()
@@ -2061,11 +2093,16 @@ mod tests {
     fn dispatch_origin_requires_a_single_sensor_and_complete_loopback_evidence() -> TestResult {
         let first = egress_event(Some(1000), "127.0.0.1", 443);
         let second = egress_event(None, "::1", 443);
-        let origin = DispatchOrigin::from_events(&[&first, &second]).ok_or(TestError::Missing("origin"))?;
+        let origin =
+            DispatchOrigin::from_events(&[&first, &second]).ok_or(TestError::Missing("origin"))?;
         assert!(origin.loopback);
         assert_eq!(origin.uid, None);
         let remote = egress_event(Some(1000), "192.0.2.1", 443);
-        assert!(!DispatchOrigin::from_events(&[&first, &remote]).ok_or(TestError::Missing("mixed origin"))?.loopback);
+        assert!(
+            !DispatchOrigin::from_events(&[&first, &remote])
+                .ok_or(TestError::Missing("mixed origin"))?
+                .loopback
+        );
         let mut other = second.clone();
         other.sensor = harw_types::SensorId::from_str("another-probe");
         assert!(DispatchOrigin::from_events(&[&first, &other]).is_none());
@@ -2198,15 +2235,18 @@ mod tests {
             .ok_or(TestError::Missing("card of two pids"))?;
         assert_eq!(card.process, None, "disagreeing pids are not guessed");
 
-        let mut first = process_context(77,Some("sshd"));
+        let mut first = process_context(77, Some("sshd"));
         first.start_boottime_ns = Some(199);
         let mut second = first.clone();
         second.start_boottime_ns = Some(200);
         let first = egress_with_process(Some(first));
         let second = egress_with_process(Some(second));
-        let mixed = EvidenceCard::from_events(&[&first,&second])
+        let mixed = EvidenceCard::from_events(&[&first, &second])
             .ok_or(TestError::Missing("card for reused pid"))?;
-        assert!(mixed.process.is_none(),"same pid and name cannot merge two process lifetimes");
+        assert!(
+            mixed.process.is_none(),
+            "same pid and name cannot merge two process lifetimes"
+        );
 
         let other_comm = egress_with_process(Some(process_context(77, Some("bash"))));
         let card = EvidenceCard::from_events(&[&named, &other_comm])

@@ -13,7 +13,9 @@ use harw_job_exec::TerminalDirectoryIdentity;
 use harw_protocol::operator_command::{CommandSpec, CommandState, ProfileInfo, Receipt, Refusal};
 use harw_protocol::terminal::{TerminalBlock, TerminalSize, TerminalState};
 use harw_terminal::operator_command::{OperatorCommandIdentity, OperatorCommandService};
-use harw_terminal::{OwnerExecutionGate, TerminalGrant, TerminalIdentity, TerminalOutput, TerminalService};
+use harw_terminal::{
+    OwnerExecutionGate, TerminalGrant, TerminalIdentity, TerminalOutput, TerminalService,
+};
 use harw_types::{DeviceId, NodeId, TenantId};
 use serde_json::{Value, json};
 
@@ -56,7 +58,10 @@ fn command_result<T>(result: Result<T, Refusal>) -> io::Result<T> {
 }
 
 fn fixture_gate() -> Arc<OwnerExecutionGate> {
-    Arc::new(OwnerExecutionGate::new(|decide| decide(), |release| release()))
+    Arc::new(OwnerExecutionGate::new(
+        |decide| decide(),
+        |release| release(),
+    ))
 }
 
 fn eventually<T>(mut observe: impl FnMut() -> TestResult<Option<T>>) -> TestResult<T> {
@@ -82,14 +87,17 @@ fn startup_paths(
     let launcher_state = base.join("launcher");
     let gateway_identity = private_dir(&gateway_state)?;
     let launcher_identity = private_dir(&launcher_state)?;
-    let grant_file = config(&base.join("grants.json"), json!({
-        "capability": capability,
-        "execution_scope": "owner_host",
-        "revision": 1,
-        "grants": [TerminalGrant {
-            identity: owner.clone(), profile: PROFILE.into(), expires_unix_secs: u64::MAX,
-        }],
-    }))?;
+    let grant_file = config(
+        &base.join("grants.json"),
+        json!({
+            "capability": capability,
+            "execution_scope": "owner_host",
+            "revision": 1,
+            "grants": [TerminalGrant {
+                identity: owner.clone(), profile: PROFILE.into(), expires_unix_secs: u64::MAX,
+            }],
+        }),
+    )?;
     let gateway = json!({
         "execution_scope": "owner_host",
         "node": owner.node,
@@ -97,8 +105,9 @@ fn startup_paths(
         "state_dir_identity": gateway_identity,
         "grant_file": grant_file,
     });
-    let trampoline = std::env::var_os("HARW_OWNER_HOST_TEST_TRAMPOLINE")
-        .ok_or_else(|| io::Error::other("set HARW_OWNER_HOST_TEST_TRAMPOLINE to the built harw-job-exec"))?;
+    let trampoline = std::env::var_os("HARW_OWNER_HOST_TEST_TRAMPOLINE").ok_or_else(|| {
+        io::Error::other("set HARW_OWNER_HOST_TEST_TRAMPOLINE to the built harw-job-exec")
+    })?;
     let launcher = json!({
         "execution_scope": "owner_host",
         "uid": 0,
@@ -121,21 +130,31 @@ impl Sandbox {
         assert_eq!(rustix::process::geteuid().as_raw(), 0);
         let parent = std::env::var_os("HARW_OWNER_HOST_TEST_DIR")
             .map(PathBuf::from)
-            .ok_or_else(|| io::Error::other("set HARW_OWNER_HOST_TEST_DIR to the controller-owned fixture directory"))?;
-        let valid_name = parent.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                io::Error::other(
+                    "set HARW_OWNER_HOST_TEST_DIR to the controller-owned fixture directory",
+                )
+            })?;
+        let valid_name = parent
+            .file_name()
+            .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("harw-owner-native-fixture-"))
             .is_some_and(|nonce| !nonce.is_empty());
         let meta = parent.symlink_metadata()?;
-        if parent.parent() != Some(Path::new("/root")) || !valid_name
-            || parent.canonicalize()? != parent || !meta.is_dir()
-            || meta.uid() != 0 || meta.mode() & 0o777 != 0o700
+        if parent.parent() != Some(Path::new("/root"))
+            || !valid_name
+            || parent.canonicalize()? != parent
+            || !meta.is_dir()
+            || meta.uid() != 0
+            || meta.mode() & 0o777 != 0o700
         {
             return Err(io::Error::other("invalid Owner native fixture directory").into());
         }
         let files = tempfile::tempdir_in(parent)?;
         std::fs::set_permissions(files.path(), Permissions::from_mode(0o700))?;
-        let base = std::env::var_os("HARW_OWNER_HOST_TEST_CGROUP_ROOT")
-            .ok_or_else(|| io::Error::other("set HARW_OWNER_HOST_TEST_CGROUP_ROOT to a writable delegated cgroup"))?;
+        let base = std::env::var_os("HARW_OWNER_HOST_TEST_CGROUP_ROOT").ok_or_else(|| {
+            io::Error::other("set HARW_OWNER_HOST_TEST_CGROUP_ROOT to a writable delegated cgroup")
+        })?;
         let cgroups = PathBuf::from(base).join(format!("test-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir(&cgroups)?;
         Ok(Self { files, cgroups })
@@ -159,7 +178,11 @@ struct Supervisor(Child);
 
 impl Supervisor {
     fn start(binary: &str, config: &Path) -> io::Result<Self> {
-        Command::new(binary).arg("--config").arg(config).spawn().map(Self)
+        Command::new(binary)
+            .arg("--config")
+            .arg(config)
+            .spawn()
+            .map(Self)
     }
 
     fn check(&mut self) -> TestResult {
@@ -200,13 +223,18 @@ fn owner_host_terminal_uses_a_real_root_pty_and_leaves_host_files_intact() -> Te
     let current = Arc::new(AtomicBool::new(true));
     let live_owner = Arc::clone(&current);
     let terminal = service.access_with_owner_gate(
-        exact.clone(), Arc::new(move || live_owner.load(Ordering::Acquire)), fixture_gate(),
+        exact.clone(),
+        Arc::new(move || live_owner.load(Ordering::Acquire)),
+        fixture_gate(),
     )?;
     eventually(|| {
         child.check()?;
         Ok(terminal.ready().ok())
     })?;
-    let wrong_key = TerminalIdentity { key_fingerprint: [18; 32], ..exact.clone() };
+    let wrong_key = TerminalIdentity {
+        key_fingerprint: [18; 32],
+        ..exact.clone()
+    };
     assert!(service.access(wrong_key, Arc::new(|| true)).is_err());
     assert!(service.access(exact.clone(), Arc::new(|| false)).is_err());
 
@@ -217,9 +245,16 @@ fn owner_host_terminal_uses_a_real_root_pty_and_leaves_host_files_intact() -> Te
     let pty = pty.ok_or_else(|| io::Error::other("fresh root open did not return a PTY"))?;
     let command = format!(
         "printf 'OWNER=%s:%s\\n' \"$(id -u)\" \"$(pwd)\"; printf '%s' roundtrip > '{}'; cat '{}'; exit\n",
-        target.display(), target.display(),
+        target.display(),
+        target.display(),
     );
-    assert_eq!(pty.input(&TerminalBlock { offset: 0, bytes: command.as_bytes().to_vec() })?, command.len() as u64);
+    assert_eq!(
+        pty.input(&TerminalBlock {
+            offset: 0,
+            bytes: command.as_bytes().to_vec()
+        })?,
+        command.len() as u64
+    );
     let mut output = Vec::new();
     eventually(|| match pty.output(output.len() as u64)? {
         TerminalOutput::Pending => Ok(None),
@@ -232,7 +267,9 @@ fn owner_host_terminal_uses_a_real_root_pty_and_leaves_host_files_intact() -> Te
             assert_eq!(status.exit_code, Some(0));
             Ok(Some(()))
         }
-        TerminalOutput::Gap { .. } => Err(io::Error::other("unexpected gap in short PTY output").into()),
+        TerminalOutput::Gap { .. } => {
+            Err(io::Error::other("unexpected gap in short PTY output").into())
+        }
     })?;
     assert!(String::from_utf8_lossy(&output).contains("OWNER=0:/root"));
     assert_eq!(std::fs::read_to_string(&target)?, "roundtrip");
@@ -241,15 +278,22 @@ fn owner_host_terminal_uses_a_real_root_pty_and_leaves_host_files_intact() -> Te
     assert_eq!(replay.1.handle.id, opened.handle.id);
 
     let (running, _) = terminal.open("0123456789abcdef0123456789abcdef", PROFILE, size)?;
-    let detached = running.ok_or_else(|| io::Error::other("missing second PTY"))?.detach()?;
+    let detached = running
+        .ok_or_else(|| io::Error::other("missing second PTY"))?
+        .detach()?;
     let (attached, reattached) = terminal.attach(&detached.handle, 0)?;
     assert!(reattached.handle.epoch > detached.handle.epoch);
     current.store(false, Ordering::Release);
     assert!(attached.resize(size).is_err());
-    let leaf = sandbox.cgroups.join(format!("terminal-{}", reattached.handle.id));
+    let leaf = sandbox
+        .cgroups
+        .join(format!("terminal-{}", reattached.handle.id));
     eventually(|| {
         let events = std::fs::read_to_string(leaf.join("cgroup.events"))?;
-        Ok(events.lines().any(|line| line == "populated 0").then_some(()))
+        Ok(events
+            .lines()
+            .any(|line| line == "populated 0")
+            .then_some(()))
     })?;
     assert_eq!(std::fs::read_to_string(target)?, "roundtrip");
 
@@ -261,10 +305,14 @@ fn owner_host_terminal_uses_a_real_root_pty_and_leaves_host_files_intact() -> Te
         Ok(renewed.ready().ok())
     })?;
     let gates = AtomicUsize::new(0);
-    let refused = renewed.open_on_ingress("fedcbafedcbafedcbafedcbafedcbafe", PROFILE, size, &|| {
-        gates.fetch_add(1, Ordering::AcqRel) == 0
-    });
-    assert!(matches!(refused, Err(harw_protocol::terminal::TerminalErrorCode::Denied)));
+    let refused =
+        renewed.open_on_ingress("fedcbafedcbafedcbafedcbafedcbafe", PROFILE, size, &|| {
+            gates.fetch_add(1, Ordering::AcqRel) == 0
+        });
+    assert!(matches!(
+        refused,
+        Err(harw_protocol::terminal::TerminalErrorCode::Denied)
+    ));
     assert_eq!(gates.load(Ordering::Acquire), 2);
     assert_eq!(renewed.status(&opened.handle)?.state, TerminalState::Exited);
     Ok(())
@@ -278,7 +326,9 @@ fn owner_host_command_executes_only_the_reviewed_root_profile() -> TestResult {
     let exact = identity()?;
     let (mut gateway, mut launcher) = startup_paths(root, "operator_command", &exact)?;
     let info = ProfileInfo {
-        id: PROFILE.into(), account: "root".into(), cwd: "/root".into(),
+        id: PROFILE.into(),
+        account: "root".into(),
+        cwd: "/root".into(),
         argv: vec!["/usr/bin/id".into()],
     };
     launcher["cgroup_root"] = json!(sandbox.cgroups);
@@ -292,11 +342,24 @@ fn owner_host_command_executes_only_the_reviewed_root_profile() -> TestResult {
     )?;
     let service = OperatorCommandService::from_file(&config(&root.join("gateway.json"), gateway)?)?;
     assert!(service.requires_owner());
-    let wrong_device = TerminalIdentity { device: DeviceId::try_from_str("other-phone")?, ..exact.clone() };
-    assert!(service.admit(command_identity(&wrong_device), Arc::new(|| true)).is_err());
-    assert!(service.admit(command_identity(&exact), Arc::new(|| false)).is_err());
+    let wrong_device = TerminalIdentity {
+        device: DeviceId::try_from_str("other-phone")?,
+        ..exact.clone()
+    };
+    assert!(
+        service
+            .admit(command_identity(&wrong_device), Arc::new(|| true))
+            .is_err()
+    );
+    assert!(
+        service
+            .admit(command_identity(&exact), Arc::new(|| false))
+            .is_err()
+    );
     let access = command_result(service.admit_with_owner_gate(
-        command_identity(&exact), Arc::new(|| true), fixture_gate(),
+        command_identity(&exact),
+        Arc::new(|| true),
+        fixture_gate(),
     ))?;
     let ready = eventually(|| {
         child.check()?;
@@ -304,12 +367,27 @@ fn owner_host_command_executes_only_the_reviewed_root_profile() -> TestResult {
         Ok((!advertised.is_empty()).then_some(advertised))
     })?;
     assert_eq!(ready, vec![info.clone()]);
-    let spec = CommandSpec { node: exact.node, profile: info.id, cwd: info.cwd, argv: info.argv };
-    let swapped = CommandSpec { argv: vec!["/usr/bin/pwd".into()], ..spec.clone() };
-    let wrong_receipt = Receipt { request_id: "abcdefabcdefabcdefabcdefabcdefab".into(), digest: command_result(swapped.digest())? };
+    let spec = CommandSpec {
+        node: exact.node,
+        profile: info.id,
+        cwd: info.cwd,
+        argv: info.argv,
+    };
+    let swapped = CommandSpec {
+        argv: vec!["/usr/bin/pwd".into()],
+        ..spec.clone()
+    };
+    let wrong_receipt = Receipt {
+        request_id: "abcdefabcdefabcdefabcdefabcdefab".into(),
+        digest: command_result(swapped.digest())?,
+    };
     assert!(access.submit(swapped, wrong_receipt).is_err());
-    let receipt = Receipt { request_id: "abcdefabcdefabcdefabcdefabcdefab".into(), digest: command_result(spec.digest())? };
-    let run = command_result(access.submit(spec.clone(), receipt.clone()))?.run
+    let receipt = Receipt {
+        request_id: "abcdefabcdefabcdefabcdefabcdefab".into(),
+        digest: command_result(spec.digest())?,
+    };
+    let run = command_result(access.submit(spec.clone(), receipt.clone()))?
+        .run
         .ok_or_else(|| io::Error::other("fresh root command did not start"))?;
     let mut stdout = Vec::new();
     eventually(|| {

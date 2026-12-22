@@ -100,8 +100,10 @@ impl OnionError {
             #[cfg(feature = "client")]
             Self::Arti { stage, .. } => *stage,
             Self::InvalidLocator(_) | Self::Config(_) => OnionStage::Configuration,
-            Self::CryptoProvider | Self::Runtime(_) | Self::RelayNetworkRetired | Self::RelayNetworkUnavailable =>
-                OnionStage::Runtime,
+            Self::CryptoProvider
+            | Self::Runtime(_)
+            | Self::RelayNetworkRetired
+            | Self::RelayNetworkUnavailable => OnionStage::Runtime,
             Self::Bootstrap(_) | Self::BootstrapTimeout(_) => OnionStage::Bootstrap,
             Self::Outdated => OnionStage::Compatibility,
             Self::Identity(_) => OnionStage::Identity,
@@ -117,7 +119,9 @@ impl OnionError {
     pub fn failure_kind(&self) -> OnionFailureKind {
         match self {
             Self::BootstrapTimeout(_) | Self::ConnectTimeout(_) => OnionFailureKind::Timeout,
-            Self::RelayNetworkRetired | Self::RelayNetworkUnavailable => OnionFailureKind::Unavailable,
+            Self::RelayNetworkRetired | Self::RelayNetworkUnavailable => {
+                OnionFailureKind::Unavailable
+            }
             #[cfg(feature = "client")]
             Self::Arti { source, .. } => {
                 use arti_client::HasKind;

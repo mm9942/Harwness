@@ -266,10 +266,13 @@ impl NodeTransportServer {
     pub(crate) async fn accept_workload(
         &self,
         io: tokio::net::UnixStream,
-    ) -> Result<(
-        AuthenticatedPeer,
-        tokio_rustls::server::TlsStream<tokio::net::UnixStream>,
-    ), TransportError> {
+    ) -> Result<
+        (
+            AuthenticatedPeer,
+            tokio_rustls::server::TlsStream<tokio::net::UnixStream>,
+        ),
+        TransportError,
+    > {
         let accepted = accept_node(&self.inner, io, self.inner.options.handshake_timeout).await?;
         Ok((accepted.peer, accepted.stream))
     }

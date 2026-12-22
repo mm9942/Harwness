@@ -2219,7 +2219,8 @@ mod tests {
         };
         let full = bounds(std::slice::from_ref(&event), true)?;
         assert_eq!(
-            full.complete_trigger_origin().map(|origin| origin.cgroup_kid()),
+            full.complete_trigger_origin()
+                .map(|origin| origin.cgroup_kid()),
             Some(42)
         );
         assert_eq!(full.evidence().events.len(), 1);

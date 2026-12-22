@@ -929,7 +929,8 @@ impl AgentMonitor {
                 TurnItem::BackgroundResult(item) => {
                     if item.result.is_valid() {
                         if let Some(line) = item.result.body().lines().next() {
-                            live.trace.push_status(&crate::sanitize::sanitize_inline(line));
+                            live.trace
+                                .push_status(&crate::sanitize::sanitize_inline(line));
                         }
                     }
                 }

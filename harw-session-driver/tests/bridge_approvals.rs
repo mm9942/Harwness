@@ -20,7 +20,9 @@ use harw_session_host::driver::{
     CancelSignal, DriverEvent, EventSink, Setting, TurnDriver, TurnInput, TurnOutcome,
 };
 use harw_session_host::identity::ConnectionId;
-use harw_session_store::{ApprovalRecord, ApprovalResolutionRecord, ApprovalStore, SessionStoreError};
+use harw_session_store::{
+    ApprovalRecord, ApprovalResolutionRecord, ApprovalStore, SessionStoreError,
+};
 use harw_types::{
     ApprovalActor, ApprovalId, Clock, ItemId, ReviewDecision, RiskLevel, SessionId, SystemClock,
     ThreadId, ToolCallId, TurnId, WorkId,
@@ -131,7 +133,11 @@ impl FakeCore {
                 let question = matches!(leg, Leg::AskQuestion);
                 let wire = ApprovalRequest {
                     // The non-question fixture exercises driver-side ID alignment.
-                    id: if question { ApprovalId::from_str(request.as_str()) } else { ApprovalId::new() },
+                    id: if question {
+                        ApprovalId::from_str(request.as_str())
+                    } else {
+                        ApprovalId::new()
+                    },
                     work_id: WorkId::new(),
                     kind: if question {
                         ApprovalKind::DynamicTool {
@@ -230,7 +236,9 @@ impl CoreRuntime for FakeCore {
         events: CoreEvents,
     ) -> CoreFuture<'a, CoreOutcome> {
         Box::pin(async move {
-            lock(&self.answers).map_err(|error| runtime_error(&error))?.push(result);
+            lock(&self.answers)
+                .map_err(|error| runtime_error(&error))?
+                .push(result);
             *lock(&self.parked).map_err(|error| runtime_error(&error))? = None;
             self.run_leg(session_id, &events, self.next_leg()?).await
         })
@@ -423,14 +431,27 @@ async fn hosted_question_replays_and_resumes_with_the_saved_answer() -> TestResu
     let request = &pending[0];
     assert_eq!(request.id.as_str(), request_id.as_str());
     assert!(matches!(
-        backend.resolve(&request.id, ReviewDecision::Approved, None, &operator(), SystemClock.now()),
+        backend.resolve(
+            &request.id,
+            ReviewDecision::Approved,
+            None,
+            &operator(),
+            SystemClock.now()
+        ),
         Err(HostError::Denied(_))
     ));
     let reply = serde_json::json!({
         "answers": [{"question": "Which layout?", "selected": ["Wide"]}]
-    }).to_string();
+    })
+    .to_string();
     assert_eq!(
-        backend.resolve(&request.id, ReviewDecision::Approved, Some(reply), &operator(), SystemClock.now())?,
+        backend.resolve(
+            &request.id,
+            ReviewDecision::Approved,
+            Some(reply),
+            &operator(),
+            SystemClock.now()
+        )?,
         ResolveOutcome::Resolved
     );
     assert_eq!(rig.resume().await?, TurnOutcome::Completed);

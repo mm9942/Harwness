@@ -44,8 +44,8 @@ use harw_job_store::{
     mechanics, validate_id,
 };
 use harw_types::{
-    ApprovalActor, ContentDigest, IngressSurface, PermissionTier, Principal, PrincipalKind, TenantId,
-    WorkId, WorkspaceId,
+    ApprovalActor, ContentDigest, IngressSurface, PermissionTier, Principal, PrincipalKind,
+    TenantId, WorkId, WorkspaceId,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -394,7 +394,9 @@ impl JobStore {
             .strip_prefix("work-driver-")
             .and_then(|digest| digest.parse::<ContentDigest>().ok());
         if proposal_digest.is_none() {
-            return Err(SessionStoreError::UnsafeJobPath(proposal.as_str().to_owned()));
+            return Err(SessionStoreError::UnsafeJobPath(
+                proposal.as_str().to_owned(),
+            ));
         }
         let store = self.store()?;
         let mut attempt = 0;
@@ -507,15 +509,27 @@ impl JobStore {
         canonical_root: &Path,
     ) -> SessionStoreResult<bool> {
         let id = validate_id(work.as_str())?;
-        if !id.strip_prefix("work-driver-").is_some_and(|s| s.parse::<ContentDigest>().is_ok()) {
+        if !id
+            .strip_prefix("work-driver-")
+            .is_some_and(|s| s.parse::<ContentDigest>().is_ok())
+        {
             return Ok(false);
         }
-        let Some(store) = self.existing_store()? else { return Ok(false) };
-        if store.read_sidecar(WORK_DRIVER_PERSONAL_ROUTES, id)?.is_some() {
+        let Some(store) = self.existing_store()? else {
+            return Ok(false);
+        };
+        if store
+            .read_sidecar(WORK_DRIVER_PERSONAL_ROUTES, id)?
+            .is_some()
+        {
             return Ok(false);
         }
         Ok(store.read_sidecar(WORK_DRIVER_LAUNCHES, id)?.as_deref()
-            == Some(work_driver_workspace_digest(canonical_root).as_bytes().as_slice()))
+            == Some(
+                work_driver_workspace_digest(canonical_root)
+                    .as_bytes()
+                    .as_slice(),
+            ))
     }
 
     /// Commit to the launcher's immutable workspace binding, which also
@@ -1281,66 +1295,70 @@ impl JobStore {
             return Err(SessionStoreError::InvalidJobCancellationReason);
         }
         let store = self.store()?;
-        let transition = store.update_locked_checked(work_id.as_str(), |record| {
-            let previous_state = record.job.state;
-            match (target, previous_state) {
-                (CancelTarget::Blocked | CancelTarget::ActiveOrBlocked, JobState::Blocked) => {}
-                (CancelTarget::Blocked, state) => {
-                    return Err(SessionStoreError::JobNotDeniable {
-                        work_id: work_id.clone(),
-                        state,
-                    });
-                }
-                _ => {
-                    let cancelled = mechanics::cancel(
-                        record,
-                        JobCancellation {
-                            cancelled_at: request.cancelled_at,
-                            cancelled_by: request.cancelled_by.clone(),
-                            reason: request.reason.clone(),
-                        },
-                    )?;
-                    return Ok(CancellationTransition {
-                        work_id: work_id.clone(),
-                        previous_state: cancelled.previous_state,
-                        prior_lease: cancelled.prior_lease,
-                        completion: cancelled.completion,
-                        revision: record.revision,
-                    });
-                }
-            }
-
-            let prior_lease = record.lease.take();
-            if prior_lease.is_some() {
-                record.lease_epoch = record.lease_epoch.checked_add(1).ok_or_else(|| {
-                    SessionStoreError::JobLeaseEpochExhausted {
-                        work_id: work_id.clone(),
+        let transition = store.update_locked_checked(
+            work_id.as_str(),
+            |record| {
+                let previous_state = record.job.state;
+                match (target, previous_state) {
+                    (CancelTarget::Blocked | CancelTarget::ActiveOrBlocked, JobState::Blocked) => {}
+                    (CancelTarget::Blocked, state) => {
+                        return Err(SessionStoreError::JobNotDeniable {
+                            work_id: work_id.clone(),
+                            state,
+                        });
                     }
-                })?;
-            }
-            let completion = JobCompletion {
-                completed_at: request.cancelled_at,
-                outcome: JobOutcome::Cancelled {
+                    _ => {
+                        let cancelled = mechanics::cancel(
+                            record,
+                            JobCancellation {
+                                cancelled_at: request.cancelled_at,
+                                cancelled_by: request.cancelled_by.clone(),
+                                reason: request.reason.clone(),
+                            },
+                        )?;
+                        return Ok(CancellationTransition {
+                            work_id: work_id.clone(),
+                            previous_state: cancelled.previous_state,
+                            prior_lease: cancelled.prior_lease,
+                            completion: cancelled.completion,
+                            revision: record.revision,
+                        });
+                    }
+                }
+
+                let prior_lease = record.lease.take();
+                if prior_lease.is_some() {
+                    record.lease_epoch = record.lease_epoch.checked_add(1).ok_or_else(|| {
+                        SessionStoreError::JobLeaseEpochExhausted {
+                            work_id: work_id.clone(),
+                        }
+                    })?;
+                }
+                let completion = JobCompletion {
+                    completed_at: request.cancelled_at,
+                    outcome: JobOutcome::Cancelled {
+                        reason: request.reason.clone(),
+                    },
+                };
+                record.job.state = JobState::Cancelled;
+                record.job.updated_at = request.cancelled_at;
+                record.completion = Some(completion.clone());
+                record.cancellation = Some(JobCancellation {
+                    cancelled_at: request.cancelled_at,
+                    cancelled_by: request.cancelled_by.clone(),
                     reason: request.reason.clone(),
-                },
-            };
-            record.job.state = JobState::Cancelled;
-            record.job.updated_at = request.cancelled_at;
-            record.completion = Some(completion.clone());
-            record.cancellation = Some(JobCancellation {
-                cancelled_at: request.cancelled_at,
-                cancelled_by: request.cancelled_by.clone(),
-                reason: request.reason.clone(),
-            });
-            record.revision = record.revision.saturating_add(1);
-            Ok(CancellationTransition {
-                work_id: work_id.clone(),
-                previous_state,
-                prior_lease,
-                completion,
-                revision: record.revision,
-            })
-        }, || authorize(&store))?;
+                });
+                record.revision = record.revision.saturating_add(1);
+                Ok(CancellationTransition {
+                    work_id: work_id.clone(),
+                    previous_state,
+                    prior_lease,
+                    completion,
+                    revision: record.revision,
+                })
+            },
+            || authorize(&store),
+        )?;
         self.publish(JobLifecycleEvent {
             work_id: transition.work_id.clone(),
             state: JobState::Cancelled,
@@ -1406,45 +1424,49 @@ impl JobStore {
         authorize: impl FnOnce(&RecordStore<StoredJob>) -> SessionStoreResult<()>,
     ) -> SessionStoreResult<JobLifecycleEvent> {
         let store = self.store()?;
-        let event = store.update_locked_checked(work_id.as_str(), |record| {
-            let previous_state = record.job.state;
-            if !matches!(previous_state, JobState::Failed | JobState::Cancelled) {
-                return Err(SessionStoreError::JobNotRetryable {
-                    work_id: work_id.clone(),
-                    state: previous_state,
-                });
-            }
-            if record.job.attempts >= record.job.retry.max_attempts {
-                return Err(SessionStoreError::JobRetryLimitExhausted {
-                    work_id: work_id.clone(),
-                    attempts: record.job.attempts,
-                    max_attempts: record.job.retry.max_attempts,
-                });
-            }
+        let event = store.update_locked_checked(
+            work_id.as_str(),
+            |record| {
+                let previous_state = record.job.state;
+                if !matches!(previous_state, JobState::Failed | JobState::Cancelled) {
+                    return Err(SessionStoreError::JobNotRetryable {
+                        work_id: work_id.clone(),
+                        state: previous_state,
+                    });
+                }
+                if record.job.attempts >= record.job.retry.max_attempts {
+                    return Err(SessionStoreError::JobRetryLimitExhausted {
+                        work_id: work_id.clone(),
+                        attempts: record.job.attempts,
+                        max_attempts: record.job.retry.max_attempts,
+                    });
+                }
 
-            // Defense in depth: advance the fencing epoch on every retry, even
-            // though a Failed/Cancelled job's lease is already cleared by the
-            // transition that got it there — mirrors `cancel`'s convention so
-            // no token from a prior life of this job can ever validate again.
-            record.lease = None;
-            record.lease_epoch = record.lease_epoch.saturating_add(1);
+                // Defense in depth: advance the fencing epoch on every retry, even
+                // though a Failed/Cancelled job's lease is already cleared by the
+                // transition that got it there — mirrors `cancel`'s convention so
+                // no token from a prior life of this job can ever validate again.
+                record.lease = None;
+                record.lease_epoch = record.lease_epoch.saturating_add(1);
 
-            record.job.attempts = record.job.attempts.saturating_add(1);
-            record.job.state = JobState::Ready;
-            record.job.updated_at = request.retried_at;
-            record.not_before = request.retried_at;
-            record.completion = None;
-            record.cancellation = None;
-            record.revision = record.revision.saturating_add(1);
-            // `RetryRequest::retried_by` has no durable home on `StoredJob`
-            // (same constraint as `JobApproval`, see `unblock`'s module doc);
-            // it is logged so the requeue still has an audit trail.
-            Ok(JobLifecycleEvent {
-                work_id: work_id.clone(),
-                state: JobState::Ready,
-                revision: record.revision,
-            })
-        }, || authorize(&store))?;
+                record.job.attempts = record.job.attempts.saturating_add(1);
+                record.job.state = JobState::Ready;
+                record.job.updated_at = request.retried_at;
+                record.not_before = request.retried_at;
+                record.completion = None;
+                record.cancellation = None;
+                record.revision = record.revision.saturating_add(1);
+                // `RetryRequest::retried_by` has no durable home on `StoredJob`
+                // (same constraint as `JobApproval`, see `unblock`'s module doc);
+                // it is logged so the requeue still has an audit trail.
+                Ok(JobLifecycleEvent {
+                    work_id: work_id.clone(),
+                    state: JobState::Ready,
+                    revision: record.revision,
+                })
+            },
+            || authorize(&store),
+        )?;
         tracing::info!(
             work_id = %work_id,
             retried_by = ?request.retried_by,
@@ -1705,12 +1727,17 @@ impl JobStore {
     /// attempt returns false and keeps the slot charged for this pass.
     pub fn reconcile_expired_exact(&self, observed: &StoredJob) -> SessionStoreResult<bool> {
         let id = &observed.job.id;
-        let changed = || SessionStoreError::JobClaimChanged { work_id:id.clone() };
-        let expired = || observed.job.state == JobState::Running &&
-            observed.lease.as_ref().is_some_and(|lease| {
-                lease.work_id == *id && lease.epoch == observed.lease_epoch
-                    && lease.is_expired(Timestamp::now())
-            });
+        let changed = || SessionStoreError::JobClaimChanged {
+            work_id: id.clone(),
+        };
+        let expired = || {
+            observed.job.state == JobState::Running
+                && observed.lease.as_ref().is_some_and(|lease| {
+                    lease.work_id == *id
+                        && lease.epoch == observed.lease_epoch
+                        && lease.is_expired(Timestamp::now())
+                })
+        };
         if !expired() {
             return Ok(false);
         }
@@ -1720,9 +1747,13 @@ impl JobStore {
                 if record != observed || !expired() {
                     return Err(changed());
                 }
-                mechanics::expire_if_due(record,Timestamp::now(),LEASE_EXPIRED_EXHAUSTED_REASON)?
+                mechanics::expire_if_due(record, Timestamp::now(), LEASE_EXPIRED_EXHAUSTED_REASON)?
                     .ok_or_else(changed)?;
-                Ok(JobLifecycleEvent {work_id:id.clone(),state:record.job.state,revision:record.revision})
+                Ok(JobLifecycleEvent {
+                    work_id: id.clone(),
+                    state: record.job.state,
+                    revision: record.revision,
+                })
             },
             || expired().then_some(()).ok_or_else(changed),
         );
@@ -1731,7 +1762,10 @@ impl JobStore {
                 self.publish(event);
                 Ok(true)
             }
-            Err(SessionStoreError::JobClaimChanged{..}|SessionStoreError::JobLockContended{..}) => Ok(false),
+            Err(
+                SessionStoreError::JobClaimChanged { .. }
+                | SessionStoreError::JobLockContended { .. },
+            ) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -1981,7 +2015,10 @@ fn work_driver_decline_scope(
     }
     let mut bytes = b"harw/work-driver/decline-scope/v1\0".to_vec();
     serde_json::to_writer(&mut bytes, &(principal.id(), tenant, workspace))?;
-    Ok(format!("work-driver-declines-{}", ContentDigest::of(&bytes)))
+    Ok(format!(
+        "work-driver-declines-{}",
+        ContentDigest::of(&bytes)
+    ))
 }
 
 fn load_work_driver_declines(
@@ -2194,8 +2231,12 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let store = JobStore::new(temp.path());
         let now = Timestamp::now();
-        let admitted = now.checked_sub(SignedDuration::from_secs(90)).map_err(ctx("admitted"))?;
-        let heartbeat = now.checked_sub(SignedDuration::from_secs(45)).map_err(ctx("heartbeat"))?;
+        let admitted = now
+            .checked_sub(SignedDuration::from_secs(90))
+            .map_err(ctx("admitted"))?;
+        let heartbeat = now
+            .checked_sub(SignedDuration::from_secs(45))
+            .map_err(ctx("heartbeat"))?;
         let mut job = record("stale-expiry")?;
         job.job.created_at = admitted;
         job.job.updated_at = admitted;
@@ -2215,7 +2256,10 @@ mod tests {
         assert_eq!(store.get(id)?, expired);
         // A scanner holding the old row wakes late. The durable heartbeat
         // happened within the first lease and extended the same token.
-        store.renew(&RenewalRequest { token: claimed.token, now: heartbeat })?;
+        store.renew(&RenewalRequest {
+            token: claimed.token,
+            now: heartbeat,
+        })?;
         let renewed = store.get(id)?;
         assert_eq!(renewed.lease_epoch, expired.lease_epoch);
         assert!(!store.reconcile_expired_exact(&expired)?);
@@ -2735,20 +2779,31 @@ mod tests {
         let job = admit_personal_driver(&jobs, temp.path())?;
         let id = &job.job.id;
         let reviewed = |row: &StoredJob| -> TestResult<ContentDigest> {
-            jobs.personal_driver_stop_review(row)?.ok_or(TestError::Missing("stop review"))
+            jobs.personal_driver_stop_review(row)?
+                .ok_or(TestError::Missing("stop review"))
         };
         let ready = reviewed(&jobs.get(id)?)?;
         let claim = claim_for(&jobs, id, Timestamp::now())?;
         let running = reviewed(&jobs.get(id)?)?;
         assert_ne!(ready, running);
-        jobs.renew(&RenewalRequest { token: claim.token.clone(), now: Timestamp::now() })?;
+        jobs.renew(&RenewalRequest {
+            token: claim.token.clone(),
+            now: Timestamp::now(),
+        })?;
         let current = jobs.get(id)?;
         assert_eq!(reviewed(&current)?, running);
-        let cancel = |token, expires, actor| jobs.stop_personal_driver(
-            id, token, expires, &CancelRequest {
-                cancelled_at: Timestamp::now(), cancelled_by: actor, reason: "reviewed".into(),
-            },
-        );
+        let cancel = |token, expires, actor| {
+            jobs.stop_personal_driver(
+                id,
+                token,
+                expires,
+                &CancelRequest {
+                    cancelled_at: Timestamp::now(),
+                    cancelled_by: actor,
+                    reason: "reviewed".into(),
+                },
+            )
+        };
         let owner = job.scope.submitter();
         assert!(cancel(ready, Timestamp::MAX, owner.clone()).is_err());
         assert!(cancel(running, Timestamp::UNIX_EPOCH, owner.clone()).is_err());
@@ -2757,7 +2812,13 @@ mod tests {
         let stopped = cancel(running, Timestamp::MAX, owner.clone())?;
         assert_eq!(stopped.previous_state, JobState::Running);
         assert!(cancel(running, Timestamp::MAX, owner.clone()).is_err());
-        assert!(jobs.renew(&RenewalRequest { token: claim.token, now: Timestamp::now() }).is_err());
+        assert!(
+            jobs.renew(&RenewalRequest {
+                token: claim.token,
+                now: Timestamp::now()
+            })
+            .is_err()
+        );
         let terminal = jobs.get(id)?;
         assert_eq!(terminal.job.state, JobState::Cancelled);
         assert!(jobs.personal_driver_stop_review(&terminal)?.is_none());
@@ -2771,21 +2832,30 @@ mod tests {
         let job = admit_personal_driver(&jobs, temp.path())?;
         let id = &job.job.id;
         let parked = park_personal_driver(&jobs, id, "Choose an input")?;
-        let reviewed = jobs.personal_driver_stop_review(&parked)?
+        let reviewed = jobs
+            .personal_driver_stop_review(&parked)?
             .ok_or(TestError::Missing("stop review"))?;
-        let pause = jobs.work_driver_pause(&parked)?.ok_or(TestError::Missing("pause"))?;
+        let pause = jobs
+            .work_driver_pause(&parked)?
+            .ok_or(TestError::Missing("pause"))?;
         let request = CancelRequest {
             cancelled_at: Timestamp::now(),
             cancelled_by: parked.scope.submitter().clone(),
             reason: "operator stopped this attempt".into(),
         };
         let metadata = jobs.store()?;
-        let replace = |bytes: &[u8]| metadata.write_sidecar("work_driver", id.as_str(), bytes)
-            .map_err(ctx("fixture checkpoint"));
+        let replace = |bytes: &[u8]| {
+            metadata
+                .write_sidecar("work_driver", id.as_str(), bytes)
+                .map_err(ctx("fixture checkpoint"))
+        };
         let mut changed: serde_json::Value = serde_json::from_slice(&pause.checkpoint)?;
         changed["paused_question"] = serde_json::json!("different question");
         replace(&serde_json::to_vec(&changed)?)?;
-        assert!(jobs.stop_personal_driver(id, reviewed, Timestamp::MAX, &request).is_err());
+        assert!(
+            jobs.stop_personal_driver(id, reviewed, Timestamp::MAX, &request)
+                .is_err()
+        );
         assert_eq!(jobs.get(id)?, parked);
         replace(&pause.checkpoint)?;
         let stopped = jobs.stop_personal_driver(id, reviewed, Timestamp::MAX, &request)?;
@@ -3405,22 +3475,31 @@ mod tests {
         store.admit(&record(id.as_str())?)?;
         let first = store.get(&id)?;
         let cancel = CancelRequest {
-            cancelled_at: Timestamp::now(), cancelled_by: operator(), reason: "stop".to_owned(),
+            cancelled_at: Timestamp::now(),
+            cancelled_by: operator(),
+            reason: "stop".to_owned(),
         };
         store.cancel_observed(&first, &cancel)?;
         let terminal = store.get(&id)?;
-        let retry = RetryRequest { retried_at: Timestamp::now(), retried_by: operator() };
+        let retry = RetryRequest {
+            retried_at: Timestamp::now(),
+            retried_by: operator(),
+        };
         let mut stale = terminal.clone();
         stale.lease_epoch = stale.lease_epoch.saturating_add(1);
-        assert!(matches!(store.retry_observed(&stale, &retry),
-            Err(SessionStoreError::JobClaimChanged { .. })));
+        assert!(matches!(
+            store.retry_observed(&stale, &retry),
+            Err(SessionStoreError::JobClaimChanged { .. })
+        ));
         assert_eq!(store.get(&id)?, terminal);
         store.retry_observed(&terminal, &retry)?;
         let repeated = store.get(&id)?;
         assert_eq!(repeated.job.state, JobState::Ready);
         assert!(repeated.job.attempts > first.job.attempts);
-        assert!(matches!(store.cancel_observed(&first, &cancel),
-            Err(SessionStoreError::JobClaimChanged { .. })));
+        assert!(matches!(
+            store.cancel_observed(&first, &cancel),
+            Err(SessionStoreError::JobClaimChanged { .. })
+        ));
         assert!(store.retry_observed(&terminal, &retry).is_err());
         assert_eq!(store.get(&id)?, repeated);
         Ok(())
@@ -3435,9 +3514,17 @@ mod tests {
         private.input["personal_execution"] = serde_json::Value::Null;
         store.admit(&private)?;
         let current = store.get(&private.job.id)?;
-        assert!(matches!(store.cancel_observed(&current, &CancelRequest {
-            cancelled_at: Timestamp::now(), cancelled_by: operator(), reason: "stop".to_owned(),
-        }), Err(SessionStoreError::JobClaimChanged { .. })));
+        assert!(matches!(
+            store.cancel_observed(
+                &current,
+                &CancelRequest {
+                    cancelled_at: Timestamp::now(),
+                    cancelled_by: operator(),
+                    reason: "stop".to_owned(),
+                }
+            ),
+            Err(SessionStoreError::JobClaimChanged { .. })
+        ));
         assert_eq!(store.get(&private.job.id)?, current);
         Ok(())
     }

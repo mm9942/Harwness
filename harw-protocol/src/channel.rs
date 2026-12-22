@@ -156,12 +156,22 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
                     | crate::methods::METHOD_ASSISTANT_CYCLE_START
             ),
-            Self::Files => method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method),
-            Self::Dod => matches!(method,
-                crate::methods::METHOD_SESSION_HELLO | crate::methods::METHOD_DOD_SNAPSHOT
-                | crate::methods::METHOD_DOD_OVERVIEW | crate::methods::METHOD_DOD_WAKE),
-            Self::Endpoint => matches!(method,
-                crate::methods::METHOD_SESSION_HELLO | crate::endpoint::METHOD | crate::endpoint::context::METHOD),
+            Self::Files => {
+                method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method)
+            }
+            Self::Dod => matches!(
+                method,
+                crate::methods::METHOD_SESSION_HELLO
+                    | crate::methods::METHOD_DOD_SNAPSHOT
+                    | crate::methods::METHOD_DOD_OVERVIEW
+                    | crate::methods::METHOD_DOD_WAKE
+            ),
+            Self::Endpoint => matches!(
+                method,
+                crate::methods::METHOD_SESSION_HELLO
+                    | crate::endpoint::METHOD
+                    | crate::endpoint::context::METHOD
+            ),
             Self::Assistant => matches!(
                 method,
                 crate::methods::METHOD_SESSION_HELLO
@@ -218,7 +228,8 @@ pub fn is_dod_method(method: &str) -> bool {
 pub const INTERNAL_SEALED_CHILD_INFO_PATH: &str = "/harw/agent-internal/v1/child-info";
 pub const INTERNAL_SEALED_CHILD_INFO_CONTENT_TYPE: &str = "application/vnd.harw.sealed-child-info";
 pub const INTERNAL_CHILD_INFO_RECEIPT_PATH: &str = "/harw/agent-internal/v1/child-info/receipt";
-pub const INTERNAL_CHILD_INFO_RECEIPT_CONTENT_TYPE: &str = "application/vnd.harw.child-info-receipt";
+pub const INTERNAL_CHILD_INFO_RECEIPT_CONTENT_TYPE: &str =
+    "application/vnd.harw.child-info-receipt";
 pub const INTERNAL_CHILD_INFO_BROKER_DEPOSIT: &str =
     "/harw/agent-internal/v1/child-info/broker/deposit";
 pub const INTERNAL_CHILD_INFO_BROKER_FETCH: &str =

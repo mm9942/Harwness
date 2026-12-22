@@ -1,9 +1,16 @@
 //! Local custody and lifecycle for an explicitly provisioned ChildInfo grant.
 
 use std::{
-    fs::Metadata, future::Future, io::Read as _, os::unix::fs::MetadataExt as _,
-    path::{Path, PathBuf}, pin::Pin,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    fs::Metadata,
+    future::Future,
+    io::Read as _,
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use harw_node_listener::internal_probe::{ChildInfoAttemptRegistration, InternalProbeIntake};
@@ -21,15 +28,19 @@ use zeroize::Zeroizing;
 #[cfg(feature = "onion-child-info-broker")]
 use harw_node_transport::{LocalNode, node_key_fingerprint};
 #[cfg(feature = "onion-child-info-broker")]
-use harw_onion::{OnionClient, OnionClientConfig, OnionLocator, OnionServiceId, rotation::{LocatorGeneration, LocatorVersion}};
+use harw_onion::{
+    OnionClient, OnionClientConfig, OnionLocator, OnionServiceId,
+    rotation::{LocatorGeneration, LocatorVersion},
+};
 #[cfg(feature = "onion-child-info-broker")]
 use harw_session_remote::internal_probe::{ChildInfoBrokerTarget, InternalProbeTarget};
 #[cfg(feature = "onion-child-info-broker")]
 use harw_types::NodeId;
 
 use super::{
-    ConfigPin, MAX_CONFIG, owned_directory,
+    ConfigPin, MAX_CONFIG,
     child_info_recipient::{self, ChildInfoOwner, Grant, RecipientKeys},
+    owned_directory,
 };
 
 #[path = "child_info_local/live.rs"]
@@ -60,8 +71,9 @@ impl Settings {
             toml::from_str(std::str::from_utf8(raw).map_err(|_| "invalid ChildInfo settings")?)
                 .map_err(|_| "invalid ChildInfo settings")?;
         child_info_recipient::DirectAccess::new(settings.receipt_only)?;
-        if settings.channels.is_none() && (settings.grant.journal.as_os_str().is_empty()
-            || settings.grant.checkpoint_floor.as_os_str().is_empty())
+        if settings.channels.is_none()
+            && (settings.grant.journal.as_os_str().is_empty()
+                || settings.grant.checkpoint_floor.as_os_str().is_empty())
         {
             return Err("sealed ChildInfo requires an independent ledger and checkpoint".into());
         }
@@ -69,8 +81,12 @@ impl Settings {
             return Err("Internal attempt channels cannot extend receipt-only access".into());
         }
         #[cfg(feature = "onion-child-info-broker")]
-        if (settings.receipt_only.is_some() || settings.channels.is_some()) && settings.broker.is_some() {
-            return Err("ChildInfo receipt_only and attempt channels require direct registration".into());
+        if (settings.receipt_only.is_some() || settings.channels.is_some())
+            && settings.broker.is_some()
+        {
+            return Err(
+                "ChildInfo receipt_only and attempt channels require direct registration".into(),
+            );
         }
         Ok(settings)
     }
@@ -81,19 +97,29 @@ pub(in crate::session_listener) struct Registration {
 }
 
 enum RegistrationGuard {
-    Direct { _registration: ChildInfoAttemptRegistration },
+    Direct {
+        _registration: ChildInfoAttemptRegistration,
+    },
     #[cfg(feature = "onion-child-info-broker")]
-    Broker { _task: child_info_recipient::broker::Recovery },
+    Broker {
+        _task: child_info_recipient::broker::Recovery,
+    },
 }
 
 impl Registration {
     pub(super) fn direct(registration: ChildInfoAttemptRegistration) -> Self {
-        Self { _guard: RegistrationGuard::Direct { _registration: registration } }
+        Self {
+            _guard: RegistrationGuard::Direct {
+                _registration: registration,
+            },
+        }
     }
 
     #[cfg(feature = "onion-child-info-broker")]
     pub(super) fn broker(task: child_info_recipient::broker::Recovery) -> Self {
-        Self { _guard: RegistrationGuard::Broker { _task: task } }
+        Self {
+            _guard: RegistrationGuard::Broker { _task: task },
+        }
     }
 }
 
@@ -125,8 +151,15 @@ pub(super) struct PreparedBroker {
 
 #[cfg(feature = "onion-child-info-broker")]
 impl PreparedBroker {
-    pub(super) async fn start(self: Box<Self>, identity: LocalNode) -> Result<child_info_recipient::broker::Recovery, String> {
-        let Self { recipient, target, tor } = *self;
+    pub(super) async fn start(
+        self: Box<Self>,
+        identity: LocalNode,
+    ) -> Result<child_info_recipient::broker::Recovery, String> {
+        let Self {
+            recipient,
+            target,
+            tor,
+        } = *self;
         let client = tokio::task::spawn_blocking(move || OnionClient::launch(&tor))
             .await
             .map_err(|_| "ChildInfo broker outbound transport interrupted")?
@@ -155,12 +188,21 @@ impl BrokerSettings {
         {
             return Err("ChildInfo broker requires an independent transport pin".into());
         }
-        let service = OnionServiceId::new(self.service_id).map_err(|_| "invalid ChildInfo broker service")?;
-        let generation = LocatorGeneration::new(self.locator_generation).map_err(|_| "invalid ChildInfo broker locator generation")?;
-        let locator = self.locator.parse::<OnionLocator>().map_err(|_| "invalid ChildInfo broker locator")?;
+        let service =
+            OnionServiceId::new(self.service_id).map_err(|_| "invalid ChildInfo broker service")?;
+        let generation = LocatorGeneration::new(self.locator_generation)
+            .map_err(|_| "invalid ChildInfo broker locator generation")?;
+        let locator = self
+            .locator
+            .parse::<OnionLocator>()
+            .map_err(|_| "invalid ChildInfo broker locator")?;
         let probe = InternalProbeTarget::new(
-            service, LocatorVersion::new(generation, locator), self.node, key.to_vec(),
-        ).map_err(|_| "invalid ChildInfo broker pin")?;
+            service,
+            LocatorVersion::new(generation, locator),
+            self.node,
+            key.to_vec(),
+        )
+        .map_err(|_| "invalid ChildInfo broker pin")?;
         let target = ChildInfoBrokerTarget::new(probe, *self.mailbox.as_bytes())
             .map_err(|_| "invalid ChildInfo broker mailbox")?;
         let (state, cache) = super::private_publisher_paths(&self.outbound_directory)?;
@@ -186,7 +228,11 @@ struct AttemptOwner {
 
 impl AttemptOwner {
     fn custody_current(&self) -> bool {
-        if self.endpoint_approval.as_ref().is_some_and(|pin| !pin.current()) {
+        if self
+            .endpoint_approval
+            .as_ref()
+            .is_some_and(|pin| !pin.current())
+        {
             return false;
         }
         #[cfg(feature = "onion-child-info-broker")]
@@ -214,7 +260,9 @@ impl ChildInfoOwner for AttemptOwner {
                 job.scope.tenant().as_str() == grant.tenant.as_str()
                     && job.scope.workspace().as_str() == grant.workspace.as_str()
                     && job.admits_endpoint_attempt(
-                        grant.attempt.get(), grant.grant_revision.get(), self.commitment,
+                        grant.attempt.get(),
+                        grant.grant_revision.get(),
+                        self.commitment,
                         jiff::Timestamp::now(),
                     )
             })
@@ -229,72 +277,112 @@ impl ChildInfoOwner for AttemptOwner {
         if !self.is_current(grant) || !crate::embedded_uia::gateway_mounted() {
             return None;
         }
-        self.host.with_live_owner_epoch(grant.owner_epoch, || {
-            self.jobs.with_admitted_endpoint_attempt(
-                &self.work_id, grant.attempt.get(), grant.grant_revision.get(), self.commitment,
-                |job| {
-                    (job.scope.tenant().as_str() == grant.tenant.as_str()
-                        && job.scope.workspace().as_str() == grant.workspace.as_str()
-                        && self.custody_current()).then(effect)
-                },
-            ).ok().flatten().flatten()
-        }).flatten()
+        self.host
+            .with_live_owner_epoch(grant.owner_epoch, || {
+                self.jobs
+                    .with_admitted_endpoint_attempt(
+                        &self.work_id,
+                        grant.attempt.get(),
+                        grant.grant_revision.get(),
+                        self.commitment,
+                        |job| {
+                            (job.scope.tenant().as_str() == grant.tenant.as_str()
+                                && job.scope.workspace().as_str() == grant.workspace.as_str()
+                                && self.custody_current())
+                            .then(effect)
+                        },
+                    )
+                    .ok()
+                    .flatten()
+                    .flatten()
+            })
+            .flatten()
     }
 
     fn identify(&self, grant: &Grant, info: &SealedChildInfo<'_>) -> Option<ContentDigest> {
         self.runtime.sealed_child_info_digest(
-            &grant.root, &grant.sender.session, &grant.recipient.session, info,
+            &grant.root,
+            &grant.sender.session,
+            &grant.recipient.session,
+            info,
         )
     }
 
     fn enqueue(&self, grant: &Grant, info: &SealedChildInfo<'_>, expected: ContentDigest) -> bool {
         self.runtime.post_sealed_child_info(
-            &grant.root, &grant.sender.session, &grant.recipient.session, info, expected,
+            &grant.root,
+            &grant.sender.session,
+            &grant.recipient.session,
+            info,
+            expected,
         )
     }
 
     fn has_committed<'a>(
-        &'a self, grant: &'a Grant, evidence: &'a ChildInfoTranscriptReference,
+        &'a self,
+        grant: &'a Grant,
+        evidence: &'a ChildInfoTranscriptReference,
     ) -> Pin<Box<dyn Future<Output = Result<bool, ()>> + Send + 'a>> {
         Box::pin(async move {
-            self.runtime.has_committed_child_info(
-                &grant.sender.session, &grant.recipient.session, &evidence.item,
-                evidence.result_digest,
-            ).await.map_err(|_| ())
+            self.runtime
+                .has_committed_child_info(
+                    &grant.sender.session,
+                    &grant.recipient.session,
+                    &evidence.item,
+                    evidence.result_digest,
+                )
+                .await
+                .map_err(|_| ())
         })
     }
 }
 
 pub(super) fn prepare(
-    path: &Path, intake: &InternalProbeIntake, settings_pin: Arc<ConfigPin>,
-    host: SessionHost, runtime: Arc<HarwCoreRuntime>,
+    path: &Path,
+    intake: &InternalProbeIntake,
+    settings_pin: Arc<ConfigPin>,
+    host: SessionHost,
+    runtime: Arc<HarwCoreRuntime>,
 ) -> Result<PreparedRegistration, String> {
     prepare_grant(path, intake, settings_pin, host, runtime, false)
 }
 
 fn prepare_grant(
-    path: &Path, intake: &InternalProbeIntake, settings_pin: Arc<ConfigPin>,
-    host: SessionHost, runtime: Arc<HarwCoreRuntime>, require_channels: bool,
+    path: &Path,
+    intake: &InternalProbeIntake,
+    settings_pin: Arc<ConfigPin>,
+    host: SessionHost,
+    runtime: Arc<HarwCoreRuntime>,
+    require_channels: bool,
 ) -> Result<PreparedRegistration, String> {
-    let directory = path.parent().ok_or("ChildInfo settings need a private directory")?;
+    let directory = path
+        .parent()
+        .ok_or("ChildInfo settings need a private directory")?;
     owned_directory(directory)?;
     let (config_pin, raw) = read_pin(path, MAX_CONFIG)?;
     let settings = Settings::parse(&raw)?;
-    if require_channels && (settings.channels.is_none() ||
-        !runtime.admits_sealed_child_info(
-            &settings.grant.root,
-            &settings.grant.sender.session,
-            &settings.grant.recipient.session,
-        ))
+    if require_channels
+        && (settings.channels.is_none()
+            || !runtime.admits_sealed_child_info(
+                &settings.grant.root,
+                &settings.grant.sender.session,
+                &settings.grant.recipient.session,
+            ))
     {
         return Err("dynamic registration requires a direct, active, channel-granted child".into());
     }
     let (sender_pin, sender_transport) = read_pin(
-        &directory.join("sender-transport.pub"), harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN as u64,
+        &directory.join("sender-transport.pub"),
+        harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN as u64,
     )?;
-    let (issuer_pin, issuer) = read_pin(&directory.join("issuer.pub"), MESSAGE_PUBLIC_KEY_BYTES as u64)?;
-    let (sender_credential_pin, sender_credential) = read_pin(&directory.join("sender.credential"), 8192)?;
-    let (recipient_credential_pin, recipient_credential) = read_pin(&directory.join("recipient.credential"), 8192)?;
+    let (issuer_pin, issuer) = read_pin(
+        &directory.join("issuer.pub"),
+        MESSAGE_PUBLIC_KEY_BYTES as u64,
+    )?;
+    let (sender_credential_pin, sender_credential) =
+        read_pin(&directory.join("sender.credential"), 8192)?;
+    let (recipient_credential_pin, recipient_credential) =
+        read_pin(&directory.join("recipient.credential"), 8192)?;
     let (signer_pin, signer_seed) = read_pin(&directory.join("recipient-signing.seed"), 32)?;
 
     let grant = settings.grant;
@@ -307,33 +395,57 @@ fn prepare_grant(
         None => (None, None),
     };
     let direct = child_info_recipient::DirectKeys {
-        issuer: issuer.as_slice().try_into().map_err(|_| "invalid ChildInfo issuer key")?,
+        issuer: issuer
+            .as_slice()
+            .try_into()
+            .map_err(|_| "invalid ChildInfo issuer key")?,
         sender_credential: sender_credential.to_vec(),
         recipient_credential: recipient_credential.to_vec(),
         signer: SealedMessageSigner::from_seed(
             grant.recipient.signing_version,
-            signer_seed.as_slice().try_into().map_err(|_| "invalid ChildInfo signer seed")?,
-        ).map_err(|_| "ChildInfo signer unavailable")?,
+            signer_seed
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid ChildInfo signer seed")?,
+        )
+        .map_err(|_| "ChildInfo signer unavailable")?,
     };
 
-    let work_id = WorkId::try_from_str(&grant.work_id).map_err(|_| "invalid ChildInfo work identity")?;
+    let work_id =
+        WorkId::try_from_str(&grant.work_id).map_err(|_| "invalid ChildInfo work identity")?;
     if settings.lease_commitment.as_bytes() == &[0; 32] {
         return Err("invalid ChildInfo lease commitment".into());
     }
-    let channels = settings.channels.as_deref().map(|path| {
-        child_info_recipient::Channels::load(
-            path, &grant, runtime.clone(), &settings.job_root, settings.lease_commitment,
-        )
-    }).transpose()?;
+    let channels = settings
+        .channels
+        .as_deref()
+        .map(|path| {
+            child_info_recipient::Channels::load(
+                path,
+                &grant,
+                runtime.clone(),
+                &settings.job_root,
+                settings.lease_commitment,
+            )
+        })
+        .transpose()?;
     let jobs = JobStore::new(&settings.job_root);
     let mut owner = AttemptOwner {
         endpoint_approval: None,
         channels,
-        host, runtime, work_id, root_identity: directory_identity(jobs.root())?,
-        jobs, commitment: settings.lease_commitment,
+        host,
+        runtime,
+        work_id,
+        root_identity: directory_identity(jobs.root())?,
+        jobs,
+        commitment: settings.lease_commitment,
         settings_pin,
         pins: vec![
-            config_pin, sender_pin, issuer_pin, sender_credential_pin, recipient_credential_pin,
+            config_pin,
+            sender_pin,
+            issuer_pin,
+            sender_credential_pin,
+            recipient_credential_pin,
             signer_pin,
         ],
         #[cfg(feature = "onion-child-info-broker")]
@@ -342,11 +454,17 @@ fn prepare_grant(
     };
     if owner.channels.is_some() {
         return child_info_recipient::register_direct(
-            intake, grant, sender_transport.to_vec(), direct, owner,
-        ).map(PreparedRegistration::Direct);
+            intake,
+            grant,
+            sender_transport.to_vec(),
+            direct,
+            owner,
+        )
+        .map(PreparedRegistration::Direct);
     }
     owner.endpoint_approval = Some(maintenance::pin_pair(path, &grant, &direct)?);
-    let (recipient_pin, recipient_seed) = read_pin(&directory.join("recipient-encryption.seed"), 32)?;
+    let (recipient_pin, recipient_seed) =
+        read_pin(&directory.join("recipient-encryption.seed"), 32)?;
     owner.pins.push(recipient_pin);
     let keys = RecipientKeys {
         issuer: direct.issuer,
@@ -355,15 +473,27 @@ fn prepare_grant(
         signer: direct.signer,
         recipient: SealedRecipientKey::from_seed(
             grant.recipient.recipient_version,
-            recipient_seed.as_slice().try_into().map_err(|_| "invalid ChildInfo recipient seed")?,
-        ).map_err(|_| "ChildInfo recipient unavailable")?,
+            recipient_seed
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid ChildInfo recipient seed")?,
+        )
+        .map_err(|_| "ChildInfo recipient unavailable")?,
     };
     #[cfg(feature = "onion-child-info-broker")]
     if let Some((target, tor)) = broker {
         let recipient = child_info_recipient::broker::BrokerRecipient::prepare(
-            intake, grant, &sender_transport, keys, owner,
+            intake,
+            grant,
+            &sender_transport,
+            keys,
+            owner,
         )?;
-        return Ok(PreparedRegistration::Broker(Box::new(PreparedBroker { recipient, target, tor })));
+        return Ok(PreparedRegistration::Broker(Box::new(PreparedBroker {
+            recipient,
+            target,
+            tor,
+        })));
     }
     child_info_recipient::register(
         intake,
@@ -379,7 +509,9 @@ fn prepare_grant(
 fn read_pin(path: &Path, max: u64) -> Result<(ConfigPin, Zeroizing<Vec<u8>>), String> {
     let pin = ConfigPin::open(path)?;
     let mut bytes = Zeroizing::new(Vec::new());
-    (&pin.file).take(max + 1).read_to_end(&mut bytes)
+    (&pin.file)
+        .take(max + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| "ChildInfo grant material unavailable")?;
     if bytes.len() as u64 > max || !pin.current() {
         return Err("ChildInfo grant material changed or exceeded its limit".into());
@@ -389,7 +521,8 @@ fn read_pin(path: &Path, max: u64) -> Result<(ConfigPin, Zeroizing<Vec<u8>>), St
 
 fn directory_identity(path: &Path) -> Result<(u64, u64), String> {
     owned_directory(path)?;
-    path.metadata().map(|m: Metadata| (m.dev(), m.ino()))
+    path.metadata()
+        .map(|m: Metadata| (m.dev(), m.ino()))
         .map_err(|_| "ChildInfo job directory unavailable".into())
 }
 

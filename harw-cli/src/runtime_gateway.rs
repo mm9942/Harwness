@@ -524,7 +524,9 @@ pub(crate) fn mount_dod_watch(
     };
     if let Some(path) = std::env::var_os("HARW_DOD_OWNER_CONFIG") {
         if advisory.is_some() {
-            return Err("Configure the advisory model on the independently mounted DoD owner".into());
+            return Err(
+                "Configure the advisory model on the independently mounted DoD owner".into(),
+            );
         }
         return DodOwnerHandle::connect(Path::new(&path))
             .map(Some)
@@ -534,9 +536,11 @@ pub(crate) fn mount_dod_watch(
         .map_err(|error| error.to_string())?;
     let dod = config.dod.clone();
     if let Some(advisory) = advisory.as_deref() {
-        let requested = advisory.split_once('/')
+        let requested = advisory
+            .split_once('/')
             .ok_or("HARW_DOD_ADVISORY_MODEL must specify provider/model")?;
-        if !dod.dispatch.owner || dod.triage.provider_and_model() != Some(requested)
+        if !dod.dispatch.owner
+            || dod.triage.provider_and_model() != Some(requested)
             || dod.effective_watch_mode() != harw_config::DodWatchMode::Triage
             || std::env::var("HARW_DOD_MOBILE_READ_GRANT").is_err()
         {
@@ -631,8 +635,7 @@ mod dod_mount_tests {
             .output()
             .unwrap();
         assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

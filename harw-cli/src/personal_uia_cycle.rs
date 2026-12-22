@@ -26,8 +26,7 @@ use harw_protocol::uia::{
 };
 use harw_session_host::{
     HostError, PersonalUiaReceiptRequest, membership::VerifiedUserMembership,
-    read_persistent_uia_completed_receipt,
-    record::RecordStore, uia_catalog::PersonalUiaRecord,
+    read_persistent_uia_completed_receipt, record::RecordStore, uia_catalog::PersonalUiaRecord,
 };
 use harw_session_store::{
     ApprovalRecord, ApprovalStore, JobStore, SessionStoreError, TranscriptStore,
@@ -176,7 +175,10 @@ fn run_json_with_launcher(
     let prepare_for_device = matches!(&args.command, CycleCommand::PrepareForDevice(_));
     let output = match args.command {
         CycleCommand::Submit(input) | CycleCommand::PrepareForDevice(input) => {
-            target.record().require_active().map_err(|error| error.to_string())?;
+            target
+                .record()
+                .require_active()
+                .map_err(|error| error.to_string())?;
             let instance_dir = target.instance_dir();
             let approvals = ApprovalStore::new(&instance_dir);
             let triggers = TriggerAdmissionStore::new(&instance_dir);

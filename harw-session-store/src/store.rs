@@ -249,9 +249,10 @@ impl TranscriptStore {
     }
 
     /// Same durable writer; return integrity-addressed metadata only when requested.
-    pub fn append_title_item(&self, record: &TranscriptRecord)
-        -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>>
-    {
+    pub fn append_title_item(
+        &self,
+        record: &TranscriptRecord,
+    ) -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>> {
         self.append_positioned(record, true, |_| Ok(None))
     }
 
@@ -316,7 +317,9 @@ impl TranscriptStore {
                 file.metadata().ok().and_then(|meta| {
                     crate::title_seed::TitleSeedLocation::from_line(record, meta.len(), &line)
                 })
-            } else { None };
+            } else {
+                None
+            };
             if deadline.is_some_and(|until| jiff::Timestamp::now() >= until) {
                 return Err(SessionStoreError::Io(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -391,7 +394,9 @@ impl TranscriptStore {
             Err(error) => return Err(error),
         };
         let record = opening_record_bounded(file, LEGACY_OPENING_LIMIT)?;
-        Ok(record.filter(|row| legacy_dream_opening(session_id, row)).map(|_| SessionPurpose::Dream))
+        Ok(record
+            .filter(|row| legacy_dream_opening(session_id, row))
+            .map(|_| SessionPurpose::Dream))
     }
 
     /// Read purpose and optional thread provenance from one opening record.
@@ -813,44 +818,73 @@ fn decode_catalog_thread(line: &[u8]) -> Option<String> {
 // dream-<UTC YYYYMMDDTHHMMSS>[-2..99|-v4 UUID][-repair].
 fn legacy_dream_id(id: &str) -> bool {
     let id = id.strip_suffix("-repair").unwrap_or(id);
-    let Some(body) = id.strip_prefix("dream-") else { return false; };
-    let Some((stamp, suffix)) = body.split_at_checked(15) else { return false; };
-    if !stamp.is_ascii() || stamp.as_bytes()[8] != b'T'
-        || !stamp.bytes().enumerate().all(|(i, ch)| i == 8 || ch.is_ascii_digit())
+    let Some(body) = id.strip_prefix("dream-") else {
+        return false;
+    };
+    let Some((stamp, suffix)) = body.split_at_checked(15) else {
+        return false;
+    };
+    if !stamp.is_ascii()
+        || stamp.as_bytes()[8] != b'T'
+        || !stamp
+            .bytes()
+            .enumerate()
+            .all(|(i, ch)| i == 8 || ch.is_ascii_digit())
     {
         return false;
     }
-    if suffix.is_empty() { return true; }
-    let Some(suffix) = suffix.strip_prefix('-') else { return false; };
+    if suffix.is_empty() {
+        return true;
+    }
+    let Some(suffix) = suffix.strip_prefix('-') else {
+        return false;
+    };
     if suffix.len() <= 2 {
-        return !suffix.starts_with('0') && suffix.bytes().all(|byte| byte.is_ascii_digit())
-            && suffix.parse::<u8>().is_ok_and(|value| (2..=99).contains(&value));
+        return !suffix.starts_with('0')
+            && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            && suffix
+                .parse::<u8>()
+                .is_ok_and(|value| (2..=99).contains(&value));
     }
     // WorkId::new() historically produces a lowercase v4 UUID.
     suffix.len() == 36
         && suffix.as_bytes()[14] == b'4'
         && matches!(suffix.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
         && suffix.bytes().enumerate().all(|(i, ch)| {
-            if matches!(i, 8 | 13 | 18 | 23) { ch == b'-' }
-            else { ch.is_ascii_digit() || matches!(ch, b'a'..=b'f') }
+            if matches!(i, 8 | 13 | 18 | 23) {
+                ch == b'-'
+            } else {
+                ch.is_ascii_digit() || matches!(ch, b'a'..=b'f')
+            }
         })
 }
 
 fn legacy_dream_opening(sid: &SessionId, row: &TranscriptRecord) -> bool {
     let id = sid.as_str();
-    if row.session_id != *sid || row.sequence != 0 || row.kind != RecordKind::Item
+    if row.session_id != *sid
+        || row.sequence != 0
+        || row.kind != RecordKind::Item
         || row.thread.as_str().strip_prefix("gateway-dream:") != Some(id)
         || row.payload.get("type").and_then(serde_json::Value::as_str) != Some("user_message")
     {
         return false;
     }
-    let Some(content) = row.payload.get("content").and_then(serde_json::Value::as_array)
-        else { return false; };
-    let [part] = content.as_slice() else { return false; };
+    let Some(content) = row
+        .payload
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let [part] = content.as_slice() else {
+        return false;
+    };
     if part.get("type").and_then(serde_json::Value::as_str) != Some("text") {
         return false;
     }
-    let Some(text) = part.get("text").and_then(serde_json::Value::as_str) else { return false; };
+    let Some(text) = part.get("text").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
     // Stable, producer-written signatures, not user-entered title words.
     if id.ends_with("-repair") {
         text.starts_with("Deine letzte Antwort war nach dem Traum-Vertrag ungültig:\n")
@@ -1249,7 +1283,11 @@ mod tests {
         let no_newline = line.trim_end_matches('\n');
         for invalid in [
             no_newline.to_owned(),
-            format!("{}{}", " ".repeat(SESSION_PURPOSE_READ_BYTES as usize), line),
+            format!(
+                "{}{}",
+                " ".repeat(SESSION_PURPOSE_READ_BYTES as usize),
+                line
+            ),
         ] {
             std::fs::write(&path, invalid)?;
             let opening = store.catalog_session_opening(&marker, true)?;
@@ -1281,7 +1319,11 @@ mod tests {
         let legacy_file = store.transcript_path(&legacy)?;
         store.append(&record(legacy.as_str(), 0))?;
         let unchanged = std::fs::read(&legacy_file)?;
-        assert!(store.ensure_session_purpose(&legacy, &thread, purpose).is_err());
+        assert!(
+            store
+                .ensure_session_purpose(&legacy, &thread, purpose)
+                .is_err()
+        );
         assert_eq!(store.session_purpose(&legacy)?, None);
         assert_eq!(std::fs::read(legacy_file)?, unchanged);
         Ok(())
@@ -1318,14 +1360,18 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_certification_requires_an_unchanged_unlocked_transcript() -> SessionStoreResult<()> {
+    fn snapshot_certification_requires_an_unchanged_unlocked_transcript() -> SessionStoreResult<()>
+    {
         let repo = tempfile::tempdir()?;
         let store = TranscriptStore::new(repo.path());
         let sid = SessionId::from_str("certification-test");
         store.append(&record(sid.as_str(), 0))?;
 
         let mut snapshot = store.snapshot_reader(&sid, 4096)?;
-        assert_eq!(snapshot.next().transpose()?.map(|row| row.sequence), Some(0));
+        assert_eq!(
+            snapshot.next().transpose()?.map(|row| row.sequence),
+            Some(0)
+        );
         assert!(snapshot.next().is_none());
 
         let path = store.transcript_path(&sid)?;

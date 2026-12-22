@@ -93,8 +93,10 @@ impl ClientChannel {
             Self::Library => method == METHOD_CLOUD_LIBRARY,
             // The actor and pending question are refreshed on the same socket
             // that will send a decision. A plain DoD read cannot send one.
-            Self::DodAction => matches!(method,
-                METHOD_DOD_SNAPSHOT | METHOD_DOD_ASK_ANSWER | METHOD_DOD_ASK_RECEIPT),
+            Self::DodAction => matches!(
+                method,
+                METHOD_DOD_SNAPSHOT | METHOD_DOD_ASK_ANSWER | METHOD_DOD_ASK_RECEIPT
+            ),
             _ => false,
         }
     }
@@ -206,7 +208,12 @@ impl ClientChannel {
     /// Dedicated summary visits accept a closed, read-only subset on both
     /// sides of hello. A missing capabilities field asks for the full ceiling.
     #[must_use]
-    pub fn dod_overview_hello(self, minor: u32, caps: Option<ClientCaps>, names: &[String]) -> bool {
+    pub fn dod_overview_hello(
+        self,
+        minor: u32,
+        caps: Option<ClientCaps>,
+        names: &[String],
+    ) -> bool {
         use crate::session_wire::features::*;
         let has = |needle: &str| names.iter().any(|name| name == needle);
         self == Self::Dod
@@ -214,8 +221,10 @@ impl ClientChannel {
             && caps == Some(ClientCaps::OBSERVE)
             && names.len() <= 4
             && names.iter().enumerate().all(|(i, name)| {
-                matches!(name.as_str(), DOD_READ_V1 | DOD_OVERVIEW_V1 | DOD_INBOX_V1 | DOD_ASSIGNED_V1)
-                    && !names[..i].contains(name)
+                matches!(
+                    name.as_str(),
+                    DOD_READ_V1 | DOD_OVERVIEW_V1 | DOD_INBOX_V1 | DOD_ASSIGNED_V1
+                ) && !names[..i].contains(name)
             })
             && has(DOD_READ_V1)
             && has(DOD_OVERVIEW_V1)
@@ -237,15 +246,16 @@ impl ClientChannel {
     pub fn negotiated_domain_method(self, method: &str, ack: &HelloAck) -> bool {
         use crate::session_wire::features::*;
         if self == Self::Dod {
-            return ack.host_epoch > 0 && match method {
-                METHOD_DOD_OVERVIEW => self.dod_overview_hello(
-                    ack.wire_minor, Some(ack.granted), &ack.features,
-                ),
-                METHOD_DOD_WAKE => self.dod_wake_hello(
-                    ack.wire_minor, Some(ack.granted), &ack.features,
-                ),
-                _ => false,
-            };
+            return ack.host_epoch > 0
+                && match method {
+                    METHOD_DOD_OVERVIEW => {
+                        self.dod_overview_hello(ack.wire_minor, Some(ack.granted), &ack.features)
+                    }
+                    METHOD_DOD_WAKE => {
+                        self.dod_wake_hello(ack.wire_minor, Some(ack.granted), &ack.features)
+                    }
+                    _ => false,
+                };
         }
         if method == METHOD_SESSION_HELLO
             || !self.domain_method_allowed(method)

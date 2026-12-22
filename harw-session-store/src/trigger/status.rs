@@ -311,8 +311,8 @@ fn observed_occurrence<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::tests::{job, schedule};
+    use super::*;
     use crate::{
         CancelRequest, ClaimRequest,
         test_support::{TestError, TestResult, ctx},
@@ -523,11 +523,18 @@ mod tests {
         let scope = &job.scope;
         let kind = &job.job.kind;
         initial.create(&schedule).map_err(ctx("create trigger"))?;
-        let occurrence = initial.commit_due(&schedule, &job, Timestamp::UNIX_EPOCH)
+        let occurrence = initial
+            .commit_due(&schedule, &job, Timestamp::UNIX_EPOCH)
             .map_err(ctx("commit exact occurrence"))?;
-        assert!(initial.read_existing_job(&schedule, scope, kind, work_id, &jobs)
-            .map_err(ctx("missing job cannot be observed"))?.is_none());
-        let claim = initial.claim(&schedule, &occurrence).map_err(ctx("claim occurrence"))?
+        assert!(
+            initial
+                .read_existing_job(&schedule, scope, kind, work_id, &jobs)
+                .map_err(ctx("missing job cannot be observed"))?
+                .is_none()
+        );
+        let claim = initial
+            .claim(&schedule, &occurrence)
+            .map_err(ctx("claim occurrence"))?
             .ok_or(TestError::Missing("admission claim"))?;
 
         // Simulate process loss after JobStore admission and before the ack.
@@ -535,16 +542,30 @@ mod tests {
         drop(claim);
         let reopened = TriggerAdmissionStore::new(root.path());
         let status = || reopened.read_admitted_job(&schedule, scope, kind, work_id, &jobs);
-        assert!(status().map_err(ctx("unacknowledged job cannot be observed"))?.is_none());
-        let recovered = reopened.read_existing_job(&schedule, scope, kind, work_id, &jobs)
+        assert!(
+            status()
+                .map_err(ctx("unacknowledged job cannot be observed"))?
+                .is_none()
+        );
+        let recovered = reopened
+            .read_existing_job(&schedule, scope, kind, work_id, &jobs)
             .map_err(ctx("read exact committed job after restart"))?
             .ok_or(TestError::Missing("existing job status"))?;
         assert_eq!(recovered.state, TriggerJobState::Ready);
-        assert!(status().map_err(ctx("observation did not acknowledge the job"))?.is_none());
-        let claim = reopened.claim(&schedule, &occurrence).map_err(ctx("resume admission"))?
+        assert!(
+            status()
+                .map_err(ctx("observation did not acknowledge the job"))?
+                .is_none()
+        );
+        let claim = reopened
+            .claim(&schedule, &occurrence)
+            .map_err(ctx("resume admission"))?
             .ok_or(TestError::Missing("resumed admission claim"))?;
-        claim.admit_or_reconcile(&jobs, &job).map_err(ctx("acknowledge exact job"))?;
-        let ready = status().map_err(ctx("read exact acknowledged job"))?
+        claim
+            .admit_or_reconcile(&jobs, &job)
+            .map_err(ctx("acknowledge exact job"))?;
+        let ready = status()
+            .map_err(ctx("read exact acknowledged job"))?
             .ok_or(TestError::Missing("ready status"))?;
         assert_eq!(ready.work_id, *work_id);
         assert_eq!(ready.state, TriggerJobState::Ready);
@@ -554,19 +575,43 @@ mod tests {
             WorkspaceId::from_str("another-workspace"),
             scope.submitter().clone(),
         );
-        assert!(reopened.read_admitted_job(&schedule, &other_scope, kind, work_id, &jobs)
-            .map_err(ctx("foreign-workspace status"))?.is_none());
-        assert!(reopened.read_admitted_job(&schedule, scope, kind, &WorkId::from_str("other-job"), &jobs)
-            .map_err(ctx("unrelated job status"))?.is_none());
-        assert!(reopened.read_admitted_job(&schedule, scope, &JobKind::Dream, work_id, &jobs)
-            .map_err(ctx("wrong-kind status"))?.is_none());
+        assert!(
+            reopened
+                .read_admitted_job(&schedule, &other_scope, kind, work_id, &jobs)
+                .map_err(ctx("foreign-workspace status"))?
+                .is_none()
+        );
+        assert!(
+            reopened
+                .read_admitted_job(
+                    &schedule,
+                    scope,
+                    kind,
+                    &WorkId::from_str("other-job"),
+                    &jobs
+                )
+                .map_err(ctx("unrelated job status"))?
+                .is_none()
+        );
+        assert!(
+            reopened
+                .read_admitted_job(&schedule, scope, &JobKind::Dream, work_id, &jobs)
+                .map_err(ctx("wrong-kind status"))?
+                .is_none()
+        );
 
-        jobs.cancel(work_id, &CancelRequest {
-            cancelled_at: Timestamp::UNIX_EPOCH,
-            cancelled_by: ApprovalActor::Operator { id: "owner".to_owned() },
-            reason: "private operational notes".to_owned(),
-        })?;
-        let stopped = status().map_err(ctx("read after stop"))?
+        jobs.cancel(
+            work_id,
+            &CancelRequest {
+                cancelled_at: Timestamp::UNIX_EPOCH,
+                cancelled_by: ApprovalActor::Operator {
+                    id: "owner".to_owned(),
+                },
+                reason: "private operational notes".to_owned(),
+            },
+        )?;
+        let stopped = status()
+            .map_err(ctx("read after stop"))?
             .ok_or(TestError::Missing("cancelled status"))?;
         assert!(stopped.revision > ready.revision);
         assert_eq!(stopped.state, TriggerJobState::Cancelled);
@@ -577,13 +622,21 @@ mod tests {
 
         let mut next = schedule.clone();
         next.fence.trigger_revision += 1;
-        reopened.replace(&schedule.fence, &next).map_err(ctx("replace schedule"))?;
+        reopened
+            .replace(&schedule.fence, &next)
+            .map_err(ctx("replace schedule"))?;
         assert!(matches!(
             reopened.create_or_verify(&schedule),
             Err(super::super::TriggerStoreError::Stale),
         ));
-        reopened.create_or_verify(&next).map_err(ctx("verify current schedule"))?;
-        assert!(status().map_err(ctx("replaced schedule has no status"))?.is_none());
+        reopened
+            .create_or_verify(&next)
+            .map_err(ctx("verify current schedule"))?;
+        assert!(
+            status()
+                .map_err(ctx("replaced schedule has no status"))?
+                .is_none()
+        );
         Ok(())
     }
 }

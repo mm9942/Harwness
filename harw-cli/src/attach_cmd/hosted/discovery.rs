@@ -72,7 +72,10 @@ fn require_onion(target: &Target) -> Result<(), String> {
 
 /// Pair exactly this profile, device, destination, pin and rollover role.
 /// Managed locator updates remain under the enrolled rollover authority.
-pub(crate) async fn web_source(home: &std::path::Path, alias: &str) -> Result<(Arc<PinnedSource>, String), String> {
+pub(crate) async fn web_source(
+    home: &std::path::Path,
+    alias: &str,
+) -> Result<(Arc<PinnedSource>, String), String> {
     scoped_source(home, alias, "harw.web.assistant.v1").await
 }
 
@@ -85,13 +88,25 @@ pub(super) async fn scoped_source(
     require_onion(&target)?;
     let source = Arc::new(PinnedSource::load(home.to_owned(), target).await?);
     verify(&source).await?;
-    let Route::Onion(locator) = &source.route else { return Err(UNAVAILABLE.into()); };
+    let Route::Onion(locator) = &source.route else {
+        return Err(UNAVAILABLE.into());
+    };
     let enrollment = &source.enrollment;
     let bytes = serde_json::to_vec(&(
-        domain, &source.alias, &enrollment.profile,
-        &enrollment.caller.node, &enrollment.caller.key_fingerprint, source.node(),
-        &source.pin, locator.to_string(), source.rollover_role.as_ref().map(rollover::TargetRole::commitment),
-    )).map_err(|_| UNAVAILABLE)?;
+        domain,
+        &source.alias,
+        &enrollment.profile,
+        &enrollment.caller.node,
+        &enrollment.caller.key_fingerprint,
+        source.node(),
+        &source.pin,
+        locator.to_string(),
+        source
+            .rollover_role
+            .as_ref()
+            .map(rollover::TargetRole::commitment),
+    ))
+    .map_err(|_| UNAVAILABLE)?;
     Ok((source, blake3::hash(&bytes).to_hex().to_string()))
 }
 
@@ -128,7 +143,9 @@ impl NodeSigner for Custodian {
     }
 }
 
-pub(crate) async fn client(source: &Arc<PinnedSource>) -> Result<AssistantPresentationClient, String> {
+pub(crate) async fn client(
+    source: &Arc<PinnedSource>,
+) -> Result<AssistantPresentationClient, String> {
     let Route::Onion(locator) = &source.route else {
         return Err(UNAVAILABLE.into());
     };

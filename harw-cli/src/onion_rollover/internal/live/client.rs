@@ -9,16 +9,25 @@ use std::time::SystemTime;
 use harw_node_listener::{DeviceRecord, DeviceRegistry, NodeListener, RegistryIdentityMapper};
 use harw_node_transport::{ClientOptions, NodeTransportServer, PinnedPeers, ServerOptions};
 use harw_protocol::{
-    SessionFrame, SessionPort, channel::CLIENT_ONION_SERVICE,
-    session_wire::{AttachAck, AttachParams, CreateParams, HostedState, SubmitParams, SubmitResult},
+    SessionFrame, SessionPort,
+    channel::CLIENT_ONION_SERVICE,
+    session_wire::{
+        AttachAck, AttachParams, CreateParams, HostedState, SubmitParams, SubmitResult,
+    },
 };
 use harw_session_host::{
-    HostConfig, SessionHost, approvals::MemoryApprovals,
-    driver::{CancelSignal, DriverEvent, DriverFuture, EventSink, Setting, TurnDriver, TurnInput, TurnOutcome},
+    HostConfig, SessionHost,
+    approvals::MemoryApprovals,
+    driver::{
+        CancelSignal, DriverEvent, DriverFuture, EventSink, Setting, TurnDriver, TurnInput,
+        TurnOutcome,
+    },
     replay::MemoryTranscripts,
 };
 use harw_session_remote::{ConnectOptions, RemotePort};
-use harw_session_store::{ClaimRequest, CompleteRequest, JobEventSink, JobLifecycleEvent, JobStore};
+use harw_session_store::{
+    ClaimRequest, CompleteRequest, JobEventSink, JobLifecycleEvent, JobStore,
+};
 use harw_session_ws::WsLimits;
 use harw_types::{DeviceId, PermissionTier, SessionId, TenantId, WorkId};
 
@@ -50,21 +59,45 @@ impl Client {
             approve_optin: false,
         })?;
         let worker = Arc::new(ReceiptWorker {
-            root: root.to_owned(), work_id: WorkId::new(),
-            starts: AtomicUsize::new(0), release: tokio::sync::Notify::new(),
+            root: root.to_owned(),
+            work_id: WorkId::new(),
+            starts: AtomicUsize::new(0),
+            release: tokio::sync::Notify::new(),
         });
         let host = Arc::new(SessionHost::open(
-            HostConfig::new(root.join("host")), worker.clone(),
-            Arc::new(MemoryTranscripts::new()), Arc::new(MemoryApprovals::new()),
+            HostConfig::new(root.join("host")),
+            worker.clone(),
+            Arc::new(MemoryTranscripts::new()),
+            Arc::new(MemoryApprovals::new()),
         )?);
         let listener = NodeListener::new(
             NodeTransportServer::new(
-                LocalNode::new(gateway.clone(), signer), Arc::new(pins), ServerOptions::default(),
+                LocalNode::new(gateway.clone(), signer),
+                Arc::new(pins),
+                ServerOptions::default(),
             )?,
-            host.clone(), Arc::new(RegistryIdentityMapper::new(root)), WsLimits::default(),
+            host.clone(),
+            Arc::new(RegistryIdentityMapper::new(root)),
+            WsLimits::default(),
         );
-        let spec = fixture::spec(root, "client-chat", CLIENT_ONION_SERVICE, OnionPlane::Client, 1, 40)?;
-        Ok((Self { listener, gateway, host, phone: LocalNode::new(device, phone_signer), worker }, spec))
+        let spec = fixture::spec(
+            root,
+            "client-chat",
+            CLIENT_ONION_SERVICE,
+            OnionPlane::Client,
+            1,
+            40,
+        )?;
+        Ok((
+            Self {
+                listener,
+                gateway,
+                host,
+                phone: LocalNode::new(device, phone_signer),
+                worker,
+            },
+            spec,
+        ))
     }
 
     pub(super) async fn observe(
@@ -76,24 +109,47 @@ impl Client {
         let io = dial.dial_with_retry(publication.locator(), DIAL).await?;
         let mut pins = PinnedPeers::new();
         pins.pin_identity(&self.gateway)?;
-        let chat = RemotePort::new(harw_session_remote::conn::connect_node_over(
-            io, &self.gateway.node_id, &self.phone, &pins,
-            ConnectOptions::new("held Client cursor"), &ClientOptions::default(),
-        ).await?);
-        let session = timeout(RPC, chat.create(CreateParams::default())).await??.session_id;
-        let (attached, mut frames) = timeout(RPC, chat.attach(AttachParams {
-            session_id: session.clone(), from: None, profile: Default::default(), tail_items: 1,
-        })).await??;
+        let chat = RemotePort::new(
+            harw_session_remote::conn::connect_node_over(
+                io,
+                &self.gateway.node_id,
+                &self.phone,
+                &pins,
+                ConnectOptions::new("held Client cursor"),
+                &ClientOptions::default(),
+            )
+            .await?,
+        );
+        let session = timeout(RPC, chat.create(CreateParams::default()))
+            .await??
+            .session_id;
+        let (attached, mut frames) = timeout(
+            RPC,
+            chat.attach(AttachParams {
+                session_id: session.clone(),
+                from: None,
+                profile: Default::default(),
+                tail_items: 1,
+            }),
+        )
+        .await??;
         assert_eq!(attached.session.session_id, session);
         assert_eq!(attached.host_epoch, self.host.epoch());
-        let first = timeout(RPC, frames.next()).await??.ok_or("missing initial presence")?;
+        let first = timeout(RPC, frames.next())
+            .await??
+            .ok_or("missing initial presence")?;
         assert_eq!(first.session_id, session);
         assert_eq!(first.cursor, attached.head);
         assert!(matches!(first.frame, SessionFrame::Presence { .. }));
         let submit = SubmitParams {
-            session_id: session.clone(), text: "Read the Internal receipt".into(),
-            client_msg_id: "read-internal-confirmation".into(), expect_head: attached.head,
-            force: false, images: Vec::new(), files: Vec::new(), rewind_before: None,
+            session_id: session.clone(),
+            text: "Read the Internal receipt".into(),
+            client_msg_id: "read-internal-confirmation".into(),
+            expect_head: attached.head,
+            force: false,
+            images: Vec::new(),
+            files: Vec::new(),
+            rewind_before: None,
         };
         assert!(matches!(
             timeout(RPC, chat.submit(submit)).await??,
@@ -108,7 +164,10 @@ impl Client {
         let running = read().await??;
         assert_eq!(running.job.id, worker.work_id);
         assert_eq!(running.input["session"], serde_json::to_value(&session)?);
-        assert_eq!((running.lease_epoch, running.revision, running.job.attempts), (1, 1, 0));
+        assert_eq!(
+            (running.lease_epoch, running.revision, running.job.attempts),
+            (1, 1, 0)
+        );
         assert!(running.lease.is_some() && running.completion.is_none());
         let ack = transition.await?;
         let held = read().await??;
@@ -123,7 +182,9 @@ impl Client {
         assert_eq!(list[0].attached, 1);
         assert_eq!(self.host.epoch(), attached.host_epoch);
         self.host.heartbeat();
-        let beat = timeout(RPC, frames.next()).await??.ok_or("lost Client observer")?;
+        let beat = timeout(RPC, frames.next())
+            .await??
+            .ok_or("lost Client observer")?;
         assert_eq!(beat.session_id, session);
         assert_eq!(beat.cursor, attached.head);
         assert!(matches!(beat.frame, SessionFrame::Heartbeat));
@@ -131,7 +192,14 @@ impl Client {
         expect_job(&mut *frames, &attached, &worker.work_id, "completed").await?;
         let completed = read().await??;
         assert_eq!(completed.job.id, worker.work_id);
-        assert_eq!((completed.lease_epoch, completed.revision, completed.job.attempts), (1, 2, 0));
+        assert_eq!(
+            (
+                completed.lease_epoch,
+                completed.revision,
+                completed.job.attempts
+            ),
+            (1, 2, 0)
+        );
         assert!(completed.lease.is_none() && completed.cancellation.is_none());
         assert_eq!(worker.starts.load(Ordering::SeqCst), 1);
         let result = completed.completion.ok_or("missing durable completion")?;
@@ -151,22 +219,35 @@ async fn expect_job(
 ) -> TestResult {
     timeout(RPC, async {
         loop {
-            let next = frames.next().await?.ok_or("Client Chat attachment closed")?;
+            let next = frames
+                .next()
+                .await?
+                .ok_or("Client Chat attachment closed")?;
             assert_eq!(next.session_id, attached.session.session_id);
             assert_eq!(next.cursor, attached.head);
             match next.frame {
                 SessionFrame::Holder { .. } => continue,
-                SessionFrame::Job { work_id, kind, state, summary } => {
+                SessionFrame::Job {
+                    work_id,
+                    kind,
+                    state,
+                    summary,
+                } => {
                     assert!(summary.is_none());
                     assert_eq!(work_id, id.as_str());
                     assert_eq!(kind, "worker");
                     assert_eq!(state, expected);
                     return Ok(());
                 }
-                other => return Err(format!("expected job {expected}, received {}", other.kind()).into()),
+                other => {
+                    return Err(
+                        format!("expected job {expected}, received {}", other.kind()).into(),
+                    );
+                }
             }
         }
-    }).await?
+    })
+    .await?
 }
 
 struct ReceiptWorker {

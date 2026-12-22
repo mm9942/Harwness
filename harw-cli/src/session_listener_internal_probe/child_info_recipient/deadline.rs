@@ -61,7 +61,6 @@ impl GrantDeadline {
             .fetch_max(observed_offset, Ordering::AcqRel);
         Some(prior.max(observed_offset).saturating_add(elapsed))
     }
-
 }
 
 fn now_ms() -> Option<u64> {

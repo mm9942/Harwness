@@ -66,8 +66,7 @@ fn background_only_refusal_rejects_legacy_inline_flags_and_missing_executor() ->
     let spawner: Arc<dyn AgentSpawner> = Arc::new(FixedChildSpawner {
         child: SessionId::new(),
     });
-    let with =
-        delegation_session_with(Arc::clone(&spawner), Some(RecordingJobSubmitter::new()))?;
+    let with = delegation_session_with(Arc::clone(&spawner), Some(RecordingJobSubmitter::new()))?;
     let without = delegation_session_with(spawner, None)?;
 
     // Admissible: no flags, or the harmless legacy values.
@@ -86,8 +85,7 @@ fn background_only_refusal_rejects_legacy_inline_flags_and_missing_executor() ->
         serde_json::json!({"background": false}),
         serde_json::json!({"wait": true}),
     ] {
-        let Some(ToolCallResult::Error { message }) =
-            background_only_refusal(&with, &arguments)
+        let Some(ToolCallResult::Error { message }) = background_only_refusal(&with, &arguments)
         else {
             return Err(TestError::Unexpected(format!("no refusal for {arguments}")));
         };
@@ -135,9 +133,7 @@ fn started_child_ids(session: &AgentSession) -> Vec<String> {
     tool_results(session)
         .into_iter()
         .filter_map(|result| match result {
-            ToolCallResult::Success { value } => {
-                value["child_id"].as_str().map(ToOwned::to_owned)
-            }
+            ToolCallResult::Success { value } => value["child_id"].as_str().map(ToOwned::to_owned),
             ToolCallResult::Error { .. } => None,
         })
         .collect()
@@ -386,8 +382,8 @@ use harw_extension_api::{
     AgentSpawnError, AgentSpawner, ExtensionRegistryBuilder, SpawnFuture, SpawnInput,
 };
 use harw_tools::{
-    FunctionToolSpec, JsonSchema, ToolCall, ToolExecutionContext, ToolExecutor,
-    ToolExecutorFuture, ToolName, ToolOutput, ToolSpec, ToolsError,
+    FunctionToolSpec, JsonSchema, ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture,
+    ToolName, ToolOutput, ToolSpec, ToolsError,
 };
 use harw_types::{AgentRole, TurnId};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -799,10 +795,7 @@ impl ToolExecutor for StubExecutor {
     }
 }
 
-fn make_session(
-    provider: Arc<dyn ToolProvider>,
-    activation: SessionActivation,
-) -> AgentSession {
+fn make_session(provider: Arc<dyn ToolProvider>, activation: SessionActivation) -> AgentSession {
     let (tx, _rx) = mpsc::unbounded_channel();
     let registry = ExtensionRegistryBuilder::default()
         .tool_provider(provider)
@@ -977,22 +970,35 @@ async fn workflow_request_inspected(
 
 #[tokio::test]
 async fn instruction_sources_keep_legacy_activation_and_reject_identity_collisions() -> TestResult {
-    use harw_instructions::{AgentIdentity, BaselineInstructionsProvider, InstructionSource, NamedInstruction};
+    use harw_instructions::{
+        AgentIdentity, BaselineInstructionsProvider, InstructionSource, NamedInstruction,
+    };
     let make = |duplicate: bool| {
         let mut named = vec![
             NamedInstruction::new(InstructionSource::UiaPersonality, "tone".to_owned()),
             NamedInstruction::new(InstructionSource::UiaUserContext, "private".to_owned()),
-            NamedInstruction::new(InstructionSource::BoundSkill("lint".to_owned()), "lint rules".to_owned()),
-            NamedInstruction::new(InstructionSource::BoundSkill("style".to_owned()), "style rules".to_owned()),
+            NamedInstruction::new(
+                InstructionSource::BoundSkill("lint".to_owned()),
+                "lint rules".to_owned(),
+            ),
+            NamedInstruction::new(
+                InstructionSource::BoundSkill("style".to_owned()),
+                "style rules".to_owned(),
+            ),
         ];
         if duplicate {
-            named.push(NamedInstruction::new(InstructionSource::BoundSkill("lint".to_owned()), "replacement".to_owned()));
+            named.push(NamedInstruction::new(
+                InstructionSource::BoundSkill("lint".to_owned()),
+                "replacement".to_owned(),
+            ));
         }
         let provider = BaselineInstructionsProvider::with_named_context(
             AgentIdentity::new("agent", "workspace").with_extra_context(vec!["legacy".to_owned()]),
             named,
         );
-        let registry = ExtensionRegistryBuilder::default().instructions_provider(Arc::new(provider)).build();
+        let registry = ExtensionRegistryBuilder::default()
+            .instructions_provider(Arc::new(provider))
+            .build();
         let mut activation = SessionActivation::new(ToolProfile::Full);
         activation.disable_instructions("fragment_0_0");
         activation.disable_instructions("harw.uia.user-context.v1");
@@ -1000,7 +1006,10 @@ async fn instruction_sources_keep_legacy_activation_and_reject_identity_collisio
         AgentSession::new(AgentRole::Assistant, None, registry, tx).with_activation(activation)
     };
     let (request, inspector) = workflow_request_inspected(&make(false)).await?;
-    assert_eq!(request.instruction_fragments, ["tone", "lint rules", "style rules"]);
+    assert_eq!(
+        request.instruction_fragments,
+        ["tone", "lint rules", "style rules"]
+    );
     assert_eq!(inspector.skill_ids.len(), 2);
     assert!(workflow_request(&make(true)).await.is_err());
     Ok(())
@@ -1137,12 +1146,20 @@ async fn workflow_and_skills_preserve_trust_ledger_and_cache_prefix() -> TestRes
         assert_eq!(inspected.skill_ids.len(), 2);
         assert_eq!(inspected.skill_count, 2);
         assert_eq!(inspected.tool_ids.len(), injected.tools.len());
-        let cost = inspected.ceiling.ok_or(TestError::Missing("admitted cost"))?;
+        let cost = inspected
+            .ceiling
+            .ok_or(TestError::Missing("admitted cost"))?;
         assert_eq!(cost.granted, 1_000_000);
         assert!(cost.spent > 0 && cost.spent <= cost.limit);
         assert!(cost.limit <= cost.granted);
         let public = serde_json::to_string(&inspected)?;
-        for secret in ["imported", "trusted", "MERGE_MARKER", "fs.read", "merge fixture"] {
+        for secret in [
+            "imported",
+            "trusted",
+            "MERGE_MARKER",
+            "fs.read",
+            "merge fixture",
+        ] {
             assert!(!public.contains(secret));
         }
         assert_eq!(before.system_prompt, injected.system_prompt);
@@ -1565,7 +1582,10 @@ async fn refusal_is_non_retryable_but_the_session_accepts_a_new_turn() -> TestRe
         error,
         CoreError::Model(crate::model::ModelError::Refusal { .. })
     ));
-    assert!(matches!(session.state(), crate::session::SessionState::Idle));
+    assert!(matches!(
+        session.state(),
+        crate::session::SessionState::Idle
+    ));
     assert!(matches!(session.history().last(), Some(TurnItem::Error(error)) if !error.retryable));
     let outcome = run_turn(
         &mut session,
@@ -1659,7 +1679,10 @@ async fn exhausted_quota_is_non_retryable_but_releases_the_session() -> TestResu
         error,
         CoreError::Model(crate::model::ModelError::QuotaExceeded { .. })
     ));
-    assert!(matches!(session.state(), crate::session::SessionState::Idle));
+    assert!(matches!(
+        session.state(),
+        crate::session::SessionState::Idle
+    ));
     assert!(matches!(session.history().last(), Some(TurnItem::Error(error)) if !error.retryable));
     Ok(())
 }
@@ -1925,11 +1948,7 @@ impl StubParallelProvider {
         })
     }
 
-    fn with_serial_tool(
-        names: &[&str],
-        serial: &str,
-        executions: Arc<AtomicUsize>,
-    ) -> Arc<Self> {
+    fn with_serial_tool(names: &[&str], serial: &str, executions: Arc<AtomicUsize>) -> Arc<Self> {
         let names: Vec<ToolName> = names.iter().map(|name| ToolName::new(*name)).collect();
         let parallel = names
             .iter()
@@ -2304,8 +2323,7 @@ fn error_of<'a>(errors: &'a [(ToolCallId, String)], id: &ToolCallId) -> Option<&
 /// einmal mehr angefragt und vor der Ausführung abgebrochen, und der Turn
 /// endet mit `Budget`. Der erste Aufruf wurde gebucht, bevor er lief.
 #[tokio::test]
-async fn meter_refusing_the_second_call_skips_it_and_ends_the_turn_sequentially() -> TestResult
-{
+async fn meter_refusing_the_second_call_skips_it_and_ends_the_turn_sequentially() -> TestResult {
     let ids: Vec<ToolCallId> = (0..3).map(|_| ToolCallId::new()).collect();
     let [first, second, third] = ids.as_slice() else {
         return Err(TestError::Missing("drei Call-Ids"));
@@ -2927,8 +2945,7 @@ async fn check_blocking_effect_survives_abort(
         finished,
         release: Arc::new(Mutex::new(release_rx)),
     });
-    let mut session =
-        guarded_session(provider, Arc::new(CountingApproval::allow_everything()))?;
+    let mut session = guarded_session(provider, Arc::new(CountingApproval::allow_everything()))?;
     let mut calls = vec![call(&ToolCallId::new(), "alpha")];
     if parallel {
         calls.push(call(&ToolCallId::new(), "beta"));
@@ -3073,8 +3090,7 @@ async fn permit_is_held_until_the_tool_has_executed() -> TestResult {
 async fn parallel_calls_each_hold_their_own_permit() -> TestResult {
     let log = fence_log();
     let handler = Arc::new(CountingApproval::allow_everything());
-    let mut session =
-        guarded_session(FenceProvider::joined(&["alpha", "beta"], &log, 2), handler)?;
+    let mut session = guarded_session(FenceProvider::joined(&["alpha", "beta"], &log, 2), handler)?;
     let store = crate::state_store::InMemoryStateStore::new();
     let model = ScriptedModel::new(vec![
         response_with(vec![
@@ -3200,9 +3216,8 @@ async fn permit_is_released_before_the_resumed_turn_continues() -> TestResult {
             jiff::Timestamp::now(),
         )
         .map_err(ctx("pause for approval"))?;
-    session.set_active_turn_control(
-        TurnControl::new().with_tool_call_meter(FenceMeter::new(1, &log)),
-    );
+    session
+        .set_active_turn_control(TurnControl::new().with_tool_call_meter(FenceMeter::new(1, &log)));
     let store = crate::state_store::InMemoryStateStore::new();
     let model = FenceModel {
         log: Arc::clone(&log),
@@ -3490,10 +3505,9 @@ async fn tool_outcome_observer_sees_a_successful_tool_call() -> TestResult {
     let handler = Arc::new(CountingApproval::allow_everything());
     let provider = StubParallelProvider::instant(&["lookup"], Arc::clone(&executions));
     let observer = Arc::new(RecordingObserver::new());
-    let mut session = guarded_session(provider, Arc::clone(&handler))?
-        .with_tool_outcome_observer(Some(
-            Arc::clone(&observer) as Arc<dyn crate::capture::ToolOutcomeObserver>
-        ));
+    let mut session = guarded_session(provider, Arc::clone(&handler))?.with_tool_outcome_observer(
+        Some(Arc::clone(&observer) as Arc<dyn crate::capture::ToolOutcomeObserver>),
+    );
     let store = crate::state_store::InMemoryStateStore::new();
     let model = ScriptedModel::new(vec![
         response_with(vec![call(&only, "lookup")]),
@@ -4045,9 +4059,9 @@ async fn dod_taint_counts_a_dod_call_that_fails_in_execution() -> TestResult {
             }
         }
         assert_eq!(awaited_call(&outcome), Some(&stop), "{case}: {outcome:?}");
-        let reason = crate::dod_taint::pending_ask_reason(&session).ok_or(
-            TestError::Missing("Taint-Grund nach gescheitertem DoD-Aufruf"),
-        )?;
+        let reason = crate::dod_taint::pending_ask_reason(&session).ok_or(TestError::Missing(
+            "Taint-Grund nach gescheitertem DoD-Aufruf",
+        ))?;
         assert!(
             reason.contains(crate::dod_taint::TAINT_REASON),
             "{case}: {reason}"
@@ -4509,8 +4523,7 @@ impl BackgroundResultSpawner {
     }
 
     fn done(&self) -> bool {
-        self.acknowledged.load(Ordering::SeqCst) > 0
-            || self.cancelled.load(Ordering::SeqCst) > 0
+        self.acknowledged.load(Ordering::SeqCst) > 0 || self.cancelled.load(Ordering::SeqCst) > 0
     }
 }
 
@@ -4532,12 +4545,16 @@ impl AgentSpawner for BackgroundResultSpawner {
         let polls = self.polls.fetch_add(1, Ordering::SeqCst);
         if polls >= self.ready_after && !self.done() {
             harw_extension_api::PendingBackgroundNotice::capture_with_id(
-                self.notice_id.clone(), parent.clone(),
+                self.notice_id.clone(),
+                parent.clone(),
                 harw_types::background_result::BackgroundSource::ChildCompletion {
-                    child: self.child.clone(), handoff: None,
+                    child: self.child.clone(),
+                    handoff: None,
                 },
                 "[Hintergrund-Agent explorer k1 fertig nach 3 s]\nBefund X".to_owned(),
-            ).into_iter().collect()
+            )
+            .into_iter()
+            .collect()
         } else {
             Vec::new()
         }
@@ -4557,19 +4574,13 @@ impl AgentSpawner for BackgroundResultSpawner {
         usize::from(!self.done())
     }
 
-    fn cancel_background_children(
-        &self,
-        _parent: &harw_types::SessionId,
-        _reason: &str,
-    ) -> usize {
+    fn cancel_background_children(&self, _parent: &harw_types::SessionId, _reason: &str) -> usize {
         self.cancelled.fetch_add(1, Ordering::SeqCst);
         1
     }
 }
 
-fn orchestrator_child_session(
-    spawner: &Arc<BackgroundResultSpawner>,
-) -> TestResult<AgentSession> {
+fn orchestrator_child_session(spawner: &Arc<BackgroundResultSpawner>) -> TestResult<AgentSession> {
     let (tx, _rx) = mpsc::unbounded_channel();
     let registry = ExtensionRegistryBuilder::default()
         .spawner(Arc::clone(spawner) as Arc<dyn AgentSpawner>)
@@ -4596,8 +4607,7 @@ fn background_results_containing(session: &AgentSession, needle: &str) -> usize 
 }
 
 #[tokio::test]
-async fn an_orchestrator_child_waits_for_its_background_children_before_finishing() -> TestResult
-{
+async fn an_orchestrator_child_waits_for_its_background_children_before_finishing() -> TestResult {
     // Abfrage 0: Rundenbeginn, 1: Turn-Ende (läuft noch, eine
     // Warteschleife), 2: Ergebnis da.
     let spawner = BackgroundResultSpawner::new(2);
@@ -4700,12 +4710,16 @@ impl AgentSpawner for TwoChildrenSpawner {
     ) -> Vec<harw_extension_api::PendingBackgroundNotice> {
         if self.ready.load(Ordering::SeqCst) && self.acknowledged.load(Ordering::SeqCst) == 0 {
             harw_extension_api::PendingBackgroundNotice::capture_with_id(
-                self.notice_id.clone(), parent.clone(),
+                self.notice_id.clone(),
+                parent.clone(),
                 harw_types::background_result::BackgroundSource::ChildCompletion {
-                    child: self.finished.clone(), handoff: None,
+                    child: self.finished.clone(),
+                    handoff: None,
                 },
                 "[Hintergrund-Agent explorer k1 fertig nach 3 s]\nBefund Y".to_owned(),
-            ).into_iter().collect()
+            )
+            .into_iter()
+            .collect()
         } else {
             Vec::new()
         }
@@ -4725,19 +4739,15 @@ impl AgentSpawner for TwoChildrenSpawner {
         usize::from(self.cancelled.load(Ordering::SeqCst) == 0)
     }
 
-    fn cancel_background_children(
-        &self,
-        _parent: &harw_types::SessionId,
-        _reason: &str,
-    ) -> usize {
+    fn cancel_background_children(&self, _parent: &harw_types::SessionId, _reason: &str) -> usize {
         self.cancelled.fetch_add(1, Ordering::SeqCst);
         1
     }
 }
 
 #[tokio::test]
-async fn a_cancelled_parent_keeps_a_finished_result_and_cancels_the_running_sibling()
--> TestResult {
+async fn a_cancelled_parent_keeps_a_finished_result_and_cancels_the_running_sibling() -> TestResult
+{
     let spawner = TwoChildrenSpawner::new();
     let (tx, _rx) = mpsc::unbounded_channel();
     let registry = ExtensionRegistryBuilder::default()
@@ -4793,8 +4803,7 @@ async fn a_cancelled_parent_keeps_a_finished_result_and_cancels_the_running_sibl
 }
 
 #[tokio::test]
-async fn a_failed_write_on_cancel_still_cancels_the_sibling_and_keeps_the_notice() -> TestResult
-{
+async fn a_failed_write_on_cancel_still_cancels_the_sibling_and_keeps_the_notice() -> TestResult {
     let spawner = TwoChildrenSpawner::new();
     let (tx, _rx) = mpsc::unbounded_channel();
     let registry = ExtensionRegistryBuilder::default()
@@ -5849,8 +5858,8 @@ async fn tool_call_ignoring_cancel_itself_is_still_interrupted_sequential_path()
 }
 
 #[tokio::test]
-async fn tool_call_ignoring_cancel_itself_is_still_interrupted_ask_user_resume_path()
--> TestResult {
+async fn tool_call_ignoring_cancel_itself_is_still_interrupted_ask_user_resume_path() -> TestResult
+{
     let call_id = ToolCallId::new();
     let started = Arc::new(tokio::sync::Notify::new());
     let provider = Arc::new(SlowToolProvider {
@@ -6040,14 +6049,16 @@ async fn resume_after_approval_refusal_releases_the_session() -> TestResult {
         error,
         CoreError::Model(crate::model::ModelError::Refusal { .. })
     ));
-    assert!(matches!(session.state(), crate::session::SessionState::Idle));
+    assert!(matches!(
+        session.state(),
+        crate::session::SessionState::Idle
+    ));
     assert!(matches!(session.history().last(), Some(TurnItem::Error(error)) if !error.retryable));
     Ok(())
 }
 
 #[tokio::test]
-async fn parallel_dispatch_aborts_still_running_non_cancel_aware_calls_on_cancel() -> TestResult
-{
+async fn parallel_dispatch_aborts_still_running_non_cancel_aware_calls_on_cancel() -> TestResult {
     let first = ToolCallId::new();
     let second = ToolCallId::new();
     let started = Arc::new(tokio::sync::Notify::new());
@@ -6595,13 +6606,20 @@ impl ModelProvider for RecordingModel {
 }
 
 #[tokio::test]
-async fn exact_retry_replaces_the_selected_prompt_without_deduping_intentional_repetition() -> TestResult {
-    let mut session = make_session(StubToolProvider::with_names(&[]), SessionActivation::new(ToolProfile::Full));
+async fn exact_retry_replaces_the_selected_prompt_without_deduping_intentional_repetition()
+-> TestResult {
+    let mut session = make_session(
+        StubToolProvider::with_names(&[]),
+        SessionActivation::new(ToolProfile::Full),
+    );
     let store = crate::state_store::InMemoryStateStore::new();
     let prefix = session.history_mut().push_user_text("same words");
     let target = session.history_mut().push_user_text("same words");
     let suffix = session.history_mut().push_user_text("must not reach model");
-    store.save_history(session.id(), session.history()).await.map_err(ctx("save fixture"))?;
+    store
+        .save_history(session.id(), session.history())
+        .await
+        .map_err(ctx("save fixture"))?;
     let checkpoint_notice = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observer = checkpoint_notice.clone();
     let model = RecordingModel::new(vec![crate::model::ModelResponse::text("new answer")]);
@@ -6610,20 +6628,31 @@ async fn exact_retry_replaces_the_selected_prompt_without_deduping_intentional_r
         .with_control(TurnControl::new().with_history_replaced(Arc::new(move || {
             observer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         })));
-    let outcome = run_turn(&mut session, &model, &store, input).await.map_err(ctx("run retry"))?;
+    let outcome = run_turn(&mut session, &model, &store, input)
+        .await
+        .map_err(ctx("run retry"))?;
     assert!(matches!(outcome, TurnOutcome::Completed));
-    assert_eq!(checkpoint_notice.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(
+        checkpoint_notice.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     let requests = model.take_requests();
     assert_eq!(requests.len(), 1);
-    let users = requests[0].items.iter().filter_map(|item| match item {
-        TurnItem::UserMessage(prompt) => Some(prompt),
-        _ => None,
-    }).collect::<Vec<_>>();
+    let users = requests[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            TurnItem::UserMessage(prompt) => Some(prompt),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(users.len(), 2);
     assert_eq!(users[0].id, prefix);
     assert_ne!(users[1].id, target);
     assert_ne!(users[1].id, suffix);
-    assert!(matches!(&users[1].content[..], [harw_protocol::items::ContentPart::Text { text }] if text == "same words"));
+    assert!(
+        matches!(&users[1].content[..], [harw_protocol::items::ContentPart::Text { text }] if text == "same words")
+    );
     Ok(())
 }
 
@@ -6755,8 +6784,7 @@ async fn child_session_persists_reasoning_but_never_sends_it_to_the_model() -> T
     let registry = ExtensionRegistryBuilder::default()
         .tool_provider(StubToolProvider::with_names(&[]))
         .build();
-    let mut session =
-        AgentSession::new(AgentRole::Assistant, Some(SessionId::new()), registry, tx);
+    let mut session = AgentSession::new(AgentRole::Assistant, Some(SessionId::new()), registry, tx);
     let store = crate::state_store::InMemoryStateStore::new();
     let thought = "geheimer Gedankengang des Kindes";
     let model = RecordingModel::new(vec![
@@ -7488,9 +7516,7 @@ async fn catalog_after_explicit_approval(disabled: bool) -> TestResult {
 /// approval relay and dispatch through the same path as an ordinary turn.
 #[tokio::test]
 async fn generated_delegation_tools_survive_child_approval() -> TestResult {
-    use crate::child_approval::{
-        ChildApprovalAnswer, ChildApprovalBroker, ChildApprovalRequest,
-    };
+    use crate::child_approval::{ChildApprovalAnswer, ChildApprovalBroker, ChildApprovalRequest};
     struct Approve;
     impl ChildApprovalBroker for Approve {
         fn submit(
@@ -8082,9 +8108,8 @@ fn delegation_tool_schema_bytes_before_and_after() -> TestResult {
         append_handoff_tools(&session, &mut tools, &infos(names));
         schema_bytes(&tools)
     };
-    let owned = |names: &[&str]| -> Vec<String> {
-        names.iter().map(|name| (*name).to_owned()).collect()
-    };
+    let owned =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() };
     let root_all: Vec<String> = root_builtin.iter().chain(&root_custom).cloned().collect();
 
     let uia_before = before(&owned(&uia))?;
@@ -8284,9 +8309,7 @@ fn test_extract_thinking_text_none_for_empty_reasoning_summary_array() {
 /// kurze Zusammenfassung, ohne das Skript zu verbrauchen.
 struct GuardModel {
     script: Mutex<
-        std::collections::VecDeque<
-            Result<crate::model::ModelResponse, crate::model::ModelError>,
-        >,
+        std::collections::VecDeque<Result<crate::model::ModelResponse, crate::model::ModelError>>,
     >,
     /// Je Turn-Request: geschätzte Bytes und gesetztes Ausgabelimit.
     requests: Mutex<Vec<(u64, Option<u32>)>>,
@@ -8444,8 +8467,7 @@ async fn a_second_context_length_error_is_returned_to_the_caller() -> TestResult
 }
 
 #[tokio::test]
-async fn pending_compaction_runs_an_emergency_compaction_before_the_first_request() -> TestResult
-{
+async fn pending_compaction_runs_an_emergency_compaction_before_the_first_request() -> TestResult {
     let policy = crate::auto_compact::AutoCompactPolicy::for_context_window(100_000);
     let mut session = bulky_session(Some(policy));
     session.set_pending_compaction(true);
@@ -8574,8 +8596,8 @@ async fn durable_failure_notices_are_opt_in_and_never_store_provider_text() -> T
 }
 
 #[tokio::test]
-async fn interrupted_stream_preserves_partial_text_without_retrying_or_running_tools()
--> TestResult {
+async fn interrupted_stream_preserves_partial_text_without_retrying_or_running_tools() -> TestResult
+{
     const PARTIAL: &str = "Abgebrochener Antwortanfang";
     let mut session = make_session(
         StubToolProvider::with_names(&["lookup"]),
@@ -8673,8 +8695,7 @@ fn truncated_text(text: &str) -> crate::model::ModelResponse {
 
 #[test]
 fn unknown_spawn_rejections_get_a_stable_code_and_known_ones_keep_their_text() {
-    let unknown =
-        harw_extension_api::AgentSpawnError::new("child role 'ghost' is not registered");
+    let unknown = harw_extension_api::AgentSpawnError::new("child role 'ghost' is not registered");
     let text = spawn_rejection_text("ghost", &unknown);
     assert!(text.starts_with("[HARW-ORCH-001]"), "{text}");
     assert!(text.contains("not registered"));
@@ -8919,8 +8940,8 @@ async fn run_reads(
         .build();
     let mut context = test_spawn_context()?;
     context.organizational_role = organizational_role;
-    let mut session = AgentSession::new(AgentRole::Assistant, parent, registry, tx)
-        .with_spawn_context(context);
+    let mut session =
+        AgentSession::new(AgentRole::Assistant, parent, registry, tx).with_spawn_context(context);
     let store = crate::state_store::InMemoryStateStore::new();
     let calls: Vec<ToolCall> = (0..count)
         .map(|index| ToolCall {
@@ -8996,8 +9017,7 @@ async fn non_orchestrators_and_root_sessions_read_without_a_budget() -> TestResu
 async fn repeated_agent_status_on_the_same_child_carries_a_polling_hint() -> TestResult {
     let executions = Arc::new(AtomicUsize::new(0));
     let provider = StubParallelProvider::instant(&["agent.status"], Arc::clone(&executions));
-    let mut session =
-        guarded_session(provider, Arc::new(CountingApproval::allow_everything()))?;
+    let mut session = guarded_session(provider, Arc::new(CountingApproval::allow_everything()))?;
     let store = crate::state_store::InMemoryStateStore::new();
     let status_call = || ToolCall {
         id: ToolCallId::new(),
@@ -9040,8 +9060,7 @@ struct PlanPitfall;
 
 impl crate::guard::PitfallAdvisor for PlanPitfall {
     fn advise(&self, tool_name: &str, _arguments: &serde_json::Value) -> Option<String> {
-        (tool_name == "plan.update")
-            .then(|| "PLAN-PITFALL: Plan nicht überschreiben".to_owned())
+        (tool_name == "plan.update").then(|| "PLAN-PITFALL: Plan nicht überschreiben".to_owned())
     }
 }
 
@@ -9055,12 +9074,11 @@ async fn pitfall_turn(
         "plan.update",
         Arc::clone(&executions),
     );
-    let mut session =
-        guarded_session(provider, Arc::new(CountingApproval::allow_everything()))?
-            .with_guard_policy(Some(policy))
-            .with_pitfall_advisor(Some(
-                Arc::new(PlanPitfall) as Arc<dyn crate::guard::PitfallAdvisor>
-            ));
+    let mut session = guarded_session(provider, Arc::new(CountingApproval::allow_everything()))?
+        .with_guard_policy(Some(policy))
+        .with_pitfall_advisor(Some(
+            Arc::new(PlanPitfall) as Arc<dyn crate::guard::PitfallAdvisor>
+        ));
     let store = crate::state_store::InMemoryStateStore::new();
     let model = ScriptedModel::new(responses);
     let outcome = run_turn(&mut session, &model, &store, TurnInput::user("plane"))
@@ -9430,7 +9448,11 @@ fn delayed_tool_description_expires_across_mode_or_provider_round_trip() -> Test
         let mut result = ToolCallResult::success(serde_json::json!({"name":"fs.read"}));
         finish_tool_discovery(&mut session, receipt, &mut result);
         assert!(!result.is_success());
-        assert!(discovery_next_model_tools(&session)?.iter().all(|tool| tool.name() != "fs.read"));
+        assert!(
+            discovery_next_model_tools(&session)?
+                .iter()
+                .all(|tool| tool.name() != "fs.read")
+        );
     }
     Ok(())
 }
@@ -9900,10 +9922,7 @@ impl ToolProvider for PlacementProvider {
     }
 }
 
-fn completed_placement(
-    events: &[TurnEvent],
-    id: &ToolCallId,
-) -> TestResult<Option<ToolPlacement>> {
+fn completed_placement(events: &[TurnEvent], id: &ToolCallId) -> TestResult<Option<ToolPlacement>> {
     events
         .iter()
         .find_map(|event| match event {

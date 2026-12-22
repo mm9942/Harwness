@@ -92,13 +92,13 @@ pub(crate) async fn serve(
     if !onion.is_client() || !route.is_same_launch(onion.publication()) {
         return missing();
     }
-    let Some((scope, active_route, active_client_record)) = route.with_hub_successor(
-        |scope, active, record| (Arc::clone(scope), active.clone(), record),
-    ) else {
+    let Some((scope, active_route, active_client_record)) = route
+        .with_hub_successor(|scope, active, record| (Arc::clone(scope), active.clone(), record))
+    else {
         return missing();
     };
-    let Some(channel) = owner_process_channel_binding_of(&request)
-        .filter(|channel| !channel.is_dialer())
+    let Some(channel) =
+        owner_process_channel_binding_of(&request).filter(|channel| !channel.is_dialer())
     else {
         return refused();
     };

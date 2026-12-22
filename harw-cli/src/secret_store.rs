@@ -126,7 +126,9 @@ pub(super) fn open_personal_uia_secret_resolver(
     config: &ResolvedConfig,
     provider_id: &harw_types::ProviderId,
 ) -> Result<Option<ConfiguredSecretResolver>, String> {
-    let provider = config.providers.get(provider_id.as_str())
+    let provider = config
+        .providers
+        .get(provider_id.as_str())
         .filter(|provider| provider.enabled)
         .ok_or("Der ausgewählte UIA-Provider ist nicht verfügbar.")?;
     // Reject the route before opening even the credential store. This also
@@ -1117,19 +1119,31 @@ mod tests {
     #[test]
     fn personal_route_denial_precedes_kek_or_hub_access() -> TestResult {
         let mut config = sealed_provider_config()?;
-        let provider = config.providers.get_mut("sealed")
+        let provider = config
+            .providers
+            .get_mut("sealed")
             .ok_or(TestError::Missing("fixture provider"))?;
         provider.allow_insecure_lan = true;
         provider.base_url = "http://192.168.10.11:8080/v1".to_owned();
         let home = TempDir::new().map_err(ctx("temporary home"))?;
         let Err(error) = super::open_personal_uia_secret_resolver(
-            home.path(), &config, &harw_types::ProviderId::from("sealed"),
+            home.path(),
+            &config,
+            &harw_types::ProviderId::from("sealed"),
         ) else {
-            return Err(TestError::Unexpected("permitted unapproved personal endpoint".into()));
+            return Err(TestError::Unexpected(
+                "permitted unapproved personal endpoint".into(),
+            ));
         };
         assert!(error.contains("UIA-Endpoint"));
         assert!(!error.contains("192.168"));
-        assert!(home.path().read_dir().map_err(ctx("temporary home"))?.next().is_none());
+        assert!(
+            home.path()
+                .read_dir()
+                .map_err(ctx("temporary home"))?
+                .next()
+                .is_none()
+        );
         Ok(())
     }
 

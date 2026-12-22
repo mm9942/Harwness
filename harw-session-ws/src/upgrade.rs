@@ -116,8 +116,8 @@ pub fn validate_upgrade_for<B>(
         Some(key) if is_valid_key(key.as_bytes()) => {}
         _ => return Err(UpgradeRejection::MissingKey),
     }
-    let offers_subprotocol = header_tokens(headers, &header::SEC_WEBSOCKET_PROTOCOL)
-        .any(|token| token == subprotocol);
+    let offers_subprotocol =
+        header_tokens(headers, &header::SEC_WEBSOCKET_PROTOCOL).any(|token| token == subprotocol);
     if !offers_subprotocol {
         return Err(UpgradeRejection::MissingSubprotocol);
     }
@@ -203,7 +203,13 @@ where
     F: FnOnce(WebSocketStream<TokioIo<Upgraded>>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    upgrade_server_for(request, config, SESSION_WS_PATH, SESSION_WS_SUBPROTOCOL, on_socket)
+    upgrade_server_for(
+        request,
+        config,
+        SESSION_WS_PATH,
+        SESSION_WS_SUBPROTOCOL,
+        on_socket,
+    )
 }
 
 /// Serve a fixed WebSocket route on the caller's already authenticated request.
@@ -398,27 +404,58 @@ mod tests {
     fn terminal_upgrade_is_distinct_from_the_session_handshake() -> TestResult {
         use harw_protocol::terminal::{TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL};
 
-        let (request, key) = ctx(client_request_for("localhost", TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL), "terminal request")?;
-        let response = ctx(accept_response_for(&request, TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL), "terminal accept")?;
-        ctx(verify_client_response_for(&response, &key, TERMINAL_WS_SUBPROTOCOL), "terminal response")?;
-        ensure(validate_upgrade(&request) == Err(UpgradeRejection::WrongPath), "terminal request must not open chat")?;
-        ensure(verify_client_response(&response, &key) == Err(UpgradeRejection::MissingSubprotocol), "terminal response must not negotiate chat")
+        let (request, key) = ctx(
+            client_request_for("localhost", TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL),
+            "terminal request",
+        )?;
+        let response = ctx(
+            accept_response_for(&request, TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL),
+            "terminal accept",
+        )?;
+        ctx(
+            verify_client_response_for(&response, &key, TERMINAL_WS_SUBPROTOCOL),
+            "terminal response",
+        )?;
+        ensure(
+            validate_upgrade(&request) == Err(UpgradeRejection::WrongPath),
+            "terminal request must not open chat",
+        )?;
+        ensure(
+            verify_client_response(&response, &key) == Err(UpgradeRejection::MissingSubprotocol),
+            "terminal response must not negotiate chat",
+        )
     }
 
     #[test]
     fn terminal_offer_works_in_one_upgrade_with_either_version() -> TestResult {
         use harw_protocol::terminal::{TERMINAL_WS_OFFER, TERMINAL_WS_PATH, TerminalVersion};
 
-        let (offered, key) = ctx(client_request_for("localhost", TERMINAL_WS_PATH, TERMINAL_WS_OFFER), "dual offer")?;
+        let (offered, key) = ctx(
+            client_request_for("localhost", TERMINAL_WS_PATH, TERMINAL_WS_OFFER),
+            "dual offer",
+        )?;
         for version in [TerminalVersion::V1, TerminalVersion::V2] {
             let token = version.subprotocol();
-            let response = ctx(accept_response_for(&offered, TERMINAL_WS_PATH, token), "accepted offered token")?;
-            ctx(verify_client_response_for(&response, &key, token), "verified selected token")?;
+            let response = ctx(
+                accept_response_for(&offered, TERMINAL_WS_PATH, token),
+                "accepted offered token",
+            )?;
+            ctx(
+                verify_client_response_for(&response, &key, token),
+                "verified selected token",
+            )?;
         }
         let v1 = TerminalVersion::V1.subprotocol();
         let v2 = TerminalVersion::V2.subprotocol();
-        let (legacy, _) = ctx(client_request_for("localhost", TERMINAL_WS_PATH, v1), "legacy offer")?;
-        ensure(validate_upgrade_for(&legacy, TERMINAL_WS_PATH, v2) == Err(UpgradeRejection::MissingSubprotocol), "legacy client never offers v2")
+        let (legacy, _) = ctx(
+            client_request_for("localhost", TERMINAL_WS_PATH, v1),
+            "legacy offer",
+        )?;
+        ensure(
+            validate_upgrade_for(&legacy, TERMINAL_WS_PATH, v2)
+                == Err(UpgradeRejection::MissingSubprotocol),
+            "legacy client never offers v2",
+        )
     }
 
     #[test]

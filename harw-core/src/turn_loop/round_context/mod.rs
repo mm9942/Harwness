@@ -60,7 +60,10 @@ pub(super) async fn maybe_compact(
     task_completed: bool,
     last_compaction_tokens_after: &mut Option<u64>,
 ) {
-    if session.active_turn_control().is_some_and(|control| control.personal_turn().is_some()) {
+    if session
+        .active_turn_control()
+        .is_some_and(|control| control.personal_turn().is_some())
+    {
         return;
     }
     let Some(policy) = session.auto_compact().copied() else {
@@ -286,8 +289,13 @@ pub(super) async fn assemble_round_request(
         personal.check_session(session)?;
         let mut fragments = vec![personal.role_fragment()?];
         if let Some(recall) = personal.recall.as_ref() {
-            if !session.activation().is_context_enabled(recall.label.as_str()) {
-                return Err(CoreError::TurnRejected("personal recall context is disabled".to_owned()));
+            if !session
+                .activation()
+                .is_context_enabled(recall.label.as_str())
+            {
+                return Err(CoreError::TurnRejected(
+                    "personal recall context is disabled".to_owned(),
+                ));
             }
             fragments.push(recall.clone());
         }
@@ -359,7 +367,9 @@ pub(super) async fn assemble_round_request(
     // Modus wird vorher gemeldet, damit Kinder einer extern gefahrenen
     // Wurzel ihn erben. Ein benannter Grund ohne Ziele (Resttiefe 0, kein
     // Spawn-Kontext) lässt die Anfrage ohne Delegationswerkzeuge.
-    if personal.is_none() && let Some(spawner) = session.registry().spawner() {
+    if personal.is_none()
+        && let Some(spawner) = session.registry().spawner()
+    {
         let plan_mode = session.mode() == crate::mode::InteractionMode::Plan;
         spawner.note_caller_mode(session.id(), plan_mode);
         match session_delegation_targets(session, plan_mode)
@@ -441,7 +451,8 @@ pub(super) async fn assemble_round_request(
             && session.activation().is_instructions_enabled(id)
         {
             selected.admit(id, None);
-            selected.loaded
+            selected
+                .loaded
                 .fragments
                 .extend(workflow.load().await.fragments);
         }
@@ -483,7 +494,9 @@ pub(super) async fn assemble_round_request(
         let labels = &assembled.request.context_assembly.included_fragment_labels;
         super::personal::PersonalTurn::check_assembled_role(labels)?;
         if personal.recall.is_some()
-            && !labels.iter().any(|label| label == TurnControl::PERSONAL_RECALL_SECTION)
+            && !labels
+                .iter()
+                .any(|label| label == TurnControl::PERSONAL_RECALL_SECTION)
         {
             return Err(CoreError::TurnRejected(
                 "personal recall did not fit the admitted context".to_owned(),
@@ -500,18 +513,21 @@ pub(super) async fn assemble_round_request(
             ));
         }
     }
-    let request = assembled.request
-    .with_reasoning_effort(session.reasoning_effort())
-    .with_model_id(session.active_model().cloned())
-    .with_provider_id(session.active_provider().cloned())
-    .with_tool_result_max_bytes(control.limits().tool_result_max_bytes_hint())
-    .with_max_output_tokens(max_output_tokens)
-    .with_cancel_token(control.cancel_token().clone())
-    .with_identity(request_identity(session));
+    let request = assembled
+        .request
+        .with_reasoning_effort(session.reasoning_effort())
+        .with_model_id(session.active_model().cloned())
+        .with_provider_id(session.active_provider().cloned())
+        .with_tool_result_max_bytes(control.limits().tool_result_max_bytes_hint())
+        .with_max_output_tokens(max_output_tokens)
+        .with_cancel_token(control.cancel_token().clone())
+        .with_identity(request_identity(session));
     // Reconcile only exact selected skill excerpts, not another provider
     // with an identically named fragment.
     let mut skill_labels = assembled.included_skill_labels;
-    if personal.is_none() && let Some(injector) = session.skill_injector() {
+    if personal.is_none()
+        && let Some(injector) = session.skill_injector()
+    {
         for label in injector.reconcile(&skill_labels) {
             tracing::debug!(%label, "skills.triggered.omitted");
         }

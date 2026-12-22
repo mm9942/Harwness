@@ -125,8 +125,14 @@ pub struct HostedApprovalResponse<'a> {
 enum ResolutionCheck<'a> {
     BoundActor(&'a ApprovalActor),
     AnyActor(&'a ApprovalActor),
-    HostedResponse { deadline: Timestamp, expected: HostedApprovalResponse<'a> },
-    HostDeadline { deadline: Timestamp, payload: &'a serde_json::Value },
+    HostedResponse {
+        deadline: Timestamp,
+        expected: HostedApprovalResponse<'a>,
+    },
+    HostDeadline {
+        deadline: Timestamp,
+        payload: &'a serde_json::Value,
+    },
 }
 
 /// Per-session file store for approval state.
@@ -257,7 +263,14 @@ impl ApprovalStore {
         actor: &ApprovalActor,
         clock: &dyn Clock,
     ) -> SessionStoreResult<ApprovalResolutionRecord> {
-        self.resolve_inner(session, request, decision, comment, clock, ResolutionCheck::BoundActor(actor))
+        self.resolve_inner(
+            session,
+            request,
+            decision,
+            comment,
+            clock,
+            ResolutionCheck::BoundActor(actor),
+        )
     }
 
     /// Like [`Self::resolve`], but the responding `actor` need not equal the
@@ -280,7 +293,14 @@ impl ApprovalStore {
         actor: &ApprovalActor,
         clock: &dyn Clock,
     ) -> SessionStoreResult<ApprovalResolutionRecord> {
-        self.resolve_inner(session, request, decision, comment, clock, ResolutionCheck::AnyActor(actor))
+        self.resolve_inner(
+            session,
+            request,
+            decision,
+            comment,
+            clock,
+            ResolutionCheck::AnyActor(actor),
+        )
     }
 
     /// Resolve a hosted wire request against its exact payload and inclusive
@@ -322,9 +342,8 @@ impl ApprovalStore {
         payload: &serde_json::Value,
         clock: &dyn Clock,
     ) -> SessionStoreResult<ApprovalResolutionRecord> {
-        let deadline = serde_json::from_value(
-            payload.get("timeout_at").cloned().unwrap_or_default()
-        )?;
+        let deadline =
+            serde_json::from_value(payload.get("timeout_at").cloned().unwrap_or_default())?;
         self.resolve_inner(
             session,
             request,
@@ -524,7 +543,11 @@ impl ApprovalStore {
 
     /// Marks an exact pending request as waiting on an in-process hosted turn.
     /// Call before making its wire payload available for attachment replay.
-    pub fn mark_hosted_turn(&self, session: &SessionId, request: &ItemId) -> SessionStoreResult<()> {
+    pub fn mark_hosted_turn(
+        &self,
+        session: &SessionId,
+        request: &ItemId,
+    ) -> SessionStoreResult<()> {
         let path = self.pending_path(session, request)?;
         let directory = path.parent().ok_or_else(|| {
             SessionStoreError::Io(std::io::Error::other("approval path has no parent"))
@@ -533,11 +556,14 @@ impl ApprovalStore {
         let outcome = (|| {
             self.pending(session, request)?;
             let mut record: serde_json::Value = serde_json::from_slice(&read_pending(&path)?)?;
-            let fields = record.as_object_mut().ok_or_else(|| SessionStoreError::ApprovalCorrupt {
-                session: session.clone(),
-                request: request.clone(),
-                detail: "pending approval is not an object".into(),
-            })?;
+            let fields =
+                record
+                    .as_object_mut()
+                    .ok_or_else(|| SessionStoreError::ApprovalCorrupt {
+                        session: session.clone(),
+                        request: request.clone(),
+                        detail: "pending approval is not an object".into(),
+                    })?;
             if fields.get("hosted_turn") != Some(&serde_json::Value::Bool(true)) {
                 fields.insert("hosted_turn".to_owned(), serde_json::Value::Bool(true));
                 Self::persist_payload(&path, directory, &record)?;
@@ -550,7 +576,11 @@ impl ApprovalStore {
 
     /// Whether this request was issued for a live hosted turn. Legacy rows
     /// have no such marker and retain their existing approval behavior.
-    pub fn is_hosted_turn(&self, session: &SessionId, request: &ItemId) -> SessionStoreResult<bool> {
+    pub fn is_hosted_turn(
+        &self,
+        session: &SessionId,
+        request: &ItemId,
+    ) -> SessionStoreResult<bool> {
         #[derive(Deserialize)]
         struct Origin {
             #[serde(default)]
@@ -1282,12 +1312,8 @@ mod tests {
         ));
         assert_eq!(store.resolution(&request.session, &request.request)?, None);
 
-        let resolved = store.record_host_timeout(
-            &request.session,
-            &request.request,
-            &payload,
-            &deadline,
-        )?;
+        let resolved =
+            store.record_host_timeout(&request.session, &request.request, &payload, &deadline)?;
         assert_eq!(resolved.actor, request.actor);
         assert!(resolved.is_timeout());
         let reopened = ApprovalStore::new(temp.path());

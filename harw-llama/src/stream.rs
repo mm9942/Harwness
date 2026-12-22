@@ -64,7 +64,11 @@ impl OutputSplitter {
     /// `start_in_think`: the prompt already opened a `<think>` block.
     pub(crate) fn new(start_in_think: bool) -> Self {
         Self {
-            mode: if start_in_think { Mode::Think } else { Mode::Text },
+            mode: if start_in_think {
+                Mode::Think
+            } else {
+                Mode::Text
+            },
             pending: String::new(),
             out: SplitOutput::default(),
             text_started: false,
@@ -73,7 +77,11 @@ impl OutputSplitter {
     }
 
     fn emit_reasoning(&mut self, s: &str, pieces: &mut Vec<Piece>) {
-        let s = if self.reasoning_started { s } else { s.trim_start() };
+        let s = if self.reasoning_started {
+            s
+        } else {
+            s.trim_start()
+        };
         if s.is_empty() {
             return;
         }
@@ -109,7 +117,8 @@ impl OutputSplitter {
                         self.emit_reasoning(&before, pieces);
                         self.mode = Mode::Text;
                     } else {
-                        let cut = self.pending.len() - partial_suffix(&self.pending, &[THINK_CLOSE]);
+                        let cut =
+                            self.pending.len() - partial_suffix(&self.pending, &[THINK_CLOSE]);
                         let head: String = self.pending[..cut].to_owned();
                         self.pending.drain(..cut);
                         self.emit_reasoning(&head, pieces);
@@ -219,7 +228,12 @@ mod tests {
     fn splits_reasoning_text_and_tool_markup() {
         let (_, out) = run(
             true,
-            &["plan it</th", "ink>\n\nHello ", "world<tool_", "call>\n{\"name\":\"x\"}"],
+            &[
+                "plan it</th",
+                "ink>\n\nHello ",
+                "world<tool_",
+                "call>\n{\"name\":\"x\"}",
+            ],
         );
         assert_eq!(out.reasoning, "plan it");
         assert_eq!(out.text, "Hello world");

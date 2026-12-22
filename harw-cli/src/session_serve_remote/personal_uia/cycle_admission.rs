@@ -37,7 +37,11 @@ impl sdk::NodeSigner for PhoneKey {
             if key_id != self.0.node_id().as_str() {
                 return Err(sdk::SigningError);
             }
-            self.0.signer.sign(message).await.map_err(|_| sdk::SigningError)
+            self.0
+                .signer
+                .sign(message)
+                .await
+                .map_err(|_| sdk::SigningError)
         })
     }
 }
@@ -74,8 +78,16 @@ impl Owner<'_> {
         confirm: Option<&str>,
     ) -> TestResult<Value> {
         let argv: Vec<String> = [
-            "harw", "--json", "--home", self.home.to_str().ok_or("home")?, "uia", command,
-            "--device", PHONE, "--instance", self.instance.as_str(),
+            "harw",
+            "--json",
+            "--home",
+            self.home.to_str().ok_or("home")?,
+            "uia",
+            command,
+            "--device",
+            PHONE,
+            "--instance",
+            self.instance.as_str(),
         ]
         .into_iter()
         .chain(args.iter().copied())
@@ -86,16 +98,24 @@ impl Owner<'_> {
         tokio::task::spawn_blocking(move || -> TestResult<Value> {
             let cli = Cli::try_parse_from(argv)?;
             match cli.command {
-                Some(Command::Uia { action: UiaAction::CyclePersonal(args) }) => {
-                    Ok(run_json(&cli.global, args)?)
-                }
                 Some(Command::Uia {
-                    action: UiaAction::ConfigurePersonalModel {
-                        device, instance, selection, confirm,
-                    },
+                    action: UiaAction::CyclePersonal(args),
+                }) => Ok(run_json(&cli.global, args)?),
+                Some(Command::Uia {
+                    action:
+                        UiaAction::ConfigurePersonalModel {
+                            device,
+                            instance,
+                            selection,
+                            confirm,
+                        },
                 }) => {
                     let (_, report) = crate::personal_uia_model::configure(
-                        &cli.global, &device, instance.as_deref(), &selection, confirm.as_deref(),
+                        &cli.global,
+                        &device,
+                        instance.as_deref(),
+                        &selection,
+                        confirm.as_deref(),
                     )?;
                     Ok(report)
                 }
@@ -118,34 +138,44 @@ impl Owner<'_> {
         harw_home::trust::trust_project(self.home, &workspace)?;
         let now = Timestamp::now();
         let spec = root.join("review.json");
-        fixture_key(&spec, &serde_json::to_vec(&json!({
-            "trigger_id": TRIGGER,
-            "workspace": workspace.canonicalize()?,
-            "due_at": now.checked_sub(SignedDuration::from_secs(60))?,
-            "expires_at": now.checked_add(SignedDuration::from_secs(1800))?,
-            "token_budget": 2048,
-            "cycle": {
-                "schema_version": 1,
-                "objective": OBJECTIVE,
-                "read_targets": {"readme": "README.md"},
-                "acceptance": {"heading": {"target": "readme", "must_contain": ["## Usage"]}},
-                "limits": {
-                    "max_transitions": 8, "max_chain_depth": 0, "max_spawn_depth": 0,
-                    "max_parallel_segments": 1, "max_stall_transitions": 2,
+        fixture_key(
+            &spec,
+            &serde_json::to_vec(&json!({
+                "trigger_id": TRIGGER,
+                "workspace": workspace.canonicalize()?,
+                "due_at": now.checked_sub(SignedDuration::from_secs(60))?,
+                "expires_at": now.checked_add(SignedDuration::from_secs(1800))?,
+                "token_budget": 2048,
+                "cycle": {
+                    "schema_version": 1,
+                    "objective": OBJECTIVE,
+                    "read_targets": {"readme": "README.md"},
+                    "acceptance": {"heading": {"target": "readme", "must_contain": ["## Usage"]}},
+                    "limits": {
+                        "max_transitions": 8, "max_chain_depth": 0, "max_spawn_depth": 0,
+                        "max_parallel_segments": 1, "max_stall_transitions": 2,
+                    },
                 },
-            },
-        }))?)?;
+            }))?,
+        )?;
         let prepare = [
-            "prepare-for-device", "--source", document.to_str().ok_or("source")?,
-            "--spec", spec.to_str().ok_or("spec")?,
+            "prepare-for-device",
+            "--source",
+            document.to_str().ok_or("source")?,
+            "--spec",
+            spec.to_str().ok_or("spec")?,
         ];
         let review = self.command("cycle-personal", &prepare, None).await?;
         assert_eq!(review["state"], "preview");
         assert_eq!(review["action"], "prepare_for_device");
         assert_eq!(review["device"], PHONE);
         assert_eq!(review["review"]["request"]["spec"]["objective"], OBJECTIVE);
-        let token = review["confirmation"].as_str().ok_or("missing Owner confirmation")?;
-        let prepared = self.command("cycle-personal", &prepare, Some(token)).await?;
+        let token = review["confirmation"]
+            .as_str()
+            .ok_or("missing Owner confirmation")?;
+        let prepared = self
+            .command("cycle-personal", &prepare, Some(token))
+            .await?;
         assert_eq!(prepared["state"], "prepared_for_device");
         assert_eq!(prepared["work_id"], review["work_id"]);
         assert_eq!(prepared["approval_digest"], review["approval_digest"]);
@@ -156,8 +186,8 @@ impl Owner<'_> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires live Tor for verified Client Onion admission"]
-async fn live_onion_owner_prepares_and_sdk_confirms_one_personal_cycle_from_a_real_receipt(
-) -> TestResult {
+async fn live_onion_owner_prepares_and_sdk_confirms_one_personal_cycle_from_a_real_receipt()
+-> TestResult {
     tokio::time::timeout(Duration::from_secs(720), Box::pin(run(None))).await?
 }
 
@@ -189,7 +219,9 @@ async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
     let device = DeviceId::try_from_str(PHONE)?;
     let tenant = TenantId::try_from_str("cycle-tenant")?;
     let mut serve = RemoteServeConfig::new(
-        &profile.join(crate::session_serve::STATE_DIR_NAME), &home, &profile,
+        &profile.join(crate::session_serve::STATE_DIR_NAME),
+        &home,
+        &profile,
     );
     let remote = serve.remote_dir();
     private_dir(&remote)?;
@@ -218,10 +250,19 @@ async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
     fs::write(registry.path(), policy)?;
     let _socket = persona::owner_socket(&home, &gateway)?;
     let created = provision_fixture(&home, &device, DEFINITION).await?;
-    let owner = Owner { home: &home, instance: &created.instance.instance_id };
-    let route = owner.command("configure-personal-model", &["--from-profile"], None).await?;
-    let token = route["confirmation"].as_str().ok_or("missing model confirmation")?;
-    let applied = owner.command("configure-personal-model", &["--from-profile"], Some(token)).await?;
+    let owner = Owner {
+        home: &home,
+        instance: &created.instance.instance_id,
+    };
+    let route = owner
+        .command("configure-personal-model", &["--from-profile"], None)
+        .await?;
+    let token = route["confirmation"]
+        .as_str()
+        .ok_or("missing model confirmation")?;
+    let applied = owner
+        .command("configure-personal-model", &["--from-profile"], Some(token))
+        .await?;
     assert_eq!(applied["state"], "applied");
 
     let ingress = Box::pin(start_remote_ingress(
@@ -248,11 +289,16 @@ async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
         )?;
         let intake = ingress.intake();
         let onion = OnionServer::launch_verified(
-            OnionServerConfig::new(root.path().join("server-state"), root.path().join("server-cache")),
+            OnionServerConfig::new(
+                root.path().join("server-state"),
+                root.path().join("server-cache"),
+            ),
             |_| {},
             move |stream| {
                 let intake = intake.clone();
-                async move { let _ = intake.serve_onion(stream, TOR_STEP).await; }
+                async move {
+                    let _ = intake.serve_onion(stream, TOR_STEP).await;
+                }
             },
         )
         .await?;
@@ -260,13 +306,20 @@ async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
             if !onion.wait_reachable(TOR_BOOTSTRAP).await {
                 return Err("cycle fixture Client Onion never became reachable".into());
             }
-            let key = gateway.identity.public_key.iter()
-                .map(|byte| format!("{byte:02x}")).collect::<String>();
-            let server = sdk::ConnectionProfile::from_json(&json!({
-                "version": 1, "label": "Personal cycle fixture",
-                "server_node_id": gateway.id, "server_public_key_hex": key,
-                "onion": onion.locator().to_string(),
-            }).to_string())?;
+            let key = gateway
+                .identity
+                .public_key
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let server = sdk::ConnectionProfile::from_json(
+                &json!({
+                    "version": 1, "label": "Personal cycle fixture",
+                    "server_node_id": gateway.id, "server_public_key_hex": key,
+                    "onion": onion.locator().to_string(),
+                })
+                .to_string(),
+            )?;
             let client = phone_client(root.path(), &server, &phone, "client")?;
             let detached = match (script.as_deref(), observer.as_ref()) {
                 (Some(script), Some(other)) => {
@@ -312,7 +365,9 @@ async fn confirm_and_recover(
     model: &mut LoopbackModel,
     detached: Option<(&worker::Script, observer::Observer)>,
 ) -> TestResult {
-    let discovery = client.discover(&DiscoveryRequest::default()).await
+    let discovery = client
+        .discover(&DiscoveryRequest::default())
+        .await
         .map_err(|error| format!("cycle discovery failed ({error})"))?;
     let [entry] = discovery.entries.as_slice() else {
         return Err("expected exactly one provisioned and granted Personal UIA".into());
@@ -320,17 +375,23 @@ async fn confirm_and_recover(
     assert!(entry.instance.key == target.record().instance);
     assert_eq!(entry.config_revision, target.record().config_revision);
     let mut selection = sdk::PersonalUiaSelection::default();
-    let presentation = client.presentation(&entry.instance).await
+    let presentation = client
+        .presentation(&entry.instance)
+        .await
         .map_err(|error| format!("cycle presentation failed ({error})"))?;
     selection.select(presentation)?;
-    let mut chat = client.open_conversation(&selection).await
+    let mut chat = client
+        .open_conversation(&selection)
+        .await
         .map_err(|error| format!("cycle chat open failed ({error})"))?;
     assert!(chat.page(None, NonZeroU16::MIN).await?.can_submit);
     let intent = chat.prepare_submit(OBJECTIVE)?;
     let receipt = intent.receipt_handle();
     assert!(!receipt.has_owner_work_reference());
-    let sdk::AssistantSubmitOutcome::Completed { user_message, assistant_message } =
-        chat.submit_prepared(intent).await?
+    let sdk::AssistantSubmitOutcome::Completed {
+        user_message,
+        assistant_message,
+    } = chat.submit_prepared(intent).await?
     else {
         return Err("fixture message did not produce a durable receipt".into());
     };
@@ -363,13 +424,18 @@ async fn confirm_and_recover(
     } else {
         None
     };
-    let confirmation = client.preview_cycle(&selection, &receipt).await
+    let confirmation = client
+        .preview_cycle(&selection, &receipt)
+        .await
         .map_err(|error| format!("cycle preview failed ({error})"))?;
     let offer = confirmation.offer().clone();
     assert!(offer.source == source);
     assert_eq!(offer.activity.trigger_id.as_str(), TRIGGER);
     assert_eq!(offer.activity.work_id, work_id);
-    assert_eq!(serde_json::to_value(offer.approval_digest)?, prepared["approval_digest"]);
+    assert_eq!(
+        serde_json::to_value(offer.approval_digest)?,
+        prepared["approval_digest"]
+    );
     assert_eq!(offer.token_budget.get(), 2048);
     assert_eq!((offer.read_targets.get(), offer.checks.get()), (1, 1));
     let redacted = serde_json::to_string(&offer)?;
@@ -380,11 +446,18 @@ async fn confirm_and_recover(
     let saved = root.join("activity.json");
     fixture_key(&saved, &confirmation.export_activity()?)?;
     let expected = serde_json::to_value(&offer.activity)?;
-    assert_eq!(serde_json::from_slice::<Value>(&fs::read(&saved)?)?, expected);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&saved)?)?,
+        expected
+    );
     no_admission()?;
     let work = &offer.activity.work_id;
     if let Some(store) = harw_job_store::RecordStore::<()>::open_existing_ambient(jobs.root())? {
-        assert!(store.read_sidecar("personal-cycle-launches", work.as_str())?.is_none());
+        assert!(
+            store
+                .read_sidecar("personal-cycle-launches", work.as_str())?
+                .is_none()
+        );
     }
     let (activity, completed) = if let Some((worker, peer)) = pending {
         let document = fs::read(&saved)?;
@@ -419,13 +492,22 @@ async fn confirm_and_recover(
     assert_eq!(schedule.occurrence_id().as_ref(), Some(work));
     assert_eq!(schedule.approval, offer.approval_digest);
     let stored = jobs.get(work)?;
-    assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![stored.clone()]);
-    let status = client.read_activity(&selection, &activity).await
+    assert_eq!(
+        jobs.list(&JobListQuery::default())?.jobs,
+        vec![stored.clone()]
+    );
+    let status = client
+        .read_activity(&selection, &activity)
+        .await
         .map_err(|error| format!("cycle activity read failed ({error})"))?;
     assert_eq!(status.job_revision, stored.revision);
-    let recovered = owner.command(
-        "cycle-personal", &["recover", "--trigger", TRIGGER, "--work", work.as_str()], None,
-    ).await?;
+    let recovered = owner
+        .command(
+            "cycle-personal",
+            &["recover", "--trigger", TRIGGER, "--work", work.as_str()],
+            None,
+        )
+        .await?;
     assert_eq!(recovered["activity"], expected);
     assert_eq!(recovered["status"]["revision"], stored.revision);
     if let Some((worker, observed)) = &completed {
@@ -441,6 +523,9 @@ async fn confirm_and_recover(
         assert!(recovered["result"].is_null());
     }
     assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![stored]);
-    assert!(matches!(model.requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    assert!(matches!(
+        model.requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
     Ok(())
 }

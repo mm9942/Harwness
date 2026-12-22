@@ -377,7 +377,14 @@ pub(crate) fn serve_web(
     let factory_assembly = Arc::clone(&assembly);
     let context_factory: Arc<harw_web::server::WebContextFactory> =
         Arc::new(move |peer: &PeerCredentials, tier: PermissionTier| {
-            web_context_for(&factory_assembly, &root_sandbox, &approver, *peer, tier, bridge.clone())
+            web_context_for(
+                &factory_assembly,
+                &root_sandbox,
+                &approver,
+                *peer,
+                tier,
+                bridge.clone(),
+            )
         });
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -898,7 +905,14 @@ mod tests {
             Arc::new(StaticUidApprovalActorMap::new(vec![]));
         let peer = PeerCredentials::new(1, 1, 1);
 
-        let ctx = web_context_for(&assembly, &root, &approver, peer, PermissionTier::Owner, None);
+        let ctx = web_context_for(
+            &assembly,
+            &root,
+            &approver,
+            peer,
+            PermissionTier::Owner,
+            None,
+        );
 
         assert!(ctx.service::<OperationRegistry>().is_some());
         assert_eq!(ctx.service::<PeerCredentials>(), Some(&peer));
@@ -923,7 +937,14 @@ mod tests {
         ));
         let peer = PeerCredentials::new(1, 1000, 1000);
 
-        let ctx = web_context_for(&assembly, &root, &approver, peer, PermissionTier::Observer, None);
+        let ctx = web_context_for(
+            &assembly,
+            &root,
+            &approver,
+            peer,
+            PermissionTier::Observer,
+            None,
+        );
 
         let permissions = ctx.sandbox().permissions();
         assert!(permissions.contains(Permission::ReadWorkspace));

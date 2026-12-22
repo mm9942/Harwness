@@ -298,9 +298,11 @@ pub(crate) fn configure(
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
     let target = runtime.block_on(Target::open(&home, &device, instance))?;
-    let review = (selection.from_profile || selection.follow_profile || !selection.allow_device_choice.is_empty())
-        .then(|| load_review(&home, &target, selection))
-        .transpose()?;
+    let review = (selection.from_profile
+        || selection.follow_profile
+        || !selection.allow_device_choice.is_empty())
+    .then(|| load_review(&home, &target, selection))
+    .transpose()?;
     let snapshot = review.as_ref().map(|review| &review.snapshot);
     let policy = review.as_ref().and_then(|review| review.policy.as_ref());
     let desired = explicit
@@ -492,7 +494,9 @@ impl Report<'_> {
                 String::new()
             };
         let snapshot = match self.profile_snapshot {
-            Some(ProfileSource::DeviceChoice) => "Die bestätigte Geräteauswahl gilt nur für diese Instanz.\n",
+            Some(ProfileSource::DeviceChoice) => {
+                "Die bestätigte Geräteauswahl gilt nur für diese Instanz.\n"
+            }
             Some(ProfileSource::UiaPin) if self.selected_profile_policy.is_some() => {
                 "Aktuell gilt die UIA-Auswahl des Profils.\n"
             }

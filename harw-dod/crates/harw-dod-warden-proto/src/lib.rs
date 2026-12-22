@@ -195,7 +195,10 @@ pub mod thaw_binding;
 // bisherigen Modulpfaden re-exportiert; `crate::action::…` usw. lösen
 // innerhalb dieser Crate weiterhin auf.
 pub use harw_dod_warden_types::{action, denial, outcome, stage, target};
-pub use receipt::{FreezeReceipt, FreezeReceiptQuery, MAX_RECEIPT_MESSAGE_BYTES, ReceiptResponse, TimedFreezeStatus};
+pub use receipt::{
+    FreezeReceipt, FreezeReceiptQuery, MAX_RECEIPT_MESSAGE_BYTES, ReceiptResponse,
+    TimedFreezeStatus,
+};
 
 pub use error::{ProofError, ProofResult, WardenProtoError, WardenProtoResult};
 pub use harw_dod_warden_types::{

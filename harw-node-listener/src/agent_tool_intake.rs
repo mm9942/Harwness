@@ -78,12 +78,14 @@ impl AgentToolIntake {
             .tool_host()
             .read_only_workspace_scope()
             .ok_or_else(|| ListenerError::Host("workspace tool host is disabled".into()))?;
-        let fingerprint = node_key_fingerprint(&agent.public_key)
-            .ok_or(ListenerError::UnknownPeer)?;
+        let fingerprint =
+            node_key_fingerprint(&agent.public_key).ok_or(ListenerError::UnknownPeer)?;
         let local_fingerprint = node_key_fingerprint(&local.identity.public_key)
             .ok_or_else(|| ListenerError::Host("invalid agent listener key".into()))?;
-        if agent.node_id != scope.node || fingerprint != scope.key_fingerprint
-            || &agent.node_id == local.node_id() || local_fingerprint == fingerprint
+        if agent.node_id != scope.node
+            || fingerprint != scope.key_fingerprint
+            || &agent.node_id == local.node_id()
+            || local_fingerprint == fingerprint
         {
             return Err(ListenerError::UnknownPeer);
         }
@@ -95,7 +97,8 @@ impl AgentToolIntake {
         };
         mapper.resolve().ok_or(ListenerError::UnknownPeer)?;
         let mut pins = PinnedPeers::new();
-        pins.pin_identity(&agent).map_err(|_| ListenerError::UnknownPeer)?;
+        pins.pin_identity(&agent)
+            .map_err(|_| ListenerError::UnknownPeer)?;
         let verifier: Arc<dyn harw_node_transport::NodeVerifier> = if authhub_peer {
             Arc::new(TranscriptWrappedVerifier::new(pins))
         } else {
@@ -212,7 +215,10 @@ impl AgentToolService {
             }
             Err(error) => {
                 tracing::warn!(%error, "workspace tool host refused agent connection");
-                return status(StatusCode::SERVICE_UNAVAILABLE, "workspace tool host unavailable");
+                return status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "workspace tool host unavailable",
+                );
             }
         };
         let limits = self.limits;

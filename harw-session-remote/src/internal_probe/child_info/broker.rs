@@ -6,9 +6,7 @@ use harw_protocol::{
         INTERNAL_CHILD_INFO_BROKER_FETCH, INTERNAL_CHILD_INFO_BROKER_PROOF_SOURCE_CONTENT_TYPE,
         INTERNAL_CHILD_INFO_BROKER_RECEIPT, INTERNAL_CHILD_INFO_BROKER_SETTLE,
     },
-    e2ee::{
-        MAX_SEALED_CONTROL_FRAME_BYTES, SealedControlPlane, receipt::SignedChildInfoReceipt,
-    },
+    e2ee::{MAX_SEALED_CONTROL_FRAME_BYTES, SealedControlPlane, receipt::SignedChildInfoReceipt},
 };
 
 use super::*;
@@ -51,9 +49,16 @@ impl<'a> BrokerChildInfoSender<'a> {
         cancellation: &ConnectCancellation,
         current_grant: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<(), DirectChildInfoSendError> {
-        self.0.submit_pending(
-            outbox, destination, expected_message_id, timeout, cancellation, current_grant,
-        ).await
+        self.0
+            .submit_pending(
+                outbox,
+                destination,
+                expected_message_id,
+                timeout,
+                cancellation,
+                current_grant,
+            )
+            .await
     }
 
     pub async fn reconcile_pending(
@@ -64,7 +69,9 @@ impl<'a> BrokerChildInfoSender<'a> {
         cancellation: &ConnectCancellation,
         current_grant: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Option<SealedChildInfoOutcome>, DirectChildInfoSendError> {
-        self.0.reconcile_pending(outbox, destination, timeout, cancellation, current_grant).await
+        self.0
+            .reconcile_pending(outbox, destination, timeout, cancellation, current_grant)
+            .await
     }
 
     /// Take one bounded ciphertext offer. A proof-source offer is for receipt
@@ -76,14 +83,24 @@ impl<'a> BrokerChildInfoSender<'a> {
         cancellation: &ConnectCancellation,
         current_grant: impl Fn() -> bool + Sync,
     ) -> Result<Option<BrokerFetchedChildInfo>, DirectChildInfoSendError> {
-        let Some((wire, receipt_only)) = self.exchange(
-            Operation::Fetch, &[], context, timeout, cancellation, current_grant,
-        ).await? else {
+        let Some((wire, receipt_only)) = self
+            .exchange(
+                Operation::Fetch,
+                &[],
+                context,
+                timeout,
+                cancellation,
+                current_grant,
+            )
+            .await?
+        else {
             return Ok(None);
         };
         let frame = SealedControlFrame::decode(&wire)
             .map_err(|_| DirectChildInfoSendError::InvalidFrame)?;
-        if frame.header().context_commitment != context || frame.header().plane != SealedControlPlane::AgentInternal {
+        if frame.header().context_commitment != context
+            || frame.header().plane != SealedControlPlane::AgentInternal
+        {
             return Err(DirectChildInfoSendError::InvalidFrame);
         }
         Ok(Some(if receipt_only {
@@ -102,9 +119,18 @@ impl<'a> BrokerChildInfoSender<'a> {
         cancellation: &ConnectCancellation,
         current_grant: impl Fn() -> bool + Sync,
     ) -> Result<(), DirectChildInfoSendError> {
-        SignedChildInfoReceipt::decode(receipt).map_err(|_| DirectChildInfoSendError::InvalidFrame)?;
-        self.exchange(Operation::Settle, receipt, context, timeout, cancellation, current_grant)
-            .await.map(|_| ())
+        SignedChildInfoReceipt::decode(receipt)
+            .map_err(|_| DirectChildInfoSendError::InvalidFrame)?;
+        self.exchange(
+            Operation::Settle,
+            receipt,
+            context,
+            timeout,
+            cancellation,
+            current_grant,
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn exchange(
@@ -124,18 +150,30 @@ impl<'a> BrokerChildInfoSender<'a> {
             return Err(GrantUnavailable);
         }
         let request = request(operation, &mailbox, argument)?;
-        let mut connection = self.0.connect(
-            operation.path().as_bytes(), &context, deadline, cancellation,
-        ).await.map_err(BeforeSend)?;
+        let mut connection = self
+            .0
+            .connect(
+                operation.path().as_bytes(),
+                &context,
+                deadline,
+                cancellation,
+            )
+            .await
+            .map_err(BeforeSend)?;
         preflight(deadline, cancellation).map_err(BeforeSend)?;
         if !current_grant() {
             return Err(GrantUnavailable);
         }
         let send = async {
-            let response = connection.send_request(request).await.map_err(|_| OutcomeUncertain)?;
+            let response = connection
+                .send_request(request)
+                .await
+                .map_err(|_| OutcomeUncertain)?;
             let result = match (operation, response.status()) {
                 (Operation::Fetch | Operation::Settle, StatusCode::NO_CONTENT) => {
-                    read_exact(response, 0).await.map_err(|_| OutcomeUncertain)?;
+                    read_exact(response, 0)
+                        .await
+                        .map_err(|_| OutcomeUncertain)?;
                     None
                 }
                 (Operation::Fetch, StatusCode::OK) => {
@@ -143,14 +181,22 @@ impl<'a> BrokerChildInfoSender<'a> {
                         return Err(OutcomeUncertain);
                     }
                     let mime = response.headers().get(header::CONTENT_TYPE);
-                    let receipt_only = mime == Some(&HeaderValue::from_static(
-                        INTERNAL_CHILD_INFO_BROKER_PROOF_SOURCE_CONTENT_TYPE,
-                    ));
-                    if !receipt_only && mime != Some(&HeaderValue::from_static(INTERNAL_SEALED_CHILD_INFO_CONTENT_TYPE)) {
+                    let receipt_only = mime
+                        == Some(&HeaderValue::from_static(
+                            INTERNAL_CHILD_INFO_BROKER_PROOF_SOURCE_CONTENT_TYPE,
+                        ));
+                    if !receipt_only
+                        && mime
+                            != Some(&HeaderValue::from_static(
+                                INTERNAL_SEALED_CHILD_INFO_CONTENT_TYPE,
+                            ))
+                    {
                         return Err(OutcomeUncertain);
                     }
                     let body = Limited::new(response.into_body(), MAX_SEALED_CONTROL_FRAME_BYTES)
-                        .collect().await.map_err(|_| OutcomeUncertain)?;
+                        .collect()
+                        .await
+                        .map_err(|_| OutcomeUncertain)?;
                     if body.trailers().is_some() {
                         return Err(OutcomeUncertain);
                     }
@@ -213,11 +259,13 @@ pub(super) fn request(
     wire.extend_from_slice(argument);
     Request::post(operation.path())
         .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, INTERNAL_CHILD_INFO_BROKER_CONTENT_TYPE)
+        .header(
+            header::CONTENT_TYPE,
+            INTERNAL_CHILD_INFO_BROKER_CONTENT_TYPE,
+        )
         .body(full_body(wire))
         .map_err(|_| DirectChildInfoSendError::InvalidFrame)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -225,8 +273,7 @@ mod tests {
 
     #[tokio::test]
     async fn receipt_queries_send_only_the_mailbox_and_ciphertext_digest()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let mailbox = [9; 32];
         let ciphertext = b"the exact retained ciphertext";
         let request = receipt_query(&mailbox, ciphertext)?;

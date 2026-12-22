@@ -990,7 +990,12 @@ async fn exact_http_dispatch_rechecks_revocation_after_async_admission() -> Test
     let store = InMemoryStateStore::new();
     let result = tokio::time::timeout(
         TIMEOUT,
-        run_turn(&mut session, backend.as_ref(), &store, TurnInput::user(USER)),
+        run_turn(
+            &mut session,
+            backend.as_ref(),
+            &store,
+            TurnInput::user(USER),
+        ),
     )
     .await
     .map_err(ctx("guarded request deadline"))?;
@@ -1041,7 +1046,12 @@ async fn revoked_context_is_not_replayed_to_a_same_origin_redirect() -> TestResu
         socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /v1/changed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
         Ok::<(), TestError>(())
     };
-    let run = run_turn(&mut session, backend.as_ref(), &store, TurnInput::user(USER));
+    let run = run_turn(
+        &mut session,
+        backend.as_ref(),
+        &store,
+        TurnInput::user(USER),
+    );
     let (served, result) = tokio::time::timeout(TIMEOUT, async { tokio::join!(serve, run) })
         .await
         .map_err(ctx("redirect fixture deadline"))?;

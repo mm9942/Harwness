@@ -451,7 +451,11 @@ impl HoldStore {
                 reason: "current hold state has not been persisted",
             });
         }
-        Ok(state.holds.iter().find(|hold| &hold.target.path == path).cloned())
+        Ok(state
+            .holds
+            .iter()
+            .find(|hold| &hold.target.path == path)
+            .cloned())
     }
 
     // Die Sperre um den Stand.

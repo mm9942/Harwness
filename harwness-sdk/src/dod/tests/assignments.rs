@@ -3,7 +3,8 @@ use super::*;
 fn assigned(source: &str) -> Result<DodSnapshot, Box<dyn std::error::Error>> {
     let raw = evidence(source)?;
     let visit = DodSourceIdentity(harw_types::SessionId::new());
-    let mut snapshot = DodSnapshot::from_wire(raw.into_assignment_view()?, &visit, None, None, false);
+    let mut snapshot =
+        DodSnapshot::from_wire(raw.into_assignment_view()?, &visit, None, None, false);
     snapshot.assignments_supported = true;
     Ok(snapshot)
 }

@@ -44,14 +44,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-mod projects;
-mod read_ops;
 #[cfg(unix)]
 pub mod personal_uia;
 #[cfg(unix)]
 mod personal_uia_presentation;
 #[cfg(unix)]
 mod personal_uia_runtime;
+mod projects;
+mod read_ops;
 #[cfg(unix)]
 pub use personal_uia_presentation::CatalogPersonalUiaPresentation;
 #[cfg(unix)]
@@ -62,8 +62,8 @@ use harw_authority::FileWriteScope;
 use harw_core::{AgentSession, ModelProvider, StateStore, TranscriptStateStore};
 use harw_registry_defaults::{IdentityOverrides, RegistryProfile};
 use harw_runtime::{
-    AssemblyContributor, EntryKind, ModelSource, RuntimeAssembly, RuntimeNarrowing, RuntimeSpec, RuntimeStores,
-    permissions_for_tier,
+    AssemblyContributor, EntryKind, ModelSource, RuntimeAssembly, RuntimeNarrowing, RuntimeSpec,
+    RuntimeStores, permissions_for_tier,
 };
 use harw_session_driver::{CoreDriverConfig, CoreTurnDriver, DriverBridgeError};
 use harw_session_host::driver::ExecutionAdmission;
@@ -151,9 +151,8 @@ pub mod ext {
     pub use harw_extension_api::ToolProvider;
     pub use harw_runtime::{AssemblyContributor, AssemblyInputs, AssemblyParts, RuntimeResult};
     pub use harw_tools::{
-        FunctionToolSpec, JsonSchema, JsonSchemaType, ToolCall, ToolExecutionContext,
-        ToolExecutor, ToolExecutorFuture, ToolName, ToolOutput, ToolSpec, ToolsError,
-        serde_json,
+        FunctionToolSpec, JsonSchema, JsonSchemaType, ToolCall, ToolExecutionContext, ToolExecutor,
+        ToolExecutorFuture, ToolName, ToolOutput, ToolSpec, ToolsError, serde_json,
     };
 }
 
@@ -206,7 +205,12 @@ pub struct ToolSurface {
 /// A [`RuntimeSpec`] without overrides (no embedded agent, no child backend,
 /// no mode, agent, effort, approval or model override).
 #[must_use]
-pub fn runtime_spec(entry: EntryKind, home: &Path, cwd: &Path, principal: Principal) -> RuntimeSpec {
+pub fn runtime_spec(
+    entry: EntryKind,
+    home: &Path,
+    cwd: &Path,
+    principal: Principal,
+) -> RuntimeSpec {
     RuntimeSpec {
         entry,
         home: home.to_path_buf(),
@@ -364,7 +368,11 @@ impl LocalCoreFactory {
             principal,
             ..self.base_spec.clone()
         };
-        if let Some(cwd) = self.session_cwd.as_ref().and_then(|resolve| resolve(session_id)) {
+        if let Some(cwd) = self
+            .session_cwd
+            .as_ref()
+            .and_then(|resolve| resolve(session_id))
+        {
             spec.cwd = cwd;
         }
         let mut builder = RuntimeAssembly::builder(spec)
@@ -382,10 +390,11 @@ impl LocalCoreFactory {
                 write_scope: self.rights.write_scope.clone(),
                 registry_profile: RegistryProfile::Full,
                 identity: IdentityOverrides::default(),
-                permissions: permissions_for_tier(admission.map_or(
-                    self.rights.tier,
-                    |admission| self.rights.tier.min(admission.maximum_tier()),
-                )),
+                permissions: permissions_for_tier(
+                    admission.map_or(self.rights.tier, |admission| {
+                        self.rights.tier.min(admission.maximum_tier())
+                    }),
+                ),
                 workspace_root: self.rights.workspace_root.clone(),
             });
         for contributor in &self.contributors {
@@ -623,7 +632,9 @@ pub fn agent_library(layers: &[PathBuf]) -> Vec<harw_protocol::session_wire::Age
             active: active.as_deref() == Some(entry.name.as_str()),
         })
         .collect();
-    rows.sort_by(|a, b| (a.source.as_str(), a.name.as_str()).cmp(&(b.source.as_str(), b.name.as_str())));
+    rows.sort_by(|a, b| {
+        (a.source.as_str(), a.name.as_str()).cmp(&(b.source.as_str(), b.name.as_str()))
+    });
     rows
 }
 
@@ -760,7 +771,9 @@ impl LocalHost {
         if let Some(index) = &index {
             let index = Arc::clone(index);
             factory = factory.with_session_cwd(Arc::new(move |id: &SessionId| {
-                harw_session_host::ProfileIndex::workdir(&*index, id).ok().flatten()
+                harw_session_host::ProfileIndex::workdir(&*index, id)
+                    .ok()
+                    .flatten()
             }));
         }
         let read_ops = embedded_phone.then(|| {
@@ -770,12 +783,10 @@ impl LocalHost {
                 factory.session_cwd.clone(),
             )
         });
-        let driver = CoreTurnDriver::with_factory(
-            CoreDriverConfig::new(sessions_root),
-            Arc::new(factory),
-        )
-        .and_then(|driver| driver.with_media_root(&config.home.join("media")))
-        .map_err(|error| LocalHostError::Setup(format!("session driver: {error}")))?;
+        let driver =
+            CoreTurnDriver::with_factory(CoreDriverConfig::new(sessions_root), Arc::new(factory))
+                .and_then(|driver| driver.with_media_root(&config.home.join("media")))
+                .map_err(|error| LocalHostError::Setup(format!("session driver: {error}")))?;
         let mut host_config = HostConfig::new(host_state_dir);
         host_config.defer_empty_local_chat_runtime = embedded_phone;
         let host = match index {
@@ -811,7 +822,9 @@ impl LocalHost {
         let library: harw_session_host::overview::AgentLibrary =
             Arc::new(move || agent_library(&library_layers));
         host.install_overview(Arc::new(harw_session_host::overview::Overview::new(
-            Some(Arc::new(harw_session_store::JobStore::new(&config.state_dir))),
+            Some(Arc::new(harw_session_store::JobStore::new(
+                &config.state_dir,
+            ))),
             Some(library),
         )))
         .map_err(|error| LocalHostError::Host(error.to_string()))?;
@@ -983,10 +996,7 @@ mod tests {
         assert_eq!(identity.actor, owner.actor());
         assert_eq!(identity.label, "local-phone:owner");
         assert!(identity.tenant.is_none());
-        assert_eq!(
-            LocalOwner::for_uid(7, PermissionTier::Operator).id,
-            "uid:7"
-        );
+        assert_eq!(LocalOwner::for_uid(7, PermissionTier::Operator).id, "uid:7");
         Ok(())
     }
 
@@ -1216,7 +1226,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archive_import_adapter_uses_the_actual_local_writer_without_opening_a_session() -> TestResult {
+    async fn archive_import_adapter_uses_the_actual_local_writer_without_opening_a_session()
+    -> TestResult {
         use harw_session_host::driver::TurnDriver as _;
         let temp = tempfile::tempdir()?;
         let config = config_in(temp.path())?;
@@ -1232,18 +1243,28 @@ mod tests {
         assert_eq!(driver.archive_published_head(&session)?, None);
         let mut history = harw_core::ConversationHistory::new();
         history.push_user_text("offline fixture");
-        factory.archive_state_store().ok_or("factory omitted its writer")?.save_history(&session, &history).await?;
-        assert_eq!(driver.archive_published_head(&session)?.map(std::num::NonZeroU64::get), Some(3));
+        factory
+            .archive_state_store()
+            .ok_or("factory omitted its writer")?
+            .save_history(&session, &history)
+            .await?;
+        assert_eq!(
+            driver
+                .archive_published_head(&session)?
+                .map(std::num::NonZeroU64::get),
+            Some(3)
+        );
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn session_files_reach_the_model_as_bounded_user_data_and_survive_restart() -> TestResult {
-        use harw_protocol::{SessionFrame, SessionEvent, StreamProfile, TurnEvent};
+    async fn session_files_reach_the_model_as_bounded_user_data_and_survive_restart() -> TestResult
+    {
         use harw_protocol::session_wire::{
             AttachParams, FileBeginParams, FileChunkParams, FileFinishParams, FileReadParams,
             SubmitImage, SubmitParams, SubmitResult, features,
         };
+        use harw_protocol::{SessionEvent, SessionFrame, StreamProfile, TurnEvent};
         use std::sync::{Mutex, mpsc};
         use std::time::Duration;
         use tokio::sync::Notify;
@@ -1276,7 +1297,10 @@ mod tests {
         #[derive(Default)]
         struct Capture(std::sync::Mutex<Vec<harw_core::ModelMessage>>);
         impl ModelProvider for Capture {
-            fn respond<'a>(&'a self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+            fn respond<'a>(
+                &'a self,
+                request: harw_core::ModelRequest,
+            ) -> harw_core::ModelFuture<'a> {
                 Box::pin(async move {
                     *self.0.lock().expect("capture request") = request.history.to_model_messages();
                     Ok(harw_core::ModelResponse::text("done"))
@@ -1299,30 +1323,84 @@ mod tests {
             Some(temp.path().join("projects")),
         )?;
         let port = host.connect_owner()?;
-        let hello = HelloParams { features: vec![features::SESSION_FILES_V1.into()], ..hello() };
-        assert!(port.hello(hello.clone()).await?.features.contains(&features::SESSION_FILES_V1.to_owned()));
+        let hello = HelloParams {
+            features: vec![features::SESSION_FILES_V1.into()],
+            ..hello()
+        };
+        assert!(
+            port.hello(hello.clone())
+                .await?
+                .features
+                .contains(&features::SESSION_FILES_V1.to_owned())
+        );
         // Keep the assembly gate closed through both acknowledgements. The
         // host may still yield while persisting the new session and attachments.
-        let id = tokio::time::timeout(Duration::from_secs(15), port.create(CreateParams::default()))
-            .await
-            .map_err(|_| "creating an empty chat waited for the blocked runtime")??
-            .session_id;
-        assert!(port.list().await?.iter().any(|session| session.session_id == id));
-        let attach = AttachParams { session_id: id.clone(), from: None, profile: StreamProfile::Full, tail_items: 200 };
+        let id = tokio::time::timeout(
+            Duration::from_secs(15),
+            port.create(CreateParams::default()),
+        )
+        .await
+        .map_err(|_| "creating an empty chat waited for the blocked runtime")??
+        .session_id;
+        assert!(
+            port.list()
+                .await?
+                .iter()
+                .any(|session| session.session_id == id)
+        );
+        let attach = AttachParams {
+            session_id: id.clone(),
+            from: None,
+            profile: StreamProfile::Full,
+            tail_items: 200,
+        };
         let (ack, mut frames) = port.attach(attach.clone()).await?;
         // The 4-byte UTF-8 scalar starts one byte before the excerpt limit.
         let samples = [
-            ("notes.txt", 4099, "c472ef6d81c2aec586cc97894641d46a81bf0672b65f0231e1ba9b7152645a1b", "YWJj".repeat(1365) + "8J+SoQ=="),
-            ("app.apk", 18, "259e360a7265fddd009c7d38cef5525ee72c93a60caa3d3917c7ea5d7c642ed5", "UEsDBGJpbmFyeS1zZWNyZXQA".into()),
-            ("invalid.txt", 19, "cd084d29cd958f4d27458166f622f15faa01fe747e990df2c02ba0b407ecc34b", "dW5kZWNvZGFibGUtc2VjcmV0/w==".into()),
+            (
+                "notes.txt",
+                4099,
+                "c472ef6d81c2aec586cc97894641d46a81bf0672b65f0231e1ba9b7152645a1b",
+                "YWJj".repeat(1365) + "8J+SoQ==",
+            ),
+            (
+                "app.apk",
+                18,
+                "259e360a7265fddd009c7d38cef5525ee72c93a60caa3d3917c7ea5d7c642ed5",
+                "UEsDBGJpbmFyeS1zZWNyZXQA".into(),
+            ),
+            (
+                "invalid.txt",
+                19,
+                "cd084d29cd958f4d27458166f622f15faa01fe747e990df2c02ba0b407ecc34b",
+                "dW5kZWNvZGFibGUtc2VjcmV0/w==".into(),
+            ),
         ];
         let mut refs = Vec::new();
         for (name, size_bytes, digest, data) in &samples {
-            let start = port.file_begin(FileBeginParams { session_id: id.clone(), name: name.to_string(),
-                mime: "application/octet-stream".into(), size_bytes: *size_bytes, sha256: digest.to_string() }).await?;
-            port.file_chunk(FileChunkParams { session_id: id.clone(), file_id: start.file_id.clone(),
-                offset: 0, data_b64: data.clone() }).await?;
-            refs.push(port.file_finish(FileFinishParams { session_id: id.clone(), file_id: start.file_id }).await?);
+            let start = port
+                .file_begin(FileBeginParams {
+                    session_id: id.clone(),
+                    name: name.to_string(),
+                    mime: "application/octet-stream".into(),
+                    size_bytes: *size_bytes,
+                    sha256: digest.to_string(),
+                })
+                .await?;
+            port.file_chunk(FileChunkParams {
+                session_id: id.clone(),
+                file_id: start.file_id.clone(),
+                offset: 0,
+                data_b64: data.clone(),
+            })
+            .await?;
+            refs.push(
+                port.file_finish(FileFinishParams {
+                    session_id: id.clone(),
+                    file_id: start.file_id,
+                })
+                .await?,
+            );
         }
         let submit = port.submit(SubmitParams {
             session_id: id.clone(),
@@ -1349,8 +1427,9 @@ mod tests {
             let mut saw_reply = false;
             while let Some(frame) = frames.next().await? {
                 match frame.frame {
-                    SessionFrame::Session(SessionEvent::SessionError { message, .. }) =>
-                        return Err::<(), Box<dyn std::error::Error + Send + Sync>>(message.into()),
+                    SessionFrame::Session(SessionEvent::SessionError { message, .. }) => {
+                        return Err::<(), Box<dyn std::error::Error + Send + Sync>>(message.into());
+                    }
                     SessionFrame::Turn(TurnEvent::ItemAdded {
                         item: harw_protocol::TurnItem::AssistantMessage(message),
                         ..
@@ -1370,13 +1449,21 @@ mod tests {
                 }
             }
             Err("no completed file turn".into())
-        }).await??;
+        })
+        .await??;
         {
             let messages = model.0.lock().map_err(|_| "capture poisoned")?;
-            let (user, images) = messages.iter().find_map(|m| match m {
-                harw_core::ModelMessage::User { text, images } if text.contains("notes.txt") => Some((text, images)),
-                _ => None,
-            }).ok_or("model did not receive user file data")?;
+            let (user, images) = messages
+                .iter()
+                .find_map(|m| match m {
+                    harw_core::ModelMessage::User { text, images }
+                        if text.contains("notes.txt") =>
+                    {
+                        Some((text, images))
+                    }
+                    _ => None,
+                })
+                .ok_or("model did not receive user file data")?;
             assert!(user.contains("Read the attached notes"));
             assert_eq!(images.len(), 1);
             assert!(images[0].bytes().is_some());
@@ -1399,15 +1486,26 @@ mod tests {
         let message = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(frame) = history.next().await? {
                 if let SessionFrame::Turn(TurnEvent::ItemAdded {
-                    item: harw_protocol::TurnItem::UserMessage(message), ..
-                }) = frame.frame { return Ok::<_, harw_protocol::PortError>(message); }
+                    item: harw_protocol::TurnItem::UserMessage(message),
+                    ..
+                }) = frame.frame
+                {
+                    return Ok::<_, harw_protocol::PortError>(message);
+                }
             }
             Err(harw_protocol::PortError::NotFound)
-        }).await??;
+        })
+        .await??;
         assert_eq!(message.files, refs);
         for (index, sample) in samples.iter().enumerate() {
-            let original = port.file_read(FileReadParams { session_id: id.clone(),
-                item_id: message.id.clone(), attachment_index: index as u32, offset: 0 }).await?;
+            let original = port
+                .file_read(FileReadParams {
+                    session_id: id.clone(),
+                    item_id: message.id.clone(),
+                    attachment_index: index as u32,
+                    offset: 0,
+                })
+                .await?;
             assert_eq!(original.file, refs[index]);
             assert_eq!(original.data_b64, sample.3);
         }

@@ -33,10 +33,10 @@ pub use child_info::{
     ChildInfoAllocation, ChildInfoDestination, SealedMessageSigner, SignedChildInfo,
     authenticate_child_info, seal_child_info,
 };
-#[cfg(all(unix, feature = "onion"))]
-pub(crate) use child_info_outbox::VerifiedTerminalReceipt;
 #[cfg(all(unix, any(feature = "onion", test)))]
 pub(crate) use child_info_outbox::PostAcknowledgement;
+#[cfg(all(unix, feature = "onion"))]
+pub(crate) use child_info_outbox::VerifiedTerminalReceipt;
 #[cfg(unix)]
 pub use child_info_outbox::{
     SealedChildInfoExternalFloor, SealedChildInfoOutbox, SealedChildInfoOutboxCheckpoint,
@@ -49,13 +49,15 @@ pub use child_info_receipt::{
 #[cfg(unix)]
 pub use replay::{
     ChildInfoEvidence, ChildInfoJournal, ChildInfoJournalReview, ChildInfoRejection,
-    ChildInfoTranscriptReference, EndpointApproval, EndpointApprovalPin, EndpointApprovalReview, PendingChildInfo,
-    SealedDeliveryCheckpoint, SealedDeliveryError, SealedDeliveryLedger, SealedDeliveryStore,
+    ChildInfoTranscriptReference, EndpointApproval, EndpointApprovalPin, EndpointApprovalReview,
+    PendingChildInfo, SealedDeliveryCheckpoint, SealedDeliveryError, SealedDeliveryLedger,
+    SealedDeliveryStore,
 };
 #[cfg(unix)]
 pub use sealed::{
     AuthenticatedSealedControl, PreparedSealedControl, SealedControlOpenError,
-    SealedControlPlaintext, SealedRecipientKey, authenticate_sealed_control, prepare_sealed_control,
+    SealedControlPlaintext, SealedRecipientKey, authenticate_sealed_control,
+    prepare_sealed_control,
 };
 
 /// Scope of a pinned endpoint issuer and its admitted records.
@@ -514,17 +516,31 @@ mod tests {
         let archive_signer = SealedMessageSigner::from_seed(NonZeroU32::MIN, &[0x23; 32])?;
         let confirmed = ChildInfoEvidence::Transcript(reference.clone());
         let proof = ledger.retained_child_info_receipt(
-            wire, &confirmed, &destination, &archive_signer, 121,
+            wire,
+            &confirmed,
+            &destination,
+            &archive_signer,
+            121,
         )?;
         ledger.retire_child_info_ciphertext(&reference, 121)?;
-        assert!(ledger.retained_child_info_receipt(
-            wire, &confirmed, &destination, &wrong_key, 121,
-        ).is_err());
+        assert!(
+            ledger
+                .retained_child_info_receipt(wire, &confirmed, &destination, &wrong_key, 121,)
+                .is_err()
+        );
         let mut unrelated = reference.clone();
         unrelated.result_digest = ContentDigest::of(b"changed result");
-        assert!(ledger.retained_child_info_receipt(
-            wire, &ChildInfoEvidence::Transcript(unrelated), &destination, &archive_signer, 121,
-        ).is_err());
+        assert!(
+            ledger
+                .retained_child_info_receipt(
+                    wire,
+                    &ChildInfoEvidence::Transcript(unrelated),
+                    &destination,
+                    &archive_signer,
+                    121,
+                )
+                .is_err()
+        );
         assert_eq!(
             child_info_receipt::verify_child_info_receipt(&proof, wire, &destination, 162)?,
             SealedChildInfoOutcome::Consumed
@@ -562,7 +578,11 @@ mod tests {
         let wrong_delivery = SealedChildInfo::delivery_id_for(&child, &parent, [0x89; 16])
             .map_err(|_| "other operation")?;
         assert_eq!(outbox.ready_message_for(&delivery, None)?, [0x90; 16]);
-        assert!(outbox.ready_message_for(&wrong_delivery, Some([0x90; 16])).is_err());
+        assert!(
+            outbox
+                .ready_message_for(&wrong_delivery, Some([0x90; 16]))
+                .is_err()
+        );
         let recovered = SealedChildInfoOutbox::reopen(&outbox_dir, &outbox_floor, scope)?;
         assert_eq!(recovered.ready_message_for(&delivery, None)?, [0x90; 16]);
         assert_eq!(recovered.ready_frame()?, pending);
@@ -607,8 +627,14 @@ mod tests {
             SealedChildInfoOutboxStatus::Uncertain
         );
         assert!(reopened.ready_frame().is_err());
-        assert_eq!(reopened.ready_message_id(), Err(SealedDeliveryError::Uncertain));
-        assert_eq!(reopened.ready_message_for(&delivery, None), Err(SealedDeliveryError::Uncertain));
+        assert_eq!(
+            reopened.ready_message_id(),
+            Err(SealedDeliveryError::Uncertain)
+        );
+        assert_eq!(
+            reopened.ready_message_for(&delivery, None),
+            Err(SealedDeliveryError::Uncertain)
+        );
         assert!(reopened.discard_expired_unsent(161).is_err());
         let recipient_signer = SealedMessageSigner::from_seed(NonZeroU32::MIN, &[0x23; 32])?;
         let next_authenticated = authenticate_child_info(&next, &destination, 122)?;
@@ -654,20 +680,41 @@ mod tests {
         );
         // The second reservation advanced the floor. The original signed
         // reply remains authoritative through that advance and slot retirement.
-        assert_eq!(ledger.retained_child_info_receipt(
-            wire, &confirmed, &destination, &recipient_signer, 162,
-        )?, proof);
+        assert_eq!(
+            ledger.retained_child_info_receipt(
+                wire,
+                &confirmed,
+                &destination,
+                &recipient_signer,
+                162,
+            )?,
+            proof
+        );
         let rejected = ChildInfoEvidence::Rejected(rejection);
         let receipt = ledger.retained_child_info_receipt(
-            &next, &rejected, &destination, &recipient_signer, 162,
+            &next,
+            &rejected,
+            &destination,
+            &recipient_signer,
+            162,
         )?;
         drop(ledger);
-        let mount = || SealedDeliveryLedger::reopen(
-            &root.path().join("journal"), &root.path().join("floor"), scope,
-        );
+        let mount = || {
+            SealedDeliveryLedger::reopen(
+                &root.path().join("journal"),
+                &root.path().join("floor"),
+                scope,
+            )
+        };
         let ledger = mount()?;
         let replay = |frame: &[u8], evidence: &ChildInfoEvidence, now| {
-            ledger.retained_child_info_receipt(frame, evidence, &destination, &recipient_signer, now)
+            ledger.retained_child_info_receipt(
+                frame,
+                evidence,
+                &destination,
+                &recipient_signer,
+                now,
+            )
         };
         assert_eq!(replay(wire, &confirmed, 163)?, proof);
         assert_eq!(replay(&next, &rejected, 164)?, receipt);
@@ -691,7 +738,11 @@ mod tests {
         assert!(!active.exists());
         {
             use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
-            let mut file = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(active)?;
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(active)?;
             file.write_all(&original)?;
             file.sync_all()?;
         }

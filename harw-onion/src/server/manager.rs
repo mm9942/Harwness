@@ -77,7 +77,11 @@ impl OnionCandidateReservation {
         &self.0.inventory.entries[self.0.index].spec
     }
 
-    pub fn start<P, H, F>(self, progress: P, handler: H) -> Result<OnionCandidatePublisher, OnionError>
+    pub fn start<P, H, F>(
+        self,
+        progress: P,
+        handler: H,
+    ) -> Result<OnionCandidatePublisher, OnionError>
     where
         P: FnMut(&BootstrapProgress) + Clone + Send + 'static,
         H: Fn(AcceptedOnionStream) -> F + Clone + Send + Sync + 'static,
@@ -97,7 +101,11 @@ impl OnionCandidateReservation {
             progress,
             handler,
         );
-        Ok(OnionCandidatePublisher { supervisor, claim, reservation })
+        Ok(OnionCandidatePublisher {
+            supervisor,
+            claim,
+            reservation,
+        })
     }
 }
 
@@ -180,9 +188,10 @@ impl OnionCandidatePublisher {
     /// turn reserved so a recovering supervisor can publish the route again.
     /// Drop any borrowed supervisor status before calling this method.
     pub fn promote_if_current(&self, publication: &OnionPublication) -> Result<bool, OnionError> {
-        let reservation = self.reservation.upgrade().ok_or_else(|| {
-            config_error("candidate publisher no longer owns its reservation")
-        })?;
+        let reservation = self
+            .reservation
+            .upgrade()
+            .ok_or_else(|| config_error("candidate publisher no longer owns its reservation"))?;
         if !promote_claim(&self.claim, publication, &self.status())? {
             return Ok(false);
         }
@@ -364,12 +373,19 @@ impl OnionServiceManager {
         if candidate.config.expected_locator.is_some()
             || candidate.config.virtual_port != predecessor.locator().port()
         {
-            return Err(config_error("candidate provisioning requires a fresh identity on the enrolled port"));
+            return Err(config_error(
+                "candidate provisioning requires a fresh identity on the enrolled port",
+            ));
         }
         let entry = ValidatedSpec::validate_storage(candidate, self.0.limits)?;
-        let inventory = Self(Arc::new(Inventory { entries: vec![entry], limits: self.0.limits }));
+        let inventory = Self(Arc::new(Inventory {
+            entries: vec![entry],
+            limits: self.0.limits,
+        }));
         let reservation = inventory.reserve_candidate(predecessor, high_water)?;
-        *reservation.candidate_turn.lock()
+        *reservation
+            .candidate_turn
+            .lock()
             .map_err(|_| config_error("candidate turn could not be retained"))? = Some(turn);
         Ok(OnionCandidateReservation(reservation))
     }
@@ -446,7 +462,9 @@ impl OnionServiceManager {
         }
         let inventory = if entry.spec.config.expected_locator.is_none() {
             if predecessor.is_none() || index != 0 || self.0.entries.len() != 1 {
-                return Err(config_error("identity generation requires a live candidate turn"));
+                return Err(config_error(
+                    "identity generation requires a live candidate turn",
+                ));
             }
             entry.verify_storage()?;
             let mut spec = entry.spec.clone();
@@ -457,7 +475,10 @@ impl OnionServiceManager {
             for running in active.iter() {
                 prepared.require_distinct_transport(&running.inventory.entries[running.index])?;
             }
-            Arc::new(Inventory { entries: vec![prepared], limits: self.0.limits })
+            Arc::new(Inventory {
+                entries: vec![prepared],
+                limits: self.0.limits,
+            })
         } else {
             self.0.clone()
         };
@@ -479,10 +500,7 @@ impl OnionServiceManager {
 }
 
 impl ValidatedSpec {
-    fn validate(
-        spec: OnionServiceSpec,
-        limits: OnionAggregateLimits,
-    ) -> Result<Self, OnionError> {
+    fn validate(spec: OnionServiceSpec, limits: OnionAggregateLimits) -> Result<Self, OnionError> {
         let config = &spec.config;
         let Some(locator) = config.expected_locator.as_ref() else {
             return Err(OnionError::Identity(
@@ -626,11 +644,7 @@ mod tests {
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
     static TEST_RESERVATIONS: Mutex<()> = Mutex::new(());
 
-    fn spec(
-        path: &Path,
-        id: &str,
-        plane: OnionPlane,
-    ) -> TestResult<OnionServiceSpec> {
+    fn spec(path: &Path, id: &str, plane: OnionPlane) -> TestResult<OnionServiceSpec> {
         let path = path.join(id);
         let mut config = OnionServerConfig::new(path.join("state"), path.join("cache"));
         for dir in [&config.state_dir, &config.cache_dir] {
@@ -750,8 +764,11 @@ mod tests {
             std::fs::DirBuilder::new().mode(0o700).create(path)?;
         }
         let reserve = |spec| {
-            let turn = OnionCandidateTurn { _permit: CANDIDATE_TURN.try_acquire()
-                .map_err(|_| config_error("test turn unavailable"))? };
+            let turn = OnionCandidateTurn {
+                _permit: CANDIDATE_TURN
+                    .try_acquire()
+                    .map_err(|_| config_error("test turn unavailable"))?,
+            };
             manager.provision_candidate_with_turn(turn, &current, LocatorGeneration::FIRST, spec)
         };
         assert!(reserve(candidate.clone()).is_err());
@@ -760,8 +777,14 @@ mod tests {
         candidate.config.limits.max_circuits = 24;
         let prepared = reserve(candidate.clone())?;
         assert!(CANDIDATE_TURN.try_acquire().is_err());
-        assert_ne!(prepared.spec().config.expected_locator, client.config.expected_locator);
-        assert_eq!(OnionServer::stored_identity(&candidate.config)?, prepared.spec().config.expected_locator);
+        assert_ne!(
+            prepared.spec().config.expected_locator,
+            client.config.expected_locator
+        );
+        assert_eq!(
+            OnionServer::stored_identity(&candidate.config)?,
+            prepared.spec().config.expected_locator
+        );
         drop(prepared);
         assert!(reserve(candidate).is_err());
         Ok(())

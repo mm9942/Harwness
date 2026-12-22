@@ -19,9 +19,7 @@ use harw_protocol::session_wire::{
     AgentDefinition, CommandEffect, CommandRunResult, JobDetail, JobHistoryEntry, JobRow,
     JobsListParams, JobsListResult, MAX_OVERVIEW_ROWS,
 };
-use harw_session_store::{
-    CancelRequest, JobListQuery, JobStore, RetryRequest, SessionStoreError,
-};
+use harw_session_store::{CancelRequest, JobListQuery, JobStore, RetryRequest, SessionStoreError};
 use harw_types::{ApprovalActor, TenantId, WorkId};
 use jiff::Timestamp;
 
@@ -44,10 +42,19 @@ const SPEC_MAX_LINES: usize = 24;
 const OUTPUT_TAIL_CHARS: usize = 2_000;
 /// Keys of the job input that never appear in the summary.
 const SECRET_HINTS: &[&str] = &[
-    "secret", "token", "password", "passwd", "auth", "credential", "env", "key",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "auth",
+    "credential",
+    "env",
+    "key",
 ];
 /// Input keys tried (in order) for the row title.
-const TITLE_KEYS: &[&str] = &["title", "name", "task", "goal", "summary", "prompt", "command"];
+const TITLE_KEYS: &[&str] = &[
+    "title", "name", "task", "goal", "summary", "prompt", "command",
+];
 /// Input keys tried (in order) for the session link.
 const SESSION_KEYS: &[&str] = &[
     "session_id",
@@ -82,7 +89,10 @@ impl Overview {
     /// The agent library rows; empty without a source.
     #[must_use]
     pub fn library(&self) -> Vec<AgentDefinition> {
-        self.library.as_ref().map(|library| library()).unwrap_or_default()
+        self.library
+            .as_ref()
+            .map(|library| library())
+            .unwrap_or_default()
     }
 
     /// `jobs.list`: the visible jobs, newest first, filtered by state.
@@ -94,8 +104,12 @@ impl Overview {
         tenant: Option<&TenantId>,
         params: &JobsListParams,
     ) -> Result<JobsListResult, HostError> {
-        self.job_table(tenant, params, harw_types::ContentDigest::of(b"local overview"))
-            .map(|table| table.snapshot)
+        self.job_table(
+            tenant,
+            params,
+            harw_types::ContentDigest::of(b"local overview"),
+        )
+        .map(|table| table.snapshot)
     }
 
     pub(crate) fn job_table(
@@ -106,7 +120,10 @@ impl Overview {
     ) -> Result<JobTable, HostError> {
         let Some(store) = &self.jobs else {
             return Ok(JobTable {
-                snapshot: JobsListResult { jobs: Vec::new(), truncated: false },
+                snapshot: JobsListResult {
+                    jobs: Vec::new(),
+                    truncated: false,
+                },
                 cursors: Vec::new(),
             });
         };
@@ -142,8 +159,14 @@ impl Overview {
         rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.work_id.cmp(&b.1.work_id)));
         let truncated = rows.len() > limit;
         rows.truncate(limit);
-        let (jobs, cursors) = rows.into_iter().map(|(_, row, cursor)| (row, cursor)).unzip();
-        Ok(JobTable { snapshot: JobsListResult { jobs, truncated }, cursors })
+        let (jobs, cursors) = rows
+            .into_iter()
+            .map(|(_, row, cursor)| (row, cursor))
+            .unzip();
+        Ok(JobTable {
+            snapshot: JobsListResult { jobs, truncated },
+            cursors,
+        })
     }
 
     /// `jobs.get`: spec summary, status history and output tail of one job.
@@ -299,7 +322,12 @@ fn kind_label(kind: &JobKind) -> String {
 }
 
 fn first_line(text: &str, max: usize) -> String {
-    text.lines().next().unwrap_or("").chars().take(max).collect()
+    text.lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(max)
+        .collect()
 }
 
 fn text_of(value: &serde_json::Value, max: usize) -> Option<String> {
@@ -427,7 +455,11 @@ fn history_of(record: &StoredJob) -> Vec<JobHistoryEntry> {
     let mut history = vec![JobHistoryEntry {
         at_ms: millis(record.submitted_at),
         event: "submitted".to_owned(),
-        detail: Some(format!("{} · Versuche {}", kind_label(&record.job.kind), record.job.attempts)),
+        detail: Some(format!(
+            "{} · Versuche {}",
+            kind_label(&record.job.kind),
+            record.job.attempts
+        )),
     }];
     if let Some(lease) = &record.lease {
         history.push(JobHistoryEntry {

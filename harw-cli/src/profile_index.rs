@@ -26,8 +26,7 @@ use harw_protocol::session_wire::{PageParams, ProjectSummary, ProjectsParams};
 use harw_session_host::HostError;
 use harw_session_host::index::{
     ProfileIndex, ProfilePage, ProfileRow, ProfileSessionSelection, ProjectPage, ResolvedProject,
-    ThreadOrigin,
-    decode_cursor, encode_cursor,
+    ThreadOrigin, decode_cursor, encode_cursor,
 };
 use harw_session_store::{TranscriptStore, meta};
 use harw_types::SessionId;
@@ -84,7 +83,9 @@ impl FileSig {
     fn updated_at(self, saved: &meta::SessionMeta) -> Timestamp {
         let opened = saved.last_opened_at;
         let modified = Timestamp::try_from(self.modified).unwrap_or(opened);
-        modified.max(opened).max(saved.last_activity_at.unwrap_or(opened))
+        modified
+            .max(opened)
+            .max(saved.last_activity_at.unwrap_or(opened))
     }
 }
 
@@ -117,14 +118,17 @@ struct Scan {
 impl Scan {
     fn stage(&mut self, rank: i64, id: &SessionId, saved: meta::SessionMeta) {
         if self.staged.len() > MAX_LIMIT {
-            if self.staged.first_key_value().is_some_and(|((ms, key), _)| {
-                (*ms, key.as_str()) >= (rank, id.as_str())
-            }) {
+            if self
+                .staged
+                .first_key_value()
+                .is_some_and(|((ms, key), _)| (*ms, key.as_str()) >= (rank, id.as_str()))
+            {
                 return;
             }
             self.staged.pop_first();
         }
-        self.staged.insert((rank, id.as_str().to_owned()), Box::new(saved));
+        self.staged
+            .insert((rank, id.as_str().to_owned()), Box::new(saved));
     }
 }
 
@@ -215,7 +219,9 @@ impl FsProfileIndex {
         let mut cache = self.lock();
         let mut ids = Vec::with_capacity(cache.entries.len());
         for item in dir.flatten() {
-            let Ok(mut name) = item.file_name().into_string() else { continue };
+            let Ok(mut name) = item.file_name().into_string() else {
+                continue;
+            };
             let Some(stem) = name.strip_suffix(JSONL_SUFFIX) else {
                 continue;
             };
@@ -240,17 +246,14 @@ impl FsProfileIndex {
         Ok(out)
     }
 
-    fn scan_cold_parallel(
-        &self,
-        cache: &mut Cache,
-        ids: &[SessionId],
-        defer: bool,
-    ) -> Scan {
+    fn scan_cold_parallel(&self, cache: &mut Cache, ids: &[SessionId], defer: bool) -> Scan {
         let (first, second) = ids.split_at(ids.len() / 2);
         // The worker has a disjoint cache while both halves read the same profile.
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new().spawn_scoped(scope, || {
-                let mut worker_cache = Cache { entries: HashMap::with_capacity(second.len()) };
+                let mut worker_cache = Cache {
+                    entries: HashMap::with_capacity(second.len()),
+                };
                 let entries = self.refresh_batch(&mut worker_cache, second.iter().cloned(), defer);
                 (worker_cache, entries)
             });
@@ -394,12 +397,16 @@ impl FsProfileIndex {
         if let Some(purpose) = opening.purpose {
             let archived = staged
                 .map(|saved| *saved)
-                .or_else(|| meta::load_for_catalog(&self.sessions_root, id).ok().flatten())
+                .or_else(|| {
+                    meta::load_for_catalog(&self.sessions_root, id)
+                        .ok()
+                        .flatten()
+                })
                 .is_some_and(|saved| saved.archived);
             let updated_at = Timestamp::try_from(sig.modified).unwrap_or(Timestamp::UNIX_EPOCH);
             let row = ProfileRow::system_metadata(id.clone(), updated_at, archived, purpose);
-            let visible = row.is_some()
-                && self.options.since.is_none_or(|since| updated_at >= since);
+            let visible =
+                row.is_some() && self.options.since.is_none_or(|since| updated_at >= since);
             return Entry {
                 jsonl_sig: sig,
                 meta_sig,
@@ -410,10 +417,9 @@ impl FsProfileIndex {
                 visible,
             };
         }
-        let Ok(session_meta) = staged.map_or_else(
-            || meta::peek(&self.sessions_root, id),
-            |saved| Ok(*saved),
-        ) else {
+        let Ok(session_meta) =
+            staged.map_or_else(|| meta::peek(&self.sessions_root, id), |saved| Ok(*saved))
+        else {
             return Entry {
                 jsonl_sig: sig,
                 meta_sig,
@@ -486,11 +492,18 @@ impl FsProfileIndex {
         if selection != ProfileSessionSelection::Ordinary {
             return complete();
         }
-        let Scan { entries, mut staged } = self.scan_candidates(true)?;
+        let Scan {
+            entries,
+            mut staged,
+        } = self.scan_candidates(true)?;
         let mut candidates = Vec::with_capacity(entries.len());
         for (index, (id, entry)) in entries.iter().enumerate() {
             let rank = entry.deferred_rank.or_else(|| {
-                entry.row.as_ref().filter(|_| entry.visible).map(|row| row.updated_at.as_millisecond())
+                entry
+                    .row
+                    .as_ref()
+                    .filter(|_| entry.visible)
+                    .map(|row| row.updated_at.as_millisecond())
             });
             if let Some(rank) = rank {
                 candidates.push((rank, id.as_str(), index));
@@ -501,17 +514,24 @@ impl FsProfileIndex {
         let mut ranked = BinaryHeap::from(candidates);
         let mut rows = Vec::with_capacity(wanted.min(entries.len()));
         let mut cache = self.lock();
-        while rows.len() < wanted && let Some((rank, _, index)) = ranked.pop() {
+        while rows.len() < wanted
+            && let Some((rank, _, index)) = ranked.pop()
+        {
             let (id, cached) = &entries[index];
             // Another scan can refresh a classified row too while the heap is built.
-            if !cache.entries.get(id).is_some_and(|live| Arc::ptr_eq(live, cached)) {
+            if !cache
+                .entries
+                .get(id)
+                .is_some_and(|live| Arc::ptr_eq(live, cached))
+            {
                 drop(cache);
                 return complete();
             }
             let checked;
             let entry = if cached.deferred_rank.is_some() {
                 let saved = staged.remove(&(rank, id.as_str().to_owned()));
-                checked = Arc::new(self.build_entry(id, cached.jsonl_sig, cached.meta_sig, None, saved));
+                checked =
+                    Arc::new(self.build_entry(id, cached.jsonl_sig, cached.meta_sig, None, saved));
                 if self.signatures(id) != Some((cached.jsonl_sig, cached.meta_sig)) {
                     // A concurrent writer invalidated ordering. Rebuild once
                     // through the normal complete path without retrying a scan loop.
@@ -523,7 +543,11 @@ impl FsProfileIndex {
             } else {
                 cached
             };
-            let Some(row) = entry.row.as_ref().filter(|row| entry.visible && selection.allows(row)) else {
+            let Some(row) = entry
+                .row
+                .as_ref()
+                .filter(|row| entry.visible && selection.allows(row))
+            else {
                 continue;
             };
             if row.updated_at.as_millisecond() != rank {
@@ -735,10 +759,20 @@ impl ProfileIndex for FsProfileIndex {
 
     fn page(&self, params: &PageParams) -> Result<ProfilePage, HostError> {
         let selection = ProfileSessionSelection::from_page(params)?;
-        let cursor = params.cursor.as_deref().map(|cursor| {
-            decode_cursor(cursor).ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))
-        }).transpose()?;
-        let needle = params.query.as_deref().unwrap_or_default().trim().to_lowercase();
+        let cursor = params
+            .cursor
+            .as_deref()
+            .map(|cursor| {
+                decode_cursor(cursor)
+                    .ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))
+            })
+            .transpose()?;
+        let needle = params
+            .query
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
         let limit = clamp_limit(params.limit);
         // Verify one extra visible row before issuing a continuation cursor.
         let mut rows = self.list_rows(selection, limit + 1, |row| {
@@ -757,8 +791,12 @@ impl ProfileIndex for FsProfileIndex {
                     return false;
                 }
             }
-            needle.is_empty() || row.title.to_lowercase().contains(&needle)
-                || row.first_message.as_deref().is_some_and(|text| text.to_lowercase().contains(&needle))
+            needle.is_empty()
+                || row.title.to_lowercase().contains(&needle)
+                || row
+                    .first_message
+                    .as_deref()
+                    .is_some_and(|text| text.to_lowercase().contains(&needle))
         })?;
         let has_more = rows.len() > limit;
         rows.truncate(limit);
@@ -784,7 +822,9 @@ impl ProfileIndex for FsProfileIndex {
     }
 
     fn newest(&self, limit: usize) -> Result<Vec<ProfileRow>, HostError> {
-        self.list_rows(ProfileSessionSelection::Ordinary, limit, |row| !row.archived)
+        self.list_rows(ProfileSessionSelection::Ordinary, limit, |row| {
+            !row.archived
+        })
     }
 
     fn resolve_project(&self, project_key: &str) -> Result<Option<ResolvedProject>, HostError> {
@@ -821,21 +861,38 @@ impl ProfileIndex for FsProfileIndex {
         true
     }
 
-    fn resolve_existing_project(&self, project_key: &str) -> Result<Option<ResolvedProject>, HostError> {
+    fn resolve_existing_project(
+        &self,
+        project_key: &str,
+    ) -> Result<Option<ResolvedProject>, HostError> {
         if project_key.is_empty() {
             return Ok(None);
         }
         let mut selected_root: Option<PathBuf> = None;
         for (_, entry) in self.scan()? {
-            let Some(row) = entry.row.as_ref().filter(|row| entry.visible && !row.archived) else { continue };
+            let Some(row) = entry
+                .row
+                .as_ref()
+                .filter(|row| entry.visible && !row.archived)
+            else {
+                continue;
+            };
             if row.project_key.as_deref() != Some(project_key) {
                 continue;
             }
-            let Some(root) = entry.project_root.as_deref() else { continue };
-            let Ok(canonical) = std::fs::canonicalize(root) else { return Ok(None) };
-            if !canonical.is_dir() || canonical.as_path() != root || !self.within_share_roots(&canonical)
+            let Some(root) = entry.project_root.as_deref() else {
+                continue;
+            };
+            let Ok(canonical) = std::fs::canonicalize(root) else {
+                return Ok(None);
+            };
+            if !canonical.is_dir()
+                || canonical.as_path() != root
+                || !self.within_share_roots(&canonical)
                 || harw_home::project::project_key(&canonical) != project_key
-                || selected_root.as_ref().is_some_and(|current| current != &canonical)
+                || selected_root
+                    .as_ref()
+                    .is_some_and(|current| current != &canonical)
             {
                 return Ok(None);
             }
@@ -979,9 +1036,9 @@ mod tests {
     use std::error::Error;
     use std::time::{Duration, Instant};
 
+    use harw_session_store::SessionPurpose;
     use harw_session_store::record::{RecordKind, TranscriptRecord};
     use harw_session_store::store::TranscriptStore;
-    use harw_session_store::SessionPurpose;
     use harw_types::ThreadRef;
 
     use super::*;
@@ -1070,21 +1127,35 @@ mod tests {
         let index = open(root.path());
         let rows = all(&index)?;
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().any(|row| row.session_id.as_str() == "dream-looking-title"));
-        assert!(rows.iter().any(|row| row.session_id.as_str() == "regular-user-session"));
+        assert!(
+            rows.iter()
+                .any(|row| row.session_id.as_str() == "dream-looking-title")
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.session_id.as_str() == "regular-user-session")
+        );
         assert!(index.row(&internal)?.is_none());
-        assert_eq!(index.projects(&ProjectsParams::default())?.projects[0].session_count, 2);
+        assert_eq!(
+            index.projects(&ProjectsParams::default())?.projects[0].session_count,
+            2
+        );
         Ok(())
     }
 
     #[test]
-    fn dream_opt_in_accepts_only_typed_or_exact_legacy_provenance_before_pagination() -> TestResult {
+    fn dream_opt_in_accepts_only_typed_or_exact_legacy_provenance_before_pagination() -> TestResult
+    {
         let root = tempfile::tempdir()?;
         let disk = TranscriptStore::new(root.path());
         let typed = SessionId::from_str("typed-dream");
         disk.ensure_session_purpose(&typed, &ThreadRef::from_str("typed"), SessionPurpose::Dream)?;
         let other = SessionId::from_str("typed-internal");
-        disk.ensure_session_purpose(&other, &ThreadRef::from_str("typed"), SessionPurpose::Internal)?;
+        disk.ensure_session_purpose(
+            &other,
+            &ThreadRef::from_str("typed"),
+            SessionPurpose::Internal,
+        )?;
         let legacy = SessionId::from_str("dream-20261123T193501-2");
         let lookalike = SessionId::from_str("dream-20261123T193502");
         let fake_content = SessionId::from_str("dream-20261123T193503");
@@ -1094,37 +1165,67 @@ mod tests {
         );
         for (id, thread, text) in [
             (&legacy, format!("gateway-dream:{legacy}"), prompt.as_str()),
-            (&lookalike, format!("gateway-dream:{legacy}"), prompt.as_str()),
-            (&fake_content, format!("gateway-dream:{fake_content}"), "ordinary user content"),
+            (
+                &lookalike,
+                format!("gateway-dream:{legacy}"),
+                prompt.as_str(),
+            ),
+            (
+                &fake_content,
+                format!("gateway-dream:{fake_content}"),
+                "ordinary user content",
+            ),
         ] {
             let record = TranscriptRecord::new(
-                id.clone(), ThreadRef::from_str(thread), 0, Timestamp::now(), RecordKind::Item,
+                id.clone(),
+                ThreadRef::from_str(thread),
+                0,
+                Timestamp::now(),
+                RecordKind::Item,
                 serde_json::json!({
                     "type": "user_message", "id": "first",
                     "content": [{"type": "text", "text": text}],
                 }),
             );
             disk.append(&record)?;
-            write_meta(root.path(), id.as_str(), &Spec { title: Some("Dream"), ..visible_spec() })?;
+            write_meta(
+                root.path(),
+                id.as_str(),
+                &Spec {
+                    title: Some("Dream"),
+                    ..visible_spec()
+                },
+            )?;
         }
         let index = open(root.path());
-        let defaults = index.page(&PageParams { limit: Some(2), ..PageParams::default() })?;
+        let defaults = index.page(&PageParams {
+            limit: Some(2),
+            ..PageParams::default()
+        })?;
         assert_eq!(defaults.rows.len(), 2);
         assert!(defaults.next_cursor.is_none());
         assert!(defaults.rows.iter().all(|row| !row.is_dream()));
         assert!(index.row(&typed)?.is_none());
         assert!(index.row(&legacy)?.is_none());
         assert_eq!(index.newest(200)?.len(), 2);
-        assert_eq!(index.projects(&ProjectsParams::default())?.projects[0].session_count, 2);
+        assert_eq!(
+            index.projects(&ProjectsParams::default())?.projects[0].session_count,
+            2
+        );
 
         let mut cursor = None;
         let mut rows = Vec::new();
         loop {
             let next = index.page(&PageParams {
-                limit: Some(1), include_dreams: true, cursor, ..PageParams::default()
+                limit: Some(1),
+                include_dreams: true,
+                cursor,
+                ..PageParams::default()
             })?;
             rows.extend(next.rows);
-            let Some(next) = next.next_cursor else { break; };
+            let Some(next) = next.next_cursor else {
+                break;
+            };
             assert!(rows.len() < 5, "page cursor did not advance");
             cursor = Some(next);
         }
@@ -1132,10 +1233,16 @@ mod tests {
         assert_eq!(dreams.len(), 2);
         assert!(dreams.iter().any(|row| row.session_id == typed));
         assert!(dreams.iter().any(|row| row.session_id == legacy));
-        assert!(dreams.iter().all(|row| row.first_message.is_none() && row.title == "Dream"));
+        assert!(
+            dreams
+                .iter()
+                .all(|row| row.first_message.is_none() && row.title == "Dream")
+        );
         assert!(!rows.iter().any(|row| row.session_id == other));
         let project = index.page(&PageParams {
-            project_key: Some(String::new()), include_dreams: true, ..PageParams::default()
+            project_key: Some(String::new()),
+            include_dreams: true,
+            ..PageParams::default()
         })?;
         assert!(project.rows.iter().all(|row| !row.is_dream()));
         Ok(())
@@ -1147,56 +1254,115 @@ mod tests {
         let root = tempfile::tempdir()?;
         let store = TranscriptStore::new(root.path());
         let categories = [
-            ("typed-dream", SessionPurpose::Dream, SystemSessionCategory::Dream),
-            ("typed-diary", SessionPurpose::Diary, SystemSessionCategory::Diary),
-            ("typed-ledger", SessionPurpose::Ledger, SystemSessionCategory::Ledger),
-            ("typed-reconciliation", SessionPurpose::MemoryReconciliation,
-                SystemSessionCategory::MemoryReconciliation),
-            ("typed-workbench", SessionPurpose::AutomaticWorkbench,
-                SystemSessionCategory::AutomaticWorkbench),
+            (
+                "typed-dream",
+                SessionPurpose::Dream,
+                SystemSessionCategory::Dream,
+            ),
+            (
+                "typed-diary",
+                SessionPurpose::Diary,
+                SystemSessionCategory::Diary,
+            ),
+            (
+                "typed-ledger",
+                SessionPurpose::Ledger,
+                SystemSessionCategory::Ledger,
+            ),
+            (
+                "typed-reconciliation",
+                SessionPurpose::MemoryReconciliation,
+                SystemSessionCategory::MemoryReconciliation,
+            ),
+            (
+                "typed-workbench",
+                SessionPurpose::AutomaticWorkbench,
+                SystemSessionCategory::AutomaticWorkbench,
+            ),
         ];
         for (id, purpose, _) in categories {
-            store.ensure_session_purpose(&SessionId::from_str(id), &ThreadRef::from_str("fixture-system"), purpose)?;
+            store.ensure_session_purpose(
+                &SessionId::from_str(id),
+                &ThreadRef::from_str("fixture-system"),
+                purpose,
+            )?;
         }
         let generic = SessionId::from_str("unclassified-internal");
-        store.ensure_session_purpose(&generic, &ThreadRef::from_str("fixture-internal"), SessionPurpose::Internal)?;
+        store.ensure_session_purpose(
+            &generic,
+            &ThreadRef::from_str("fixture-internal"),
+            SessionPurpose::Internal,
+        )?;
         let future = TranscriptRecord::new(
-            SessionId::from_str("future-internal"), ThreadRef::from_str("fixture-future"),
-            0, Timestamp::now(), RecordKind::Lifecycle,
+            SessionId::from_str("future-internal"),
+            ThreadRef::from_str("fixture-future"),
+            0,
+            Timestamp::now(),
+            RecordKind::Lifecycle,
             serde_json::json!({"marker": "harw_session_purpose", "version": 1, "purpose": "future"}),
         );
         store.append(&future)?;
         for index in 0..7 {
-            write_session(root.path(), &format!("regular-{index}"), &Spec { title: Some("Diary"), ..visible_spec() })?;
+            write_session(
+                root.path(),
+                &format!("regular-{index}"),
+                &Spec {
+                    title: Some("Diary"),
+                    ..visible_spec()
+                },
+            )?;
         }
         let index = open(root.path());
         let ordinary = index.page(&PageParams::default())?;
         assert_eq!(ordinary.rows.len(), 7);
         assert!(ordinary.rows.iter().all(|row| !row.is_system()));
-        let old = index.page(&PageParams { include_dreams: true, ..PageParams::default() })?;
+        let old = index.page(&PageParams {
+            include_dreams: true,
+            ..PageParams::default()
+        })?;
         assert_eq!(old.rows.len(), 8);
         assert_eq!(old.rows.iter().filter(|row| row.is_system()).count(), 1);
         let mut seen = Vec::new();
         let mut cursor = None;
         loop {
             let page = index.page(&PageParams {
-                include_system: true, limit: Some(2), cursor, ..PageParams::default()
+                include_system: true,
+                limit: Some(2),
+                cursor,
+                ..PageParams::default()
             })?;
-            assert!(page.rows.iter().all(|row| row.first_message.is_none() && row.is_system()));
+            assert!(
+                page.rows
+                    .iter()
+                    .all(|row| row.first_message.is_none() && row.is_system())
+            );
             seen.extend(page.rows);
-            let Some(next) = page.next_cursor else { break; };
+            let Some(next) = page.next_cursor else {
+                break;
+            };
             assert!(seen.len() < 5, "System cursor did not advance");
             cursor = Some(next);
         }
         assert_eq!(seen.len(), categories.len());
         for (id, _, category) in categories {
-            assert!(seen.iter().any(|row| row.session_id.as_str() == id && row.system_category() == Some(category)));
+            assert!(seen.iter().any(
+                |row| row.session_id.as_str() == id && row.system_category() == Some(category)
+            ));
             assert!(index.row(&SessionId::from_str(id))?.is_none());
         }
-        assert_eq!(index.projects(&ProjectsParams::default())?.projects[0].session_count, 7);
-        assert!(index.page(&PageParams {
-            include_system: true, project_key: Some("system".into()), ..PageParams::default()
-        }).is_err());
+        assert_eq!(
+            index.projects(&ProjectsParams::default())?.projects[0].session_count,
+            7
+        );
+        assert!(
+            index
+                .page(&PageParams {
+                    include_system: true,
+                    project_key: Some("system".into()),
+                    ..PageParams::default()
+                })
+                .is_err()
+        );
         Ok(())
     }
 
@@ -1250,9 +1416,20 @@ mod tests {
         let root = temp.path();
         let store = TranscriptStore::new(root);
         let hidden = SessionId::from_str("z-hidden");
-        store.ensure_session_purpose(&hidden, &ThreadRef::from_str("typed"), SessionPurpose::Internal)?;
+        store.ensure_session_purpose(
+            &hidden,
+            &ThreadRef::from_str("typed"),
+            SessionPurpose::Internal,
+        )?;
         write_meta(root, hidden.as_str(), &visible_spec())?;
-        write_session(root, "y-archived", &Spec { archived: true, ..visible_spec() })?;
+        write_session(
+            root,
+            "y-archived",
+            &Spec {
+                archived: true,
+                ..visible_spec()
+            },
+        )?;
         write_session(root, "x-empty", &Spec::default())?;
         for id in ["a-active", "b-deferred", "c-next", "d-first"] {
             write_session(root, id, &visible_spec())?;
@@ -1265,11 +1442,17 @@ mod tests {
         for item in std::fs::read_dir(root)? {
             let path = item?.path();
             if path.extension().is_some_and(|ext| ext == "jsonl") {
-                std::fs::OpenOptions::new().write(true).open(path)?.set_modified(stamp)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)?
+                    .set_modified(stamp)?;
             }
         }
         let index = open(root);
-        let page = index.page(&PageParams { limit: Some(1), ..PageParams::default() })?;
+        let page = index.page(&PageParams {
+            limit: Some(1),
+            ..PageParams::default()
+        })?;
         assert_eq!(page.rows[0].session_id, active);
         assert!(page.next_cursor.is_some());
         let later = SessionId::from_str("b-deferred");
@@ -1277,17 +1460,33 @@ mod tests {
             let cache = index.lock();
             let entry = cache.entries.get(&later).ok_or("candidate missing")?;
             assert!(entry.deferred_rank.is_some() && entry.row.is_none() && !entry.visible);
-            assert!(cache.entries.get(&hidden).is_some_and(|entry| entry.row.is_none()));
+            assert!(
+                cache
+                    .entries
+                    .get(&hidden)
+                    .is_some_and(|entry| entry.row.is_none())
+            );
         }
-        let row = index.row(&later)?.ok_or("row lookup did not classify candidate")?;
+        let row = index
+            .row(&later)?
+            .ok_or("row lookup did not classify candidate")?;
         assert_eq!(row.origin, ThreadOrigin::Cli);
         let next = index.page(&PageParams {
-            cursor: page.next_cursor, limit: Some(3), ..PageParams::default()
+            cursor: page.next_cursor,
+            limit: Some(3),
+            ..PageParams::default()
         })?;
-        let ids: Vec<_> = next.rows.iter().map(|row| row.session_id.as_str()).collect();
+        let ids: Vec<_> = next
+            .rows
+            .iter()
+            .map(|row| row.session_id.as_str())
+            .collect();
         assert_eq!(ids, ["d-first", "c-next", "b-deferred"]);
         assert!(next.next_cursor.is_none());
-        assert_eq!(index.projects(&ProjectsParams::default())?.projects[0].session_count, 4);
+        assert_eq!(
+            index.projects(&ProjectsParams::default())?.projects[0].session_count,
+            4
+        );
         Ok(())
     }
 
@@ -1304,7 +1503,9 @@ mod tests {
         invalid["turns"] = serde_json::json!(-1);
         std::fs::write(&sidecar, serde_json::to_vec(&invalid)?)?;
         for (name, seconds) in [("older", 1_700_000_000), ("derived", 1_600_000_000)] {
-            std::fs::OpenOptions::new().write(true).open(root.join(format!("{name}.jsonl")))?
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join(format!("{name}.jsonl")))?
                 .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))?;
         }
         let rows = open(root).newest(1)?;
@@ -1342,7 +1543,9 @@ mod tests {
             }
             let index = open(root);
             assert_eq!(index.newest(1)?[0].session_id.as_str(), "other");
-            let row = index.row(&id)?.ok_or("lost the transcript behind an invalid sidecar")?;
+            let row = index
+                .row(&id)?
+                .ok_or("lost the transcript behind an invalid sidecar")?;
             assert!(row.first_message.is_none() && row.project_key.is_none());
             assert!(index.workdir(&id)?.is_none());
             assert_eq!(std::fs::read(path)?, bytes);
@@ -1384,8 +1587,10 @@ mod tests {
         for id in ["a-changed", "z-first"] {
             write_session(root, id, &visible_spec())?;
             for suffix in [".jsonl", ".meta.json"] {
-                std::fs::OpenOptions::new().write(true)
-                    .open(root.join(format!("{id}{suffix}")))?.set_modified(stamp)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(root.join(format!("{id}{suffix}")))?
+                    .set_modified(stamp)?;
             }
         }
         let id = SessionId::from_str("a-changed");
@@ -1398,7 +1603,10 @@ mod tests {
         let data = serde_json::to_vec(&next)?;
         assert_eq!(bytes.len(), data.len());
         std::fs::write(&replacement, data)?;
-        std::fs::OpenOptions::new().write(true).open(&replacement)?.set_modified(stamp)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)?
+            .set_modified(stamp)?;
 
         // Change the next candidate deterministically after both were ranked.
         let swapped = std::cell::Cell::new(false);
@@ -1593,10 +1801,16 @@ mod tests {
         let id = SessionId::from_str("same");
         let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         write_meta(root, id.as_str(), &visible_spec())?;
-        for (thread, expected) in [("cli-session:test", ThreadOrigin::Cli), ("web:abcdefghijkl", ThreadOrigin::Web)] {
+        for (thread, expected) in [
+            ("cli-session:test", ThreadOrigin::Cli),
+            ("web:abcdefghijkl", ThreadOrigin::Web),
+        ] {
             let path = root.join("replacement");
             std::fs::write(&path, record_line(id.as_str(), thread))?;
-            std::fs::OpenOptions::new().write(true).open(&path)?.set_modified(stamp)?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_modified(stamp)?;
             std::fs::rename(path, root.join("same.jsonl"))?;
             assert_eq!(index.row(&id)?.ok_or("missing row")?.origin, expected);
         }

@@ -500,8 +500,15 @@ fn admission_record(
     token_budget: Option<u64>,
 ) -> Result<StoredJob, OpError> {
     let now = Timestamp::now();
-    build_ready_cycle_job(ctx.sandbox().workspace(), work_id, input, token_budget, now, now)
-        .map_err(|error| OpError::Execution(format!("intent_cycle job: {error}")))
+    build_ready_cycle_job(
+        ctx.sandbox().workspace(),
+        work_id,
+        input,
+        token_budget,
+        now,
+        now,
+    )
+    .map_err(|error| OpError::Execution(format!("intent_cycle job: {error}")))
 }
 
 fn load_cycle_job(
@@ -1024,7 +1031,8 @@ mod tests {
         ObservationCategory, admit_cycle, apply_observations, build_observation,
     };
     use harw_types::{
-        IngressSurface, PermissionTier, Principal, PrincipalKind, SessionId, TenantId, TurnId, WorkspaceId,
+        IngressSurface, PermissionTier, Principal, PrincipalKind, SessionId, TenantId, TurnId,
+        WorkspaceId,
     };
 
     struct Fixture {
@@ -1242,8 +1250,7 @@ mod tests {
         assert_eq!(input.tenant, Some(TenantId::from_str("test-tenant")));
 
         // A job of another tenant, admitted directly into the same store.
-        let mut foreign = admit_fixture_variant(&fx.ctx, input)
-        .map_err(ctx("foreign record"))?;
+        let mut foreign = admit_fixture_variant(&fx.ctx, input).map_err(ctx("foreign record"))?;
         foreign.scope = JobScope::new(
             TenantId::from_str("other-tenant"),
             WorkspaceId::from_str("ws"),
@@ -1279,8 +1286,7 @@ mod tests {
         let id = job_id(&output)?;
         let record = fx.jobs.get(&id).map_err(ctx("job"))?;
         let input = IntentCycleJobInput::from_job(&record).map_err(ctx("input"))?;
-        let mut other = admit_fixture_variant(&fx.ctx, input)
-        .map_err(ctx("other record"))?;
+        let mut other = admit_fixture_variant(&fx.ctx, input).map_err(ctx("other record"))?;
         other.scope = JobScope::new(
             TenantId::from_str("test-tenant"),
             WorkspaceId::from_str("other-ws"),
@@ -1625,9 +1631,7 @@ mod tests {
     ) -> TestResult<WorkId> {
         let record = fx.jobs.get(id).map_err(ctx("job"))?;
         let input = IntentCycleJobInput::from_job(&record).map_err(ctx("input"))?;
-        let mut variant =
-            admit_fixture_variant(&fx.ctx, input)
-                .map_err(ctx("variant record"))?;
+        let mut variant = admit_fixture_variant(&fx.ctx, input).map_err(ctx("variant record"))?;
         variant.scope = JobScope::new(
             TenantId::from_str(tenant),
             WorkspaceId::from_str(workspace),

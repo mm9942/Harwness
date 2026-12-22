@@ -497,17 +497,20 @@ impl NativeBackend<'_> {
         let crate_dir = cache.join(&key);
         let bundle = Bundle::from_artifact(artifact).map_err(CompileError::Bundle)?;
         let persona = crate::artifact_out::requires_persona_ir(&bundle);
-        let generated = native_crate_with_persona(&NativeSpec {
-            flavor,
-            home_name: home_name.map(str::to_owned),
-            binary: binary.to_owned(),
-            definition_id: definition_id.to_owned(),
-            version: version.to_owned(),
-            harw_src: harw_src.clone(),
-            features: features.clone(),
-            transport: bundle.header.transport.map(|manifest| manifest.profile),
-            artifact: artifact.to_bytes(),
-        }, persona);
+        let generated = native_crate_with_persona(
+            &NativeSpec {
+                flavor,
+                home_name: home_name.map(str::to_owned),
+                binary: binary.to_owned(),
+                definition_id: definition_id.to_owned(),
+                version: version.to_owned(),
+                harw_src: harw_src.clone(),
+                features: features.clone(),
+                transport: bundle.header.transport.map(|manifest| manifest.profile),
+                artifact: artifact.to_bytes(),
+            },
+            persona,
+        );
         progress(&format!(
             "generating {} in {}",
             generated.package,

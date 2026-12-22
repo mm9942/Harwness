@@ -5,8 +5,8 @@ use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use harw_types::ContentDigest;
 use crate::WorkId;
+use harw_types::ContentDigest;
 
 /// Starts the current executable in its private local WorkDriver entry point
 /// for one admitted job. The caller checks admission and the workspace binding

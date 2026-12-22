@@ -768,10 +768,21 @@ impl RuleCycle {
                 if let Some(exporter) = exporter.as_deref_mut() {
                     // This is the learned state used by the rule, before
                     // observation of this delta. Never present it as a grant.
-                    let revision = self.listener.as_ref()
-                        .filter(|listener| listener.history().is_primed() && !listener.health().is_degraded())
-                        .filter(|_| delta.events_lost == 0 && delta.evidence.events.iter()
-                            .any(|event| matches!(&event.kind, harw_dod_signals::EventKind::ListenerOpened { .. })))
+                    let revision = self
+                        .listener
+                        .as_ref()
+                        .filter(|listener| {
+                            listener.history().is_primed() && !listener.health().is_degraded()
+                        })
+                        .filter(|_| {
+                            delta.events_lost == 0
+                                && delta.evidence.events.iter().any(|event| {
+                                    matches!(
+                                        &event.kind,
+                                        harw_dod_signals::EventKind::ListenerOpened { .. }
+                                    )
+                                })
+                        })
                         .and_then(|listener| listener.history().to_json().ok())
                         .map(|bytes| harw_types::ContentDigest::of(&bytes));
                     exporter.listener_history_revision(revision);
@@ -1044,7 +1055,9 @@ fn report_findings_with_coverage(
         let complete = coverage_intact && *complete && trigger_events.len() == triggers.len();
         let attested = complete
             && origin.cgroup_kid.is_some_and(|kid| {
-                trigger_events.iter().all(|event| cgroup_kids.attests(event, kid))
+                trigger_events
+                    .iter()
+                    .all(|event| cgroup_kids.attests(event, kid))
             });
         let record_digest = spool_record(
             outputs.spool,
@@ -2434,9 +2447,8 @@ mod tests {
             if let Some(process) = actor.process.as_mut() {
                 process.start_boottime_ns = Some(123_456);
             }
-            actor.cgroup = Some(
-                harw_types::CgroupId::try_from_str(cgroup_path).map_err(ctx("cgroup"))?,
-            );
+            actor.cgroup =
+                Some(harw_types::CgroupId::try_from_str(cgroup_path).map_err(ctx("cgroup"))?);
         }
         let mut kids = CgroupKids::default();
         kids.record(cgroup_path, 42);
@@ -2505,7 +2517,9 @@ mod tests {
         );
         let events = &record.evidence().events;
         assert_eq!(
-            record.complete_trigger_origin().map(|origin| origin.cgroup_kid()),
+            record
+                .complete_trigger_origin()
+                .map(|origin| origin.cgroup_kid()),
             Some(42)
         );
         assert_eq!(
@@ -2521,7 +2535,10 @@ mod tests {
         assert_eq!(observed.config_digest, Some(config));
         assert_eq!(observed.scope_boot.as_deref(), Some(BOOT));
         assert!(observed.process_identity().is_some());
-        assert_eq!(line["evidence_card"]["process"]["start_boottime_ns"], 123_456);
+        assert_eq!(
+            line["evidence_card"]["process"]["start_boottime_ns"],
+            123_456
+        );
         assert_eq!(line["dispatch"]["uid"], 1000);
         assert_eq!(line["dispatch"]["loopback"], false);
         assert!(

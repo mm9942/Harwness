@@ -10,9 +10,9 @@ use harw_protocol::channel::{
     ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE, ASSISTANT_HISTORICAL_RECEIPT_FEATURE,
     ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_OBSERVATION_FEATURE,
     ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE,
-    ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
-    ASSISTANT_SUBMIT_STATUS_FEATURE, ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
-    AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+    ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
+    ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, AssistantPresentationRequest,
+    MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
 use harw_protocol::methods::{METHOD_ASSISTANT_DISCOVERY, METHOD_ASSISTANT_PRESENTATION};
 use harw_protocol::session_wire::{ClientCaps, HelloAck};
@@ -23,8 +23,8 @@ use harw_protocol::uia::{
 use harw_types::NodeId;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{ConnectCancellation, ConnectOptions, RemoteConnection, conn::Effect};
 use crate::assistant_submit_receipt::AssistantReceiptSource;
+use crate::{ConnectCancellation, ConnectOptions, RemoteConnection, conn::Effect};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -78,7 +78,10 @@ impl AssistantPresentationConnection {
             key_fingerprint,
             receipt_source,
             discovery_scope: OnceLock::new(),
-            _managed: Some(ManagedVisit { _lease: lease, _owner: owner }),
+            _managed: Some(ManagedVisit {
+                _lease: lease,
+                _owner: owner,
+            }),
         }
     }
 
@@ -129,12 +132,14 @@ impl AssistantPresentationConnection {
         let query = AssistantPresentationRequest {
             instance_id: expected.key.instance_id.clone(),
         };
-        let snapshot = self.call_assistant(
-            expected,
-            METHOD_ASSISTANT_PRESENTATION,
-            &query,
-            cancellation,
-        ).await?;
+        let snapshot = self
+            .call_assistant(
+                expected,
+                METHOD_ASSISTANT_PRESENTATION,
+                &query,
+                cancellation,
+            )
+            .await?;
         validate_reply(expected, &snapshot)?;
         self.require_live()?;
         Ok(snapshot)
@@ -161,7 +166,8 @@ impl AssistantPresentationConnection {
         Q: Serialize,
         R: DeserializeOwned,
     {
-        self.call_assistant_with_timeout(expected, method, query, READ_TIMEOUT, cancellation).await
+        self.call_assistant_with_timeout(expected, method, query, READ_TIMEOUT, cancellation)
+            .await
     }
 
     pub(crate) async fn call_assistant_with_timeout<Q, R>(
@@ -261,7 +267,8 @@ impl AssistantPresentationConnection {
         previous: &AssistantInstanceRef,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantPresentationSnapshot, PortError> {
-        previous.validate()
+        previous
+            .validate()
             .map_err(|_| PortError::Protocol("invalid selected Assistant reference".into()))?;
         let epoch = NonZeroU64::new(self.coordinator_epoch())
             .filter(|epoch| *epoch > previous.coordinator.epoch)
@@ -318,10 +325,12 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     let mut legacy_features = None;
     let mut without_observations = None;
     let required = match offered.features.as_slice() {
-        [feature] if feature == harw_protocol::channel::ASSISTANT_SETTINGS_FEATURE
-            || feature == harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE
-            || harw_protocol::channel::AssistantReview::from_feature(feature).is_some()
-            || feature == harw_protocol::channel::ASSISTANT_LIFECYCLE_FEATURE => {
+        [feature]
+            if feature == harw_protocol::channel::ASSISTANT_SETTINGS_FEATURE
+                || feature == harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE
+                || harw_protocol::channel::AssistantReview::from_feature(feature).is_some()
+                || feature == harw_protocol::channel::ASSISTANT_LIFECYCLE_FEATURE =>
+        {
             crate::assistant_conversation::SUBMIT_CAPS
         }
         [feature] if feature == harw_protocol::channel::ASSISTANT_CYCLE_START_FEATURE => {
@@ -353,7 +362,9 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
             legacy_features = Some(&offered.features[..1]);
             ClientCaps::OBSERVE
         }
-        [history, submit] if history == ASSISTANT_HISTORY_FEATURE && submit == ASSISTANT_SUBMIT_FEATURE => {
+        [history, submit]
+            if history == ASSISTANT_HISTORY_FEATURE && submit == ASSISTANT_SUBMIT_FEATURE =>
+        {
             crate::assistant_conversation::SUBMIT_CAPS
         }
         [history, part, observed]
@@ -408,7 +419,9 @@ fn require_target(
         || expected.coordinator.key_fingerprint != key_fingerprint
         || expected.coordinator.epoch.get() != epoch
     {
-        return Err(PortError::Denied("selected Assistant coordinator changed".into()));
+        return Err(PortError::Denied(
+            "selected Assistant coordinator changed".into(),
+        ));
     }
     Ok(())
 }
@@ -517,8 +530,7 @@ mod tests {
 
     #[tokio::test]
     async fn presentation_sends_only_selected_id_and_rejects_foreign_owner()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let snapshot = snapshot()?;
         let expected = snapshot.instance.clone();
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
@@ -526,11 +538,17 @@ mod tests {
         let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let task = tokio::spawn(async move {
             let limits = WsLimits::default();
-            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
-            let Inbound::Request(hello) = decode(hello, &limits).map_err(|_| "decode hello")? else {
+            let hello = server
+                .next()
+                .await
+                .ok_or("missing hello")?
+                .map_err(|_| "read hello")?;
+            let Inbound::Request(hello) = decode(hello, &limits).map_err(|_| "decode hello")?
+            else {
                 return Err("expected hello");
             };
-            let params: HelloParams = serde_json::from_value(hello.params).map_err(|_| "hello params")?;
+            let params: HelloParams =
+                serde_json::from_value(hello.params).map_err(|_| "hello params")?;
             assert_eq!(hello.method, harw_protocol::methods::METHOD_SESSION_HELLO);
             assert_eq!(
                 params.features.as_slice(),
@@ -545,24 +563,37 @@ mod tests {
             };
             assert!(negotiated(&ack, &connect_options()));
             let reply = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "ack")?);
-            server.send(encode_response(&reply).map_err(|_| "encode hello ack")?)
-                .await.map_err(|_| "send hello ack")?;
+            server
+                .send(encode_response(&reply).map_err(|_| "encode hello ack")?)
+                .await
+                .map_err(|_| "send hello ack")?;
 
             let mut foreign = snapshot.clone();
             foreign.instance.key.scope.user_id = "another-owner".into();
             for presentation in [snapshot.clone(), foreign, snapshot] {
-                let request = server.next().await.ok_or("missing read")?.map_err(|_| "read query")?;
-                let Inbound::Request(request) = decode(request, &limits).map_err(|_| "decode query")? else {
+                let request = server
+                    .next()
+                    .await
+                    .ok_or("missing read")?
+                    .map_err(|_| "read query")?;
+                let Inbound::Request(request) =
+                    decode(request, &limits).map_err(|_| "decode query")?
+                else {
                     return Err("expected presentation");
                 };
                 assert_eq!(request.method, METHOD_ASSISTANT_PRESENTATION);
-                assert_eq!(request.params, serde_json::json!({"instance_id": "assistant-1"}));
+                assert_eq!(
+                    request.params,
+                    serde_json::json!({"instance_id": "assistant-1"})
+                );
                 let reply = ok_response(
                     request.id,
                     serde_json::to_value(presentation).map_err(|_| "encode presentation")?,
                 );
-                server.send(encode_response(&reply).map_err(|_| "response")?)
-                    .await.map_err(|_| "send presentation")?;
+                server
+                    .send(encode_response(&reply).map_err(|_| "response")?)
+                    .await
+                    .map_err(|_| "send presentation")?;
             }
             held.await.map_err(|_| "client fixture ended")?;
             Ok::<_, &'static str>(())
@@ -574,7 +605,10 @@ mod tests {
         let connection = crate::conn::start(ws, &options, Some(node.clone()), false).await?;
         assert!(negotiated_connection(&connection, &options));
         let channel = AssistantPresentationConnection::new(
-            connection, node, [2; 32], AssistantReceiptSource::fixture(),
+            connection,
+            node,
+            [2; 32],
+            AssistantReceiptSource::fixture(),
         );
         let cancel = ConnectCancellation::new();
         // The server accepted only presentation. Discovery must fail locally,
@@ -598,12 +632,16 @@ mod tests {
             Err(PortError::Protocol(_))
         ));
         assert!(matches!(
-            channel.reauthorize_same_coordinator(&wrong_epoch, &cancel).await,
+            channel
+                .reauthorize_same_coordinator(&wrong_epoch, &cancel)
+                .await,
             Err(PortError::Denied(_))
         ));
         let mut previous = expected.clone();
         previous.coordinator.epoch = NonZeroU64::MIN;
-        let refreshed = channel.reauthorize_same_coordinator(&previous, &cancel).await?;
+        let refreshed = channel
+            .reauthorize_same_coordinator(&previous, &cancel)
+            .await?;
         assert!(refreshed.instance == expected);
         finish.send(()).map_err(|_| "server fixture ended")?;
         task.await??;

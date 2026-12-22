@@ -121,7 +121,10 @@ impl RequestInspector {
 
     #[must_use]
     pub fn is_alias(id: &str) -> bool {
-        id.len() == 16 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        id.len() == 16
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     }
 
     #[must_use]
@@ -130,9 +133,9 @@ impl RequestInspector {
             && inspector::known_role(&self.role)
             && self.model_id.as_deref().is_none_or(Self::is_alias)
             && self.revision.as_deref().is_none_or(Self::is_alias)
-            && [&self.tool_ids, &self.skill_ids].into_iter().all(|ids| {
-                ids.len() <= Self::MAX_IDS && ids.iter().all(|id| Self::is_alias(id))
-            })
+            && [&self.tool_ids, &self.skill_ids]
+                .into_iter()
+                .all(|ids| ids.len() <= Self::MAX_IDS && ids.iter().all(|id| Self::is_alias(id)))
     }
 }
 

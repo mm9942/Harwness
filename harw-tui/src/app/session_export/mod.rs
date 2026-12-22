@@ -265,7 +265,11 @@ pub(super) fn build_export_markdown(app: &ChatApp, opts: &ExportOptions) -> Stri
 /// - `app` (`&ChatApp`): liefert Titel, Projekt-Root, Session-ID und Verlauf.
 /// - `opts` (`&ExportOptions`): Inhaltsauswahl (siehe [`export_request_for_command`]).
 /// - `format` (`ExportOutputFormat`): Markdown oder JSON.
-pub(super) fn build_export(app: &ChatApp, opts: &ExportOptions, format: ExportOutputFormat) -> String {
+pub(super) fn build_export(
+    app: &ChatApp,
+    opts: &ExportOptions,
+    format: ExportOutputFormat,
+) -> String {
     match format {
         ExportOutputFormat::Markdown => build_export_markdown(app, opts),
         ExportOutputFormat::Json => {

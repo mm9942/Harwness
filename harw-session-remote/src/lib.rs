@@ -28,9 +28,9 @@ mod assistant_cycle_start;
 #[cfg(feature = "onion-files")]
 mod assistant_history;
 #[cfg(feature = "onion-files")]
-mod assistant_persona_revision;
-#[cfg(feature = "onion-files")]
 mod assistant_inbox;
+#[cfg(feature = "onion-files")]
+mod assistant_persona_revision;
 #[cfg(feature = "onion-files")]
 pub use assistant_inbox::AssistantInboxConnection;
 #[cfg(feature = "onion-files")]
@@ -48,7 +48,10 @@ pub use assistant_workbench::AssistantWorkbenchConnection;
 #[cfg(feature = "onion-files")]
 mod assistant_review;
 #[cfg(feature = "onion-files")]
-pub use assistant_review::{AssistantLearningConnection, AssistantMemoryConnection, AssistantPlanningConnection, AssistantOutreachConnection, AssistantSchedulingConnection};
+pub use assistant_review::{
+    AssistantLearningConnection, AssistantMemoryConnection, AssistantOutreachConnection,
+    AssistantPlanningConnection, AssistantSchedulingConnection,
+};
 #[cfg(feature = "onion-files")]
 mod assistant_lifecycle;
 #[cfg(feature = "onion-files")]
@@ -57,33 +60,60 @@ mod assistant_settings;
 mod endpoint;
 #[cfg(feature = "onion-files")]
 pub use endpoint::{EndpointConnection, SessionContextConnection};
+#[cfg(feature = "onion")]
+pub mod agent_tools;
 #[cfg(feature = "onion-files")]
 mod assistant_presentation;
 #[cfg(feature = "onion-files")]
 mod assistant_submit_receipt;
 pub mod channel_manager;
-#[cfg(feature = "onion")]
-pub mod rollover;
 pub mod conn;
 mod connector;
 #[cfg(feature = "endpoint-credentials")]
 pub mod endpoint_credentials;
+#[cfg(feature = "operator-command")]
+pub mod operator_command;
 mod owner_status;
 pub mod port;
 mod profile;
 pub mod reconnect;
-#[cfg(feature = "operator-command")]
-pub mod operator_command;
+#[cfg(feature = "onion")]
+pub mod rollover;
 #[cfg(feature = "terminal")]
 pub mod terminal;
-#[cfg(feature = "onion")]
-pub mod agent_tools;
 
 #[cfg(feature = "onion")]
 mod workspace_agent_tools;
-#[cfg(feature = "onion")]
-pub use workspace_agent_tools::{AgentToolConnection, AgentToolTarget};
 pub use alias::{AliasStore, HostAlias};
+#[cfg(feature = "onion-files")]
+pub use assistant_activity::{AssistantActivityConnection, AssistantWorkDriverConnection};
+#[cfg(feature = "onion-files")]
+pub use assistant_conversation::{
+    AssistantConversationConnection, AssistantConversationObservation, AssistantConversationPage,
+    AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitIntent,
+    AssistantSubmitOutcome, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+};
+#[cfg(feature = "onion-files")]
+pub use assistant_cycle_start::AssistantCycleStartConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_history::{
+    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryMessage,
+    AssistantHistoryObservation, AssistantHistoryPage, AssistantHistoryPageWithParts,
+    AssistantHistoryPart, AssistantHistoryPartCursor, AssistantHistoryRole,
+};
+#[cfg(feature = "onion-files")]
+pub use assistant_lifecycle::AssistantLifecycleConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_persona_revision::AssistantPersonaRevisionConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_presentation::AssistantPresentationConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_settings::AssistantSettingsConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_submit_receipt::{
+    AssistantReceiptRecoveryScope, AssistantSubmitReceiptHandle, AssistantSubmitStatus,
+    AssistantSubmitStatusConnection,
+};
 pub use conn::ChannelLiveness;
 #[cfg(feature = "onion-files")]
 #[doc(hidden)]
@@ -94,70 +124,38 @@ pub use conn::{
 };
 #[cfg(feature = "onion-files")]
 pub use conn::{connect_node_files_channel_over, connect_node_onion_over};
+#[cfg(feature = "operator-command")]
+pub use connector::connect_operator_command_over;
+#[cfg(feature = "terminal")]
+pub use connector::connect_terminal_over;
 #[cfg(feature = "onion-files")]
 pub use connector::domain_isolation;
+#[cfg(feature = "onion")]
+pub use connector::rollover::{HandoverSource, ManagedOnionRollover};
+#[cfg(all(feature = "onion-vpn", unix))]
+pub use connector::rollover::{PlatformOnionNetwork, PlatformRolloverCarrier};
 pub use connector::{
     ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectStage, DirectConnector,
     RoutePolicy, connect_pinned_direct,
+};
+#[cfg(feature = "onion-files")]
+pub use connector::{
+    IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_activity_over,
+    connect_assistant_conversation_over, connect_assistant_cycle_start_over,
+    connect_assistant_history_over, connect_assistant_inbox_over, connect_assistant_learning_over,
+    connect_assistant_lifecycle_over, connect_assistant_memory_over,
+    connect_assistant_outreach_over, connect_assistant_permissions_over,
+    connect_assistant_persona_revision_over, connect_assistant_planning_over,
+    connect_assistant_presentation_over, connect_assistant_scheduling_over,
+    connect_assistant_settings_over, connect_assistant_setup_over,
+    connect_assistant_submit_status_over, connect_assistant_work_driver_over,
+    connect_assistant_workbench_over, connect_endpoint_over, connect_onion_channel_over,
 };
 #[cfg(feature = "onion")]
 pub use connector::{
     OnionConnectBudgets, OnionConnector, agent_tool_isolation, connect_agent_tools,
     connect_agent_tools_over,
 };
-#[cfg(feature = "onion-files")]
-pub use assistant_activity::{AssistantActivityConnection, AssistantWorkDriverConnection};
-#[cfg(feature = "onion-files")]
-pub use assistant_conversation::{
-    AssistantConversationConnection, AssistantConversationObservation, AssistantConversationPage, AssistantConversationPageWithParts,
-    AssistantSubmissionError, AssistantSubmitIntent, AssistantSubmitOutcome,
-    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
-};
-#[cfg(feature = "onion-files")]
-pub use assistant_cycle_start::AssistantCycleStartConnection;
-#[cfg(feature = "onion-files")]
-pub use assistant_history::{
-    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryMessage,
-    AssistantHistoryObservation, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
-    AssistantHistoryPartCursor, AssistantHistoryRole,
-};
-#[cfg(feature = "onion-files")]
-pub use assistant_persona_revision::AssistantPersonaRevisionConnection;
-#[cfg(feature = "onion-files")]
-pub use assistant_lifecycle::AssistantLifecycleConnection;
-#[cfg(feature = "onion-files")]
-pub use assistant_settings::AssistantSettingsConnection;
-#[cfg(feature = "onion-files")]
-pub use assistant_presentation::AssistantPresentationConnection;
-#[cfg(feature = "onion-files")]
-pub use assistant_submit_receipt::{
-    AssistantReceiptRecoveryScope, AssistantSubmitReceiptHandle, AssistantSubmitStatus,
-    AssistantSubmitStatusConnection,
-};
-#[cfg(feature = "onion-files")]
-pub use connector::{
-    IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_activity_over, connect_assistant_work_driver_over,
-    connect_assistant_conversation_over, connect_assistant_cycle_start_over,
-    connect_assistant_history_over,
-    connect_assistant_inbox_over, connect_assistant_permissions_over, connect_assistant_persona_revision_over, connect_assistant_presentation_over, connect_assistant_settings_over, connect_assistant_lifecycle_over,
-    connect_assistant_setup_over,
-    connect_assistant_workbench_over,
-    connect_assistant_learning_over,
-    connect_assistant_memory_over,
-    connect_assistant_planning_over,
-    connect_assistant_outreach_over,
-    connect_assistant_scheduling_over,
-    connect_assistant_submit_status_over, connect_endpoint_over,
-    connect_onion_channel_over,
-};
-#[cfg(feature = "operator-command")]
-pub use connector::connect_operator_command_over;
-#[cfg(feature = "terminal")]
-pub use connector::connect_terminal_over;
-#[cfg(feature = "onion")]
-pub use connector::rollover::{HandoverSource, ManagedOnionRollover};
-#[cfg(all(feature = "onion-vpn", unix))]
-pub use connector::rollover::{PlatformOnionNetwork, PlatformRolloverCarrier};
 #[cfg(feature = "onion")]
 pub use harw_onion::OnionClientConfig;
 pub use harw_onion::OnionLocator;
@@ -167,6 +165,8 @@ pub use owner_status::{
 pub use port::RemotePort;
 pub use profile::{ConnectionProfile, OwnerStatusHubProfile, ProfileError};
 pub use reconnect::{BackoffPolicy, ResumeCursors};
+#[cfg(feature = "onion")]
+pub use workspace_agent_tools::{AgentToolConnection, AgentToolTarget};
 
 use harw_protocol::PortError;
 
@@ -201,6 +201,6 @@ impl From<RemoteError> for PortError {
 }
 
 #[cfg(feature = "onion")]
-pub mod internal_probe;
-#[cfg(feature = "onion")]
 pub mod internal;
+#[cfg(feature = "onion")]
+pub mod internal_probe;

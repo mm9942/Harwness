@@ -638,7 +638,9 @@ impl AgentJobSubmitter for RuntimeAgentJobSubmitter {
             let limits = if let Some(dispatch) = self.remote_dispatch.as_ref() {
                 let Some(budget) = dispatch.admit(&recovery, &task) else {
                     let _ = self.spawner.release_child(&child);
-                    return Err(Self::rejection("remote child is outside the current approval"));
+                    return Err(Self::rejection(
+                        "remote child is outside the current approval",
+                    ));
                 };
                 (1, budget)
             } else {

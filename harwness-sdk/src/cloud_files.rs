@@ -67,7 +67,10 @@ impl CloudFilesClient {
         if !owner.matches_profile(&profile.0) {
             return Err(crate::RolloverError::Scope);
         }
-        Ok(Self { profile, carrier: Carrier::Managed(owner) })
+        Ok(Self {
+            profile,
+            carrier: Carrier::Managed(owner),
+        })
     }
 
     /// Start a new independent visit. References and tickets from other
@@ -82,7 +85,10 @@ impl CloudFilesClient {
         let stop = ConnectCancellation::new();
         let port = match &self.carrier {
             Carrier::Context(context) => {
-                let connector = context.onion_connector().await.map_err(|_| CloudFilesError::Unavailable)?;
+                let connector = context
+                    .onion_connector()
+                    .await
+                    .map_err(|_| CloudFilesError::Unavailable)?;
                 self.connect_pinned(connector, options, &stop).await?
             }
             #[cfg(feature = "cloud-files-shared-carrier")]
@@ -135,11 +141,15 @@ impl CloudFilesClient {
     }
 
     async fn connect_pinned(
-        &self, connector: &harw_session_remote::OnionConnector, options: ConnectOptions,
+        &self,
+        connector: &harw_session_remote::OnionConnector,
+        options: ConnectOptions,
         stop: &ConnectCancellation,
     ) -> Result<RemotePort> {
-        Box::pin(connector.connect_files(&self.profile.0, options, stop)).await
-            .map(RemotePort::new).map_err(connect_failure)
+        Box::pin(connector.connect_files(&self.profile.0, options, stop))
+            .await
+            .map(RemotePort::new)
+            .map_err(connect_failure)
     }
 }
 

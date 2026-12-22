@@ -47,9 +47,11 @@ fn personal_session_with_registry(
         },
     });
     let (events, _) = mpsc::unbounded_channel();
-    Ok(AgentSession::new(AgentRole::Assistant, None, registry, events)
-        .with_spawn_context(spawn)
-        .with_activation(activation))
+    Ok(
+        AgentSession::new(AgentRole::Assistant, None, registry, events)
+            .with_spawn_context(spawn)
+            .with_activation(activation),
+    )
 }
 
 #[test]
@@ -85,23 +87,53 @@ async fn personal_compose_skips_provider_ingress_and_keeps_the_legacy_request_pa
         metadata: serde_json::json!({"purposes": ["Execute"], "tools": ["fs.read"]}),
     };
     for (purpose, wording) in [
-        (PersonalTurnPurpose::Converse, "Ordinary conversation needs no work objective"),
+        (
+            PersonalTurnPurpose::Converse,
+            "Ordinary conversation needs no work objective",
+        ),
         (PersonalTurnPurpose::Explain, "Explain the requested topic"),
-        (PersonalTurnPurpose::ExploreIdea, "distinguish possibilities from known facts"),
-        (PersonalTurnPurpose::Draft, "Keep drafts and completed actions distinct"),
-        (PersonalTurnPurpose::Plan, "Approval and execution are separate steps"),
+        (
+            PersonalTurnPurpose::ExploreIdea,
+            "distinguish possibilities from known facts",
+        ),
+        (
+            PersonalTurnPurpose::Draft,
+            "Keep drafts and completed actions distinct",
+        ),
+        (
+            PersonalTurnPurpose::Plan,
+            "Approval and execution are separate steps",
+        ),
     ] {
         let control = TurnControl::new().with_personal_purpose(&session, purpose)?;
         let (request, _) = assemble_round_request(
-            &session, &input, &control, &input.turn_id, &harw_types::TokenUsage::default(), None, None,
+            &session,
+            &input,
+            &control,
+            &input.turn_id,
+            &harw_types::TokenUsage::default(),
+            None,
+            None,
         )
         .await?
         .ok_or(TestError::Missing("personal compose request"))?;
         assert!(request.system_prompt.contains(wording));
-        assert!(request.system_prompt.contains("effects require separate authorization"));
+        assert!(
+            request
+                .system_prompt
+                .contains("effects require separate authorization")
+        );
         assert!(request.system_prompt.contains("one self-contained draft"));
-        assert!(request.system_prompt.contains("Never claim this reply saved a note"));
-        assert!(request.system_prompt.contains(harw_instructions::DATA_BLOCK_NOTICE));
+        assert!(
+            request
+                .system_prompt
+                .contains("Never claim this reply saved a note")
+        );
+        assert!(
+            request
+                .system_prompt
+                .contains(harw_instructions::DATA_BLOCK_NOTICE)
+        );
         for marker in [
             "## Working environment",
             LEGACY_WORKING_DIRECTORY,
@@ -119,10 +151,24 @@ async fn personal_compose_skips_provider_ingress_and_keeps_the_legacy_request_pa
     let legacy = workflow_request(&session).await?;
     assert!(legacy.system_prompt.contains(LEGACY_WORKING_DIRECTORY));
     assert!(legacy.system_prompt.contains(LEGACY_PROJECT_ROOT));
-    assert!(legacy.instruction_fragments.iter().any(|text| text == LEGACY_EXTRA_INSTRUCTION));
+    assert!(
+        legacy
+            .instruction_fragments
+            .iter()
+            .any(|text| text == LEGACY_EXTRA_INSTRUCTION)
+    );
     assert!(legacy.tools.iter().any(|tool| tool.name() == "fs.read"));
-    assert!(legacy.data_block.as_deref().is_some_and(|text| text.contains("fixture")));
-    assert!(!legacy.system_prompt.contains("Ordinary conversation needs no work objective"));
+    assert!(
+        legacy
+            .data_block
+            .as_deref()
+            .is_some_and(|text| text.contains("fixture"))
+    );
+    assert!(
+        !legacy
+            .system_prompt
+            .contains("Ordinary conversation needs no work objective")
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
@@ -145,7 +191,10 @@ async fn personal_compose_rejects_rebinding_and_model_generated_tool_calls() -> 
     }])]);
     let store = crate::state_store::InMemoryStateStore::new();
     let result = run_turn(
-        &mut other, &model, &store, TurnInput::user("Draft a note").with_control(control.clone()),
+        &mut other,
+        &model,
+        &store,
+        TurnInput::user("Draft a note").with_control(control.clone()),
     )
     .await;
     assert!(matches!(result, Err(CoreError::TurnRejected(_))));
@@ -153,7 +202,10 @@ async fn personal_compose_rejects_rebinding_and_model_generated_tool_calls() -> 
     assert!(other.history().is_empty());
 
     let result = run_turn(
-        &mut session, &model, &store, TurnInput::user("Draft a note").with_control(control),
+        &mut session,
+        &model,
+        &store,
+        TurnInput::user("Draft a note").with_control(control),
     )
     .await;
     assert!(matches!(result, Err(CoreError::TurnRejected(_))));
@@ -161,21 +213,28 @@ async fn personal_compose_rejects_rebinding_and_model_generated_tool_calls() -> 
     assert_eq!(requests.len(), 1);
     assert!(requests[0].tools.is_empty());
     assert_eq!(
-        session.history().items().iter()
+        session
+            .history()
+            .items()
+            .iter()
             .filter(|item| matches!(item, TurnItem::UserMessage(_)))
             .count(),
         1,
     );
-    assert!(!session.history().items().iter().any(|item| matches!(
-        item,
-        TurnItem::ToolCall(_) | TurnItem::ToolResult(_),
-    )));
+    assert!(
+        !session
+            .history()
+            .items()
+            .iter()
+            .any(|item| matches!(item, TurnItem::ToolCall(_) | TurnItem::ToolResult(_),))
+    );
     assert_eq!(session.activation().profile(), ToolProfile::Minimal);
     Ok(())
 }
 
 #[tokio::test]
-async fn personal_compose_preserves_the_message_id_and_rejects_reuse_before_the_model() -> TestResult {
+async fn personal_compose_preserves_the_message_id_and_rejects_reuse_before_the_model() -> TestResult
+{
     let mut session = personal_session(
         Arc::new(AtomicUsize::new(0)),
         SessionActivation::new(ToolProfile::Minimal),

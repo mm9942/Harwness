@@ -1133,9 +1133,8 @@ impl crate::child_backend::ChildIo for ControllerChildIo<'_> {
             return None;
         }
         let expires = record.lease_expires_at;
-        let admission: crate::child_backend::ChildModelAdmission = Arc::new(move || {
-            !cancel.is_cancelled() && Timestamp::now() < expires && admission()
-        });
+        let admission: crate::child_backend::ChildModelAdmission =
+            Arc::new(move || !cancel.is_cancelled() && Timestamp::now() < expires && admission());
         let route = (self.spawner.child_model_exports.as_ref()?)(&record, admission.clone())?;
         Some(crate::child_backend::ChildModelExport {
             route,
@@ -1155,8 +1154,14 @@ impl crate::child_backend::ChildIo for ControllerChildIo<'_> {
         }
         let sandbox = self.spawner.child_sandbox(&record.child)?;
         if sandbox.workspace() != &root.workspace
-            || !sandbox.permissions().contains(harw_authority::Permission::ReadWorkspace)
-            || !self.spawner.backend_rights(&record.child, &record.parent).tools.contains("fs.read")
+            || !sandbox
+                .permissions()
+                .contains(harw_authority::Permission::ReadWorkspace)
+            || !self
+                .spawner
+                .backend_rights(&record.child, &record.parent)
+                .tools
+                .contains("fs.read")
         {
             return None;
         }
@@ -4439,7 +4444,8 @@ impl ManagedAgentSpawner {
             return None;
         }
         let record = active.get(child.as_str())?;
-        self.comms.begin_attempt_question(child, parent, &record.role, text)
+        self.comms
+            .begin_attempt_question(child, parent, &record.role, text)
     }
 
     /// Identify the exact background transcript row before recording its
@@ -4474,7 +4480,13 @@ impl ManagedAgentSpawner {
         self.admits_sealed_child_info_locked(&active, root, child, parent)
             && self
                 .comms
-                .post_sealed_info(child, parent, info, std::time::Instant::now(), Some(expected_digest))
+                .post_sealed_info(
+                    child,
+                    parent,
+                    info,
+                    std::time::Instant::now(),
+                    Some(expected_digest),
+                )
                 .is_ok()
     }
 

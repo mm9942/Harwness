@@ -20,7 +20,10 @@ fn owner_host_config_starts_terminal_on_root_gateway() -> Test {
     std::fs::create_dir(&journal)?;
     std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700))?;
     let grants = dir.path().join("grants.json");
-    std::fs::write(&grants, r#"{"execution_scope":"owner_host","revision":1,"grants":[]}"#)?;
+    std::fs::write(
+        &grants,
+        r#"{"execution_scope":"owner_host","revision":1,"grants":[]}"#,
+    )?;
     let config = dir.path().join("config.json");
     std::fs::write(
         &config,
@@ -42,19 +45,37 @@ fn owner_host_config_starts_terminal_on_root_gateway() -> Test {
     assert_eq!(service.node().as_str(), "node-a");
     assert!(service.requires_owner());
     let owner = owner()?;
-    assert!(matches!(service.access(owner.clone(), Arc::new(|| true)), Err(Refusal::Denied)));
+    assert!(matches!(
+        service.access(owner.clone(), Arc::new(|| true)),
+        Err(Refusal::Denied)
+    ));
     let next = dir.path().join("grants.next");
-    std::fs::write(&next, serde_json::to_vec(&serde_json::json!({
-        "execution_scope": "owner_host", "revision": 2,
-        "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": u64::MAX}],
-    }))?)?;
+    std::fs::write(
+        &next,
+        serde_json::to_vec(&serde_json::json!({
+            "execution_scope": "owner_host", "revision": 2,
+            "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": u64::MAX}],
+        }))?,
+    )?;
     std::fs::rename(next, &grants)?;
     assert!(service.access(owner.clone(), Arc::new(|| true)).is_ok());
-    assert!(matches!(service.access(owner.clone(), Arc::new(|| false)), Err(Refusal::Denied)));
-    let changed_key = TerminalIdentity { key_fingerprint: [2; 32], ..owner };
-    assert!(matches!(service.access(changed_key, Arc::new(|| true)), Err(Refusal::Denied)));
+    assert!(matches!(
+        service.access(owner.clone(), Arc::new(|| false)),
+        Err(Refusal::Denied)
+    ));
+    let changed_key = TerminalIdentity {
+        key_fingerprint: [2; 32],
+        ..owner
+    };
+    assert!(matches!(
+        service.access(changed_key, Arc::new(|| true)),
+        Err(Refusal::Denied)
+    ));
     let mut implicit: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
-    implicit.as_object_mut().expect("startup object").remove("execution_scope");
+    implicit
+        .as_object_mut()
+        .expect("startup object")
+        .remove("execution_scope");
     std::fs::write(config, serde_json::to_vec(&implicit)?)?;
     assert!(TerminalService::from_file(&dir.path().join("config.json")).is_err());
     Ok(())
@@ -234,8 +255,17 @@ fn lifecycle_audit_distinguishes_detach_disconnect_and_revocation() -> Test {
             assert_eq!(
                 fields,
                 BTreeSet::from([
-                    "closing_for", "exit_code", "generation", "message", "node", "profile",
-                    "signal", "source", "state", "terminal_id", "transition",
+                    "closing_for",
+                    "exit_code",
+                    "generation",
+                    "message",
+                    "node",
+                    "profile",
+                    "signal",
+                    "source",
+                    "state",
+                    "terminal_id",
+                    "transition",
                 ])
             );
             event.record(&mut Transition(&mut self.0.lock().expect("audit capture")));
@@ -415,7 +445,10 @@ fn retired_route_cannot_revoke_a_reattached_terminal() -> Test {
         terminal.current = Some(Arc::clone(&previous.current));
     }
 
-    let original = TerminalHandle { id: ID.into(), epoch: 1 };
+    let original = TerminalHandle {
+        id: ID.into(),
+        epoch: 1,
+    };
     let (old_writer, _) = previous.attach(&original, 0)?;
     let detached = old_writer.detach()?;
     let (_new_writer, resumed) = active.attach(&detached.handle, 0)?;
@@ -423,7 +456,10 @@ fn retired_route_cannot_revoke_a_reattached_terminal() -> Test {
     route_current.store(false, Ordering::Release);
     drop(old_writer);
 
-    assert_eq!(active.status(&resumed.handle)?.state, TerminalState::Attached);
+    assert_eq!(
+        active.status(&resumed.handle)?.state,
+        TerminalState::Attached
+    );
     Ok(())
 }
 
@@ -452,11 +488,17 @@ fn live_input_and_output_recheck_their_shared_admission_once_per_operation() -> 
         session.current = Some(Arc::clone(&writer_access.current));
     }
 
-    let handle = TerminalHandle { id: ID.into(), epoch: 1 };
+    let handle = TerminalHandle {
+        id: ID.into(),
+        epoch: 1,
+    };
     let (writer, _) = writer_access.attach(&handle, 0)?;
     checks.store(0, Ordering::Relaxed);
     assert_eq!(
-        writer.input(&TerminalBlock { offset: 5, bytes: b"k".to_vec() })?,
+        writer.input(&TerminalBlock {
+            offset: 5,
+            bytes: b"k".to_vec()
+        })?,
         6
     );
     assert_eq!(checks.load(Ordering::Relaxed), 1);
@@ -492,7 +534,10 @@ fn launcher_recovery_does_not_hold_the_live_session_lock() -> Test {
         true
     });
     assert_eq!(attempts, 1);
-    let original = TerminalHandle { id: ID.into(), epoch: 1 };
+    let original = TerminalHandle {
+        id: ID.into(),
+        epoch: 1,
+    };
     assert_eq!(access.status(&original)?.state, TerminalState::Lost);
     Ok(())
 }
@@ -522,12 +567,19 @@ async fn attached_output_reads_ready_bytes_without_a_broker_sweep() -> Test {
     let (access, _) = fixture(dir.path())?;
     let (lease, mut shell, _launcher) = local::Lease::output_fixture()?;
     {
-        let mut sessions = access.broker.sessions.lock().map_err(|_| io::Error::other("poisoned"))?;
+        let mut sessions = access
+            .broker
+            .sessions
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?;
         let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
         session.lease = Some(lease);
         session.current = Some(Arc::new(|| true));
     }
-    let handle = TerminalHandle { id: ID.into(), epoch: 1 };
+    let handle = TerminalHandle {
+        id: ID.into(),
+        epoch: 1,
+    };
     let (terminal, _) = access.attach(&handle, 0)?;
     let terminal = Arc::new(terminal);
     let mut watch = terminal.watch_output().await?;
@@ -734,21 +786,37 @@ fn owner_grant_replaced_during_final_registration_is_refused() -> Test {
     let replacement = dir.path().join("replacement.json");
     let owner = owner()?;
     let profile = "owner-root";
-    std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
-        "execution_scope": "owner_host", "revision": 1,
-        "grants": [{"identity": owner, "profile": profile, "expires_unix_secs": u64::MAX}],
-    }))?)?;
-    std::fs::write(&replacement, br#"{"execution_scope":"owner_host","revision":2,"grants":[]}"#)?;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "execution_scope": "owner_host", "revision": 1,
+            "grants": [{"identity": owner, "profile": profile, "expires_unix_secs": u64::MAX}],
+        }))?,
+    )?;
+    std::fs::write(
+        &replacement,
+        br#"{"execution_scope":"owner_host","revision":2,"grants":[]}"#,
+    )?;
     let grants = TerminalGrantTable::from_terminal_file(path.clone(), ExecutionScope::OwnerHost)?;
-    let gate = OwnerExecutionGate::new(|decision| decision(), move |release| {
-        std::fs::rename(&replacement, &path).map_err(|_| Refusal::Unavailable)?;
-        release()
-    });
+    let gate = OwnerExecutionGate::new(
+        |decision| decision(),
+        move |release| {
+            std::fs::rename(&replacement, &path).map_err(|_| Refusal::Unavailable)?;
+            release()
+        },
+    );
     let sent = std::cell::Cell::new(false);
-    let result = grants.commit_owner_at_revision(&owner, profile, 1, &gate, || true, || {
-        sent.set(true);
-        Ok(())
-    });
+    let result = grants.commit_owner_at_revision(
+        &owner,
+        profile,
+        1,
+        &gate,
+        || true,
+        || {
+            sent.set(true);
+            Ok(())
+        },
+    );
     assert_eq!(result, Err(Refusal::Denied));
     assert!(!sent.get());
     Ok(())

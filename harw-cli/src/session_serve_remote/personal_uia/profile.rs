@@ -8,7 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use harw_fsutil::{OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath, open_dir_at};
+use harw_fsutil::{
+    OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath, open_dir_at,
+};
 use harw_protocol::uia::{AssistantInstanceId, AssistantInstanceKey, AssistantScope};
 use harw_session_host::HostError;
 use harw_types::ContentDigest;

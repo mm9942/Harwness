@@ -103,7 +103,10 @@ pub enum CompileOutcome {
     Pending(CompileAttempt),
     Artifact(CompileArtifactSummary),
     Failed(CompileAttempt),
-    ArtifactUnverified { original: CompileAttempt, problem: CompileArtifactProblem },
+    ArtifactUnverified {
+        original: CompileAttempt,
+        problem: CompileArtifactProblem,
+    },
     OutcomeUnknown,
 }
 

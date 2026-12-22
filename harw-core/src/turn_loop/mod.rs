@@ -510,19 +510,22 @@ pub(crate) mod retrieval;
 mod round_context;
 
 pub use api::{ApprovalResolution, TurnInput, TurnOutcome};
+use background_results::persist_background_results;
+use completion::{
+    ModelStopOutcome, cancel_turn, cancel_turn_with_pending_calls, finish_model_stop,
+    skip_calls_over_tool_budget,
+};
 pub use control::{
     DEFAULT_TOKEN_BUDGET_WRAP_UP_PERCENT, RewindMediaCheck, TOKEN_BUDGET_WRAP_UP_INSTRUCTION,
     TOOL_BUDGET_SKIP_PREFIX, TOOL_CALL_REFUSED_PREFIX, TurnControl, TurnLimits, TurnTokenBudget,
 };
-pub use delegation::{AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, HANDOFF_DESCRIPTION_CHARS};
-pub use personal::PersonalTurnPurpose;
 pub(crate) use delegation::generated_delegation_tool_available;
-use background_results::persist_background_results;
-use completion::{ModelStopOutcome, cancel_turn, cancel_turn_with_pending_calls, finish_model_stop, skip_calls_over_tool_budget};
 use delegation::*;
+pub use delegation::{AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, HANDOFF_DESCRIPTION_CHARS};
 use discovery::{AdmittedTool, finish_tool_discovery, prepare_tool_discovery};
 use dispatch::{ParallelOutcome, admit_tool_call, try_execute_parallel_calls};
 use persistence::*;
+pub use personal::PersonalTurnPurpose;
 use round_context::*;
 
 #[cfg(test)]
@@ -572,8 +575,6 @@ pub const TOKEN_BUDGET_STOP_PREFIX: &str = "Token-Budget erschöpft";
 /// Ergebnis eines sequenziell ausgeführten Tool-Calls: (Ergebnis, Wandzeit
 /// ms, Platzierung aus den Ausführer-Metadaten, R18 D-D).
 type PlacedCallResult = (ToolCallResult, u64, Option<ToolPlacement>);
-
-
 
 /// Sammelt Kontext von allen `ContextProvider`n und filtert nach der
 /// session-level [`SessionActivation`][crate::activation::SessionActivation].
@@ -1094,7 +1095,9 @@ impl InstructionAssembly {
 
     fn check(&self) -> CoreResult<()> {
         if self.collision {
-            return Err(CoreError::TurnRejected("duplicate instruction source".to_owned()));
+            return Err(CoreError::TurnRejected(
+                "duplicate instruction source".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -1393,7 +1396,6 @@ impl PreparedApprovals {
     }
 }
 
-
 /// Sammelt alle Tool-Specs über alle `ToolProvider` und filtert nach der
 /// session-level [`SessionActivation`][crate::activation::SessionActivation].
 ///
@@ -1659,10 +1661,9 @@ pub fn find_parallel_executor(
     name: &ToolName,
 ) -> Option<Arc<dyn ToolExecutor>> {
     matching_tool_providers(session.registry().tool_providers(), name).find_map(|provider| {
-        (tool_enabled(session, provider.as_ref(), name)
-            && provider.parallel_safe(name))
-        .then(|| provider.executor(name))
-        .flatten()
+        (tool_enabled(session, provider.as_ref(), name) && provider.parallel_safe(name))
+            .then(|| provider.executor(name))
+            .flatten()
     })
 }
 
@@ -2354,16 +2355,22 @@ async fn replace_prompt(
 ) -> CoreResult<()> {
     use harw_protocol::items::{ContentPart, TurnItem, UserMessageItem};
     if !images.is_empty() {
-        return Err(CoreError::TurnRejected("rewind reuses stored media, not client image payloads".to_owned()));
+        return Err(CoreError::TurnRejected(
+            "rewind reuses stored media, not client image payloads".to_owned(),
+        ));
     }
     if !matches!(
         session.state(),
         crate::session::SessionState::Idle | crate::session::SessionState::Failed(_)
     ) {
-        return Err(CoreError::TurnRejected("rewind needs an idle session".to_owned()));
+        return Err(CoreError::TurnRejected(
+            "rewind needs an idle session".to_owned(),
+        ));
     }
     let mut history = if session.history().is_empty() {
-        store.load_history(session.id()).await
+        store
+            .load_history(session.id())
+            .await
             .map_err(|error| state_store_error(error, "rewind history load"))?
     } else {
         session.history().clone()
@@ -2372,52 +2379,84 @@ async fn replace_prompt(
         matches!(item, harw_protocol::items::TurnItem::UserMessage(m) if m.id.as_str() == target)
             .then_some(index)
     });
-    let index = matches.next().ok_or_else(|| CoreError::TurnRejected(
-        "rewind target is not a user message of this session".to_owned()
-    ))?;
+    let index = matches.next().ok_or_else(|| {
+        CoreError::TurnRejected("rewind target is not a user message of this session".to_owned())
+    })?;
     if matches.next().is_some() {
-        return Err(CoreError::TurnRejected("rewind target is ambiguous".to_owned()));
+        return Err(CoreError::TurnRejected(
+            "rewind target is ambiguous".to_owned(),
+        ));
     }
     let original = match &history.items()[index] {
         TurnItem::UserMessage(user) => user,
         _ => return Err(CoreError::TurnRejected("rewind target changed".to_owned())),
     };
-    if original.content.is_empty() || original.content.iter().any(|part| matches!(part, ContentPart::ImageUrl { .. })) {
-        return Err(CoreError::TurnRejected("rewind target contains unavailable prompt media".to_owned()));
+    if original.content.is_empty()
+        || original
+            .content
+            .iter()
+            .any(|part| matches!(part, ContentPart::ImageUrl { .. }))
+    {
+        return Err(CoreError::TurnRejected(
+            "rewind target contains unavailable prompt media".to_owned(),
+        ));
     }
-    let refs = original.content.iter().filter_map(|part| match part {
-        ContentPart::Media { media, .. } => Some(media.clone()),
-        _ => None,
-    }).collect::<Vec<_>>();
+    let refs = original
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Media { media, .. } => Some(media.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     if !refs.is_empty() {
-        let check = media_check.ok_or_else(|| CoreError::TurnRejected(
-            "rewind cannot verify the original stored images".to_owned(),
-        ))?;
-        let intact = tokio::task::spawn_blocking(move || refs.iter().all(|reference| check(reference)))
-            .await.unwrap_or(false);
+        let check = media_check.ok_or_else(|| {
+            CoreError::TurnRejected("rewind cannot verify the original stored images".to_owned())
+        })?;
+        let intact =
+            tokio::task::spawn_blocking(move || refs.iter().all(|reference| check(reference)))
+                .await
+                .unwrap_or(false);
         if !intact {
-            return Err(CoreError::TurnRejected("rewind original images are unavailable".to_owned()));
+            return Err(CoreError::TurnRejected(
+                "rewind original images are unavailable".to_owned(),
+            ));
         }
     }
     let content = if text.is_empty() {
         original.content.clone()
     } else {
-        let mut retained = original.content.iter().filter(|part| matches!(part, ContentPart::Media { .. }))
-            .cloned().collect::<Vec<_>>();
+        let mut retained = original
+            .content
+            .iter()
+            .filter(|part| matches!(part, ContentPart::Media { .. }))
+            .cloned()
+            .collect::<Vec<_>>();
         retained.push(ContentPart::Text { text });
         retained
     };
     let id = replacement_id.unwrap_or_default();
-    if history.items().iter().any(|item| {
-        matches!(item, TurnItem::UserMessage(user) if user.id == id)
-    }) {
-        return Err(CoreError::TurnRejected("rewind replacement identity already exists".to_owned()));
+    if history
+        .items()
+        .iter()
+        .any(|item| matches!(item, TurnItem::UserMessage(user) if user.id == id))
+    {
+        return Err(CoreError::TurnRejected(
+            "rewind replacement identity already exists".to_owned(),
+        ));
     }
     let files = original.files.clone();
     let file_context = original.file_context.clone();
     history.truncate(index);
-    history.extend([TurnItem::UserMessage(UserMessageItem { id, content, files, file_context })]);
-    store.save_history_with_rewind_boundary(session.id(), &history, Some(target)).await
+    history.extend([TurnItem::UserMessage(UserMessageItem {
+        id,
+        content,
+        files,
+        file_context,
+    })]);
+    store
+        .save_history_with_rewind_boundary(session.id(), &history, Some(target))
+        .await
         .map_err(|error| state_store_error(error, "rewind history save"))?;
     *session.history_mut() = history;
     Ok(())
@@ -2437,7 +2476,10 @@ async fn run_turn_with_approvals(
     }
     let personal_message_id = if let Some(personal) = input.control.personal_turn() {
         personal.check_session(session)?;
-        if input.user_text.as_deref().is_none_or(|text| text.trim().is_empty())
+        if input
+            .user_text
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty())
             || input.background_only
             || !input.background_results.is_empty()
             || !input.user_images.is_empty()
@@ -2470,29 +2512,38 @@ async fn run_turn_with_approvals(
     };
     let personal_compose = personal_message_id.is_some();
     if let Some(target) = input.rewind_before.as_deref() {
-        let text = input.user_text.take().ok_or_else(|| CoreError::TurnRejected(
-            "rewind requires an explicit edit or retry prompt".to_owned(),
-        ))?;
+        let text = input.user_text.take().ok_or_else(|| {
+            CoreError::TurnRejected("rewind requires an explicit edit or retry prompt".to_owned())
+        })?;
         if !text.is_empty() && text.trim().is_empty() {
             return Err(CoreError::TurnRejected("rewind edit is blank".to_owned()));
         }
         replace_prompt(
-            session, store, target, text, std::mem::take(&mut input.user_images),
+            session,
+            store,
+            target,
+            text,
+            std::mem::take(&mut input.user_images),
             input.control.rewind_media(),
             input.control.rewrite_replacement_id(),
-        ).await?;
+        )
+        .await?;
         input.control.notify_history_replaced();
     }
     if input.background_only {
-        if input.user_text.is_some() || !input.user_images.is_empty()
-            || !input.files.is_empty() || !input.file_context.is_empty()
+        if input.user_text.is_some()
+            || !input.user_images.is_empty()
+            || !input.files.is_empty()
+            || !input.file_context.is_empty()
         {
             return Err(CoreError::TurnRejected(
                 "a background-only turn cannot carry user input".to_owned(),
             ));
         }
         if session.history().is_empty() {
-            let history = store.load_history(session.id()).await
+            let history = store
+                .load_history(session.id())
+                .await
                 .map_err(|error| state_store_error(error, "history load"))?;
             if history.is_empty() {
                 return Err(CoreError::TurnRejected(
@@ -2570,13 +2621,17 @@ async fn run_turn_with_approvals(
         if let Some(human) = control.title_seed_human() {
             // Actual UserMessage rows only; the fourth is enough to disqualify any incomplete
             // first-three index. Let canonical persistence proceed even if its optional index fails.
-            let preceding_users = session.history().items().iter()
+            let preceding_users = session
+                .history()
+                .items()
+                .iter()
                 .filter(|item| matches!(item, TurnItem::UserMessage(_)))
                 .take(4)
                 .count();
-            let pending = match store.begin_title_seed(
-                &ctx.session_id, &ctx.turn_id, human, preceding_users,
-            ).await {
+            let pending = match store
+                .begin_title_seed(&ctx.session_id, &ctx.turn_id, human, preceding_users)
+                .await
+            {
                 Ok(pending) => pending,
                 Err(_) => {
                     tracing::warn!("optional title source admission was not confirmed");
@@ -2588,20 +2643,31 @@ async fn run_turn_with_approvals(
         }
         let text = input.user_text.unwrap_or_default();
         if let Some(message_id) = personal_message_id {
-            session.history_mut().push_user_text_with_id(message_id, text);
-        } else if input.user_images.is_empty() && input.files.is_empty() && input.file_context.is_empty() {
-            session.history_mut().push_user_text(text);
-        } else {
             session
                 .history_mut()
-                .push_attached_user_message(text, input.user_images, input.files, input.file_context);
+                .push_user_text_with_id(message_id, text);
+        } else if input.user_images.is_empty()
+            && input.files.is_empty()
+            && input.file_context.is_empty()
+        {
+            session.history_mut().push_user_text(text);
+        } else {
+            session.history_mut().push_attached_user_message(
+                text,
+                input.user_images,
+                input.files,
+                input.file_context,
+            );
         }
         // Request replay is handled by the transport's submission ID. Equal
         // content is not equal identity: collapsing legitimately repeated
         // messages destroys the durable anchors used by fork/edit/retry.
         let persisted = if control.title_seed_pending() {
             match persist_title_seed_last(session, store).await {
-                Ok(location) => { bind_title_user(store, &ctx, location).await; Ok(()) }
+                Ok(location) => {
+                    bind_title_user(store, &ctx, location).await;
+                    Ok(())
+                }
                 Err(error) => Err(error),
             }
         } else {
@@ -2615,8 +2681,12 @@ async fn run_turn_with_approvals(
 
     if !personal_compose {
         let delivered = match persist_background_results(
-            session, store, std::mem::take(&mut input.background_results),
-        ).await {
+            session,
+            store,
+            std::mem::take(&mut input.background_results),
+        )
+        .await
+        {
             Ok(delivered) => delivered,
             Err(error) => {
                 transition_after_turn_failure(session, store, &ctx, &error).await;
@@ -2648,7 +2718,9 @@ async fn run_turn_with_approvals(
 
     let title_seed_pending = control.title_seed_pending();
     let result = drive_turn(session, model, store, approvals, &ctx, handle, control).await;
-    if title_seed_pending { settle_title_seed_failure(store, &ctx, &result).await; }
+    if title_seed_pending {
+        settle_title_seed_failure(store, &ctx, &result).await;
+    }
     if let Err(error) = &result {
         transition_after_turn_failure(session, store, &ctx, error).await;
     }
@@ -2893,7 +2965,9 @@ async fn resume_after_child_with_approvals(
         .unwrap_or_else(TurnControl::new);
     let title_seed_pending = control.title_seed_pending();
     let result = drive_turn(session, model, store, approvals, &ctx, handle, control).await;
-    if title_seed_pending { settle_title_seed_failure(store, &ctx, &result).await; }
+    if title_seed_pending {
+        settle_title_seed_failure(store, &ctx, &result).await;
+    }
     if let Err(error) = &result {
         transition_after_turn_failure(session, store, &ctx, error).await;
     }
@@ -2985,7 +3059,11 @@ pub async fn resume_after_resolved_question(
     call_id: &ToolCallId,
     result: serde_json::Value,
 ) -> CoreResult<TurnOutcome> {
-    let reply = ApprovalReply::Question { request, call_id, result };
+    let reply = ApprovalReply::Question {
+        request,
+        call_id,
+        result,
+    };
     resume_after_approval_with_store(session, model, store, Some(approvals), false, actor, reply)
         .await
 }
@@ -3008,7 +3086,9 @@ async fn resume_after_approval_with_store(
     actor: ApprovalActor,
     reply: ApprovalReply<'_>,
 ) -> CoreResult<TurnOutcome> {
-    if let ApprovalReply::Question { request, call_id, .. } = &reply
+    if let ApprovalReply::Question {
+        request, call_id, ..
+    } = &reply
         && !session.pending_approval().is_some_and(|pending| {
             &pending.request == *request
                 && &pending.call.id == *call_id
@@ -3469,7 +3549,9 @@ async fn resume_after_approval_with_store(
     }
     .await;
 
-    if title_seed_pending { settle_title_seed_failure(store, &ctx, &outcome).await; }
+    if title_seed_pending {
+        settle_title_seed_failure(store, &ctx, &outcome).await;
+    }
     if let Err(error) = &outcome {
         transition_after_turn_failure(session, store, &ctx, error).await;
     }
@@ -3645,7 +3727,8 @@ async fn drive_turn(
         let mut estimated_tokens =
             crate::context_budget::estimate_request_tokens(&request, session.token_calibration());
         let mut preflight_compaction = false;
-        let needs_emergency = !personal_compose && budget.window_tokens > 0
+        let needs_emergency = !personal_compose
+            && budget.window_tokens > 0
             && (session.pending_compaction()
                 || budget.overflows(estimated_tokens)
                 || session
@@ -3723,10 +3806,14 @@ async fn drive_turn(
             size: request_size,
             estimated_prompt_tokens: estimated_tokens,
             offered_tools: u32::try_from(request.tools.len()).unwrap_or(u32::MAX),
-            included_fragments: u32::try_from(request.context_assembly.included_fragment_labels.len())
-                .unwrap_or(u32::MAX),
-            omitted_fragments: u32::try_from(request.context_assembly.omitted_fragment_labels.len())
-                .unwrap_or(u32::MAX),
+            included_fragments: u32::try_from(
+                request.context_assembly.included_fragment_labels.len(),
+            )
+            .unwrap_or(u32::MAX),
+            omitted_fragments: u32::try_from(
+                request.context_assembly.omitted_fragment_labels.len(),
+            )
+            .unwrap_or(u32::MAX),
             history_items_dropped: u32::try_from(history_items_dropped).unwrap_or(u32::MAX),
             observed_usage: None,
             inspector: Some(Box::new(round_context.inspect(
@@ -3918,10 +4005,12 @@ async fn drive_turn(
         //     Notfall-Verdichtung (Ziel 50 %) + Wiederholung wie beim
         //     `ModelError::ContextLength` oben. Bleibt die Verdichtung
         //     wirkungslos, gilt der bisherige `Truncated`-Pfad unten.
-        if !personal_compose && matches!(
-            response.stop,
-            crate::model::StopReason::ContextWindowExceeded
-        ) && !context_retry_used
+        if !personal_compose
+            && matches!(
+                response.stop,
+                crate::model::StopReason::ContextWindowExceeded
+            )
+            && !context_retry_used
         {
             context_retry_used = true;
             tracing::warn!(
@@ -4057,8 +4146,12 @@ async fn drive_turn(
             };
             let text_for_event = text.clone();
             session.history_mut().push_assistant_text(text, phase);
-            if control.title_seed_pending() && response_had_no_tool_calls &&
-                matches!(&response_stop, crate::model::StopReason::EndTurn | crate::model::StopReason::StopSequence)
+            if control.title_seed_pending()
+                && response_had_no_tool_calls
+                && matches!(
+                    &response_stop,
+                    crate::model::StopReason::EndTurn | crate::model::StopReason::StopSequence
+                )
             {
                 title_location = persist_title_seed_last(session, store).await?;
             } else {
@@ -4080,10 +4173,18 @@ async fn drive_turn(
         }
 
         let unreliable_end = match &response_stop {
-            crate::model::StopReason::StreamInterrupted => Some(ModelStopOutcome::StreamInterrupted),
-            crate::model::StopReason::StreamTransportInterrupted => Some(ModelStopOutcome::StreamTransportInterrupted),
-            crate::model::StopReason::IncompleteUnknown => Some(ModelStopOutcome::IncompleteUnknown),
-            crate::model::StopReason::Other(code) => Some(ModelStopOutcome::ProviderStopCode(code.clone())),
+            crate::model::StopReason::StreamInterrupted => {
+                Some(ModelStopOutcome::StreamInterrupted)
+            }
+            crate::model::StopReason::StreamTransportInterrupted => {
+                Some(ModelStopOutcome::StreamTransportInterrupted)
+            }
+            crate::model::StopReason::IncompleteUnknown => {
+                Some(ModelStopOutcome::IncompleteUnknown)
+            }
+            crate::model::StopReason::Other(code) => {
+                Some(ModelStopOutcome::ProviderStopCode(code.clone()))
+            }
             _ => None,
         };
         if let Some(stop) = unreliable_end {
@@ -4992,8 +5093,11 @@ async fn drive_turn(
     // `Completed`. Der `?`-Aufrufer (`run_turn_with_approvals` &co.) fängt den
     // Fehler bereits über `transition_after_turn_failure` ab.
     session.complete_turn(handle, total_usage)?;
-    if control.title_seed_pending() &&
-        store.finish_title_seed(&ctx.session_id, &ctx.turn_id, true, final_title_location).await.is_err()
+    if control.title_seed_pending()
+        && store
+            .finish_title_seed(&ctx.session_id, &ctx.turn_id, true, final_title_location)
+            .await
+            .is_err()
     {
         // A pending record left by ambiguous I/O blocks future title evidence.
         // Never fail or replay the already-completed inference because of optional indexing.

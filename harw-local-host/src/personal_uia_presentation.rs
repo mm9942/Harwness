@@ -10,7 +10,8 @@ use harw_protocol::uia::{
 };
 use harw_registry_defaults::ConfigAgents;
 use harw_session_host::{
-    AssistantPresentationProvider, HostError, membership::VerifiedUserMembership,
+    AssistantPresentationProvider, HostError,
+    membership::VerifiedUserMembership,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
 use harw_types::ContentDigest;

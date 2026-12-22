@@ -37,18 +37,30 @@ pub struct HubObserverScope {
 impl HubObserverScope {
     pub fn commitment(&self) -> Result<Digest, ShapeError> {
         let keys = [
-            self.client_authority_key, self.owner_transport_key, self.owner_process_key,
-            self.hub_transport_key, self.observer_authority_key,
+            self.client_authority_key,
+            self.owner_transport_key,
+            self.owner_process_key,
+            self.hub_transport_key,
+            self.observer_authority_key,
         ];
-        if self.client_scope == [0; 32] || self.owner_node == self.hub_node
+        if self.client_scope == [0; 32]
+            || self.owner_node == self.hub_node
             || self.observer_authority_version == 0
-            || keys.iter().enumerate().any(|(index, key)| *key == [0; 32] || keys[..index].contains(key))
+            || keys
+                .iter()
+                .enumerate()
+                .any(|(index, key)| *key == [0; 32] || keys[..index].contains(key))
         {
             return Err(ShapeError::Field);
         }
         onion_host(&self.hub_onion)?;
         let mut bytes = b"harw:onion-rollover:hub-observer-scope:v1\0".to_vec();
-        for field in [&self.deployment, &self.owner_node, &self.hub_node, &self.observer_authority_id] {
+        for field in [
+            &self.deployment,
+            &self.owner_node,
+            &self.hub_node,
+            &self.observer_authority_id,
+        ] {
             append_text(&mut bytes, field, 128)?;
         }
         append_text(&mut bytes, &self.hub_onion, 68)?;
@@ -63,15 +75,20 @@ impl HubObserverScope {
     /// Compare against the exact independently verified Client scope and
     /// signer. This is a match check, not signature or enrollment verification.
     pub fn matches_client(
-        &self, client: &RouteScope, authority_key: Digest,
+        &self,
+        client: &RouteScope,
+        authority_key: Digest,
     ) -> Result<(), ShapeError> {
         self.commitment()?;
-        if client.plane != RolloverPlane::Client || client.service != CLIENT_ONION_SERVICE
-            || client.deployment != self.deployment || client.node != self.owner_node
+        if client.plane != RolloverPlane::Client
+            || client.service != CLIENT_ONION_SERVICE
+            || client.deployment != self.deployment
+            || client.node != self.owner_node
             || client.transport_fingerprint != self.owner_transport_key
             || client.recipient_node == self.hub_node
             || client.recipient_fingerprint == self.hub_transport_key
-            || client.commitment()? != self.client_scope || authority_key != self.client_authority_key
+            || client.commitment()? != self.client_scope
+            || authority_key != self.client_authority_key
         {
             return Err(ShapeError::Field);
         }
@@ -99,7 +116,8 @@ impl HubObserverCheckpoint {
         if self.version != HUB_OBSERVER_VERSION {
             return Err(ShapeError::Version);
         }
-        if self.scope != scope.commitment()? || self.client_record == [0; 32]
+        if self.scope != scope.commitment()?
+            || self.client_record == [0; 32]
             || self.prior == Some([0; 32])
             || onion_host(&self.owner_route.locator)? == onion_host(&scope.hub_onion)?
         {
@@ -120,9 +138,7 @@ impl HubObserverCheckpoint {
 
     /// Compare against the trusted durable floor before persistence. A
     /// skipped Client generation still requires verified Client lineage.
-    pub fn follows(
-        &self, current: &Self, scope: &HubObserverScope,
-    ) -> Result<(), ShapeError> {
+    pub fn follows(&self, current: &Self, scope: &HubObserverScope) -> Result<(), ShapeError> {
         self.transcript(scope)?;
         if self.prior != Some(current.commitment(scope)?)
             || self.owner_route.generation <= current.owner_route.generation
@@ -144,8 +160,11 @@ fn onion_host(locator: &str) -> Result<&str, ShapeError> {
     let (host, port) = locator.rsplit_once(':').ok_or(ShapeError::Field)?;
     let label = host.strip_suffix(".onion").ok_or(ShapeError::Field)?;
     if label.len() != 56
-        || !label.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
-        || port.starts_with('0') || !port.bytes().all(|byte| byte.is_ascii_digit())
+        || !label
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
+        || port.starts_with('0')
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
         || !port.parse::<u16>().is_ok_and(|value| value != 0)
     {
         return Err(ShapeError::Field);
@@ -206,7 +225,11 @@ mod tests {
         assert!(scope.matches_client(&client, [9; 32]).is_err());
         client.recipient_fingerprint = scope.hub_transport_key;
         scope.client_scope = client.commitment()?;
-        assert!(scope.matches_client(&client, scope.client_authority_key).is_err());
+        assert!(
+            scope
+                .matches_client(&client, scope.client_authority_key)
+                .is_err()
+        );
         scope.observer_authority_key = scope.client_authority_key;
         assert!(scope.commitment().is_err());
         Ok(())

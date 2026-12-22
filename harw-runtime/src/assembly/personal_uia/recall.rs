@@ -1,9 +1,7 @@
 //! Explicit, bounded recall from the legacy mount or selected sealed spaces.
 
 mod federation;
-pub use federation::{
-    PersonalRecallSelection, PersonalSpaceAuthority, PersonalSpaceDisclosure,
-};
+pub use federation::{PersonalRecallSelection, PersonalSpaceAuthority, PersonalSpaceDisclosure};
 
 use std::{num::NonZeroU64, sync::Arc};
 
@@ -12,7 +10,6 @@ use harw_core::{
     state_store::{StateStoreError, StateStoreResult},
     turn_loop::{PersonalTurnPurpose, TurnControl},
 };
-use harw_session_store::SessionStoreError;
 use harw_lens_types::CostEstimate;
 use harw_memory::routing::MemoryProcessingMode;
 pub use harw_memory::routing::mounted_facts::CurrentFactAccess;
@@ -23,6 +20,7 @@ pub use harw_memory::routing::{
 };
 use harw_memory::{FactScope, FactStore};
 use harw_protocol::{Cursor, uia::AssistantInstanceKey};
+use harw_session_store::SessionStoreError;
 use harw_types::{ContentDigest, ItemId, ModelId, ProviderId};
 
 use super::{PersonalTurnCheck, PersonalUiaBinding};
@@ -35,15 +33,15 @@ pub type PersonalRecallSendCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// One synchronous effect under the exact independently held disclosure row.
 /// The coordinator has already fenced sender authority when invoking it.
-pub type PersonalRecallCommitGate = Arc<
-    dyn Fn(&mut dyn FnMut() -> StateStoreResult<()>) -> StateStoreResult<()> + Send + Sync,
->;
+pub type PersonalRecallCommitGate =
+    Arc<dyn Fn(&mut dyn FnMut() -> StateStoreResult<()>) -> StateStoreResult<()> + Send + Sync>;
 
 pub(super) fn recall_commit_denied() -> StateStoreError {
     SessionStoreError::Io(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
         "personal recall reply disclosure is no longer available",
-    )).into()
+    ))
+    .into()
 }
 
 /// One explicit fact selection from the coordinator's dedicated store.
@@ -88,8 +86,12 @@ impl BoundPersonalRecall {
             gate(&mut || {
                 // The exact row is held here. Re-read only the selected fact
                 // bytes; preparation would re-enter coordinator admission.
-                let current = fact_projection_digest(&binding, &recheck_input.store, &recheck_input.fact_name)
-                    .map_err(|_| recall_commit_denied())?;
+                let current = fact_projection_digest(
+                    &binding,
+                    &recheck_input.store,
+                    &recheck_input.fact_name,
+                )
+                .map_err(|_| recall_commit_denied())?;
                 if current != digest {
                     return Err(recall_commit_denied());
                 }
@@ -183,8 +185,8 @@ pub fn processor_route_for_config(
     config_revision: NonZeroU64,
 ) -> RuntimeResult<String> {
     let configured = crate::model::installed_personal_uia_provider(config, provider, model)?;
-    let endpoint =
-        harw_provider_http::ExactRequestAdmission::effective_endpoint(configured).map_err(|_| denied())?;
+    let endpoint = harw_provider_http::ExactRequestAdmission::effective_endpoint(configured)
+        .map_err(|_| denied())?;
     let endpoint_id = processor_route_id(
         provider,
         model,
@@ -323,10 +325,7 @@ pub struct PersonalRecallCheck<'a> {
 /// audience. A processor-only or device-private grant is insufficient.
 pub trait PersonalRecallAuthority: Send + Sync {
     /// Returns current read and, where required, processor evidence.
-    fn current_access<'a>(
-        &self,
-        check: &PersonalRecallCheck<'a>,
-    ) -> Option<CurrentFactAccess<'a>>;
+    fn current_access<'a>(&self, check: &PersonalRecallCheck<'a>) -> Option<CurrentFactAccess<'a>>;
 
     /// Returns a currentness check for this exact fact version and route.
     /// The callback must revalidate source, selector, fact revision, device,
@@ -421,7 +420,9 @@ impl<'store> PersonalRecallMount<'store> {
         {
             return Err(denied());
         }
-        let probe = store.path_for("personal-recall-mount").map_err(|_| denied())?;
+        let probe = store
+            .path_for("personal-recall-mount")
+            .map_err(|_| denied())?;
         let facts_directory = probe.parent().ok_or_else(denied)?;
         let mount = facts_directory.parent().ok_or_else(denied)?;
         if mount.file_name().and_then(|name| name.to_str()) != Some(source.space)
@@ -431,7 +432,11 @@ impl<'store> PersonalRecallMount<'store> {
             return Err(denied());
         }
         let facts = MountedFactSource::from_verified_mount(source, store).map_err(|_| denied())?;
-        Ok(Self { binding, source, facts })
+        Ok(Self {
+            binding,
+            source,
+            facts,
+        })
     }
 
     /// Prepares one explicitly requested fact. Perform this synchronous disk
@@ -446,10 +451,17 @@ impl<'store> PersonalRecallMount<'store> {
         name: &'turn str,
         authority: &dyn PersonalRecallAuthority,
     ) -> RuntimeResult<PreparedPersonalRecall> {
-        let check = PersonalRecallCheck { turn, source: self.source, name, route };
-        let fragment = self.read_for_processing(turn, route, name, |_, _, _, _| {
-            authority.current_access(&check)
-        })?.ok_or_else(denied)?;
+        let check = PersonalRecallCheck {
+            turn,
+            source: self.source,
+            name,
+            route,
+        };
+        let fragment = self
+            .read_for_processing(turn, route, name, |_, _, _, _| {
+                authority.current_access(&check)
+            })?
+            .ok_or_else(denied)?;
         let fragment_digest = fragment.digest;
         let provider_check = authority
             .provider_pre_send(&check, fragment_digest)
@@ -466,7 +478,9 @@ impl<'store> PersonalRecallMount<'store> {
             model: turn.model.clone(),
             purpose: turn.purpose,
             remote_route: match route.destination {
-                ProcessorDestination::RemoteInference(processor) => Some(processor.route.to_owned()),
+                ProcessorDestination::RemoteInference(processor) => {
+                    Some(processor.route.to_owned())
+                }
                 ProcessorDestination::InProcess => None,
             },
             fragment,
@@ -595,7 +609,9 @@ mod tests {
             }
             Some(CurrentFactAccess {
                 processor: Some(RemoteProcessingAuthority::from_verified_route(
-                    check.source, check.source.storage_node, processor,
+                    check.source,
+                    check.source.storage_node,
+                    processor,
                 )),
             })
         }
@@ -781,41 +797,69 @@ mod tests {
             model: &model,
             purpose: PersonalTurnPurpose::Converse,
         };
-        let processor = RemoteProcessor { route: "approved-route", provider: &provider, model: &model };
+        let processor = RemoteProcessor {
+            route: "approved-route",
+            provider: &provider,
+            model: &model,
+        };
         let route = PersonalRecallRoute {
             route: processor.route,
             provider: &provider,
             model: &model,
             destination: ProcessorDestination::RemoteInference(processor),
         };
-        assert!(mount.read_for_processing(&turn, route, "approved-fact", |_, _, _, _| None).is_err());
-        assert!(mount.read_for_processing(&turn, route, "approved-fact", |_, _, _, _| {
-            Some(CurrentFactAccess { processor: None })
-        }).is_err());
+        assert!(
+            mount
+                .read_for_processing(&turn, route, "approved-fact", |_, _, _, _| None)
+                .is_err()
+        );
+        assert!(
+            mount
+                .read_for_processing(&turn, route, "approved-fact", |_, _, _, _| {
+                    Some(CurrentFactAccess { processor: None })
+                })
+                .is_err()
+        );
 
         let approve = |source| CurrentFactAccess {
             processor: Some(RemoteProcessingAuthority::from_verified_route(
-                source, space.storage_node, processor,
+                source,
+                space.storage_node,
+                processor,
             )),
         };
         let mut checks = 0;
-        let revoked = mount.read_for_processing(&turn, route, "approved-fact", |_, source, _, _| {
-            checks += 1;
-            (checks == 1).then(|| approve(source))
-        });
+        let revoked =
+            mount.read_for_processing(&turn, route, "approved-fact", |_, source, _, _| {
+                checks += 1;
+                (checks == 1).then(|| approve(source))
+            });
         assert!(revoked.is_err());
         assert_eq!(checks, 2);
 
         let selected = |_: &PersonalTurnCheck<'_>, source, name: &str, requested| {
-            (source == space && name == "approved-fact" && requested == route).then(|| approve(source))
+            (source == space && name == "approved-fact" && requested == route)
+                .then(|| approve(source))
         };
-        let wrong_route = PersonalRecallRoute { route: "another-route", ..route };
-        assert!(mount.read_for_processing(&turn, wrong_route, "approved-fact", selected).is_err());
-        assert!(mount.read_for_processing(&turn, route, "oversized-fact", |_, source, _, _| {
-            Some(approve(source))
-        }).is_err());
+        let wrong_route = PersonalRecallRoute {
+            route: "another-route",
+            ..route
+        };
+        assert!(
+            mount
+                .read_for_processing(&turn, wrong_route, "approved-fact", selected)
+                .is_err()
+        );
+        assert!(
+            mount
+                .read_for_processing(&turn, route, "oversized-fact", |_, source, _, _| {
+                    Some(approve(source))
+                })
+                .is_err()
+        );
 
-        let fragment = mount.read_for_processing(&turn, route, "approved-fact", selected)?
+        let fragment = mount
+            .read_for_processing(&turn, route, "approved-fact", selected)?
             .ok_or("approved fact missing")?;
         assert_eq!(fragment.trust, TrustClass::Data);
         assert_eq!(fragment.section.as_str(), PERSONAL_RECALL_SECTION);
@@ -832,9 +876,15 @@ mod tests {
         assert!(fact_projection_digest(&binding, &store, "oversized-fact").is_err());
 
         let live = Arc::new(AtomicBool::new(true));
-        let authority = FixtureAuthority { live: Arc::clone(&live), digest: fragment.digest };
+        let authority = FixtureAuthority {
+            live: Arc::clone(&live),
+            digest: fragment.digest,
+        };
         let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
-        let moved = PersonalTurnCheck { expected_head: Cursor::start(2), ..turn };
+        let moved = PersonalTurnCheck {
+            expected_head: Cursor::start(2),
+            ..turn
+        };
         assert!(requested.for_turn(&moved, "approved-route").is_err());
         let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
         assert!(requested.for_turn(&turn, "other-route").is_err());
@@ -845,7 +895,13 @@ mod tests {
         live.store(false, Ordering::Release);
         assert!(!dispatch());
         let writes = std::cell::Cell::new(0);
-        assert!(commit(&mut || { writes.set(writes.get() + 1); Ok(()) }).is_err());
+        assert!(
+            commit(&mut || {
+                writes.set(writes.get() + 1);
+                Ok(())
+            })
+            .is_err()
+        );
         assert_eq!(writes.get(), 0);
 
         live.store(true, Ordering::Release);
@@ -870,7 +926,13 @@ mod tests {
         fact.body = "Changed after preparation".to_owned();
         store.write(&fact)?;
         assert!(!dispatch());
-        assert!(commit(&mut || { writes.set(writes.get() + 1); Ok(()) }).is_err());
+        assert!(
+            commit(&mut || {
+                writes.set(writes.get() + 1);
+                Ok(())
+            })
+            .is_err()
+        );
         assert_eq!(writes.get(), 0);
         Ok(())
     }

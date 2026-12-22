@@ -531,7 +531,11 @@ fn render_show(
     };
 
     let heading = if live_provider.is_some() || live_model.is_some() {
-        format!("Live (diese Sitzung): {} / {}", cell(live_provider), cell(live_model))
+        format!(
+            "Live (diese Sitzung): {} / {}",
+            cell(live_provider),
+            cell(live_model)
+        )
     } else {
         "Konfigurierte Modellwahl".to_owned()
     };
@@ -842,8 +846,11 @@ async fn models(ctx: &OpContext, args: ModelsArgs) -> Result<OpOutput, OpError> 
             let rows = harw_config::resolve_role_models(&config);
             // The local shell has no real chat controller. The remote allowlist
             // does not expose this profile-only presentation verb.
-            let snapshot = if action == "profile" { None } else {
-                ctx.service::<SharedSessionController>().map(|controller| controller.snapshot())
+            let snapshot = if action == "profile" {
+                None
+            } else {
+                ctx.service::<SharedSessionController>()
+                    .map(|controller| controller.snapshot())
             };
             let live_provider = snapshot
                 .as_ref()

@@ -274,11 +274,11 @@ impl RemoteBuilder {
         }
         let (port, origin) = match target {
             RemoteTarget::Unix(socket) => (
-                RemotePort::new(connect_unix(socket, options)
-                    .await
-                    .map_err(|error| SdkError::Session {
+                RemotePort::new(connect_unix(socket, options).await.map_err(|error| {
+                    SdkError::Session {
                         detail: error.to_string(),
-                    })?),
+                    }
+                })?),
                 RemoteSource::local(),
             ),
             RemoteTarget::Node {

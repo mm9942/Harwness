@@ -144,7 +144,8 @@ pub fn validate_record(record: &HostAlias) -> Result<(), RemoteError> {
                 "expected_node applies to node endpoints only",
             ));
         }
-    } else if let Some(authority) = endpoint.strip_prefix("node:")
+    } else if let Some(authority) = endpoint
+        .strip_prefix("node:")
         .or_else(|| endpoint.strip_prefix("node-direct:"))
     {
         validate_node_authority(authority)?;

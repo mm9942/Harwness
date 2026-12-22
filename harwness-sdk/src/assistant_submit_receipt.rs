@@ -93,7 +93,10 @@ impl AssistantReceiptSelection {
         &self,
         remote: RemoteReceipt,
     ) -> Result<AssistantSubmitReceipt, AssistantSubmissionError> {
-        let mut handles = self.handles.lock().map_err(|_| AssistantSubmissionError::Unavailable)?;
+        let mut handles = self
+            .handles
+            .lock()
+            .map_err(|_| AssistantSubmissionError::Unavailable)?;
         handles.retain(|handle| handle.strong_count() > 0);
         let receipt = Arc::new(SelectionReceipt {
             selection: Arc::downgrade(&self.generation),
@@ -118,7 +121,12 @@ impl AssistantReceiptSelection {
 
 impl Drop for AssistantReceiptSelection {
     fn drop(&mut self) {
-        for handle in self.handles.get_mut().unwrap_or_else(PoisonError::into_inner).drain(..) {
+        for handle in self
+            .handles
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
             if let Some(handle) = handle.upgrade() {
                 handle.remote.purge();
             }

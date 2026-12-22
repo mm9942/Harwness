@@ -71,9 +71,23 @@ impl SamplingParams {
     #[must_use]
     pub fn for_mode(thinking: bool, max_new_tokens: u32, seed: u32) -> Self {
         if thinking {
-            Self { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, seed, max_new_tokens }
+            Self {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 20,
+                min_p: 0.0,
+                seed,
+                max_new_tokens,
+            }
         } else {
-            Self { temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, seed, max_new_tokens }
+            Self {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                min_p: 0.0,
+                seed,
+                max_new_tokens,
+            }
         }
     }
 }
@@ -203,13 +217,13 @@ mod real {
     use llama_cpp_2::llama_batch::LlamaBatch;
     use llama_cpp_2::model::LlamaModel;
     use llama_cpp_2::model::params::LlamaModelParams;
-    use llama_cpp_2::mtmd::{
-        MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText,
-    };
+    use llama_cpp_2::mtmd::{MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText};
     use llama_cpp_2::sampling::LlamaSampler;
     use llama_cpp_2::token::LlamaToken;
 
-    use super::{EngineConfig, FinishReason, GenerateStats, SamplingParams, StopFilter, default_threads};
+    use super::{
+        EngineConfig, FinishReason, GenerateStats, SamplingParams, StopFilter, default_threads,
+    };
     use crate::error::LlamaError;
     use crate::stream::Utf8Stream;
 
@@ -372,7 +386,11 @@ mod real {
             on_text: &mut dyn FnMut(&str),
         ) -> Result<GenerateStats, LlamaError> {
             self.generate_with_limits(
-                prompt, images, sampling, should_stop, on_text,
+                prompt,
+                images,
+                sampling,
+                should_stop,
+                on_text,
                 (self.n_ctx, self.n_batch, self.n_threads),
             )
         }
@@ -388,7 +406,11 @@ mod real {
             on_text: &mut dyn FnMut(&str),
         ) -> Result<GenerateStats, LlamaError> {
             self.generate_with_limits(
-                prompt, images, sampling, should_stop, on_text,
+                prompt,
+                images,
+                sampling,
+                should_stop,
+                on_text,
                 (self.n_ctx.min(2048), self.n_batch.min(128), 1),
             )
         }
@@ -428,7 +450,9 @@ mod real {
                     .model
                     .new_context(self.backend, ctx_params)
                     .map_err(generate_error)?;
-                let Some(next_pos) = prefill_text(&mut ctx, &mut batch, &tokens, batch_size, should_stop)? else {
+                let Some(next_pos) =
+                    prefill_text(&mut ctx, &mut batch, &tokens, batch_size, should_stop)?
+                else {
                     return Ok(GenerateStats {
                         prompt_tokens,
                         completion_tokens: 0,
@@ -451,8 +475,9 @@ mod real {
                 let bitmaps = images
                     .iter()
                     .map(|data| {
-                        MtmdBitmap::from_buffer(&vision, data, false)
-                            .map_err(|e| LlamaError::Generate(format!("could not read the image: {e}")))
+                        MtmdBitmap::from_buffer(&vision, data, false).map_err(|e| {
+                            LlamaError::Generate(format!("could not read the image: {e}"))
+                        })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let refs: Vec<&MtmdBitmap> = bitmaps.iter().collect();
@@ -465,10 +490,15 @@ mod real {
                         },
                         &refs,
                     )
-                    .map_err(|e| LlamaError::Generate(format!("could not encode the image: {e}")))?;
+                    .map_err(|e| {
+                        LlamaError::Generate(format!("could not encode the image: {e}"))
+                    })?;
                 let needed = chunks.total_tokens() + REPLY_HEADROOM;
                 if chunks.is_empty() || needed > n_ctx {
-                    return Err(LlamaError::ContextLength { needed, available: n_ctx });
+                    return Err(LlamaError::ContextLength {
+                        needed,
+                        available: n_ctx,
+                    });
                 }
                 prompt_tokens = chunks.total_tokens() as u64;
                 if should_stop() {
@@ -534,7 +564,11 @@ mod real {
             if !tail.is_empty() {
                 on_text(&tail);
             }
-            Ok(GenerateStats { prompt_tokens, completion_tokens: generated, finish })
+            Ok(GenerateStats {
+                prompt_tokens,
+                completion_tokens: generated,
+                finish,
+            })
         }
 
         fn sampler(&self, sampling: &SamplingParams) -> LlamaSampler {
@@ -542,7 +576,13 @@ mod real {
                 return LlamaSampler::greedy();
             }
             // Repetition penalty keeps small models from getting stuck in loops.
-            let mut chain = vec![LlamaSampler::penalties(self.model.n_vocab(), 256, 1.08, 0.0, 0.4)];
+            let mut chain = vec![LlamaSampler::penalties(
+                self.model.n_vocab(),
+                256,
+                1.08,
+                0.0,
+                0.4,
+            )];
             if sampling.top_k > 0 {
                 chain.push(LlamaSampler::top_k(sampling.top_k));
             }
@@ -597,8 +637,7 @@ mod real {
             use_gpu: false,
             print_timings: false,
             n_threads,
-            media_marker: std::ffi::CString::new(super::MEDIA_MARKER)
-                .map_err(|e| e.to_string())?,
+            media_marker: std::ffi::CString::new(super::MEDIA_MARKER).map_err(|e| e.to_string())?,
             image_min_tokens: config.image_min_tokens,
             image_max_tokens: config.image_max_tokens,
         };
@@ -607,7 +646,10 @@ mod real {
             .ok_or_else(|| "the projector path is not valid text".to_owned())?;
         match MtmdContext::init_from_file(path, model, &params) {
             Ok(context) if context.support_vision() => Ok(Mutex::new(context)),
-            Ok(_) => Err(format!("the projector {} has no vision encoder", mmproj.display())),
+            Ok(_) => Err(format!(
+                "the projector {} has no vision encoder",
+                mmproj.display()
+            )),
             Err(error) => Err(format!(
                 "could not load the projector {}: {error}",
                 mmproj.display()
@@ -645,7 +687,10 @@ impl StopFilter {
         let mut keep = 0;
         for stop in STOP_STRINGS {
             for len in (1..stop.len()).rev() {
-                if self.held.len() >= len && self.held.is_char_boundary(self.held.len() - len) && self.held.ends_with(&stop[..len]) {
+                if self.held.len() >= len
+                    && self.held.is_char_boundary(self.held.len() - len)
+                    && self.held.ends_with(&stop[..len])
+                {
                     keep = keep.max(len);
                     break;
                 }

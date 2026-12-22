@@ -83,7 +83,10 @@ impl FleetDialer {
 
     #[cfg(feature = "hub-fleet-protected-service")]
     pub(super) fn for_protected_owner(local: LocalNode, role: ProtectedOnionRoleClient) -> Self {
-        Self { local, carrier: FleetCarrier::ProtectedOwner(role) }
+        Self {
+            local,
+            carrier: FleetCarrier::ProtectedOwner(role),
+        }
     }
 
     /// Calls one fixed Fleet route over the independently selected and pinned

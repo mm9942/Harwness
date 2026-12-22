@@ -77,7 +77,11 @@ impl Limiter {
             self.hits.retain(|_, (start, _)| start.elapsed() < window);
         }
         // Bei Überlauf teilen sich neue Quellen einen Eimer (fail closed).
-        let key_ip = if self.hits.len() > MAX_TRACKED { "*" } else { ip };
+        let key_ip = if self.hits.len() > MAX_TRACKED {
+            "*"
+        } else {
+            ip
+        };
         let entry = self
             .hits
             .entry((kind, key_ip.to_owned()))
@@ -268,7 +272,12 @@ impl Reply {
     fn html(status: StatusCode, title: &str, body: &str, refresh: Option<&str>) -> Self {
         let nonce = random_token();
         let meta = refresh
-            .map(|url| format!("<meta http-equiv=\"refresh\" content=\"0;url={}\">", esc(url)))
+            .map(|url| {
+                format!(
+                    "<meta http-equiv=\"refresh\" content=\"0;url={}\">",
+                    esc(url)
+                )
+            })
             .unwrap_or_default();
         let html = format!(
             "<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\">\
@@ -306,7 +315,10 @@ frame-ancestors 'none'; base-uri 'none'"
             .header("referrer-policy", "no-referrer")
             .header("cross-origin-opener-policy", "same-origin")
             .header("cross-origin-resource-policy", "same-origin")
-            .header("permissions-policy", "camera=(), microphone=(), geolocation=()")
+            .header(
+                "permissions-policy",
+                "camera=(), microphone=(), geolocation=()",
+            )
             .header("strict-transport-security", "max-age=31536000");
         for (name, value) in self.headers {
             builder = builder.header(name, value);
@@ -347,7 +359,11 @@ impl App {
         headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|host| self.allowed_hosts.iter().any(|h| h == &host.to_ascii_lowercase()))
+            .is_some_and(|host| {
+                self.allowed_hosts
+                    .iter()
+                    .any(|h| h == &host.to_ascii_lowercase())
+            })
     }
 
     fn origin_allowed(&self, headers: &HeaderMap) -> bool {
@@ -358,7 +374,10 @@ impl App {
                 .get("sec-fetch-site")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.eq_ignore_ascii_case("same-origin")),
-            Some(origin) => self.allowed_origins.iter().any(|o| o == &origin.to_ascii_lowercase()),
+            Some(origin) => self
+                .allowed_origins
+                .iter()
+                .any(|o| o == &origin.to_ascii_lowercase()),
         }
     }
 
@@ -367,14 +386,17 @@ impl App {
         let token = cookie_value(headers, SESSION_COOKIE)?;
         let key = digest(&token);
         let mut sessions = lock(&self.sessions);
-        sessions.retain(|_, s| s.last_seen.elapsed() < SESSION_IDLE && s.created.elapsed() < SESSION_MAX);
+        sessions.retain(|_, s| {
+            s.last_seen.elapsed() < SESSION_IDLE && s.created.elapsed() < SESSION_MAX
+        });
         let session = sessions.get_mut(&key)?;
         session.last_seen = Instant::now();
         Some((key, session.csrf.clone()))
     }
 
     fn csrf_ok(session_csrf: &str, form: &HashMap<String, String>) -> bool {
-        form.get("csrf").is_some_and(|given| ct_eq(given, session_csrf))
+        form.get("csrf")
+            .is_some_and(|given| ct_eq(given, session_csrf))
     }
 
     fn audit(&self, event: &str, ip: &str, detail: serde_json::Value) {
@@ -382,11 +404,15 @@ impl App {
     }
 
     fn session_cookie(value: &str, max_age: u64) -> String {
-        format!("{SESSION_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}")
+        format!(
+            "{SESSION_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+        )
     }
 
     fn login_cookie(value: &str, max_age: u64) -> String {
-        format!("{LOGIN_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}")
+        format!(
+            "{LOGIN_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+        )
     }
 
     // ── Seiten ──────────────────────────────────────────────────────────
@@ -400,7 +426,10 @@ impl App {
             let mut tokens = lock(&self.login_tokens);
             tokens.retain(|_, issued| issued.elapsed() < LOGIN_TOKEN_TTL);
             if tokens.len() >= MAX_LOGIN_TOKENS {
-                return Reply::plain(StatusCode::SERVICE_UNAVAILABLE, "Bitte später erneut versuchen.");
+                return Reply::plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Bitte später erneut versuchen.",
+                );
             }
             tokens.insert(digest(&token), Instant::now());
         }
@@ -463,7 +492,10 @@ impl App {
         match crate::device_cmd::list(&self.remote_dir) {
             Err(_) => body.push_str("<p class=\"err\">Die Geräte-Registry ist nicht lesbar.</p>"),
             Ok(report) => {
-                let devices = report.json()["devices"].as_array().cloned().unwrap_or_default();
+                let devices = report.json()["devices"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 if devices.is_empty() {
                     body.push_str("<p class=\"muted\">Noch kein Gerät enrollt.</p>");
                 } else {
@@ -562,7 +594,11 @@ impl App {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let expected = if is_api { "application/json" } else { "application/x-www-form-urlencoded" };
+            let expected = if is_api {
+                "application/json"
+            } else {
+                "application/x-www-form-urlencoded"
+            };
             if !ctype.starts_with(expected) {
                 return Reply::plain(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Nicht unterstützt.");
             }
@@ -579,16 +615,22 @@ impl App {
         match (method.as_str(), path.as_str()) {
             ("GET", "/api/enroll/nonce") => self.api_nonce(ip),
             ("POST", "/api/enroll") => self.api_enroll(ip, &form),
-            ("GET", "/login") => self.login_page(StatusCode::OK, None, query.get("req").map(String::as_str)),
+            ("GET", "/login") => {
+                self.login_page(StatusCode::OK, None, query.get("req").map(String::as_str))
+            }
             ("POST", "/login") => {
                 let form = parse_form(&String::from_utf8_lossy(&form));
                 self.login(ip, &parts.headers, &form).await
             }
-            ("GET", "/") | ("GET", "/enroll") | ("POST", "/approve" | "/reject" | "/revoke" | "/logout") => {
+            ("GET", "/")
+            | ("GET", "/enroll")
+            | ("POST", "/approve" | "/reject" | "/revoke" | "/logout") => {
                 let Some((key, csrf)) = self.session(&parts.headers) else {
                     return if method == Method::GET {
                         match query.get("req").filter(|r| valid_req(r)) {
-                            Some(r) if path == "/enroll" => Reply::redirect(&format!("/login?req={r}")),
+                            Some(r) if path == "/enroll" => {
+                                Reply::redirect(&format!("/login?req={r}"))
+                            }
                             _ => Reply::redirect("/login"),
                         }
                     } else {
@@ -679,7 +721,11 @@ impl App {
                         Reply::redirect("/")
                     }
                     Err(_) => {
-                        self.audit("device_revoke_failed", ip, serde_json::json!({ "device": device_owned }));
+                        self.audit(
+                            "device_revoke_failed",
+                            ip,
+                            serde_json::json!({ "device": device_owned }),
+                        );
                         self.message_page(
                             StatusCode::BAD_REQUEST,
                             "Widerruf fehlgeschlagen",
@@ -734,7 +780,10 @@ impl App {
     /// Authenticated readback: never writes the pins/registry or restarts the gateway.
     fn approval_receipt(&self, pending: &Pending, csrf: &str) -> Reply {
         let mut state = lock(&self.enroll);
-        let Some(pending) = state.get(&pending.id).filter(|request| request.approval.is_some()) else {
+        let Some(pending) = state
+            .get(&pending.id)
+            .filter(|request| request.approval.is_some())
+        else {
             return self.approval_pending_check(csrf);
         };
         if !self.verify_approval_current(&pending) {
@@ -750,7 +799,12 @@ impl App {
         )
     }
 
-    async fn approve(self: &Arc<Self>, ip: &str, form: &HashMap<String, String>, csrf: &str) -> Reply {
+    async fn approve(
+        self: &Arc<Self>,
+        ip: &str,
+        form: &HashMap<String, String>,
+        csrf: &str,
+    ) -> Reply {
         let id = form.get("req").map(String::as_str).unwrap_or("");
         let tier = match form.get("tier").map(String::as_str) {
             Some("observer") => PermissionTier::Observer,
@@ -769,11 +823,24 @@ impl App {
             if let Some(request) = state.get(id)
                 && request.approval.is_none()
                 && let Err(error) = enroll::preflight_approval(
-                    &self.remote_dir, &self.admin.tenant, &request, tier, approve_optin,
+                    &self.remote_dir,
+                    &self.admin.tenant,
+                    &request,
+                    tier,
+                    approve_optin,
                 )
             {
-                self.audit("enroll_failed", ip, serde_json::json!({ "device": request.node_id, "reason": error }));
-                return self.message_page(StatusCode::CONFLICT, "Freigabe fehlgeschlagen", &error, csrf);
+                self.audit(
+                    "enroll_failed",
+                    ip,
+                    serde_json::json!({ "device": request.node_id, "reason": error }),
+                );
+                return self.message_page(
+                    StatusCode::CONFLICT,
+                    "Freigabe fehlgeschlagen",
+                    &error,
+                    csrf,
+                );
             }
             let request = match state.begin_approval(id, tier, approve_optin) {
                 Ok(ApprovalStart::Applying(pending)) => pending,
@@ -799,13 +866,20 @@ impl App {
                 }
                 Err(error) => return self.enrollment_storage_error(&error, ip, csrf),
             };
-            if let Err(error) = enroll::apply_approval(&self.remote_dir, &self.admin.tenant, &request) {
+            if let Err(error) =
+                enroll::apply_approval(&self.remote_dir, &self.admin.tenant, &request)
+            {
                 self.audit(
                     "enroll_failed",
                     ip,
                     serde_json::json!({ "device": request.node_id, "reason": error }),
                 );
-                return self.message_page(StatusCode::CONFLICT, "Freigabe fehlgeschlagen", &error, csrf);
+                return self.message_page(
+                    StatusCode::CONFLICT,
+                    "Freigabe fehlgeschlagen",
+                    &error,
+                    csrf,
+                );
             }
             if !self.verify_approval_current(&request) {
                 return self.approval_pending_check(csrf);
@@ -829,7 +903,8 @@ impl App {
         );
         let restart_note = if self.admin.restart_gateway {
             match self.restart_gateway(ip).await {
-                Ok(()) => "Das Gateway wurde neu gestartet, damit der Schlüssel des Geräts gilt.".to_owned(),
+                Ok(()) => "Das Gateway wurde neu gestartet, damit der Schlüssel des Geräts gilt."
+                    .to_owned(),
                 Err(error) => format!(
                     "Das Gateway konnte nicht automatisch neu gestartet werden ({error}). Bitte manuell: systemctl --user restart {}",
                     self.admin.gateway_unit
@@ -875,7 +950,10 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
             esc(&link)
         );
         Reply::html(
-            StatusCode::OK, "Gerät freigegeben", &body, auto_open.then_some(link.as_str()),
+            StatusCode::OK,
+            "Gerät freigegeben",
+            &body,
+            auto_open.then_some(link.as_str()),
         )
     }
 
@@ -912,11 +990,20 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
 
     fn api_nonce(&self, ip: &str) -> Reply {
         if !lock(&self.limiter).hit("nonce", ip, 20, Duration::from_secs(600)) {
-            return Reply::json(StatusCode::TOO_MANY_REQUESTS, &serde_json::json!({ "error": "zu viele Anfragen" }));
+            return Reply::json(
+                StatusCode::TOO_MANY_REQUESTS,
+                &serde_json::json!({ "error": "zu viele Anfragen" }),
+            );
         }
         match lock(&self.enroll).issue_nonce() {
-            Ok(nonce) => Reply::json(StatusCode::OK, &serde_json::json!({ "nonce": nonce, "expires_in": 120 })),
-            Err(_) => Reply::json(StatusCode::SERVICE_UNAVAILABLE, &serde_json::json!({ "error": "nicht verfügbar" })),
+            Ok(nonce) => Reply::json(
+                StatusCode::OK,
+                &serde_json::json!({ "nonce": nonce, "expires_in": 120 }),
+            ),
+            Err(_) => Reply::json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({ "error": "nicht verfügbar" }),
+            ),
         }
     }
 
@@ -930,9 +1017,17 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
             label: String,
             signature_hex: String,
         }
-        let denied = || Reply::json(StatusCode::BAD_REQUEST, &serde_json::json!({ "error": "abgelehnt" }));
+        let denied = || {
+            Reply::json(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": "abgelehnt" }),
+            )
+        };
         if !lock(&self.limiter).hit("enroll", ip, 10, Duration::from_secs(600)) {
-            return Reply::json(StatusCode::TOO_MANY_REQUESTS, &serde_json::json!({ "error": "zu viele Anfragen" }));
+            return Reply::json(
+                StatusCode::TOO_MANY_REQUESTS,
+                &serde_json::json!({ "error": "zu viele Anfragen" }),
+            );
         }
         let Ok(parsed) = serde_json::from_slice::<Body>(body) else {
             return denied();
@@ -985,7 +1080,13 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
 
     async fn login(&self, ip: &str, headers: &HeaderMap, form: &HashMap<String, String>) -> Reply {
         let req = form.get("req").map(String::as_str);
-        let retry = || self.login_page(StatusCode::TOO_MANY_REQUESTS, Some("Zu viele Versuche. Bitte später erneut versuchen."), req);
+        let retry = || {
+            self.login_page(
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("Zu viele Versuche. Bitte später erneut versuchen."),
+                req,
+            )
+        };
         {
             let mut limiter = lock(&self.limiter);
             if !limiter.hit("login", ip, 10, Duration::from_secs(300)) || limiter.ip_blocked(ip) {
@@ -1001,7 +1102,11 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
             _ => false,
         };
         if !csrf_ok {
-            return self.login_page(StatusCode::FORBIDDEN, Some("Die Seite war abgelaufen. Bitte erneut versuchen."), req);
+            return self.login_page(
+                StatusCode::FORBIDDEN,
+                Some("Die Seite war abgelaufen. Bitte erneut versuchen."),
+                req,
+            );
         }
         let username = form.get("username").map(String::as_str).unwrap_or("");
         let password = Zeroizing::new(form.get("password").cloned().unwrap_or_default());
@@ -1011,7 +1116,11 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
         let user_match = ct_eq(username, &snapshot.username);
         let now = now_unix();
         let locked = snapshot.is_locked(now);
-        let hash = if user_match { snapshot.password_hash.clone() } else { account::dummy_hash().to_owned() };
+        let hash = if user_match {
+            snapshot.password_hash.clone()
+        } else {
+            account::dummy_hash().to_owned()
+        };
         let too_long = password.len() > MAX_PASSWORD_BYTES;
         // Immer derselbe Aufwand, auch bei Sperre und falschem Benutzer.
         let pw_ok = match self.argon_gate.acquire().await {
@@ -1048,15 +1157,24 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
             }
             {
                 let mut sessions = lock(&self.sessions);
-                sessions.retain(|_, s| s.last_seen.elapsed() < SESSION_IDLE && s.created.elapsed() < SESSION_MAX);
+                sessions.retain(|_, s| {
+                    s.last_seen.elapsed() < SESSION_IDLE && s.created.elapsed() < SESSION_MAX
+                });
                 if sessions.len() >= MAX_SESSIONS
-                    && let Some(oldest) = sessions.iter().min_by_key(|(_, s)| s.created).map(|(k, _)| k.clone())
+                    && let Some(oldest) = sessions
+                        .iter()
+                        .min_by_key(|(_, s)| s.created)
+                        .map(|(k, _)| k.clone())
                 {
                     sessions.remove(&oldest);
                 }
                 sessions.insert(
                     digest(&session_token),
-                    Session { csrf, created: Instant::now(), last_seen: Instant::now() },
+                    Session {
+                        csrf,
+                        created: Instant::now(),
+                        last_seen: Instant::now(),
+                    },
                 );
             }
             lock(&self.limiter).ip_success(ip);
@@ -1092,7 +1210,11 @@ fn logout_form(csrf: &str) -> String {
     )
 }
 
-async fn handle(app: Arc<App>, peer: SocketAddr, req: http::Request<Incoming>) -> Response<Full<Bytes>> {
+async fn handle(
+    app: Arc<App>,
+    peer: SocketAddr,
+    req: http::Request<Incoming>,
+) -> Response<Full<Bytes>> {
     let ip = app.client_ip(peer, req.headers());
     if !lock(&app.limiter).hit("req", &ip, 120, Duration::from_secs(60)) {
         return Reply::plain(StatusCode::TOO_MANY_REQUESTS, "Zu viele Anfragen.").into_response();
@@ -1117,7 +1239,10 @@ pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(
     if !addr.ip().is_loopback() {
         return Err("[admin] listen muss eine Loopback-Adresse sein (127.0.0.1 oder ::1); veröffentliche den Dienst über einen Tunnel.".to_owned());
     }
-    if !admin.gateway_unit.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+    if !admin
+        .gateway_unit
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
         || admin.gateway_unit.is_empty()
         || admin.gateway_unit.starts_with('-')
     {
@@ -1128,21 +1253,20 @@ pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(
     let base = public_base(&admin)?;
 
     let listener_cfg = &config.harness.session_listener;
-    let node_id = listener_cfg
-        .node_id
-        .clone()
-        .ok_or_else(|| "[session_listener] node_id fehlt (Server-Identität für das Profil)".to_owned())?;
-    let infrastructure = config
-        .infrastructure
-        .as_ref()
-        .ok_or_else(|| "[infrastructure] (AuthHub) fehlt: der öffentliche Server-Schlüssel kommt von dort".to_owned())?;
+    let node_id = listener_cfg.node_id.clone().ok_or_else(|| {
+        "[session_listener] node_id fehlt (Server-Identität für das Profil)".to_owned()
+    })?;
+    let infrastructure = config.infrastructure.as_ref().ok_or_else(|| {
+        "[infrastructure] (AuthHub) fehlt: der öffentliche Server-Schlüssel kommt von dort"
+            .to_owned()
+    })?;
     let endpoint = admin
         .public_endpoint
         .clone()
         .unwrap_or_else(|| listener_cfg.listen.clone());
-    let endpoint_addr: SocketAddr = endpoint
-        .parse()
-        .map_err(|_| "Profil-Endpunkt ist keine gültige Adresse host:port ([admin] public_endpoint)".to_owned())?;
+    let endpoint_addr: SocketAddr = endpoint.parse().map_err(|_| {
+        "Profil-Endpunkt ist keine gültige Adresse host:port ([admin] public_endpoint)".to_owned()
+    })?;
     if endpoint_addr.ip().is_unspecified() || endpoint_addr.port() == 0 {
         return Err("Profil-Endpunkt ist unbrauchbar: [admin] public_endpoint setzen".to_owned());
     }
@@ -1174,7 +1298,10 @@ pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(
     let onion_file = listener_cfg
         .onion_dir
         .as_ref()
-        .map_or_else(|| state_dir.join(crate::session_listener::ONION_DIR), PathBuf::from)
+        .map_or_else(
+            || state_dir.join(crate::session_listener::ONION_DIR),
+            PathBuf::from,
+        )
         .join(crate::session_listener::ONION_LOCATOR_FILE);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

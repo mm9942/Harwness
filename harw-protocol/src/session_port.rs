@@ -28,26 +28,27 @@ use crate::session_wire::{
 };
 
 use crate::methods::{
-    METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
-    METHOD_JOBS_RETRY,
-    METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
-    METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_MEDIA_GET, METHOD_SECRET_PUT, METHOD_SESSION_ADOPT,
-    METHOD_SESSION_ARCHIVE, METHOD_SESSION_CREATE_IN, METHOD_SESSION_PAGE, METHOD_SESSION_PROJECTS,
-    METHOD_SESSION_RENAME, METHOD_SESSION_SET_PROJECT, METHOD_STEPUP_CANCEL, METHOD_STEPUP_CONFIRM,
+    METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_CATALOG_GET, METHOD_COMMAND_RUN,
+    METHOD_COMMANDS_LIST, METHOD_CONFIG_GET, METHOD_CONFIG_RESET, METHOD_CONFIG_SET,
+    METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST, METHOD_JOBS_RETRY, METHOD_MEDIA_GET,
+    METHOD_SECRET_PUT, METHOD_SESSION_ADOPT, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CREATE_IN,
+    METHOD_SESSION_PAGE, METHOD_SESSION_PROJECTS, METHOD_SESSION_RENAME,
+    METHOD_SESSION_SET_PROJECT, METHOD_STEPUP_CANCEL, METHOD_STEPUP_CONFIRM,
 };
 use crate::session_wire::{
-    AgentStopParams, AgentsListParams, AgentsListResult, JobDetail, JobTargetParams, JobsListParams,
-    JobsListResult, ApprovalRespondParams, ArchiveParams, AttachAck, AttachParams, CatalogGetParams, CatalogResult,
-    CommandRunParams, CommandRunResult, CommandsListParams, CommandsListResult, ConfigGetParams,
-    ConfigGetResult, ConfigResetParams, ConfigSetParams, CreateInParams, CreateParams,
-    FrameEnvelope, GatewayConnectionsResult, GatewayDrainParams, GatewayListenerInfo,
-    GatewayListenerSetParams, GatewayListenersResult, GatewayRevokeParams, GatewayRevokeResult,
-    GatewayStatus, GatewayToolRights, GatewayToolRightsParams, GatewayToolsResult, HelloAck,
-    HelloParams, HistoryParams, InterruptParams, MediaGetParams, MediaGetResult, PageParams, PageResult, ProjectsParams,
-    ProjectsResult, RenameParams, RespondResult, SecretPutParams, SecretPutResult, SessionRow,
-    SessionSummary, SetEffortParams, SetModeParams, SetModelParams, SetProjectParams,
-    StepUpCancelParams, StepUpConfirmParams, SubmitParams, SubmitResult, ToolCallParams,
-    ToolCallResultFrame, ToolCancelParams, ToolListParams, ToolListResult,
+    AgentStopParams, AgentsListParams, AgentsListResult, ApprovalRespondParams, ArchiveParams,
+    AttachAck, AttachParams, CatalogGetParams, CatalogResult, CommandRunParams, CommandRunResult,
+    CommandsListParams, CommandsListResult, ConfigGetParams, ConfigGetResult, ConfigResetParams,
+    ConfigSetParams, CreateInParams, CreateParams, FrameEnvelope, GatewayConnectionsResult,
+    GatewayDrainParams, GatewayListenerInfo, GatewayListenerSetParams, GatewayListenersResult,
+    GatewayRevokeParams, GatewayRevokeResult, GatewayStatus, GatewayToolRights,
+    GatewayToolRightsParams, GatewayToolsResult, HelloAck, HelloParams, HistoryParams,
+    InterruptParams, JobDetail, JobTargetParams, JobsListParams, JobsListResult, MediaGetParams,
+    MediaGetResult, PageParams, PageResult, ProjectsParams, ProjectsResult, RenameParams,
+    RespondResult, SecretPutParams, SecretPutResult, SessionRow, SessionSummary, SetEffortParams,
+    SetModeParams, SetModelParams, SetProjectParams, StepUpCancelParams, StepUpConfirmParams,
+    SubmitParams, SubmitResult, ToolCallParams, ToolCallResultFrame, ToolCancelParams,
+    ToolListParams, ToolListResult,
 };
 
 /// Boxed future returned by every port method.
@@ -84,7 +85,8 @@ pub trait SessionPort: Send + Sync {
     }
     /// Recover the original owner receipt without a new submission.
     fn fleet_turn_receipt(
-        &self, _prior: crate::fleet_turn::FleetTurnReceiptRef,
+        &self,
+        _prior: crate::fleet_turn::FleetTurnReceiptRef,
     ) -> PortFuture<'_, crate::fleet_turn::FleetTurnReceipt> {
         unsupported(crate::fleet_turn::RECEIPT_METHOD)
     }
@@ -98,7 +100,10 @@ pub trait SessionPort: Send + Sync {
 
     /// Explicit optional direct-owner read. The port must already own the
     /// exact, negotiated and independently authenticated originating connection.
-    fn direct_owner_status(&self, _session: SessionId) -> PortFuture<'_, crate::session_wire::OwnerObservationStatus> {
+    fn direct_owner_status(
+        &self,
+        _session: SessionId,
+    ) -> PortFuture<'_, crate::session_wire::OwnerObservationStatus> {
         unsupported(crate::methods::METHOD_DIRECT_OWNER_STATUS)
     }
 
@@ -121,17 +126,26 @@ pub trait SessionPort: Send + Sync {
     }
 
     /// Host-issued archived revision selector (observe + steer, negotiated V5).
-    fn archive_checkpoint_issue(&self, _params: ArchiveCheckpointIssueV1) -> PortFuture<'_, ArchiveCheckpointInfoV1> {
+    fn archive_checkpoint_issue(
+        &self,
+        _params: ArchiveCheckpointIssueV1,
+    ) -> PortFuture<'_, ArchiveCheckpointInfoV1> {
         unsupported(METHOD_ARCHIVE_CHECKPOINT_ISSUE)
     }
 
     /// Re-authorize and check a retained server-owned selector (negotiated V5).
-    fn archive_checkpoint_describe(&self, _params: ArchiveCheckpointDescribeV1) -> PortFuture<'_, ArchiveCheckpointInfoV1> {
+    fn archive_checkpoint_describe(
+        &self,
+        _params: ArchiveCheckpointDescribeV1,
+    ) -> PortFuture<'_, ArchiveCheckpointInfoV1> {
         unsupported(METHOD_ARCHIVE_CHECKPOINT_DESCRIBE)
     }
 
     /// Bounded visible rows in a server-authenticated checkpoint.
-    fn archive_checkpoint_page(&self, _params: ArchiveCheckpointPageV1) -> PortFuture<'_, ArchiveCheckpointRowsV1> {
+    fn archive_checkpoint_page(
+        &self,
+        _params: ArchiveCheckpointPageV1,
+    ) -> PortFuture<'_, ArchiveCheckpointRowsV1> {
         unsupported(METHOD_ARCHIVE_CHECKPOINT_PAGE)
     }
 
@@ -149,10 +163,14 @@ pub trait SessionPort: Send + Sync {
     }
 
     /// Strictly separate, optional Cloud Assistant on the authenticated peer.
-    fn cloud_assistant_status(&self) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_status(
+        &self,
+    ) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_STATUS)
     }
-    fn cloud_assistant_provision(&self) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_provision(
+        &self,
+    ) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_PROVISION)
     }
     fn cloud_assistant_submit(
@@ -172,41 +190,54 @@ pub trait SessionPort: Send + Sync {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_MODELS)
     }
     fn cloud_assistant_submit_model(
-        &self, _params: crate::session_wire::CloudAssistantModelSubmitV1,
+        &self,
+        _params: crate::session_wire::CloudAssistantModelSubmitV1,
     ) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_MODEL)
     }
-    fn cloud_assistant_revoke(&self) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_revoke(
+        &self,
+    ) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_REVOKE)
     }
 
     /// Optional clean-room shared Assistant; never falls back to the device room.
     fn cloud_assistant_shared(
-        &self, _input: crate::session_wire::CloudAssistantSharedCommandV1,
+        &self,
+        _input: crate::session_wire::CloudAssistantSharedCommandV1,
     ) -> PortFuture<'_, crate::session_wire::CloudAssistantSharedSnapshotV1> {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_SHARED)
     }
 
     /// Explicit owner-only empty Cloud work publication or read-only reconciliation.
     fn manual_cloud_work(
-        &self, _command: crate::session_wire::ManualCloudWorkCommandV1,
+        &self,
+        _command: crate::session_wire::ManualCloudWorkCommandV1,
     ) -> PortFuture<'_, crate::session_wire::ManualCloudWorkReplyV1> {
         unsupported(crate::methods::METHOD_MANUAL_CLOUD_WORK)
     }
 
     /// Independently admitted DoD snapshot; optional on all existing ports.
-    fn dod_snapshot(&self, _request: crate::dod::SnapshotRequest) -> PortFuture<'_, crate::dod::Snapshot> {
+    fn dod_snapshot(
+        &self,
+        _request: crate::dod::SnapshotRequest,
+    ) -> PortFuture<'_, crate::dod::Snapshot> {
         unsupported(crate::methods::METHOD_DOD_SNAPSHOT)
     }
 
     /// Resolve a live owner binding or query an exact, ticket-free DoD summary.
-    fn dod_overview(&self, _request: crate::dod::OverviewRequest) -> PortFuture<'_, crate::dod::OverviewReply> {
+    fn dod_overview(
+        &self,
+        _request: crate::dod::OverviewRequest,
+    ) -> PortFuture<'_, crate::dod::OverviewReply> {
         unsupported(crate::methods::METHOD_DOD_OVERVIEW)
     }
 
     /// Host-only delivery guard for this private projection. Never an RPC.
-    fn while_dod_overview_current(&self, _write: &mut dyn FnMut() -> Result<(), PortError>)
-        -> Result<(), PortError> {
+    fn while_dod_overview_current(
+        &self,
+        _write: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
         Err(PortError::Revoked)
     }
 
@@ -217,36 +248,49 @@ pub trait SessionPort: Send + Sync {
 
     /// Check the live enrollment and grant around each wake response write poll.
     /// Hosts must opt in explicitly. Never exposed as an RPC.
-    fn while_dod_wake_current(&self, _write: &mut dyn FnMut() -> Result<(), PortError>)
-        -> Result<(), PortError> {
+    fn while_dod_wake_current(
+        &self,
+        _write: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
         Err(PortError::Revoked)
     }
 
     /// Independently granted triage-routing answer, not a tool/defense approval.
-    fn dod_answer(&self, _request: crate::dod::AnswerRequest) -> PortFuture<'_, crate::dod::AnswerReceipt> {
+    fn dod_answer(
+        &self,
+        _request: crate::dod::AnswerRequest,
+    ) -> PortFuture<'_, crate::dod::AnswerReceipt> {
         unsupported(crate::methods::METHOD_DOD_ASK_ANSWER)
     }
 
     /// Look up the retained receipt for an exact prior request. An absent
     /// receipt leaves the answer outcome unknown.
     fn dod_answer_receipt(
-        &self, _request: crate::dod::AnswerRequest,
+        &self,
+        _request: crate::dod::AnswerRequest,
     ) -> PortFuture<'_, Option<crate::dod::AnswerReceipt>> {
         unsupported(crate::methods::METHOD_DOD_ASK_RECEIPT)
     }
 
     /// Read-only file operations bound to an admitted Onion session.
-    fn cloud_files(&self, _command: crate::cloud_files::FilesCommand) -> PortFuture<'_, crate::cloud_files::FilesReply> {
+    fn cloud_files(
+        &self,
+        _command: crate::cloud_files::FilesCommand,
+    ) -> PortFuture<'_, crate::cloud_files::FilesReply> {
         unsupported(crate::methods::METHOD_CLOUD_FILES)
     }
 
-    fn cloud_file_chunk(&self, _request: crate::cloud_files::ChunkRequest) -> PortFuture<'_, crate::cloud_files::FileChunk> {
+    fn cloud_file_chunk(
+        &self,
+        _request: crate::cloud_files::ChunkRequest,
+    ) -> PortFuture<'_, crate::cloud_files::FileChunk> {
         unsupported(crate::methods::METHOD_CLOUD_FILE_CHUNK)
     }
 
     /// Explicit Cloud Library operations, never implicit session-media access.
     fn cloud_library(
-        &self, _command: crate::cloud_library::CloudLibraryCommandV1,
+        &self,
+        _command: crate::cloud_library::CloudLibraryCommandV1,
     ) -> PortFuture<'_, crate::cloud_library::CloudLibraryReplyV1> {
         unsupported(crate::methods::METHOD_CLOUD_LIBRARY)
     }
@@ -255,24 +299,39 @@ pub trait SessionPort: Send + Sync {
     fn projects(&self, _params: ProjectsParams) -> PortFuture<'_, ProjectsResult> {
         unsupported(METHOD_SESSION_PROJECTS)
     }
-    fn file_begin(&self, _params: crate::session_wire::FileBeginParams) -> PortFuture<'_, crate::session_wire::FileUploadState> {
+    fn file_begin(
+        &self,
+        _params: crate::session_wire::FileBeginParams,
+    ) -> PortFuture<'_, crate::session_wire::FileUploadState> {
         unsupported(crate::methods::METHOD_FILE_BEGIN)
     }
 
-    fn file_chunk(&self, _params: crate::session_wire::FileChunkParams) -> PortFuture<'_, crate::session_wire::FileUploadState> {
+    fn file_chunk(
+        &self,
+        _params: crate::session_wire::FileChunkParams,
+    ) -> PortFuture<'_, crate::session_wire::FileUploadState> {
         unsupported(crate::methods::METHOD_FILE_CHUNK)
     }
 
-    fn file_finish(&self, _params: crate::session_wire::FileFinishParams) -> PortFuture<'_, crate::session_wire::SessionFileRef> {
+    fn file_finish(
+        &self,
+        _params: crate::session_wire::FileFinishParams,
+    ) -> PortFuture<'_, crate::session_wire::SessionFileRef> {
         unsupported(crate::methods::METHOD_FILE_FINISH)
     }
 
-    fn file_read(&self, _params: crate::session_wire::FileReadParams) -> PortFuture<'_, crate::session_wire::FileReadResult> {
+    fn file_read(
+        &self,
+        _params: crate::session_wire::FileReadParams,
+    ) -> PortFuture<'_, crate::session_wire::FileReadResult> {
         unsupported(crate::methods::METHOD_FILE_READ)
     }
 
     /// One pinned, untrusted attachment chunk with a fresh session check.
-    fn attachment_read(&self, _params: crate::channel::AttachmentRead) -> PortFuture<'_, crate::channel::AttachmentChunk> {
+    fn attachment_read(
+        &self,
+        _params: crate::channel::AttachmentRead,
+    ) -> PortFuture<'_, crate::channel::AttachmentChunk> {
         unsupported(crate::channel::METHOD_ATTACHMENT_READ)
     }
 
@@ -308,17 +367,22 @@ pub trait SessionPort: Send + Sync {
     fn set_existing_project(&self, _params: SetProjectParams) -> PortFuture<'_, ()> {
         unsupported(crate::methods::METHOD_SESSION_SET_EXISTING_PROJECT)
     }
-    fn auto_title_probe(&self, _scope: crate::session_wire::AutoTitleSession) -> PortFuture<'_, bool> {
+    fn auto_title_probe(
+        &self,
+        _scope: crate::session_wire::AutoTitleSession,
+    ) -> PortFuture<'_, bool> {
         unsupported(crate::methods::METHOD_AUTO_TITLE_PROBE)
     }
-    fn auto_title_seed(&self, _scope: crate::session_wire::AutoTitleSession)
-        -> PortFuture<'_, Option<crate::session_wire::AutoTitleSeed>>
-    {
+    fn auto_title_seed(
+        &self,
+        _scope: crate::session_wire::AutoTitleSession,
+    ) -> PortFuture<'_, Option<crate::session_wire::AutoTitleSeed>> {
         unsupported(crate::methods::METHOD_AUTO_TITLE_SEED)
     }
-    fn auto_title_publish(&self, _params: crate::session_wire::AutoTitlePublish)
-        -> PortFuture<'_, crate::session_wire::AutoTitlePublication>
-    {
+    fn auto_title_publish(
+        &self,
+        _params: crate::session_wire::AutoTitlePublish,
+    ) -> PortFuture<'_, crate::session_wire::AutoTitlePublication> {
         unsupported(crate::methods::METHOD_AUTO_TITLE_PUBLISH)
     }
     /// `session.rename` (steer + continue); returns the updated row.
@@ -378,7 +442,10 @@ pub trait SessionPort: Send + Sync {
         unsupported(crate::channel::METHOD_JOB_TABLE)
     }
     /// Read the current job snapshot and report any gap since the prior cursor.
-    fn job_events(&self, _params: crate::channel::JobEvents) -> PortFuture<'_, crate::channel::JobObservation> {
+    fn job_events(
+        &self,
+        _params: crate::channel::JobEvents,
+    ) -> PortFuture<'_, crate::channel::JobObservation> {
         unsupported(crate::channel::METHOD_JOB_EVENTS)
     }
     /// Apply a single control request to the exact observed attempt.

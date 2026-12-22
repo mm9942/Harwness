@@ -187,7 +187,9 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
                         row.capabilities
                             .contains(&AssistantCapability::DelegateTasks)
                             || row.capabilities.contains(&AssistantCapability::Configure)
-                            || row.capabilities.contains(&AssistantCapability::ManageLifecycle)
+                            || row
+                                .capabilities
+                                .contains(&AssistantCapability::ManageLifecycle)
                     })
                 }) && crate::personal_uia_grant::require_delegate_owner(&path, &member).is_ok();
             snapshot = Some((first, delegate_owner));
@@ -231,7 +233,10 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
         .into_iter()
         .map(|(definition, display_name)| Definition {
             selected_for_profile: selected == Some(definition.id.as_str()),
-            provisioned: if instances.iter().any(|row| row.definition_id == definition.id) {
+            provisioned: if instances
+                .iter()
+                .any(|row| row.definition_id == definition.id)
+            {
                 Some(true)
             } else {
                 missing_catalog_instances.is_empty().then_some(false)
@@ -303,7 +308,9 @@ fn read_slots(
             owner.issuer_key_fingerprint,
             registry.clone(),
         )?;
-        inventory.slots.push((record, store.administrative_state(device)?));
+        inventory
+            .slots
+            .push((record, store.administrative_state(device)?));
     }
     Ok(inventory)
 }
@@ -326,7 +333,9 @@ impl DeviceSetup {
             };
             let state = match entry.provisioned {
                 Some(true) => "Instanz vorhanden",
-                Some(false) if self.profile_has_capacity => "Keine Instanz. Bei Bedarf provision-personal",
+                Some(false) if self.profile_has_capacity => {
+                    "Keine Instanz. Bei Bedarf provision-personal"
+                }
                 Some(false) => "Keine Instanz. Profil voll",
                 None => "Zuordnung wegen unvollständigem Katalog ungeklärt",
             };
@@ -339,7 +348,10 @@ impl DeviceSetup {
         if !self.missing_catalog_instances.is_empty() {
             lines.push("Katalog unvollständig. Vor Änderungen die Einrichtung prüfen.".into());
             for id in &self.missing_catalog_instances {
-                lines.push(format!("{}\tKatalogeintrag fehlt. Freigabe ungeprüft.", id.escape_default()));
+                lines.push(format!(
+                    "{}\tKatalogeintrag fehlt. Freigabe ungeprüft.",
+                    id.escape_default()
+                ));
             }
         }
         if !self.instances.is_empty() {

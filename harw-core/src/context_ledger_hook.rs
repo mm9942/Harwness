@@ -163,7 +163,14 @@ pub(crate) fn record_turn(
     selected: Option<&[FragmentFacts]>,
     exact_omissions: Option<&[OmittedFragment]>,
 ) {
-    let entries = entries_for_turn(session_id, turn_id, facts, assembly, selected, exact_omissions);
+    let entries = entries_for_turn(
+        session_id,
+        turn_id,
+        facts,
+        assembly,
+        selected,
+        exact_omissions,
+    );
     if !entries.is_empty() {
         sink.record(&entries);
     }
@@ -198,7 +205,15 @@ mod tests {
             ..ContextAssembly::default()
         };
         let ledger = MemoryLedger::new();
-        record_turn(&ledger, "s", "t", &[facts("a"), facts("b")], &assembly, None, None);
+        record_turn(
+            &ledger,
+            "s",
+            "t",
+            &[facts("a"), facts("b")],
+            &assembly,
+            None,
+            None,
+        );
         let all = ledger.entries();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].kind, LedgerKind::Offered);
@@ -220,7 +235,14 @@ mod tests {
             omission_reasons: vec![("shared".to_owned(), "superseded".to_owned())],
             ..ContextAssembly::default()
         };
-        let entries = entries_for_turn("s", "t", &[first, second], &assembly, Some(&[admitted]), None);
+        let entries = entries_for_turn(
+            "s",
+            "t",
+            &[first, second],
+            &assembly,
+            Some(&[admitted]),
+            None,
+        );
         assert_eq!(entries[0].kind, LedgerKind::Omitted);
         assert_eq!(entries[1].kind, LedgerKind::Offered);
         assert_eq!(entries[1].tokens, Some(50));
@@ -229,7 +251,15 @@ mod tests {
     #[test]
     fn an_empty_turn_writes_nothing() {
         let ledger = MemoryLedger::new();
-        record_turn(&ledger, "s", "t", &[], &ContextAssembly::default(), None, None);
+        record_turn(
+            &ledger,
+            "s",
+            "t",
+            &[],
+            &ContextAssembly::default(),
+            None,
+            None,
+        );
         assert!(ledger.entries().is_empty());
     }
 }

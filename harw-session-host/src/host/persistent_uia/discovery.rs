@@ -16,9 +16,9 @@ const PAGE_BYTES: usize = 6_800;
 impl MountedAssistantAuthority {
     fn directory(&self) -> Option<Vec<AssistantInstanceRef>> {
         self.presentation.get()?;
-        self.grants
-            .mounted_instances()
-            .filter(|entries| (1..=harw_protocol::uia::MAX_PROFILE_ASSISTANTS).contains(&entries.len()))
+        self.grants.mounted_instances().filter(|entries| {
+            (1..=harw_protocol::uia::MAX_PROFILE_ASSISTANTS).contains(&entries.len())
+        })
     }
 }
 

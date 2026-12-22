@@ -20,11 +20,7 @@ pub trait TriggerJobObservationAuthority {
         &self,
         key: &TriggerKey,
         work_id: &WorkId,
-        operation: impl FnOnce(
-            &TriggerSchedule,
-            &WorkspaceBinding,
-            &Principal,
-        ) -> TriggerCycleResult<T>,
+        operation: impl FnOnce(&TriggerSchedule, &WorkspaceBinding, &Principal) -> TriggerCycleResult<T>,
     ) -> TriggerCycleResult<T>;
 }
 
@@ -57,7 +53,9 @@ pub(super) fn with_observed_job<T>(
         let scope = JobScope::new(
             workspace.tenant().clone(),
             workspace.workspace().clone(),
-            ApprovalActor::Operator { id: operator.id().to_owned() },
+            ApprovalActor::Operator {
+                id: operator.id().to_owned(),
+            },
         );
         let kind = JobKind::Custom(crate::INTENT_CYCLE_JOB_KIND.to_owned());
         operation(schedule, &scope, &kind)

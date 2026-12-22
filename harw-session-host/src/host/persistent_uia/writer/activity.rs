@@ -87,18 +87,23 @@ impl HostConnection {
         };
         let work = request.work_id.clone();
         let ((status, result), witness) = self
-            .read_activity_with_authority(admission, request.config_revision, permit, move |bound| {
-                provider
-                    .read_job_status(
-                        &bound.instance,
-                        &key,
-                        &work,
-                        &bound.member,
-                        bound.grant_revision,
-                    )?
-                    .filter(|(status, _)| status.work_id == work)
-                    .ok_or(HostError::NotFound)
-            })
+            .read_activity_with_authority(
+                admission,
+                request.config_revision,
+                permit,
+                move |bound| {
+                    provider
+                        .read_job_status(
+                            &bound.instance,
+                            &key,
+                            &work,
+                            &bound.member,
+                            bound.grant_revision,
+                        )?
+                        .filter(|(status, _)| status.work_id == work)
+                        .ok_or(HostError::NotFound)
+                },
+            )
             .await?;
         let state = match (status.state, status.disposition) {
             (TriggerJobState::Pending, JobDisposition::Active) => AssistantJobState::Pending,

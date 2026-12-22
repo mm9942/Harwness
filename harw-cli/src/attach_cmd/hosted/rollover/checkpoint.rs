@@ -18,10 +18,10 @@ const CHECKPOINT_LIMIT: u64 = 2048;
 const LOCK_NAME: &str = "client-checkpoint.lock";
 const RECORD_NAME: &str = "client-checkpoint-v1.json";
 
-fn files(scope: &RouteScope) -> (&'static str,&'static str) {
+fn files(scope: &RouteScope) -> (&'static str, &'static str) {
     match scope.plane {
         RolloverPlane::Client => (LOCK_NAME, RECORD_NAME),
-        RolloverPlane::Internal => ("internal-checkpoint.lock","internal-checkpoint-v1.json"),
+        RolloverPlane::Internal => ("internal-checkpoint.lock", "internal-checkpoint-v1.json"),
     }
 }
 
@@ -47,7 +47,9 @@ impl MountSetting {
 pub(crate) fn independent_layout(journal: &Path, checkpoint: &Path, profile: &Path) -> bool {
     let absolute = |path: &Path| {
         path.is_absolute()
-            && !path.components().any(|part| part == std::path::Component::ParentDir)
+            && !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
     };
     absolute(journal)
         && absolute(checkpoint)
@@ -81,27 +83,22 @@ impl FileCheckpointOwner {
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self, RolloverError> {
         let directory = PrivateDirectory::open(path).map_err(|_| RolloverError::Checkpoint)?;
-        let (lock,_) = files(scope);
+        let (lock, _) = files(scope);
         let writer = match open_beneath(
             directory.dir.as_fd(),
             Path::new(lock),
             OpenMode::read_write(),
         ) {
             Ok(file) => file,
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    && provision =>
-            {
-                open_beneath(
-                    directory.dir.as_fd(),
-                    Path::new(lock),
-                    OpenMode {
-                        read: true,
-                        ..OpenMode::write_create_new(0o600)
-                    },
-                )
-                .map_err(|_| RolloverError::Checkpoint)?
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound && provision => open_beneath(
+                directory.dir.as_fd(),
+                Path::new(lock),
+                OpenMode {
+                    read: true,
+                    ..OpenMode::write_create_new(0o600)
+                },
+            )
+            .map_err(|_| RolloverError::Checkpoint)?,
             Err(_) => return Err(RolloverError::Checkpoint),
         };
         directory

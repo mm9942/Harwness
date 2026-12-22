@@ -112,7 +112,10 @@ pub fn bundle_of(artifact: &Artifact) -> Result<Bundle, CompileError> {
 pub(crate) fn requires_persona_ir(bundle: &Bundle) -> bool {
     std::iter::once(&bundle.header.ir)
         .chain(bundle.agents.values().map(|entry| &entry.ir))
-        .any(|ir| ir.get("persona").is_some_and(|metadata| !metadata.is_null()))
+        .any(|ir| {
+            ir.get("persona")
+                .is_some_and(|metadata| !metadata.is_null())
+        })
 }
 
 /// Reads the root IR back from an artifact.
@@ -141,7 +144,9 @@ fn decode_ir(value: serde_json::Value, context: &str) -> Result<AgentIr, Compile
     let ir: AgentIr = serde_json::from_value(value)
         .map_err(|error| CompileError::Other(format!("{context} holds no AgentIr v2: {error}")))?;
     if ir.schema != AGENT_IR_SCHEMA {
-        return Err(CompileError::Other(format!("{context} uses an unsupported agent IR schema")));
+        return Err(CompileError::Other(format!(
+            "{context} uses an unsupported agent IR schema"
+        )));
     }
     if !ir.has_valid_persona_role() {
         return Err(CompileError::Other(format!(

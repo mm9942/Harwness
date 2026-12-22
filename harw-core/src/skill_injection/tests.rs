@@ -795,7 +795,13 @@ fn session_with_id(
     ceiling: Option<ContextCeiling>,
     with_program: bool,
 ) -> TestResult<AgentSession> {
-    session_with_instructions(id, injector, ceiling, with_program, Arc::new(StaticInstructions))
+    session_with_instructions(
+        id,
+        injector,
+        ceiling,
+        with_program,
+        Arc::new(StaticInstructions),
+    )
 }
 
 fn session_with_instructions(
@@ -1216,7 +1222,12 @@ async fn cancellation_after_skill_selection_before_dispatch_records_no_delivery(
         )
         .await
         .map_err(ctx("cancel after selection"))?;
-        assert!(matches!(result, TurnOutcome::Cancelled { reason: CancelReason::User }));
+        assert!(matches!(
+            result,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::User
+            }
+        ));
         assert!(model.recorded().is_empty());
         assert!(store.load_skill_injections(session.id()).await?.is_empty());
         assert!(injector.pending_deliveries().is_empty());

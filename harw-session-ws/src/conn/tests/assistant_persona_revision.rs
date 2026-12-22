@@ -7,8 +7,9 @@ use harw_protocol::channel::{
     MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES as LIMIT,
 };
 use harw_protocol::methods::{
-    METHOD_ASSISTANT_DISCOVERY, METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_PERSONA_REVISION as READ,
-    METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_WORK_DRIVER_STATUS,
+    METHOD_ASSISTANT_DISCOVERY, METHOD_ASSISTANT_HISTORY,
+    METHOD_ASSISTANT_PERSONA_REVISION as READ, METHOD_ASSISTANT_PRESENTATION,
+    METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_WORK_DRIVER_STATUS,
 };
 use harw_protocol::uia::{
     AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef, AssistantPersonaRevisionReply,
@@ -22,9 +23,9 @@ use super::*;
 use crate::dispatch::AssistantPresentationPort;
 use crate::response_guard::{PrivateResponse, PrivateResponseGuard};
 
+mod review;
 mod setup;
 mod workbench;
-mod review;
 
 fn selector() -> TestResult<AssistantPersonaRevisionRequest> {
     Ok(AssistantPersonaRevisionRequest {
@@ -94,9 +95,9 @@ impl AssistantPresentationPort for Reader {
 
     fn learning(
         &self,
-        request:harw_protocol::uia::AssistantLearningRequest,
-    )->PortFuture<'_,PrivateResponse<harw_protocol::uia::AssistantLearningReply>>{
-        review::read(self,request)
+        request: harw_protocol::uia::AssistantLearningRequest,
+    ) -> PortFuture<'_, PrivateResponse<harw_protocol::uia::AssistantLearningReply>> {
+        review::read(self, request)
     }
 
     fn workbench_available(&self) -> bool {
@@ -137,7 +138,9 @@ impl AssistantPresentationPort for Reader {
                     self.release.notified().await;
                     value.persona_revision = 7;
                 }
-                Mode::Mismatch => value.definition.digest = ContentDigest::of(b"another definition"),
+                Mode::Mismatch => {
+                    value.definition.digest = ContentDigest::of(b"another definition")
+                }
                 Mode::Withdraw => self.available.store(false, Ordering::Release),
                 Mode::Refuse => return Err(PortError::Denied("private detail".into())),
                 Mode::Base | Mode::RevokeAtWrite => {}
@@ -200,7 +203,12 @@ async fn connect(mode: Mode, caps: ClientCaps, bound: bool) -> Rig {
         Arc::new(TestAdmission(live)),
         |method| ClientChannel::Assistant.session_method_allowed(method),
     ));
-    Rig { client, reader, server, _retire: retire }
+    Rig {
+        client,
+        reader,
+        server,
+        _retire: retire,
+    }
 }
 
 fn hello() -> Value {
@@ -235,33 +243,66 @@ fn refused(reply: ResponseEnvelope, code: i32) {
 #[tokio::test]
 async fn persona_revision_requires_isolated_observe_and_a_bound_assistant_carrier() -> TestResult {
     let mut regular = harness(WsLimits::default(), 0, 1).await;
-    refused(call(&mut regular.client, METHOD_SESSION_HELLO, hello()).await?, error_codes::DENIED);
+    refused(
+        call(&mut regular.client, METHOD_SESSION_HELLO, hello()).await?,
+        error_codes::DENIED,
+    );
     say_hello(&mut regular.client).await?;
-    refused(call(&mut regular.client, READ, json!(selector()?)).await?, error_codes::METHOD_NOT_FOUND);
+    refused(
+        call(&mut regular.client, READ, json!(selector()?)).await?,
+        error_codes::METHOD_NOT_FOUND,
+    );
 
     for (caps, bound) in [(ClientCaps::OBSERVE, false), (ClientCaps::OPERATE, true)] {
         let mut rig = connect(Mode::Base, caps, bound).await;
-        refused(call(&mut rig.client, METHOD_SESSION_HELLO, hello()).await?, error_codes::DENIED);
+        refused(
+            call(&mut rig.client, METHOD_SESSION_HELLO, hello()).await?,
+            error_codes::DENIED,
+        );
     }
     let mut rig = connect(Mode::Base, ClientCaps::OBSERVE, true).await;
-    refused(call(&mut rig.client, READ, json!({})).await?, error_codes::HELLO_REQUIRED);
-    for caps in [json!(null), json!(ClientCaps::NONE), json!(ClientCaps::OPERATE)] {
+    refused(
+        call(&mut rig.client, READ, json!({})).await?,
+        error_codes::HELLO_REQUIRED,
+    );
+    for caps in [
+        json!(null),
+        json!(ClientCaps::NONE),
+        json!(ClientCaps::OPERATE),
+    ] {
         let mut offer = hello();
         offer["requested_caps"] = caps;
-        refused(call(&mut rig.client, METHOD_SESSION_HELLO, offer).await?, error_codes::DENIED);
+        refused(
+            call(&mut rig.client, METHOD_SESSION_HELLO, offer).await?,
+            error_codes::DENIED,
+        );
     }
     for extra in [FEATURE, ASSISTANT_PRESENTATION_FEATURE, "unknown"] {
         let mut offer = hello();
         offer["features"] = json!([FEATURE, extra]);
-        refused(call(&mut rig.client, METHOD_SESSION_HELLO, offer).await?, error_codes::DENIED);
+        refused(
+            call(&mut rig.client, METHOD_SESSION_HELLO, offer).await?,
+            error_codes::DENIED,
+        );
     }
     rig.reader.available.store(false, Ordering::Release);
-    refused(call(&mut rig.client, METHOD_SESSION_HELLO, hello()).await?, error_codes::DENIED);
+    refused(
+        call(&mut rig.client, METHOD_SESSION_HELLO, hello()).await?,
+        error_codes::DENIED,
+    );
     let mut presentation = hello();
     presentation["features"] = json!([ASSISTANT_PRESENTATION_FEATURE]);
-    assert!(call(&mut rig.client, METHOD_SESSION_HELLO, presentation).await?.result.is_some());
+    assert!(
+        call(&mut rig.client, METHOD_SESSION_HELLO, presentation)
+            .await?
+            .result
+            .is_some()
+    );
     rig.reader.available.store(true, Ordering::Release);
-    refused(call(&mut rig.client, READ, json!(selector()?)).await?, error_codes::DENIED);
+    refused(
+        call(&mut rig.client, READ, json!(selector()?)).await?,
+        error_codes::DENIED,
+    );
     assert_eq!(rig.reader.reads.load(Ordering::Relaxed), 0);
     Ok(())
 }
@@ -271,19 +312,32 @@ async fn persona_revision_reads_only_one_exact_pair_and_never_opens_other_method
     let mut rig = open(Mode::Base).await?;
     let request = selector()?;
     for method in [
-        METHOD_ASSISTANT_DISCOVERY, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_HISTORY,
-        METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_WORK_DRIVER_STATUS,
+        METHOD_ASSISTANT_DISCOVERY,
+        METHOD_ASSISTANT_PRESENTATION,
+        METHOD_ASSISTANT_HISTORY,
+        METHOD_ASSISTANT_SUBMIT,
+        METHOD_ASSISTANT_WORK_DRIVER_STATUS,
     ] {
-        refused(call(&mut rig.client, method, json!({})).await?, error_codes::DENIED);
+        refused(
+            call(&mut rig.client, method, json!({})).await?,
+            error_codes::DENIED,
+        );
     }
-    refused(call(&mut rig.client, METHOD_SESSION_LIST, json!({})).await?, error_codes::METHOD_NOT_FOUND);
+    refused(
+        call(&mut rig.client, METHOD_SESSION_LIST, json!({})).await?,
+        error_codes::METHOD_NOT_FOUND,
+    );
     let reply = call(&mut rig.client, READ, json!(request)).await?;
-    let value: AssistantPersonaRevisionReply = serde_json::from_value(reply.result.ok_or("no revision")?)?;
+    let value: AssistantPersonaRevisionReply =
+        serde_json::from_value(reply.result.ok_or("no revision")?)?;
     value.validate_for(&request)?;
     assert_eq!(value.persona_revision, 0);
     assert_eq!(value.display_name, "M".repeat(80));
     assert!(rig.reader.writes.load(Ordering::Relaxed) > 0);
-    refused(call(&mut rig.client, READ, json!(request)).await?, error_codes::DENIED);
+    refused(
+        call(&mut rig.client, READ, json!(request)).await?,
+        error_codes::DENIED,
+    );
     assert_eq!(rig.reader.reads.load(Ordering::Relaxed), 1);
     Ok(())
 }
@@ -295,18 +349,30 @@ async fn persona_revision_spends_the_visit_before_decoding_or_waiting_for_a_read
         let mut rig = open(Mode::Base).await?;
         let mut invalid = params.clone();
         invalid[key] = json!(0);
-        refused(call(&mut rig.client, READ, invalid).await?, error_codes::INVALID_PARAMS);
-        refused(call(&mut rig.client, READ, params.clone()).await?, error_codes::DENIED);
+        refused(
+            call(&mut rig.client, READ, invalid).await?,
+            error_codes::INVALID_PARAMS,
+        );
+        refused(
+            call(&mut rig.client, READ, params.clone()).await?,
+            error_codes::DENIED,
+        );
         assert_eq!(rig.reader.reads.load(Ordering::Relaxed), 0);
     }
     let mut rig = open(Mode::Wait).await?;
-    rig.client.send(request("first", READ, params.clone())?).await?;
+    rig.client
+        .send(request("first", READ, params.clone())?)
+        .await?;
     tokio::time::timeout(Duration::from_secs(2), rig.reader.entered.notified()).await?;
-    refused(call(&mut rig.client, READ, params).await?, error_codes::DENIED);
+    refused(
+        call(&mut rig.client, READ, params).await?,
+        error_codes::DENIED,
+    );
     rig.reader.release.notify_one();
     let reply = response(&mut rig.client).await?;
     assert_eq!(reply.id, "first");
-    let value: AssistantPersonaRevisionReply = serde_json::from_value(reply.result.ok_or("no revision")?)?;
+    let value: AssistantPersonaRevisionReply =
+        serde_json::from_value(reply.result.ok_or("no revision")?)?;
     value.validate_for(&selector()?)?;
     assert_eq!(value.persona_revision, 7);
     assert_eq!(rig.reader.reads.load(Ordering::Relaxed), 1);
@@ -326,7 +392,10 @@ async fn persona_revision_hides_mismatches_and_rechecks_delivery_at_the_socket()
         assert!(!serde_json::to_string(&reply)?.contains("private detail"));
         refused(reply, code);
         rig.reader.available.store(true, Ordering::Release);
-        refused(call(&mut rig.client, READ, params.clone()).await?, error_codes::DENIED);
+        refused(
+            call(&mut rig.client, READ, params.clone()).await?,
+            error_codes::DENIED,
+        );
         assert_eq!(rig.reader.reads.load(Ordering::Relaxed), 1);
         assert_eq!(rig.reader.writes.load(Ordering::Relaxed), 0);
     }

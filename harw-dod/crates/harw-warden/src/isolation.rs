@@ -798,9 +798,10 @@ impl NetfilterBackend for NftCommandBackend {
         match operation {
             // Das nft-Kommando akzeptiert nur den cgroup-Pfad. Der Warden
             // beobachtet den signierten Kernel-Wert nach dem Aufruf erneut.
-            NftOperation::Isolate { target, kernel_id: _signed_kernel_id } => {
-                self.run(&isolate_command_args(target))
-            }
+            NftOperation::Isolate {
+                target,
+                kernel_id: _signed_kernel_id,
+            } => self.run(&isolate_command_args(target)),
             NftOperation::Release(target) => self.run(&release_command_args(target)),
         }
     }
@@ -1095,8 +1096,12 @@ impl NetworkIsolator for NativeNetworkIsolator {
         verify_target: &dyn Fn() -> bool,
     ) -> WardenResult<()> {
         let rule = self.rule(target)?;
-        let publication = self.readback.as_ref().and_then(|publisher| publisher.begin(target));
-        let generation = self.netlink
+        let publication = self
+            .readback
+            .as_ref()
+            .and_then(|publisher| publisher.begin(target));
+        let generation = self
+            .netlink
             .isolate_with_generation(&rule, verify_target)
             .map_err(|error| match error {
                 harw_dod_nft::NftError::TargetChanged => WardenError::TargetChanged,
@@ -1110,8 +1115,12 @@ impl NetworkIsolator for NativeNetworkIsolator {
 
     fn release_target(&self, target: &harw_dod_warden_proto::CgroupTarget) -> WardenResult<()> {
         let rule = self.rule(target)?;
-        let publication = self.readback.as_ref().and_then(|publisher| publisher.begin(target));
-        let generation = self.netlink
+        let publication = self
+            .readback
+            .as_ref()
+            .and_then(|publisher| publisher.begin(target));
+        let generation = self
+            .netlink
             .release_with_generation(&rule)
             .map_err(|error| WardenError::Io(error.into()))?;
         if let Some(publication) = publication {
@@ -1233,7 +1242,9 @@ mod tests {
                 NftOperation::Isolate { target, kernel_id } => {
                     format!(
                         "isolate {} level {} kernel {}",
-                        target.path(), target.level(), kernel_id.get(),
+                        target.path(),
+                        target.level(),
+                        kernel_id.get(),
                     )
                 }
                 NftOperation::Release(target) => {
@@ -1569,7 +1580,10 @@ mod tests {
             ErrorKind::PermissionDenied
         );
         // Der Versuch ist trotzdem genau einmal beim Backend angekommen.
-        assert_eq!(backend.applied()?, vec![format!("isolate job-1 level 1 kernel {KERNEL_ID}")]);
+        assert_eq!(
+            backend.applied()?,
+            vec![format!("isolate job-1 level 1 kernel {KERNEL_ID}")]
+        );
         Ok(())
     }
 

@@ -29,13 +29,18 @@ impl VerifiedUserMembership {
 /// Implemented only by trusted listener composition over the mounted
 /// profile. Inputs are immutable host-provided identity, never request JSON.
 pub trait UserMembershipResolver: Send + Sync {
-    fn resolve_current(&self, identity: &ClientIdentity) -> Result<Option<VerifiedUserMembership>, HostError>;
+    fn resolve_current(
+        &self,
+        identity: &ClientIdentity,
+    ) -> Result<Option<VerifiedUserMembership>, HostError>;
 
     /// Resolve a current member at the authoritative policy revision.
     /// Resolvers without a trusted versioned policy cannot admit rollover.
-    fn resolve_rollover(&self, _identity: &ClientIdentity, _policy_revision: u64)
-        -> Result<Option<VerifiedUserMembership>, HostError>
-    {
+    fn resolve_rollover(
+        &self,
+        _identity: &ClientIdentity,
+        _policy_revision: u64,
+    ) -> Result<Option<VerifiedUserMembership>, HostError> {
         Ok(None)
     }
 

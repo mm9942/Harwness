@@ -64,15 +64,22 @@ fn issued() -> Issued {
 fn delivered(slot: &ProofSlot) -> AssistantCyclePreview {
     let visit = slot.begin().expect("visit");
     let issued = issued();
-    visit.deliver(&issued, &mut || Ok(())).expect("guarded poll");
+    visit
+        .deliver(&issued, &mut || Ok(()))
+        .expect("guarded poll");
     issued.preview
 }
 
 #[test]
 fn same_caps_as_owner_are_insufficient_without_owner_tier_and_enrollment_opt_in() {
-    let principal = |tier| Principal::trusted_ingress(
-        PrincipalKind::Human, "device:phone", IngressSurface::Gateway, tier,
-    );
+    let principal = |tier| {
+        Principal::trusted_ingress(
+            PrincipalKind::Human,
+            "device:phone",
+            IngressSurface::Gateway,
+            tier,
+        )
+    };
     let mut identity = ClientIdentity {
         principal: principal(PermissionTier::Maintainer),
         tenant: Some(TenantId::try_from_str("tenant").expect("tenant")),
@@ -80,7 +87,9 @@ fn same_caps_as_owner_are_insufficient_without_owner_tier_and_enrollment_opt_in(
         device: Some(DeviceId::try_from_str("phone").expect("phone")),
         authenticated_node: Some(NodeId::try_from_str("node").expect("node")),
         authenticated_key_fingerprint: Some([1; 32]),
-        actor: ApprovalActor::Operator { id: "device:phone".into() },
+        actor: ApprovalActor::Operator {
+            id: "device:phone".into(),
+        },
         label: "phone".into(),
         zone: TrustZone::Remote,
         strength: AuthStrength::MutualTls,
@@ -142,14 +151,25 @@ fn failed_lookup_early_start_or_late_writer_cannot_restore_an_old_proof() {
     let early = slot.begin().expect("in flight");
     let prepared = issued();
     assert!(slot.consume(&prepared.preview).is_err());
-    assert!(early.deliver(&prepared, &mut || panic!("invalidated writer")).is_err());
+    assert!(
+        early
+            .deliver(&prepared, &mut || panic!("invalidated writer"))
+            .is_err()
+    );
     let late = slot.begin().expect("old writer");
     let latest = delivered(&slot);
-    assert!(late.deliver(&prepared, &mut || panic!("superseded writer")).is_err());
+    assert!(
+        late.deliver(&prepared, &mut || panic!("superseded writer"))
+            .is_err()
+    );
     assert!(slot.consume(&latest).is_ok());
 
     let denied = slot.begin().expect("denied delivery");
-    assert!(denied.deliver(&prepared, &mut || Err(PortError::Revoked)).is_err());
+    assert!(
+        denied
+            .deliver(&prepared, &mut || Err(PortError::Revoked))
+            .is_err()
+    );
     assert!(slot.consume(&prepared.preview).is_err());
 }
 
@@ -158,7 +178,9 @@ async fn repeated_socket_polls_do_not_extend_the_120_second_challenge() {
     let slot = ProofSlot::default();
     let visit = slot.begin().expect("visit");
     let prepared = issued();
-    visit.deliver(&prepared, &mut || Ok(())).expect("first poll");
+    visit
+        .deliver(&prepared, &mut || Ok(()))
+        .expect("first poll");
     tokio::time::advance(Duration::from_secs(119)).await;
     visit.deliver(&prepared, &mut || Ok(())).expect("next poll");
     tokio::time::advance(Duration::from_secs(1)).await;
@@ -167,6 +189,10 @@ async fn repeated_socket_polls_do_not_extend_the_120_second_challenge() {
     let waiting = slot.begin().expect("waiting for writer");
     let old = issued();
     tokio::time::advance(Duration::from_secs(120)).await;
-    assert!(waiting.deliver(&old, &mut || panic!("expired writer")).is_err());
+    assert!(
+        waiting
+            .deliver(&old, &mut || panic!("expired writer"))
+            .is_err()
+    );
     assert!(slot.consume(&old.preview).is_err());
 }

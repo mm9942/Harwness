@@ -119,7 +119,8 @@ use harw_tool_shell::host_permit_prompt::{
     host_permit_prompt_channel,
 };
 use harw_types::{
-    AgentRole, ContentDigest, ModelId, Principal, ProviderId, SessionId, TenantId, TurnId, WorkspaceId,
+    AgentRole, ContentDigest, ModelId, Principal, ProviderId, SessionId, TenantId, TurnId,
+    WorkspaceId,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -128,9 +129,8 @@ use personal_uia::PersonalAssemblySelection;
 pub use personal_uia::persona as personal_persona;
 pub use personal_uia::recall as personal_recall;
 pub use personal_uia::{
-    PersonalContextDisclosure,
-    PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
-    PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer,
+    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture,
+    PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer,
 };
 
 use crate::approval::ApprovalChain;
@@ -1973,9 +1973,9 @@ impl RuntimeAssemblyBuilder {
                 detail: "personal composition requires an isolated named UIA root".to_owned(),
             });
         }
-        if personal_driver.as_ref().is_some_and(|control|
-            personal_work.is_none() || root_session_id.as_ref() != Some(control.session()))
-        {
+        if personal_driver.as_ref().is_some_and(|control| {
+            personal_work.is_none() || root_session_id.as_ref() != Some(control.session())
+        }) {
             return Err(RuntimeError::Trust {
                 detail: "personal WorkDriver control requires the exact work root".into(),
             });
@@ -2000,7 +2000,9 @@ impl RuntimeAssemblyBuilder {
             let binding = &selection.binding;
             if binding.instance.validate().is_err()
                 || binding.definition.validate().is_err()
-                || root_session_id.as_ref().is_some_and(|id| id != &binding.canonical_session)
+                || root_session_id
+                    .as_ref()
+                    .is_some_and(|id| id != &binding.canonical_session)
             {
                 return Err(RuntimeError::Trust {
                     detail: "personal UIA canonical binding is invalid".to_owned(),
@@ -2013,24 +2015,39 @@ impl RuntimeAssemblyBuilder {
         if let Some(deployment_profile) = deployment_profile {
             crate::deployment::admit_local_assembly(deployment_profile)?;
         }
-        crate::deployment::admit_embedded_agent_transport(spec.embedded.as_deref(), embedded_transport)?;
-        let network_worker = matches!(embedded_transport, Some(
-            crate::deployment::TransportProfile::AgentOutbound
-            | crate::deployment::TransportProfile::AgentPeer
-        ));
+        crate::deployment::admit_embedded_agent_transport(
+            spec.embedded.as_deref(),
+            embedded_transport,
+        )?;
+        let network_worker = matches!(
+            embedded_transport,
+            Some(
+                crate::deployment::TransportProfile::AgentOutbound
+                    | crate::deployment::TransportProfile::AgentPeer
+            )
+        );
         let isolated_context = personal_compose || network_worker;
         #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
         let root_session_id = if network_worker {
-            let session = spec.embedded.as_deref()
+            let session = spec
+                .embedded
+                .as_deref()
                 .filter(|agent| spec.active_agent.as_deref() == Some(agent.root_id()))
                 .and_then(|agent| agent.network_worker_session(&spec.home, &spec.cwd));
-            if session.is_none() || spec.entry != EntryKind::CompiledAgent
-                || root_session_id.is_some() || spec.child_backend.is_some()
-                || spec.model_override.is_some() || spec.approval_override.is_some()
+            if session.is_none()
+                || spec.entry != EntryKind::CompiledAgent
+                || root_session_id.is_some()
+                || spec.child_backend.is_some()
+                || spec.model_override.is_some()
+                || spec.approval_override.is_some()
                 || !matches!(&model, Some(ModelSource::Configured))
-                || remote_tools.is_some() || !mixed_remote_tools.is_empty()
-                || plan_services.is_some() || memory.is_some() || session_controller.is_some()
-                || gateway_port.is_some() || !extra_lifecycle_hooks.is_empty()
+                || remote_tools.is_some()
+                || !mixed_remote_tools.is_empty()
+                || plan_services.is_some()
+                || memory.is_some()
+                || session_controller.is_some()
+                || gateway_port.is_some()
+                || !extra_lifecycle_hooks.is_empty()
             {
                 return Err(RuntimeError::Trust {
                     detail: "native worker requires its admitted ephemeral child context".into(),
@@ -2040,9 +2057,10 @@ impl RuntimeAssemblyBuilder {
         } else {
             root_session_id
         };
-        if !mixed_remote_tools.is_empty() && (remote_tools.is_some()
-            || !matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
-            || mixed_remote_tools.len() > 8)
+        if !mixed_remote_tools.is_empty()
+            && (remote_tools.is_some()
+                || !matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
+                || mixed_remote_tools.len() > 8)
         {
             return Err(RuntimeError::Config { detail: "mixed tools require an interactive or one-shot local tool runtime with at most eight sources".into() });
         }
@@ -2086,7 +2104,8 @@ impl RuntimeAssemblyBuilder {
         #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
         if let Some(dispatch) = remote_child_dispatch.as_ref() {
             if embedded_transport != Some(crate::deployment::TransportProfile::DualPlane)
-                || stores.job_store.is_some() || stores.approval_store.is_some()
+                || stores.job_store.is_some()
+                || stores.approval_store.is_some()
                 || spec.active_agent.is_some()
             {
                 return Err(RuntimeError::Trust {
@@ -2097,7 +2116,8 @@ impl RuntimeAssemblyBuilder {
         }
         if personal_compose && (stores.job_store.is_some() || stores.approval_store.is_some()) {
             return Err(RuntimeError::Store {
-                detail: "personal composition uses the coordinator's isolated transcript".to_owned(),
+                detail: "personal composition uses the coordinator's isolated transcript"
+                    .to_owned(),
             });
         }
 
@@ -2164,7 +2184,8 @@ impl RuntimeAssemblyBuilder {
         };
         #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
         if network_worker {
-            spec.embedded.as_deref()
+            spec.embedded
+                .as_deref()
                 .and_then(|agent| agent.network_worker_config(&mut config))
                 .ok_or_else(|| RuntimeError::Trust {
                     detail: "native worker model selection unavailable".into(),
@@ -2239,19 +2260,34 @@ impl RuntimeAssemblyBuilder {
             }
             _ => DiscoveryConfig::default(),
         };
-        let worker_project_root = spec.embedded.as_deref()
+        let worker_project_root = spec
+            .embedded
+            .as_deref()
             .map(crate::EmbeddedAgent::worker_project_root)
-            .transpose()?.flatten();
+            .transpose()?
+            .flatten();
         let project = if network_worker {
-            ProjectContext { cwd: spec.cwd.clone(), project_root: spec.cwd.clone(), docs: Vec::new() }
+            ProjectContext {
+                cwd: spec.cwd.clone(),
+                project_root: spec.cwd.clone(),
+                docs: Vec::new(),
+            }
         } else if let Some(root) = &worker_project_root {
             if &spec.cwd != root {
-                return Err(RuntimeError::Sandbox { detail: "worker cwd does not match the mounted project snapshot".into() });
+                return Err(RuntimeError::Sandbox {
+                    detail: "worker cwd does not match the mounted project snapshot".into(),
+                });
             }
-            ProjectContext { cwd: root.clone(), project_root: root.clone(), docs: Vec::new() }
+            ProjectContext {
+                cwd: root.clone(),
+                project_root: root.clone(),
+                docs: Vec::new(),
+            }
         } else {
-            discover_project(&spec.cwd, &discovery_config).map_err(|error| RuntimeError::Discovery {
-                detail: format!("could not discover the project below the cwd: {error}"),
+            discover_project(&spec.cwd, &discovery_config).map_err(|error| {
+                RuntimeError::Discovery {
+                    detail: format!("could not discover the project below the cwd: {error}"),
+                }
             })?
         };
 
@@ -2509,10 +2545,14 @@ impl RuntimeAssemblyBuilder {
         // Rolle diese Funktion deshalb nicht abfragen darf.
         let uia_ir = if let Some(selection) = personal_selection.as_ref() {
             let definition = &selection.binding.definition;
-            let exact = config_agents.executable_agents.get(&definition.id).filter(|ir| {
-                ir.role() == AgentRoleId::UserInterface
-                    && ir.snapshot_id().to_string().parse::<ContentDigest>().ok() == Some(definition.digest)
-            });
+            let exact = config_agents
+                .executable_agents
+                .get(&definition.id)
+                .filter(|ir| {
+                    ir.role() == AgentRoleId::UserInterface
+                        && ir.snapshot_id().to_string().parse::<ContentDigest>().ok()
+                            == Some(definition.digest)
+                });
             Some(exact.cloned().ok_or_else(|| RuntimeError::Trust {
                 detail: "catalog UIA definition does not match the installed executable".to_owned(),
             })?)
@@ -2520,10 +2560,13 @@ impl RuntimeAssemblyBuilder {
             None
         } else if (matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
             || (spec.entry == EntryKind::SessionHost
-                && matches!(embedded_transport, Some(
-                    crate::deployment::TransportProfile::ClientGateway
-                    | crate::deployment::TransportProfile::DualPlane
-                ))))
+                && matches!(
+                    embedded_transport,
+                    Some(
+                        crate::deployment::TransportProfile::ClientGateway
+                            | crate::deployment::TransportProfile::DualPlane
+                    )
+                )))
             && let Some(embedded) = spec.embedded.as_deref()
         {
             Some(resolve_embedded_uia(embedded.root_ir())?)
@@ -2559,7 +2602,8 @@ impl RuntimeAssemblyBuilder {
         let root_uia_reasoning_effort_defaults =
             resolve_root_uia_reasoning_effort_defaults(&config, uia_ir.as_ref());
         // Welle 3: das Modell, dessen Fenster die Wurzel budgetiert.
-        let root_model_id = personal_selection.as_ref()
+        let root_model_id = personal_selection
+            .as_ref()
             .map(|selection| selection.model.as_str().to_owned())
             .or_else(|| effective_root_model_id(&config, uia_ir.is_some()));
 
@@ -2569,7 +2613,9 @@ impl RuntimeAssemblyBuilder {
         })?;
         let approval_actor = spec.principal.approval_actor();
         #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
-        let approval_actor = remote_child_dispatch.as_ref().map(|dispatch| dispatch.actor())
+        let approval_actor = remote_child_dispatch
+            .as_ref()
+            .map(|dispatch| dispatch.actor())
             .or(approval_actor);
         let spawn_context = SpawnContext {
             sandbox: sandbox.clone(),
@@ -2675,8 +2721,12 @@ impl RuntimeAssemblyBuilder {
                     })?;
                 named_context.extend(fragments.into_iter().map(|(part, body)| {
                     let source = match part {
-                        harw_config::PersonalizationPart::Identity => InstructionSource::UiaIdentity,
-                        harw_config::PersonalizationPart::Personality => InstructionSource::UiaPersonality,
+                        harw_config::PersonalizationPart::Identity => {
+                            InstructionSource::UiaIdentity
+                        }
+                        harw_config::PersonalizationPart::Personality => {
+                            InstructionSource::UiaPersonality
+                        }
                         harw_config::PersonalizationPart::User => InstructionSource::UiaUserContext,
                     };
                     NamedInstruction::new(source, body)
@@ -2876,37 +2926,38 @@ impl RuntimeAssemblyBuilder {
         // `shell.exec` (Klon desselben Shell-Providers), Kontrollwerkzeuge
         // für Orchestratoren. Andere Einstiege enden mit ihrem Prozess und
         // bekommen keine Jobs.
-        let (session_jobs, job_notifications, job_wiring) = if !personal_compose && spec.entry == EntryKind::Tui {
-            // `[jobs] max_running` — Höchstzahl laufender Jobs dieser Sitzung.
-            // PL-97 E3: `[jobs] cgroup_root`/`trampoline` erreichen den Befehls-Port.
-            let port_options = crate::job_wiring::host_port_options(&config.harness.jobs);
-            match crate::job_wiring::SessionJobs::open_with_port(
-                &home_project.state_dir(),
-                config.harness.jobs.effective_max_running(),
-                &port_options,
-            ) {
-                Ok((jobs, receiver)) => {
-                    // PL-100 WP 3.5: Freezer für `job.suspend`/`job.resume`
-                    // (nur wenn beide in `ALWAYS_ASK_TOOLS` stehen, A2; nie
-                    // fatal, der Grund ohne Freezer ist schon geloggt) und,
-                    // PL-100 (Owner-Befund 4505015316), dieselbe bestätigte
-                    // Wurzel im eigenen Umfang von `sys.ps`/`sys.pgrep`/
-                    // `sys.top` (`JobWiring`).
-                    let (job_wiring, _freezer) = wire_session_jobs(
-                        &jobs,
-                        &port_options,
-                        harw_registry_defaults::ALWAYS_ASK_TOOLS,
-                    );
-                    (Some(jobs), Some(receiver), Some(job_wiring))
+        let (session_jobs, job_notifications, job_wiring) =
+            if !personal_compose && spec.entry == EntryKind::Tui {
+                // `[jobs] max_running` — Höchstzahl laufender Jobs dieser Sitzung.
+                // PL-97 E3: `[jobs] cgroup_root`/`trampoline` erreichen den Befehls-Port.
+                let port_options = crate::job_wiring::host_port_options(&config.harness.jobs);
+                match crate::job_wiring::SessionJobs::open_with_port(
+                    &home_project.state_dir(),
+                    config.harness.jobs.effective_max_running(),
+                    &port_options,
+                ) {
+                    Ok((jobs, receiver)) => {
+                        // PL-100 WP 3.5: Freezer für `job.suspend`/`job.resume`
+                        // (nur wenn beide in `ALWAYS_ASK_TOOLS` stehen, A2; nie
+                        // fatal, der Grund ohne Freezer ist schon geloggt) und,
+                        // PL-100 (Owner-Befund 4505015316), dieselbe bestätigte
+                        // Wurzel im eigenen Umfang von `sys.ps`/`sys.pgrep`/
+                        // `sys.top` (`JobWiring`).
+                        let (job_wiring, _freezer) = wire_session_jobs(
+                            &jobs,
+                            &port_options,
+                            harw_registry_defaults::ALWAYS_ASK_TOOLS,
+                        );
+                        (Some(jobs), Some(receiver), Some(job_wiring))
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "runtime.jobs.open_failed");
+                        (None, None, None)
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(error = %error, "runtime.jobs.open_failed");
-                    (None, None, None)
-                }
-            }
-        } else {
-            (None, None, None)
-        };
+            } else {
+                (None, None, None)
+            };
         // Plan R9, Teil F, und PL-100 (Owner-Befund 4505015316): die
         // Job-Verdrahtung samt bestätigter Job-Wurzel reist mit der
         // Host-Permit-Verdrahtung zu Wurzel und Kind-Fabriken.
@@ -3131,7 +3182,10 @@ impl RuntimeAssemblyBuilder {
         // 8. Operationen nach der Fläche des Einstiegs.
         let operations = build_operations(profile.operations, plan_services.as_ref());
         let operations = if personal_work.is_some() {
-            harw_ops::work_driver::personal::restrict_registry(&operations, personal_driver.as_ref())
+            harw_ops::work_driver::personal::restrict_registry(
+                &operations,
+                personal_driver.as_ref(),
+            )
         } else {
             operations
         };
@@ -3171,43 +3225,51 @@ impl RuntimeAssemblyBuilder {
         // ([`session_model_limits`]).
         let offline_echo = matches!(&model_source, ModelSource::Echo(_));
         let resolver = secret_resolver.as_deref().map(|r| r as &dyn SecretResolver);
-        let (default_tree_model, root_load_registry, root_backends) =
-            if let Some(selection) = personal_selection.as_ref() {
-                crate::model::build_personal_model(
-                    &spec,
-                    &config,
-                    model_source,
-                    &selection.provider,
-                    &selection.model,
-                    resolver,
-                )?
-            } else if let Some((_, provider, model, admission)) = &personal_work {
-                let backend = crate::model::build_personal_root_work_model(
-                    &spec.home, &config, provider, model, resolver, Arc::clone(admission),
-                    crate::model::PersonalDriverTools::for_registry(&operations),
-                )?;
+        let (default_tree_model, root_load_registry, root_backends) = if let Some(selection) =
+            personal_selection.as_ref()
+        {
+            crate::model::build_personal_model(
+                &spec,
+                &config,
+                model_source,
+                &selection.provider,
+                &selection.model,
+                resolver,
+            )?
+        } else if let Some((_, provider, model, admission)) = &personal_work {
+            let backend = crate::model::build_personal_root_work_model(
+                &spec.home,
+                &config,
+                provider,
+                model,
+                resolver,
+                Arc::clone(admission),
+                crate::model::PersonalDriverTools::for_registry(&operations),
+            )?;
+            (backend, ProviderLoadRegistry::new(), None)
+        } else if network_worker {
+            #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
+            {
+                let backend = spec
+                    .embedded
+                    .as_deref()
+                    .and_then(|agent| {
+                        agent.network_worker_provider(&config, budget.max_total_tokens)
+                    })
+                    .ok_or_else(|| RuntimeError::Trust {
+                        detail: "native worker model grant unavailable".into(),
+                    })?;
                 (backend, ProviderLoadRegistry::new(), None)
-            } else if network_worker {
-                #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
-                {
-                    let backend = spec.embedded.as_deref()
-                        .and_then(|agent| agent.network_worker_provider(&config, budget.max_total_tokens))
-                        .ok_or_else(|| RuntimeError::Trust {
-                            detail: "native worker model grant unavailable".into(),
-                        })?;
-                    (backend, ProviderLoadRegistry::new(), None)
-                }
-                #[cfg(not(all(target_os = "linux", feature = "eop-agent-outbound")))]
-                {
-                    return Err(RuntimeError::Trust {
-                        detail: "native worker transport unavailable".into(),
-                    });
-                }
-            } else {
-                crate::model::build_root_model_with_backends(
-                    &spec, &config, model_source, resolver,
-                )?
-            };
+            }
+            #[cfg(not(all(target_os = "linux", feature = "eop-agent-outbound")))]
+            {
+                return Err(RuntimeError::Trust {
+                    detail: "native worker transport unavailable".into(),
+                });
+            }
+        } else {
+            crate::model::build_root_model_with_backends(&spec, &config, model_source, resolver)?
+        };
         // Live-Modellwechsel: generische Auswahl und Rollenwahl für neu
         // gestartete Kinder, Neubau eines beim Start nicht baubaren
         // Provider-Clients (siehe `crate::live_model`).
@@ -3229,17 +3291,23 @@ impl RuntimeAssemblyBuilder {
         // UIA-Client gebaut hat (leer, solange die UIA denselben
         // `default_tree_model` weiterverwendet — siehe
         // [`crate::model::build_uia_model_with_registry_and_resolver`]).
-        let (model, uia_worker_model, uia_load_registry) = if personal_compose || personal_work.is_some() {
-            (
-                Arc::clone(&default_tree_model),
-                Arc::clone(&default_tree_model),
-                ProviderLoadRegistry::new(),
-            )
-        } else {
-            split_root_and_uia_worker_models(
-                &spec, &config, source_is_configured, &default_tree_model, uia_ir.as_ref(), resolver,
-            )?
-        };
+        let (model, uia_worker_model, uia_load_registry) =
+            if personal_compose || personal_work.is_some() {
+                (
+                    Arc::clone(&default_tree_model),
+                    Arc::clone(&default_tree_model),
+                    ProviderLoadRegistry::new(),
+                )
+            } else {
+                split_root_and_uia_worker_models(
+                    &spec,
+                    &config,
+                    source_is_configured,
+                    &default_tree_model,
+                    uia_ir.as_ref(),
+                    resolver,
+                )?
+            };
         // Runde 5, Teil E: Klassifizierer-Modell (Rolle `auto-classifier`,
         // Vorgabe: schnelles Modell des aktiven Providers) an den Auto-Modus.
         // Nur bei konfiguriertem Provider: ein eingespieltes Modell (Echo,
@@ -3312,13 +3380,18 @@ impl RuntimeAssemblyBuilder {
         // Child/job ownership must be durable before the submitter can make
         // work Ready. Derive the lease root from the actual ledger, including
         // caller-injected stores, rather than from the runtime's home path.
-        let queue = stores.job_store.as_ref().map(|jobs| (
-            Arc::clone(jobs),
-            sandbox.workspace().tenant().clone(),
-            sandbox.workspace().workspace().clone(),
-        ));
+        let queue = stores.job_store.as_ref().map(|jobs| {
+            (
+                Arc::clone(jobs),
+                sandbox.workspace().tenant().clone(),
+                sandbox.workspace().workspace().clone(),
+            )
+        });
         #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
-        let queue = remote_child_dispatch.as_ref().map(|dispatch| dispatch.queue()).or(queue);
+        let queue = remote_child_dispatch
+            .as_ref()
+            .map(|dispatch| dispatch.queue())
+            .or(queue);
         let child_lease_store = queue
             .as_ref()
             .map(|(store, _, _)| {
@@ -3428,21 +3501,20 @@ impl RuntimeAssemblyBuilder {
                 spawn_context.approval_actor.clone(),
             )
         {
-            let runtime_submitter =
-                crate::agent_job_wiring::RuntimeAgentJobSubmitter::new(
-                    Arc::clone(spawner),
-                    Arc::clone(&stores.state_store),
-                    stores.approval_store.clone(),
-                    job_store,
-                    {
-                        let executions = Arc::new(JobExecutionRegistry::new());
-                        agent_job_executions = Some(Arc::clone(&executions));
-                        executions
-                    },
-                    actor,
-                    tenant,
-                    workspace,
-                );
+            let runtime_submitter = crate::agent_job_wiring::RuntimeAgentJobSubmitter::new(
+                Arc::clone(spawner),
+                Arc::clone(&stores.state_store),
+                stores.approval_store.clone(),
+                job_store,
+                {
+                    let executions = Arc::new(JobExecutionRegistry::new());
+                    agent_job_executions = Some(Arc::clone(&executions));
+                    executions
+                },
+                actor,
+                tenant,
+                workspace,
+            );
             #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
             let runtime_submitter = runtime_submitter.with_remote_dispatch(remote_child_dispatch);
             let runtime_submitter = Arc::new(runtime_submitter);
@@ -4070,7 +4142,8 @@ impl RuntimeAssemblyBuilder {
         {
             registry_builder
         } else {
-            let provider = harw_tool_plan::PlanToolProvider::new(plan_session.clone(), plan_ui_sender);
+            let provider =
+                harw_tool_plan::PlanToolProvider::new(plan_session.clone(), plan_ui_sender);
             let (registry_builder, provider) = if spec.entry == EntryKind::SessionHost {
                 (
                     registry_builder.approval_handler(Arc::new(
@@ -4158,12 +4231,18 @@ impl RuntimeAssemblyBuilder {
             (registry_builder, None)
         } else {
             let configured_route = source_is_configured.then(|| {
-                (root_model_id.as_deref(), effective_root_provider_id(&config, uia_ir.is_some()))
+                (
+                    root_model_id.as_deref(),
+                    effective_root_provider_id(&config, uia_ir.is_some()),
+                )
             });
             let selection = mixed_tool_model(&config, model.as_ref(), configured_route)?;
             let builder = mount_mixed_remote_tools(
-                registry_builder, mixed_remote_tools, &registry_profile.tool_names_for(sandbox.permissions()),
-                &activation, selection.max_schema_bytes,
+                registry_builder,
+                mixed_remote_tools,
+                &registry_profile.tool_names_for(sandbox.permissions()),
+                &activation,
+                selection.max_schema_bytes,
             )?;
             (builder, Some(selection))
         };
@@ -5795,25 +5874,40 @@ fn mixed_tool_model(
     let selected_id = model.pinned_model_id();
     let id = selected_id.as_deref().or(configured_model);
     let provider = model.pinned_provider_id().or(configured_provider);
-    let selected = id.zip(provider.as_deref()).and_then(|(id, provider)| {
-        let mut matches = config.models.iter().filter(|(alias, candidate)| {
-            (*alias == id || candidate.id == id || candidate.aliases.iter().any(|alias| alias == id))
-                && candidate.provider == provider
-        });
-        let entry = matches.next()?;
-        matches.next().is_none().then_some(entry)
-    }).filter(|(_, model)| model.capabilities.tool_calling == Some(true));
+    let selected = id
+        .zip(provider.as_deref())
+        .and_then(|(id, provider)| {
+            let mut matches = config.models.iter().filter(|(alias, candidate)| {
+                (*alias == id
+                    || candidate.id == id
+                    || candidate.aliases.iter().any(|alias| alias == id))
+                    && candidate.provider == provider
+            });
+            let entry = matches.next()?;
+            matches.next().is_none().then_some(entry)
+        })
+        .filter(|(_, model)| model.capabilities.tool_calling == Some(true));
     let Some((alias, model)) = selected else {
-        return Err(RuntimeError::Provider { detail: "mixed tools require a selected provider and model with verified tool calling".into() });
+        return Err(RuntimeError::Provider {
+            detail: "mixed tools require a selected provider and model with verified tool calling"
+                .into(),
+        });
     };
-    let context = model.context_window.filter(|window| *window > 0)
-        .ok_or_else(|| RuntimeError::Provider { detail: "mixed tools require a configured model context window".into() })?;
+    let context = model
+        .context_window
+        .filter(|window| *window > 0)
+        .ok_or_else(|| RuntimeError::Provider {
+            detail: "mixed tools require a configured model context window".into(),
+        })?;
     let mut models: std::collections::BTreeSet<_> = model.aliases.iter().cloned().collect();
     models.insert(alias.clone());
     models.insert(model.id.clone());
     Ok(MixedToolModel {
-        provider: model.provider.clone(), models,
-        max_schema_bytes: usize::try_from(context / 16).unwrap_or(usize::MAX).min(4096),
+        provider: model.provider.clone(),
+        models,
+        max_schema_bytes: usize::try_from(context / 16)
+            .unwrap_or(usize::MAX)
+            .min(4096),
     })
 }
 
@@ -5829,20 +5923,27 @@ fn mount_mixed_remote_tools(
     let mut scoped_names = std::collections::BTreeSet::new();
     let mut schema_bytes = 0usize;
     for provider in providers {
-        let names = provider.scoped_names().ok_or_else(|| RuntimeError::Config {
-            detail: "mixed tools require an authenticated scope-bound provider".into(),
-        })?;
+        let names = provider
+            .scoped_names()
+            .ok_or_else(|| RuntimeError::Config {
+                detail: "mixed tools require an authenticated scope-bound provider".into(),
+            })?;
         let mut admitted = Vec::new();
         for (original, alias) in names {
-            if !allowed.contains(&original) || !activation.is_tool_enabled(&ToolName::new(original)) {
+            if !allowed.contains(&original) || !activation.is_tool_enabled(&ToolName::new(original))
+            {
                 continue;
             }
             if !scoped_names.insert(alias.to_owned()) {
-                return Err(RuntimeError::Config { detail: format!("ambiguous remote tool alias `{alias}`") });
+                return Err(RuntimeError::Config {
+                    detail: format!("ambiguous remote tool alias `{alias}`"),
+                });
             }
             admitted.push(alias.to_owned());
         }
-        if admitted.is_empty() { continue; }
+        if admitted.is_empty() {
+            continue;
+        }
         let mut collision = None;
         builder = builder.map_tool_providers(|existing| {
             for alias in &admitted {
@@ -5856,19 +5957,29 @@ fn mount_mixed_remote_tools(
             existing
         });
         if let Some(alias) = collision {
-            return Err(RuntimeError::Config { detail: format!("remote tool alias `{alias}` is already registered") });
+            return Err(RuntimeError::Config {
+                detail: format!("remote tool alias `{alias}` is already registered"),
+            });
         }
-        for spec in provider.tools().into_iter().filter(|spec| admitted.iter().any(|name| name == spec.name())) {
-            let bytes = serde_json::to_vec(&spec).map_err(|error| RuntimeError::Config { detail: format!("remote tool schema: {error}") })?;
+        for spec in provider
+            .tools()
+            .into_iter()
+            .filter(|spec| admitted.iter().any(|name| name == spec.name()))
+        {
+            let bytes = serde_json::to_vec(&spec).map_err(|error| RuntimeError::Config {
+                detail: format!("remote tool schema: {error}"),
+            })?;
             schema_bytes = schema_bytes.saturating_add(bytes.len());
         }
         if schema_bytes > max_schema_bytes {
-            return Err(RuntimeError::Config { detail: "scope-bound remote tool schemas exceed the selected model's budget".into() });
+            return Err(RuntimeError::Config {
+                detail: "scope-bound remote tool schemas exceed the selected model's budget".into(),
+            });
         }
         let admitted: Vec<&str> = admitted.iter().map(String::as_str).collect();
-        builder = builder.tool_provider(Arc::new(harw_registry_defaults::RestrictedToolProvider::new(
-            Arc::new(provider), &admitted,
-        )));
+        builder = builder.tool_provider(Arc::new(
+            harw_registry_defaults::RestrictedToolProvider::new(Arc::new(provider), &admitted),
+        ));
     }
     Ok(builder)
 }
@@ -7550,9 +7661,14 @@ fn build_spawner(
         spawner = spawner.with_child_model_exports(exports);
     }
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-    if child_backend.as_ref().is_some_and(|backend| backend.wants_project_export()) {
+    if child_backend
+        .as_ref()
+        .is_some_and(|backend| backend.wants_project_export())
+    {
         let root = crate::deployment::worker_project::pin_project_root(&spawn_context.sandbox)
-            .map_err(|error| RuntimeError::Sandbox { detail: error.to_string() })?;
+            .map_err(|error| RuntimeError::Sandbox {
+                detail: error.to_string(),
+            })?;
         spawner = spawner.with_child_project_root(root);
     }
     if let Some(backend) = child_backend {
@@ -8436,11 +8552,18 @@ impl RuntimeAssembly {
         has_images: bool,
     ) -> RuntimeResult<harw_types::cancel::CancelToken> {
         #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
-        if matches!(self.embedded_transport, Some(crate::deployment::TransportProfile::AgentOutbound
-            | crate::deployment::TransportProfile::AgentPeer))
-        {
+        if matches!(
+            self.embedded_transport,
+            Some(
+                crate::deployment::TransportProfile::AgentOutbound
+                    | crate::deployment::TransportProfile::AgentPeer
+            )
+        ) {
             self.check_embedded_transport()?;
-            return self.spec.embedded.as_deref()
+            return self
+                .spec
+                .embedded
+                .as_deref()
                 .filter(|_| !has_images)
                 .and_then(|agent| agent.network_turn_token(text))
                 .ok_or_else(|| RuntimeError::Config {
@@ -8460,9 +8583,13 @@ impl RuntimeAssembly {
     pub fn admit_turn(&self) -> RuntimeResult<harw_types::cancel::CancelToken> {
         self.check_embedded_transport()?;
         #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
-        if matches!(self.embedded_transport, Some(crate::deployment::TransportProfile::AgentOutbound
-            | crate::deployment::TransportProfile::AgentPeer))
-        {
+        if matches!(
+            self.embedded_transport,
+            Some(
+                crate::deployment::TransportProfile::AgentOutbound
+                    | crate::deployment::TransportProfile::AgentPeer
+            )
+        ) {
             return Err(RuntimeError::Config {
                 detail: "native worker requires a bound input".to_owned(),
             });
@@ -10201,7 +10328,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn personal_composer_binds_the_configured_root_and_requires_live_authority() -> TestResult {
+    async fn personal_composer_binds_the_configured_root_and_requires_live_authority() -> TestResult
+    {
         use std::num::NonZeroU64;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10233,7 +10361,9 @@ mod tests {
                     if self.authority.available.load(Ordering::SeqCst) {
                         Ok(())
                     } else {
-                        Err(RuntimeError::Trust { detail: "revoked fixture".to_owned() })
+                        Err(RuntimeError::Trust {
+                            detail: "revoked fixture".to_owned(),
+                        })
                     }
                 })
             }
@@ -10243,19 +10373,27 @@ mod tests {
                 Some(Arc::new(move || available.load(Ordering::SeqCst)))
             }
 
-            fn load_history(&self) -> ExtFuture<'_, StateStoreResult<harw_core::ConversationHistory>> {
+            fn load_history(
+                &self,
+            ) -> ExtFuture<'_, StateStoreResult<harw_core::ConversationHistory>> {
                 self.authority.canonical.load_history(self.session)
             }
 
-            fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>> {
+            fn append_turn<'a>(
+                &'a self,
+                item: &'a TurnItem,
+            ) -> ExtFuture<'a, StateStoreResult<()>> {
                 Box::pin(async move {
                     if matches!(item, TurnItem::AssistantMessage(_))
                         && self.authority.reject_reply.swap(false, Ordering::SeqCst)
                     {
-                        return Err(harw_session_store::SessionStoreError::Io(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "fixture revoked at the ordered append",
-                        )).into());
+                        return Err(harw_session_store::SessionStoreError::Io(
+                            std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "fixture revoked at the ordered append",
+                            ),
+                        )
+                        .into());
                     }
                     self.authority.canonical.save_turn(self.session, item).await
                 })
@@ -10268,22 +10406,32 @@ mod tests {
                 check: PersonalTurnCheck<'a>,
             ) -> PersonalTurnFuture<'a, Box<dyn PersonalTurnLease + 'a>> {
                 Box::pin(async move {
-                    assert_eq!(check.binding.instance.key.instance_id.as_str(), "personal-fixture");
+                    assert_eq!(
+                        check.binding.instance.key.instance_id.as_str(),
+                        "personal-fixture"
+                    );
                     assert_eq!(check.expected_head.generation, 1);
                     assert_eq!(check.expected_head.live, 0);
                     assert_eq!(check.purpose, PersonalTurnPurpose::Converse);
                     assert_eq!(check.provider.as_str(), "fixture-provider");
                     assert_eq!(check.model.as_str(), "fixture-model");
-                    let history = self.canonical
+                    let history = self
+                        .canonical
                         .load_history(&check.binding.canonical_session)
                         .await
-                        .map_err(|_| RuntimeError::Store { detail: "fixture transcript unavailable".to_owned() })?;
+                        .map_err(|_| RuntimeError::Store {
+                            detail: "fixture transcript unavailable".to_owned(),
+                        })?;
                     assert_eq!(check.expected_head.durable, history.len() as u64);
                     let text = match check.expected_head.durable {
                         0 => "Hello",
                         2 => "Another device",
                         4 => "Continue",
-                        _ => return Err(RuntimeError::Trust { detail: "unexpected fixture head".to_owned() }),
+                        _ => {
+                            return Err(RuntimeError::Trust {
+                                detail: "unexpected fixture head".to_owned(),
+                            });
+                        }
                     };
                     assert_eq!(check.message_digest, ContentDigest::of(text.as_bytes()));
                     let lease: Box<dyn PersonalTurnLease + 'a> = Box::new(TestLease {
@@ -10299,7 +10447,9 @@ mod tests {
         let builder = fixture_builder(EntryKind::Tui, &fixture);
         let (_, definitions, _) = load_config_with_agents(&builder.spec)?;
         let definition_id = "harwness.agent.fixture-uia@1";
-        let snapshot = definitions.executable_agents.get(definition_id)
+        let snapshot = definitions
+            .executable_agents
+            .get(definition_id)
             .ok_or(TestError::Missing("configured UIA definition"))?;
         let node = NodeId::try_from_str("fixture-node").map_err(ctx("fixture node"))?;
         let binding = PersonalUiaBinding {
@@ -10324,7 +10474,10 @@ mod tests {
             definition: DefinitionRef {
                 id: definition_id.to_owned(),
                 revision: NonZeroU64::MIN,
-                digest: snapshot.snapshot_id().to_string().parse::<ContentDigest>()
+                digest: snapshot
+                    .snapshot_id()
+                    .to_string()
+                    .parse::<ContentDigest>()
                     .map_err(ctx("fixture digest"))?,
             },
             config_revision: NonZeroU64::MIN,
@@ -10332,11 +10485,13 @@ mod tests {
         let provider = ProviderId::from("fixture-provider");
         let model = ModelId::from("fixture-model");
         let assembly = builder
-            .model(ModelSource::Override(Arc::new(harw_core::PinnedModelProvider::new(
-                Arc::new(harw_core::EchoModelProvider::new("fixture reply")),
-                Some(provider.clone()),
-                Some(model.clone()),
-            ))))
+            .model(ModelSource::Override(Arc::new(
+                harw_core::PinnedModelProvider::new(
+                    Arc::new(harw_core::EchoModelProvider::new("fixture reply")),
+                    Some(provider.clone()),
+                    Some(model.clone()),
+                ),
+            )))
             .personal_compose(binding.clone(), provider, model)
             .build()?;
         assert_eq!(assembly.profile().operations, OperationSurface::None);
@@ -10345,7 +10500,12 @@ mod tests {
         let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel();
         assert!(matches!(
-            assembly.new_root_session(assembly.root_session_id().clone(), events, turn_events, None),
+            assembly.new_root_session(
+                assembly.root_session_id().clone(),
+                events,
+                turn_events,
+                None
+            ),
             Err(RuntimeError::Trust { .. })
         ));
         let canonical = Arc::new(harw_core::InMemoryStateStore::new());
@@ -10374,13 +10534,21 @@ mod tests {
                 &first_device,
                 Cursor::start(1),
                 PersonalTurnPurpose::Converse,
-                PersonalTurnMessage { id: first_message_id.clone(), text: "Hello".into() },
+                PersonalTurnMessage {
+                    id: first_message_id.clone(),
+                    text: "Hello".into(),
+                },
                 CancelToken::new(),
             )
             .await;
         assert!(denied.is_err());
-        assert!(canonical.load_history(&binding.canonical_session).await
-            .map_err(ctx("denied transcript"))?.is_empty());
+        assert!(
+            canonical
+                .load_history(&binding.canonical_session)
+                .await
+                .map_err(ctx("denied transcript"))?
+                .is_empty()
+        );
 
         first_device.available.store(true, Ordering::SeqCst);
         let outcome = composer
@@ -10388,59 +10556,91 @@ mod tests {
                 &first_device,
                 Cursor::start(1),
                 PersonalTurnPurpose::Converse,
-                PersonalTurnMessage { id: first_message_id.clone(), text: "Hello".into() },
+                PersonalTurnMessage {
+                    id: first_message_id.clone(),
+                    text: "Hello".into(),
+                },
                 CancelToken::new(),
             )
             .await
             .map_err(ctx("authorized compose"))?;
         assert!(matches!(outcome, TurnOutcome::Completed));
-        let first_transcript = canonical.load_history(&binding.canonical_session).await
+        let first_transcript = canonical
+            .load_history(&binding.canonical_session)
+            .await
             .map_err(ctx("authorized transcript"))?;
         assert_eq!(first_transcript.last_user_text(), Some("Hello"));
         assert_eq!(first_transcript.len(), 2);
         assert_eq!(first_transcript.items()[0].id(), &first_message_id);
 
         first_device.available.store(false, Ordering::SeqCst);
-        let head = Cursor { durable: 2, ..Cursor::start(1) };
+        let head = Cursor {
+            durable: 2,
+            ..Cursor::start(1)
+        };
         let second_message_id = ItemId::new();
         let outcome = composer
             .compose(
                 &second_device,
                 head,
                 PersonalTurnPurpose::Converse,
-                PersonalTurnMessage { id: second_message_id.clone(), text: "Another device".into() },
+                PersonalTurnMessage {
+                    id: second_message_id.clone(),
+                    text: "Another device".into(),
+                },
                 CancelToken::new(),
             )
             .await
             .map_err(ctx("second device compose"))?;
         assert!(matches!(outcome, TurnOutcome::Completed));
-        let transcript = canonical.load_history(&binding.canonical_session).await
+        let transcript = canonical
+            .load_history(&binding.canonical_session)
+            .await
             .map_err(ctx("second device transcript"))?;
         assert_eq!(transcript.len(), 4);
-        assert!(transcript.items().iter().zip(first_transcript.items())
-            .all(|(item, first_item)| item.id() == first_item.id()));
+        assert!(
+            transcript
+                .items()
+                .iter()
+                .zip(first_transcript.items())
+                .all(|(item, first_item)| item.id() == first_item.id())
+        );
         assert_eq!(transcript.items()[2].id(), &second_message_id);
         assert_eq!(transcript.last_user_text(), Some("Another device"));
 
         second_device.reject_reply.store(true, Ordering::SeqCst);
-        let head = Cursor { durable: 4, ..Cursor::start(1) };
+        let head = Cursor {
+            durable: 4,
+            ..Cursor::start(1)
+        };
         let revoked = composer
             .compose(
                 &second_device,
                 head,
                 PersonalTurnPurpose::Converse,
-                PersonalTurnMessage { id: ItemId::new(), text: "Continue".into() },
+                PersonalTurnMessage {
+                    id: ItemId::new(),
+                    text: "Continue".into(),
+                },
                 CancelToken::new(),
             )
             .await;
         assert!(revoked.is_err());
         assert!(!second_device.reject_reply.load(Ordering::SeqCst));
-        let transcript = canonical.load_history(&binding.canonical_session).await
+        let transcript = canonical
+            .load_history(&binding.canonical_session)
+            .await
             .map_err(ctx("transcript after append refusal"))?;
         assert_eq!(transcript.len(), 5);
         assert_eq!(transcript.last_user_text(), Some("Continue"));
-        assert!(assembly.state_store().load_history(&binding.canonical_session).await
-            .map_err(ctx("assembly store must not be used by personal compose"))?.is_empty());
+        assert!(
+            assembly
+                .state_store()
+                .load_history(&binding.canonical_session)
+                .await
+                .map_err(ctx("assembly store must not be used by personal compose"))?
+                .is_empty()
+        );
         Ok(())
     }
 

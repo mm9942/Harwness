@@ -2,8 +2,8 @@
 
 mod containment;
 mod defense_audit;
-mod progress;
 mod owner;
+mod progress;
 mod snapshot;
 mod source;
 mod triage;
@@ -611,7 +611,7 @@ impl Namespace {
             bytes,
             AtomicWriteOptions::private(),
         )? {
-            AtomicWriteOutcome::Committed => {},
+            AtomicWriteOutcome::Committed => {}
             AtomicWriteOutcome::DurabilityUncertain(error) => return Err(error),
         }
         self.confirm()
@@ -864,7 +864,8 @@ impl DodWatch {
             max_parallel: usize::from(max_parallel),
             ..config()
         };
-        let (mut header, mut dispatcher) = initialize(&ns, created, legacy.as_ref(), &source, config)?;
+        let (mut header, mut dispatcher) =
+            initialize(&ns, created, legacy.as_ref(), &source, config)?;
         if let Some(decisions) = decisions {
             owner::recover_answer(&ns, &mut header, &mut dispatcher, config, decisions)?;
         } else if owner::has_prepared_answer(&ns)? {
@@ -1115,7 +1116,9 @@ impl DodWatch {
             if gap_before {
                 live.header.mark_gap(now, "cursor-gap");
             }
-            live.header.progress.enqueue(position.clone(), line, gap_before);
+            live.header
+                .progress
+                .enqueue(position.clone(), line, gap_before);
             if let Some(finding) = finding {
                 let actions = live.dispatcher.offer(finding, now);
                 live.header.record_actions(now, Some(id.as_str()), &actions);
@@ -1328,7 +1331,9 @@ impl DodWatch {
             let DodRoute::Triage(spawner) = &self.route else {
                 return Err("triage route unavailable");
             };
-            spawner.run(&work.job, work.context.clone(), cancel.clone()).await
+            spawner
+                .run(&work.job, work.context.clone(), cancel.clone())
+                .await
         };
         let result = tokio::select! {
             biased;
@@ -1370,7 +1375,11 @@ impl DodWatch {
         {
             return Err(invalid());
         }
-        if retry && live.egress_ready && Self::current(&live) && tokio::time::Instant::now() < work.deadline {
+        if retry
+            && live.egress_ready
+            && Self::current(&live)
+            && tokio::time::Instant::now() < work.deadline
+        {
             let existing = live
                 .header
                 .progress
@@ -1655,9 +1664,13 @@ impl DodWatch {
     #[must_use]
     pub fn route_status(&self) -> &'static str {
         match (&self.route, self.live.lock()) {
-            (_, Ok(live)) if !Self::current(&live) => "observation source or durable owner unavailable",
+            (_, Ok(live)) if !Self::current(&live) => {
+                "observation source or durable owner unavailable"
+            }
             (DodRoute::Notify(reason), Ok(_)) => reason,
-            (DodRoute::Triage(_), Ok(live)) if live.egress_ready => "explicit triage route available",
+            (DodRoute::Triage(_), Ok(live)) if live.egress_ready => {
+                "explicit triage route available"
+            }
             (DodRoute::Triage(_), Ok(_)) => EGRESS_UNAVAILABLE,
             (_, Err(_)) => "observation source or durable owner unavailable",
         }
@@ -1684,7 +1697,13 @@ impl DodWatch {
         if !self.answer_source_current(&live, sampled) {
             return Err(denied());
         }
-        self.commit_answer(&mut live, actor, request, sampled.unix_timestamp(), &authorized)
+        self.commit_answer(
+            &mut live,
+            actor,
+            request,
+            sampled.unix_timestamp(),
+            &authorized,
+        )
     }
 
     fn exact_answer_receipt(
@@ -1720,15 +1739,23 @@ impl DodWatch {
     }
 
     fn answer_source_current(&self, live: &Live, sampled: OffsetDateTime) -> bool {
-        Self::current(live) && self.source.as_ref().is_some_and(|source| {
-            source.health(sampled).ok().flatten().is_some()
-                && source.tail(sampled).ok().flatten().is_some_and(|capture| !capture.unstable)
-        })
+        Self::current(live)
+            && self.source.as_ref().is_some_and(|source| {
+                source.health(sampled).ok().flatten().is_some()
+                    && source
+                        .tail(sampled)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|capture| !capture.unstable)
+            })
     }
 
     /// Recover a retained answer without resolving the question or enqueuing any work.
     pub fn answer_receipt(
-        &self, actor: &str, request: &wire::AnswerRequest, authorized: impl Fn() -> bool,
+        &self,
+        actor: &str,
+        request: &wire::AnswerRequest,
+        authorized: impl Fn() -> bool,
     ) -> Result<Option<wire::AnswerReceipt>, PortError> {
         let live = self.live.lock().map_err(|_| unavailable())?;
         if !authorized() {
@@ -1844,7 +1871,8 @@ mod tests {
     use super::*;
     const INSTANCE: &str = "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d";
     const FINDING: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
-    pub(super) const ACTOR: &str = "abababababababababababababababababababababababababababababababab";
+    pub(super) const ACTOR: &str =
+        "abababababababababababababababababababababababababababababababab";
     pub(super) fn fixture(home: &Path) -> io::Result<DodWatch> {
         let (ns, created) = Namespace::claim(home)?;
         DodWatch::open_claimed(ns, created, 12345, 12346)
@@ -1934,7 +1962,10 @@ mod tests {
                 later.request.request_id = FindingId::new().to_string();
                 later.request.ticket.finding_id = FindingId::new().to_string();
                 later.request.ticket.revision += offset;
-                live.header.receipts.push(Receipt { actor: ACTOR.into(), result: later });
+                live.header.receipts.push(Receipt {
+                    actor: ACTOR.into(),
+                    result: later,
+                });
             }
             owner.ns.save(&live.header, &live.dispatcher)?;
             result
@@ -1944,8 +1975,14 @@ mod tests {
         let restored = fixture(temp.path())?;
         let recent = restored.inbox(103)?.recent_answers;
         assert!(!recent.iter().any(|receipt| receipt.request == request));
-        assert_eq!(restored.answer_receipt(ACTOR, &request, || true)?, Some(result.clone()));
-        assert_eq!(restored.answer_receipt(&"bb".repeat(32), &request, || true)?, None);
+        assert_eq!(
+            restored.answer_receipt(ACTOR, &request, || true)?,
+            Some(result.clone())
+        );
+        assert_eq!(
+            restored.answer_receipt(&"bb".repeat(32), &request, || true)?,
+            None
+        );
         assert!(restored.answer_receipt(ACTOR, &request, || false).is_err());
         assert_eq!(restored.answer(ACTOR, request.clone(), || true)?, result);
         let mut changed = request.clone();
@@ -2013,18 +2050,33 @@ mod tests {
         };
         owner.ingest(tail(Vec::new()), 100)?;
         owner.ingest(tail(vec![notice(1)?, notice(3)?]), 101)?;
-        let query = wire::SnapshotRequest { include_inbox: true, ..Default::default() };
+        let query = wire::SnapshotRequest {
+            include_inbox: true,
+            ..Default::default()
+        };
         let page = owner.inbox_query(101, &query, true, None, true)?;
         assert!(page.coverage_gap);
-        assert_eq!(page.terminal_committed.map(|cursor| cursor.sequence), Some(1));
-        assert_eq!(page.terminal.last().map(|row| row.position.sequence), Some(3));
+        assert_eq!(
+            page.terminal_committed.map(|cursor| cursor.sequence),
+            Some(1)
+        );
+        assert_eq!(
+            page.terminal.last().map(|row| row.position.sequence),
+            Some(3)
+        );
         drop(owner);
 
         let owner = fixture(temp.path())?;
         owner.ingest(tail(vec![notice(3)?, notice(4)?]), 102)?;
         let page = owner.inbox_query(102, &query, true, None, true)?;
-        assert_eq!(page.terminal_committed.map(|cursor| cursor.sequence), Some(1));
-        assert_eq!(page.terminal.last().map(|row| row.position.sequence), Some(4));
+        assert_eq!(
+            page.terminal_committed.map(|cursor| cursor.sequence),
+            Some(1)
+        );
+        assert_eq!(
+            page.terminal.last().map(|row| row.position.sequence),
+            Some(4)
+        );
 
         let mut restarted = notice(1)?;
         restarted.instance = Some("b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291".into());
@@ -2058,7 +2110,13 @@ mod tests {
         let owner = fixture(dir.path())?;
         owner.ingest(tail(vec![line(4, 4)?]), 100)?;
         assert!(owner.ready());
-        let before = owner.live.lock().map_err(|_| invalid())?.header.ingest.clone();
+        let before = owner
+            .live
+            .lock()
+            .map_err(|_| invalid())?
+            .header
+            .ingest
+            .clone();
         let recovered = tail(vec![line(4, 4)?, line(5, 4)?]);
         owner.ingest_capture(
             harw_dod_client::findings::VerifiedExportTail {
@@ -2075,7 +2133,17 @@ mod tests {
         assert!(!owner.ready());
         owner.ingest(recovered, 102)?;
         assert!(owner.ready());
-        assert_eq!(owner.live.lock().map_err(|_| invalid())?.header.ingest.as_ref().map(|cursor| cursor.seq), Some(5));
+        assert_eq!(
+            owner
+                .live
+                .lock()
+                .map_err(|_| invalid())?
+                .header
+                .ingest
+                .as_ref()
+                .map(|cursor| cursor.seq),
+            Some(5)
+        );
         Ok(())
     }
 
@@ -2275,18 +2343,21 @@ mod tests {
     #[tokio::test]
     async fn policy_withdrawal_between_tool_rounds_prevents_a_second_http_request()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use harw_provider_http::{ExactRequestAdmission, build_exact_backend_with_admission};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
         let dir = tempfile::tempdir()?;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let providers = dir.path().join("providers");
         fs::create_dir(&providers)?;
-        fs::write(providers.join("fixture.toml"), format!(
-            "name = \"fixture\"\napi = \"openai-chat\"\nbase_url = \"http://{}/v1\"\nauth_header = \"none\"\nmodels = [\"explicit\"]\n",
-            listener.local_addr()?,
-        ))?;
+        fs::write(
+            providers.join("fixture.toml"),
+            format!(
+                "name = \"fixture\"\napi = \"openai-chat\"\nbase_url = \"http://{}/v1\"\nauth_header = \"none\"\nmodels = [\"explicit\"]\n",
+                listener.local_addr()?,
+            ),
+        )?;
         let mut config = harw_config::discover_config(&[dir.path().to_path_buf()])?;
         config.harness.default_provider = Some("fixture".into());
         config.harness.default_model = Some("explicit".into());
@@ -2299,7 +2370,9 @@ mod tests {
             dir.path(),
             None,
             None,
-            Some(ExactRequestAdmission::new(move || check.load(Ordering::Acquire))),
+            Some(ExactRequestAdmission::new(move || {
+                check.load(Ordering::Acquire)
+            })),
         )?;
         let owner = triage_fixture(dir.path(), Arc::from(provider))?;
         let work = prepared_work(&owner, dir.path())?;
@@ -2319,11 +2392,16 @@ mod tests {
             let mut body = vec![0; body_len.ok_or_else(invalid)?];
             socket.read_exact(&mut body).await?;
             assert_eq!(header, "\r\n");
-            let request: serde_json::Value = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            let request: serde_json::Value =
+                serde_json::from_slice(&body).map_err(io::Error::other)?;
             assert!(
-                request["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| {
-                    tool.pointer("/function/name").and_then(serde_json::Value::as_str) == Some("dod_status")
-                }))
+                request["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| {
+                        tool.pointer("/function/name")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("dod_status")
+                    }))
             );
             let reply = serde_json::json!({
                 "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
@@ -2331,7 +2409,8 @@ mod tests {
                       "function": {"name": "dod_status", "arguments": "{}"}}],
                 }}],
                 "usage": {"prompt_tokens": 25, "completion_tokens": 5, "total_tokens": 30}
-            }).to_string();
+            })
+            .to_string();
             // The first HTTP request reached the provider. The next tool
             // round must observe withdrawal before it reaches the socket.
             allowed.store(false, Ordering::Release);
@@ -2345,11 +2424,16 @@ mod tests {
         let outcome = tokio::time::timeout(
             Duration::from_secs(4),
             owner.execute(work, CancelToken::new()),
-        ).await?;
+        )
+        .await?;
         assert_eq!(outcome.result, Err(EGRESS_UNAVAILABLE));
         assert!(!outcome.retry);
         let listener = server.await??;
-        assert!(tokio::time::timeout(Duration::from_millis(75), listener.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), listener.accept())
+                .await
+                .is_err()
+        );
         assert!(owner.complete(outcome)?.is_none());
         assert_eq!(owner.route_status(), EGRESS_UNAVAILABLE);
         assert_eq!(owner.verdict_store().verify_chain()?.records, 0);
@@ -2499,7 +2583,11 @@ mod tests {
         assert!(!stale.source_current);
         assert!(stale.questions.is_empty() && stale.question_next.is_none());
         assert_eq!(stale.pending_total, 1);
-        assert!(stale.journal.is_some_and(|journal| !journal.rows.is_empty()));
+        assert!(
+            stale
+                .journal
+                .is_some_and(|journal| !journal.rows.is_empty())
+        );
         assert_eq!(stale.recent_answers.len(), 1);
         assert_eq!(stale.recent_answers[0].request.request_id, ids[0]);
         assert_eq!(stale.receipt, stale.recent_answers.first().cloned());

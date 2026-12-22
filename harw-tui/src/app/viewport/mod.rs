@@ -24,7 +24,10 @@ pub(super) fn draw_viewport(
         if chat_modal_active(app) {
             workspace.yield_to_chat_modal();
         }
-        workspace.pump(remote_terminal::content_size(size.width, size.height.saturating_sub(1)));
+        workspace.pump(remote_terminal::content_size(
+            size.width,
+            size.height.saturating_sub(1),
+        ));
     }
     if app.full_redraw.take() {
         guard.terminal().clear().map_err(TuiError::from)?;
@@ -54,14 +57,20 @@ pub(super) fn render_viewport(
 
 fn provider_spinner_prefix(spinner: &str, retry: Option<std::time::Duration>) -> String {
     if let Some(wait) = retry {
-        let seconds = wait.as_secs().saturating_add(u64::from(wait.subsec_nanos() > 0));
+        let seconds = wait
+            .as_secs()
+            .saturating_add(u64::from(wait.subsec_nanos() > 0));
         return tr_args(
             "chrome.provider_retry",
             "{spinner} Rate limited · Retry in {seconds}s · ",
             &[("spinner", spinner), ("seconds", &seconds.to_string())],
         );
     }
-    tr_args("chrome.thinking", "{spinner} thinking… · ", &[("spinner", spinner)])
+    tr_args(
+        "chrome.thinking",
+        "{spinner} thinking… · ",
+        &[("spinner", spinner)],
+    )
 }
 
 fn usage_segment(usage: &TokenUsage) -> status_line::StatusSegment {
@@ -339,7 +348,10 @@ pub(super) fn render_viewport_scoped(
     // Statuszeile ist die einzige dauerhaft sichtbare Zeile außerhalb der
     // History, deshalb landet die Animation hier statt am Input-Präfix.
     let spinner_prefix = if spinner.is_active() {
-        let retry = app.provider_retry.as_ref().and_then(|progress| progress.remaining());
+        let retry = app
+            .provider_retry
+            .as_ref()
+            .and_then(|progress| progress.remaining());
         provider_spinner_prefix(spinner.glyph(), retry)
     } else {
         String::new()
@@ -512,8 +524,16 @@ pub(super) fn render_viewport_scoped(
         Seg::new(
             150,
             vec![
-                if app.sandbox.is_some() { format!(" {spinner_prefix}Shift+Tab: {permission}") } else { format!(" {spinner_prefix}Hosted") },
-                if app.sandbox.is_some() { format!(" {spinner_prefix}{permission}") } else { format!(" {spinner_prefix}Hosted") },
+                if app.sandbox.is_some() {
+                    format!(" {spinner_prefix}Shift+Tab: {permission}")
+                } else {
+                    format!(" {spinner_prefix}Hosted")
+                },
+                if app.sandbox.is_some() {
+                    format!(" {spinner_prefix}{permission}")
+                } else {
+                    format!(" {spinner_prefix}Hosted")
+                },
             ],
         ),
         Seg::new(

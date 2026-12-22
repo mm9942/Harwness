@@ -119,12 +119,14 @@ pub struct Submission<'a, S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Submission<'_, S> {
     /// Read the acknowledgement without sending another request.
     pub async fn finish(self) -> Result<CommandStatus, CommandError> {
-        self.connection.read_submitted(
-            &self.intent.receipt,
-            &self.intent.spec.profile,
-            &self.intent.spec.cwd,
-            CONTROL_TIMEOUT,
-        ).await
+        self.connection
+            .read_submitted(
+                &self.intent.receipt,
+                &self.intent.spec.profile,
+                &self.intent.spec.cwd,
+                CONTROL_TIMEOUT,
+            )
+            .await
     }
 }
 
@@ -171,7 +173,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     #[cfg(feature = "onion")]
-    pub(crate) fn monitor_rollover(&mut self, owner: std::sync::Arc<crate::rollover::MountedRollover>) {
+    pub(crate) fn monitor_rollover(
+        &mut self,
+        owner: std::sync::Arc<crate::rollover::MountedRollover>,
+    ) {
         let monitor = owner.monitor_session();
         self._rollover = Some((owner, monitor));
     }
@@ -179,11 +184,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// A signed cutover must also discard already-buffered protocol events.
     #[must_use]
     pub fn route_retired(&self) -> bool {
-        self.route.as_ref().is_some_and(crate::ChannelLiveness::is_retired)
+        self.route
+            .as_ref()
+            .is_some_and(crate::ChannelLiveness::is_retired)
     }
 
     pub fn profiles(&self) -> &[ProfileInfo] {
-        if self.route_retired() { &[] } else { &self.profiles }
+        if self.route_retired() {
+            &[]
+        } else {
+            &self.profiles
+        }
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -197,7 +208,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// Consume the unique local submission attempt and send the command.
     /// Save the intent's receipt before calling this method. After loss, use
     /// only status on a new visit bound to the same enrollment.
-    pub async fn begin_submit<'a>(&'a mut self, intent: &'a mut Intent) -> Result<Submission<'a, S>, CommandError> {
+    pub async fn begin_submit<'a>(
+        &'a mut self,
+        intent: &'a mut Intent,
+    ) -> Result<Submission<'a, S>, CommandError> {
         if self.used
             || intent.attempted
             || intent.spec.node != self.node
@@ -216,7 +230,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         })
         .await
         .map_err(|_| CommandError::OutcomeUnknown)?;
-        Ok(Submission { connection: self, intent })
+        Ok(Submission {
+            connection: self,
+            intent,
+        })
     }
 
     /// Ask this exact authenticated channel for a fixed-profile fleet offer.

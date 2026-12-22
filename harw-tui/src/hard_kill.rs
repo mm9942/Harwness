@@ -345,7 +345,11 @@ impl HardKill {
     /// Hosted clients detach or interrupt through their pinned SessionPort.
     pub(crate) fn hosted_client() -> Self {
         Self::with(
-            Mode { stop_jobs: false, kill_processes: false, exit_after: None },
+            Mode {
+                stop_jobs: false,
+                kill_processes: false,
+                exit_after: None,
+            },
             std::process::id(),
             WorkSource::Disabled,
         )

@@ -457,9 +457,8 @@ fn load_or_derive_unlocked(root: &Path, id: &SessionId) -> SessionStoreResult<Se
 /// # Errors
 /// Returns the same path and I/O errors as [`load`].
 pub fn load_for_catalog(root: &Path, id: &SessionId) -> SessionStoreResult<Option<SessionMeta>> {
-    Ok(load(root, id)?.filter(|meta| {
-        meta.session_id == *id && meta.version == SESSION_META_VERSION
-    }))
+    Ok(load(root, id)?
+        .filter(|meta| meta.session_id == *id && meta.version == SESSION_META_VERSION))
 }
 
 /// Wie [`load_or_derive`] (inklusive der dort dokumentierten Selbstheilung
@@ -708,8 +707,13 @@ pub fn set_model_title_if_untitled(
     title: &str,
 ) -> SessionStoreResult<Option<SessionMeta>> {
     let title = normalize_whitespace(title);
-    if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS || title.chars().any(char::is_control) {
-        return Err(SessionStoreError::CorruptRecord { detail: "invalid generated session title".into() });
+    if title.is_empty()
+        || title.chars().count() > MAX_TITLE_CHARS
+        || title.chars().any(char::is_control)
+    {
+        return Err(SessionStoreError::CorruptRecord {
+            detail: "invalid generated session title".into(),
+        });
     }
     let _lock = MetaLock::acquire(root, id)?;
     let mut meta = match load(root, id)? {
@@ -719,9 +723,11 @@ pub fn set_model_title_if_untitled(
                 SessionMeta::fresh(id.clone(), Timestamp::now())
             }
             Err(error) => return Err(SessionStoreError::Io(error)),
-            Ok(_) => return Err(SessionStoreError::CorruptRecord {
-                detail: "Cannot prove untitled session metadata".to_owned(),
-            }),
+            Ok(_) => {
+                return Err(SessionStoreError::CorruptRecord {
+                    detail: "Cannot prove untitled session metadata".to_owned(),
+                });
+            }
         },
     };
     if meta.title.is_some() || meta.title_source != TitleSource::None {

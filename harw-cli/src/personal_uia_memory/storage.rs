@@ -9,12 +9,14 @@ use std::{
 };
 
 use harw_fsutil::{
-    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
-    EntryType, ensure_private_regular, entry_type_at, open_beneath, open_dir_at,
-    read_dir_names, same_file_at, unlink_at, write_atomic_at_with_outcome,
+    AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, ensure_owned_directory,
+    ensure_private_regular, entry_type_at, open_beneath, open_dir_at, read_dir_names, same_file_at,
+    unlink_at, write_atomic_at_with_outcome,
 };
 use harw_memory::{Fact, FactScope, FactStore, FactType};
-use harw_protocol::uia::{AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef, DefinitionRef};
+use harw_protocol::uia::{
+    AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef, DefinitionRef,
+};
 use harw_runtime::{
     PersonalUiaBinding,
     personal_recall::{PersonalFactNamespace, fact_projection_digest},
@@ -899,13 +901,21 @@ fn visit_fact_artifacts(
     let fact_file = format!("{}.md", retired.fact_name);
     for entry in read_dir_names(directory.as_fd())? {
         let Some(name) = entry.to_str() else { continue };
-        let Some(suffix) = name.strip_prefix(&prefix) else { continue };
-        let Ok(revision) = suffix.parse::<NonZeroU64>() else { continue };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(revision) = suffix.parse::<NonZeroU64>() else {
+            continue;
+        };
         if suffix != revision.to_string() {
             continue;
         }
-        let Some(generation) = optional_private_child(directory, name)? else { continue };
-        let Some(root) = optional_private_child(&generation, &space)? else { continue };
+        let Some(generation) = optional_private_child(directory, name)? else {
+            continue;
+        };
+        let Some(root) = optional_private_child(&generation, &space)? else {
+            continue;
+        };
         if let Some(facts) = optional_private_child(&root, "facts")? {
             visit(&facts, &|name| matches_artifact(name, &[&fact_file]))?;
         }
@@ -960,7 +970,8 @@ fn unlink_fact_artifacts(
 }
 
 fn fact_write_temp(name: &str, target: &str) -> bool {
-    let Some(suffix) = name.strip_prefix('.')
+    let Some(suffix) = name
+        .strip_prefix('.')
         .and_then(|name| name.strip_prefix(target))
         .and_then(|name| name.strip_prefix('.'))
         .and_then(|name| name.strip_suffix(".tmp"))
@@ -969,9 +980,9 @@ fn fact_write_temp(name: &str, target: &str) -> bool {
     };
     let components: Vec<_> = suffix.split('.').collect();
     matches!(components.as_slice(), [pid, counter, salt]
-        if salt.len() == 16 && [pid, counter, salt].into_iter().all(|part| {
-            !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit())
-        }))
+    if salt.len() == 16 && [pid, counter, salt].into_iter().all(|part| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit())
+    }))
 }
 
 fn write_fact(
@@ -1093,8 +1104,7 @@ fn slot_name(device: &DeviceId, fact_name: &str) -> Result<String, HostError> {
             "Ungültiger Personal-UIA-Faktname.".into(),
         ));
     };
-    let value = serde_json::to_vec(&(domain, device, fact_name))
-        .map_err(|_| storage_error())?;
+    let value = serde_json::to_vec(&(domain, device, fact_name)).map_err(|_| storage_error())?;
     Ok(ContentDigest::of(&value).to_string())
 }
 
@@ -1731,71 +1741,123 @@ mod tests {
         let fact = "selected-fact";
         let initial_body = "Initial synthetic fact.\n";
         let current_body = "Corrected synthetic fact.\n";
-        let record = |name, body, revision| {
-            test_fact_record(&uia, &member, &send, name, body, revision)
-        };
+        let record =
+            |name, body, revision| test_fact_record(&uia, &member, &send, name, body, revision);
         let initial = record(fact, initial_body, NonZeroU64::MIN)?;
-        publish(&instance, &path, None, &initial, Some(initial_body)).map_err(ctx("initial fact"))?;
+        publish(&instance, &path, None, &initial, Some(initial_body))
+            .map_err(ctx("initial fact"))?;
         let initial_store = open_fact_store(&path, &initial).map_err(ctx("initial fact path"))?;
         let current = record(
-            fact, current_body, some_or(initial.revision.checked_add(1), "second revision")?,
+            fact,
+            current_body,
+            some_or(initial.revision.checked_add(1), "second revision")?,
         )?;
-        publish(&instance, &path, Some(&initial), &current, Some(current_body))
-            .map_err(ctx("corrected fact"))?;
+        publish(
+            &instance,
+            &path,
+            Some(&initial),
+            &current,
+            Some(current_body),
+        )
+        .map_err(ctx("corrected fact"))?;
         let current_store = open_fact_store(&path, &current).map_err(ctx("current fact path"))?;
 
         let sibling = record("other-fact", initial_body, NonZeroU64::MIN)?;
-        publish(&instance, &path, None, &sibling, Some(initial_body)).map_err(ctx("sibling fact"))?;
+        publish(&instance, &path, None, &sibling, Some(initial_body))
+            .map_err(ctx("sibling fact"))?;
         let mut other_member = member.clone();
-        other_member.device = DeviceId::try_from_str("sibling-phone").map_err(ctx("sibling device"))?;
+        other_member.device =
+            DeviceId::try_from_str("sibling-phone").map_err(ctx("sibling device"))?;
         let other_device = test_fact_record(
-            &uia, &other_member, &send, fact, initial_body, NonZeroU64::MIN,
+            &uia,
+            &other_member,
+            &send,
+            fact,
+            initial_body,
+            NonZeroU64::MIN,
         )?;
         publish(&instance, &path, None, &other_device, Some(initial_body))
             .map_err(ctx("other device fact"))?;
         assert!(current.belongs_to_fact_namespace(&uia, &member));
         assert!(!current.belongs_to_fact_namespace(&uia, &other_member));
         let mut other_instance = uia.clone();
-        other_instance.instance.instance_id = AssistantInstanceId::parse("different-instance")
-            .map_err(ctx("other instance"))?;
+        other_instance.instance.instance_id =
+            AssistantInstanceId::parse("different-instance").map_err(ctx("other instance"))?;
         assert!(!current.belongs_to_fact_namespace(&other_instance, &member));
 
         // An interrupted FactStore write can leave a body in the next slot.
-        let retired = current.revoke(some_or(current.revision.checked_add(1), "retired revision")?);
+        let retired = current.revoke(some_or(
+            current.revision.checked_add(1),
+            "retired revision",
+        )?);
         let draft = record(fact, initial_body, retired.revision)?;
-        let disclosures = some_or(open_disclosures(&instance).map_err(ctx("disclosure root"))?,
-            "disclosure directory")?;
-        write_fact(&disclosures, &path, &draft, initial_body).map_err(ctx("synthetic staged fact"))?;
-        let draft_file = path.join(DIR).join(draft.generation().map_err(ctx("draft generation"))?)
-            .join(PersonalFactNamespace::from_instance(&uia.instance).space).join("facts");
+        let disclosures = some_or(
+            open_disclosures(&instance).map_err(ctx("disclosure root"))?,
+            "disclosure directory",
+        )?;
+        write_fact(&disclosures, &path, &draft, initial_body)
+            .map_err(ctx("synthetic staged fact"))?;
+        let draft_file = path
+            .join(DIR)
+            .join(draft.generation().map_err(ctx("draft generation"))?)
+            .join(PersonalFactNamespace::from_instance(&uia.instance).space)
+            .join("facts");
         let draft_temp = draft_file.join(".selected-fact.md.1.2.0000000000000000.tmp");
         write_atomic_at_with_outcome(
-            open_private(&draft_file).map_err(ctx("draft folder"))?.as_fd(),
+            open_private(&draft_file)
+                .map_err(ctx("draft folder"))?
+                .as_fd(),
             some_or(draft_temp.file_name(), "draft name")?,
             b"interrupted synthetic content",
             AtomicWriteOptions::private(),
-        ).map_err(ctx("synthetic temporary fact"))?;
+        )
+        .map_err(ctx("synthetic temporary fact"))?;
 
         let mounted = RecallDirectory::new(path.clone(), Arc::clone(&instance));
-        mounted.with_current_disclosure(&member.device, fact, |_| {
-            assert!(matches!(forget(&instance, &path, &current, &retired), Err(HostError::Busy(_))));
-            Ok(())
-        }).map_err(ctx("held recall disclosure"))?;
+        mounted
+            .with_current_disclosure(&member.device, fact, |_| {
+                assert!(matches!(
+                    forget(&instance, &path, &current, &retired),
+                    Err(HostError::Busy(_))
+                ));
+                Ok(())
+            })
+            .map_err(ctx("held recall disclosure"))?;
         assert!(matches!(
-            forget(&instance, &path, &initial, &initial.revoke(current.revision)),
+            forget(
+                &instance,
+                &path,
+                &initial,
+                &initial.revoke(current.revision)
+            ),
             Err(HostError::Revoked),
         ));
         forget(&instance, &path, &current, &retired).map_err(ctx("forget selected fact"))?;
-        assert!(load_at(&instance, &member.device, fact).map_err(ctx("tombstone"))?
-            .is_some_and(|row| row == retired));
-        assert!(initial_store.read(fact).map_err(ctx("initial body"))?.is_none());
-        assert!(current_store.read(fact).map_err(ctx("corrected body"))?.is_none());
+        assert!(
+            load_at(&instance, &member.device, fact)
+                .map_err(ctx("tombstone"))?
+                .is_some_and(|row| row == retired)
+        );
+        assert!(
+            initial_store
+                .read(fact)
+                .map_err(ctx("initial body"))?
+                .is_none()
+        );
+        assert!(
+            current_store
+                .read(fact)
+                .map_err(ctx("corrected body"))?
+                .is_none()
+        );
         assert!(!draft_file.join("selected-fact.md").exists());
         assert!(!draft_temp.exists());
         for untouched in [&sibling, &other_device] {
             let mount = open_fact_store(&path, untouched).map_err(ctx("untouched store"))?;
             let fact = some_or(
-                mount.read(&untouched.fact_name).map_err(ctx("untouched body"))?,
+                mount
+                    .read(&untouched.fact_name)
+                    .map_err(ctx("untouched body"))?,
                 "untouched fact",
             )?;
             assert_eq!(fact.body, initial_body);
@@ -2001,21 +2063,33 @@ mod tests {
         let instance = open_private(&path).map_err(ctx("private fixture directory"))?;
         let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
         let body = "Fixture fact.\n";
-        let record = test_fact_record(&uia, &member, &send, "resume-forget", body, NonZeroU64::MIN)?;
+        let record =
+            test_fact_record(&uia, &member, &send, "resume-forget", body, NonZeroU64::MIN)?;
         publish(&instance, &path, None, &record, Some(body)).map_err(ctx("publish fixture"))?;
-        let selected = open_fact_store(&path, &record).map_err(ctx("selected store"))?
-            .path_for(&record.fact_name).map_err(ctx("selected file"))?;
+        let selected = open_fact_store(&path, &record)
+            .map_err(ctx("selected store"))?
+            .path_for(&record.fact_name)
+            .map_err(ctx("selected file"))?;
         let outside = path.join("unrelated-fixture");
         std::fs::write(&outside, b"unrelated copy").map_err(ctx("unrelated fixture"))?;
         std::fs::remove_file(&selected).map_err(ctx("replace selected file"))?;
         symlink(&outside, &selected).map_err(ctx("install unrelated alias"))?;
 
         let next = record.revoke(some_or(record.revision.checked_add(1), "next revision")?);
-        assert!(matches!(forget(&instance, &path, &record, &next), Err(HostError::Storage(_))));
-        assert!(load_at(&instance, &member.device, &record.fact_name).map_err(ctx("read tombstone"))?
-            .is_some_and(|row| row == next));
+        assert!(matches!(
+            forget(&instance, &path, &record, &next),
+            Err(HostError::Storage(_))
+        ));
+        assert!(
+            load_at(&instance, &member.device, &record.fact_name)
+                .map_err(ctx("read tombstone"))?
+                .is_some_and(|row| row == next)
+        );
         assert!(open_fact_store(&path, &record).is_err());
-        assert_eq!(std::fs::read(&outside).map_err(ctx("unrelated body"))?, b"unrelated copy");
+        assert_eq!(
+            std::fs::read(&outside).map_err(ctx("unrelated body"))?,
+            b"unrelated copy"
+        );
         let inspect = || -> TestResult<serde_json::Value> {
             let mounted = RecallDirectory::new(
                 path.clone(),
@@ -2051,7 +2125,10 @@ mod tests {
         std::fs::remove_dir(facts).map_err(ctx("remove empty facts folder"))?;
         std::fs::write(facts, b"wrong type").map_err(ctx("unreadable generation"))?;
         assert_eq!(inspect()?["local_artifacts"], "unknown");
-        assert_eq!(std::fs::read(&outside).map_err(ctx("unrelated body"))?, b"unrelated copy");
+        assert_eq!(
+            std::fs::read(&outside).map_err(ctx("unrelated body"))?,
+            b"unrelated copy"
+        );
         Ok(())
     }
 
@@ -2064,15 +2141,19 @@ mod tests {
         revision: NonZeroU64,
     ) -> TestResult<MemoryRecord> {
         MemoryRecord::grant(
-            uia, member, send,
+            uia,
+            member,
+            send,
             super::super::GrantDetails {
                 fact_name: name.to_owned(),
-                fact_digest: fact_text_projection_digest(FACT_DESCRIPTION, body).map_err(ctx("digest"))?,
+                fact_digest: fact_text_projection_digest(FACT_DESCRIPTION, body)
+                    .map_err(ctx("digest"))?,
                 processor_route: "fixture-route".to_owned(),
                 expires_at: send.expires_at,
             },
             revision,
-        ).map_err(ctx("fact fixture"))
+        )
+        .map_err(ctx("fact fixture"))
     }
 
     #[test]

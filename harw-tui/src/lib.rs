@@ -111,8 +111,10 @@ pub mod tools_command;
 pub(crate) mod tui_event;
 pub(crate) mod workbench_pane;
 
+pub use app::remote_workspace::{
+    RemoteWorkspaceAction, RemoteWorkspaceRequest, RemoteWorkspaceRunner,
+};
 pub use app::{ChatApp, TuiError};
-pub use app::remote_workspace::{RemoteWorkspaceAction, RemoteWorkspaceRequest, RemoteWorkspaceRunner};
 pub use approval::{
     ApprovalDriver, ApprovalDriverError, ApprovalPrompt, ApprovalScope, ChildTurnDriver,
     ResumeStage, TuiApprovalHandler,
@@ -138,13 +140,13 @@ pub use registry::{
     ShellCapability,
 };
 pub use relative_time::relative_time;
+#[cfg(all(unix, feature = "onion-terminal"))]
+pub use runtime_root::run_tui_with_terminals;
 pub use runtime_root::{
     FixedAgentUiRestrictions, TuiAssemblyFactory, TuiClientSources, TuiResume, TuiRunOptions,
     TuiSessionWiring, WorkDriverActivityFilter, WorkDriverLaunchPhase, WorkDriverLauncher, run_tui,
     run_tui_with_sources, run_tui_with_work_driver,
 };
-#[cfg(all(unix, feature = "onion-terminal"))]
-pub use runtime_root::run_tui_with_terminals;
 pub use session_picker::{PickerAction, SessionEntry, SessionPicker};
 pub use setup::{SetupApp, SetupOutcome, SetupStage, run_setup, run_setup_for};
 

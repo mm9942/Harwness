@@ -52,15 +52,17 @@ pub const TERMINAL_CGROUP_LIMITS: [(&str, &str); 3] = [
 
 impl TerminalCgroup {
     pub(crate) fn attach_self(&self, join: &CgroupJoin) -> Result<(), ExecError> {
-        self.attach_pinned(join, &TERMINAL_CGROUP_LIMITS).map_err(|error| ExecError::Cgroup {
-            message: error.to_string(),
-        })
+        self.attach_pinned(join, &TERMINAL_CGROUP_LIMITS)
+            .map_err(|error| ExecError::Cgroup {
+                message: error.to_string(),
+            })
     }
 
     pub(crate) fn attach_owner_host(&self, join: &CgroupJoin) -> Result<(), ExecError> {
-        self.attach_pinned(join, &[]).map_err(|error| ExecError::Cgroup {
-            message: error.to_string(),
-        })
+        self.attach_pinned(join, &[])
+            .map_err(|error| ExecError::Cgroup {
+                message: error.to_string(),
+            })
     }
 
     fn attach_pinned(&self, join: &CgroupJoin, limits: &[(&str, &str)]) -> io::Result<()> {
@@ -320,14 +322,19 @@ impl OwnerHostSetup {
     pub(crate) fn apply(&self) -> Result<(), ExecError> {
         let uids = nix::unistd::getresuid().map_err(refused)?;
         let gids = nix::unistd::getresgid().map_err(refused)?;
-        if [uids.real, uids.effective, uids.saved].iter().any(|uid| uid.as_raw() != 0)
-            || [gids.real, gids.effective, gids.saved].iter().any(|gid| gid.as_raw() != 0)
+        if [uids.real, uids.effective, uids.saved]
+            .iter()
+            .any(|uid| uid.as_raw() != 0)
+            || [gids.real, gids.effective, gids.saved]
+                .iter()
+                .any(|gid| gid.as_raw() != 0)
         {
             return Err(refused("owner host process requires the root account"));
         }
         let status = std::fs::read_to_string("/proc/self/status").map_err(refused)?;
         if !status.lines().any(|line| {
-            line.strip_prefix("NoNewPrivs:").is_some_and(|value| value.trim() == "0")
+            line.strip_prefix("NoNewPrivs:")
+                .is_some_and(|value| value.trim() == "0")
         }) {
             return Err(refused("owner host process inherited no_new_privs"));
         }
@@ -359,7 +366,9 @@ fn apply_pty() -> Result<(), ExecError> {
     if rustix::termios::tcgetsid(&stdin).map_err(refused)? != session
         || rustix::termios::tcgetpgrp(&stdin).map_err(refused)? != session
     {
-        return Err(refused("could not establish terminal session and foreground group"));
+        return Err(refused(
+            "could not establish terminal session and foreground group",
+        ));
     }
     Ok(())
 }
@@ -376,29 +385,33 @@ fn apply_command_stdio() -> Result<(), ExecError> {
         || kind(stderr.st_mode) != rustix::fs::FileType::Fifo
         || (stdout.st_dev, stdout.st_ino) == (stderr.st_dev, stderr.st_ino)
     {
-        return Err(refused("operator command stdio must be null and two distinct pipes"));
+        return Err(refused(
+            "operator command stdio must be null and two distinct pipes",
+        ));
     }
     rustix::process::setsid().map_err(refused)?;
     Ok(())
 }
 
 fn verify_account(uid: u32) -> Result<(), ExecError> {
-        let identity = nix::unistd::getresuid().map_err(refused)?;
-        let groups = nix::unistd::getresgid().map_err(refused)?;
-        if uid == 0
-            || [identity.real, identity.effective, identity.saved]
-                .iter()
-                .any(|actual| actual.as_raw() != uid)
-            || [groups.real, groups.effective, groups.saved]
-                .iter()
-                .any(|gid| gid.as_raw() == 0)
-            || nix::unistd::getgroups()
-                .map_err(refused)?
-                .iter()
-                .any(|gid| gid.as_raw() == 0)
-        {
-            return Err(refused("contained process must use its configured unprivileged account"));
-        }
+    let identity = nix::unistd::getresuid().map_err(refused)?;
+    let groups = nix::unistd::getresgid().map_err(refused)?;
+    if uid == 0
+        || [identity.real, identity.effective, identity.saved]
+            .iter()
+            .any(|actual| actual.as_raw() != uid)
+        || [groups.real, groups.effective, groups.saved]
+            .iter()
+            .any(|gid| gid.as_raw() == 0)
+        || nix::unistd::getgroups()
+            .map_err(refused)?
+            .iter()
+            .any(|gid| gid.as_raw() == 0)
+    {
+        return Err(refused(
+            "contained process must use its configured unprivileged account",
+        ));
+    }
     Ok(())
 }
 

@@ -105,7 +105,9 @@ pub(crate) fn reserve_activity_row(
 pub(crate) fn render_activity_row(activity: &str, area: Rect, buf: &mut Buffer, theme: Theme) {
     if area.width > 0 && area.height > 0 {
         let text = fit_width(activity, usize::from(area.width));
-        Paragraph::new(text).style(style::dim_style(theme)).render(area, buf);
+        Paragraph::new(text)
+            .style(style::dim_style(theme))
+            .render(area, buf);
     }
 }
 
@@ -155,7 +157,11 @@ impl LiveView {
 /// A bounded status view of the selected job's trusted checkpoint.
 pub(crate) fn work_driver_view(activity: &WorkDriverActivity, theme: Theme) -> LiveView {
     let style = style::dim_style(theme);
-    let status = |text| LiveLine { kind: LineKind::Status, text, style };
+    let status = |text| LiveLine {
+        kind: LineKind::Status,
+        text,
+        style,
+    };
     let mut lines = vec![status(format!("phase: {}", activity.state_label()))];
     if let Some(round) = activity.round {
         lines.push(status(format!("round {round}")));
@@ -814,7 +820,15 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                render_window(view, area, frame.buffer_mut(), Theme::Dark, scroll, true, None);
+                render_window(
+                    view,
+                    area,
+                    frame.buffer_mut(),
+                    Theme::Dark,
+                    scroll,
+                    true,
+                    None,
+                );
             })
             .map_err(ctx("draw"))?;
         let buffer = terminal.backend().buffer();

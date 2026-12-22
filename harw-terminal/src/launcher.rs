@@ -1,8 +1,8 @@
 //! Fixed-profile launcher running under its provisioned account.
 
 mod cgroup;
-pub mod operator_command;
 mod leases;
+pub mod operator_command;
 mod workspace;
 
 use std::fs::Permissions;
@@ -68,7 +68,9 @@ impl Config {
         }
         let config: Self = serde_json::from_slice(&bytes)?;
         let caller = rustix::process::geteuid().as_raw();
-        if !config.execution_scope.permits_uid_pair(config.gateway_uid, caller)
+        if !config
+            .execution_scope
+            .permits_uid_pair(config.gateway_uid, caller)
             || config.uid != caller
             || rustix::process::getuid().as_raw() != caller
             || !state::valid_profile(&config.account)
@@ -76,7 +78,12 @@ impl Config {
             || config.probe_args.is_empty()
             || !valid_args(&config.probe_args)
             || !config.socket.is_absolute()
-            || !workspace_config_valid(config.execution_scope, config.workspace.as_deref(), &config.state_dir, &config.socket)
+            || !workspace_config_valid(
+                config.execution_scope,
+                config.workspace.as_deref(),
+                &config.state_dir,
+                &config.socket,
+            )
             || ["/usr", "/bin", "/lib", "/lib64"]
                 .iter()
                 .any(|root| config.state_dir.starts_with(root) || config.socket.starts_with(root))
@@ -85,7 +92,9 @@ impl Config {
         }
         if config.execution_scope == ExecutionScope::OwnerHost {
             if config.account != "root" {
-                return Err(io::Error::other("owner host terminal must use the root account"));
+                return Err(io::Error::other(
+                    "owner host terminal must use the root account",
+                ));
             }
             state::root_private_dir(&config.state_dir)?;
             local::check_owner_socket_path(&config.socket)?;
@@ -135,7 +144,11 @@ pub fn serve(config: &Path) -> io::Result<()> {
         sessions: AtomicUsize::new(0),
         leases: std::sync::Mutex::new(Leases::new()),
     });
-    let listener = bind_listener(&launcher.config.socket, launcher.config.uid, launcher.config.execution_scope)?;
+    let listener = bind_listener(
+        &launcher.config.socket,
+        launcher.config.uid,
+        launcher.config.execution_scope,
+    )?;
     let weak = Arc::downgrade(&launcher);
     std::thread::Builder::new()
         .name("harw-terminal-cleanup".into())
@@ -323,7 +336,9 @@ impl Launcher {
         if self.config.execution_scope == ExecutionScope::OwnerHost {
             socket.read_exact(&mut decision)?;
             if decision != [local::RELEASE] {
-                return Err(io::Error::other("owner host terminal release was not authorized"));
+                return Err(io::Error::other(
+                    "owner host terminal release was not authorized",
+                ));
             }
         }
         self.leases.lock().map_err(other)?.release(id, || {
@@ -365,15 +380,24 @@ impl Launcher {
         let group = self.cgroups.create(id)?;
         let (master, slave) = open_pty(size)?;
         let (plan, cwd) = launch_plan(
-            self.config.execution_scope, OwnerHostStdio::Pty,
-            &self.cgroups, &group, self.config.uid, &self.config.program,
+            self.config.execution_scope,
+            OwnerHostStdio::Pty,
+            &self.cgroups,
+            &group,
+            self.config.uid,
+            &self.config.program,
             shell_arguments(&self.config.program, args),
         )?;
         let (process, trace) = spawn_traced(
-            group, &self.cgroups, &self.config.trampoline, &self.config.account,
-            &plan, &cwd,
+            group,
+            &self.cgroups,
+            &self.config.trampoline,
+            &self.config.account,
+            &plan,
+            &cwd,
             |command| {
-                command.env("TERM", "xterm-256color")
+                command
+                    .env("TERM", "xterm-256color")
                     .stdin(Stdio::from(slave.try_clone()?))
                     .stdout(Stdio::from(slave.try_clone()?))
                     .stderr(Stdio::from(slave));
@@ -384,7 +408,12 @@ impl Launcher {
     }
 }
 
-fn workspace_config_valid(scope: ExecutionScope, workspace: Option<&Path>, state: &Path, socket: &Path) -> bool {
+fn workspace_config_valid(
+    scope: ExecutionScope,
+    workspace: Option<&Path>,
+    state: &Path,
+    socket: &Path,
+) -> bool {
     match (scope, workspace) {
         (ExecutionScope::Isolated, Some(work)) => {
             !state.starts_with(work) && !socket.starts_with(work) && !work.starts_with(state)
@@ -410,21 +439,30 @@ fn bind_listener(socket: &Path, uid: u32, scope: ExecutionScope) -> io::Result<U
     if scope == ExecutionScope::OwnerHost {
         local::check_owner_socket_path(socket)?;
     } else {
-        let parent = socket.parent().ok_or_else(|| io::Error::other("launcher socket needs a parent directory"))?;
+        let parent = socket
+            .parent()
+            .ok_or_else(|| io::Error::other("launcher socket needs a parent directory"))?;
         let mut components = socket.components();
         if components.next() != Some(Component::RootDir)
             || components.any(|part| !matches!(part, Component::Normal(_)))
             || socket.file_name().is_none()
             || parent.canonicalize()? != parent
         {
-            return Err(io::Error::other("launcher socket must use a canonical path"));
+            return Err(io::Error::other(
+                "launcher socket must use a canonical path",
+            ));
         }
         let metadata = parent.metadata()?;
         if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
-            return Err(io::Error::other("launcher socket parent must be launcher-owned and non-writable by others"));
+            return Err(io::Error::other(
+                "launcher socket parent must be launcher-owned and non-writable by others",
+            ));
         }
     }
-    if socket.symlink_metadata().is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == uid) {
+    if socket
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == uid)
+    {
         match UnixStream::connect(socket) {
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
             _ => return Err(io::Error::other("launcher socket is already in use")),
@@ -432,7 +470,11 @@ fn bind_listener(socket: &Path, uid: u32, scope: ExecutionScope) -> io::Result<U
         std::fs::remove_file(socket)?;
     }
     let listener = UnixListener::bind(socket)?;
-    let mode = if scope == ExecutionScope::OwnerHost { 0o600 } else { 0o660 };
+    let mode = if scope == ExecutionScope::OwnerHost {
+        0o600
+    } else {
+        0o660
+    };
     std::fs::set_permissions(socket, Permissions::from_mode(mode))?;
     Ok(listener)
 }
@@ -447,11 +489,13 @@ fn launch_plan(
     args: Vec<String>,
 ) -> io::Result<(ExecPlanV1, PathBuf)> {
     if scope == ExecutionScope::OwnerHost {
-        let mut plan = ExecPlanV1::new(program).with_args(args).with_cgroup(CgroupJoin {
-            root: cgroups.root().into(),
-            relative: group.name.clone(),
-            limits: None,
-        });
+        let mut plan = ExecPlanV1::new(program)
+            .with_args(args)
+            .with_cgroup(CgroupJoin {
+                root: cgroups.root().into(),
+                relative: group.name.clone(),
+                limits: None,
+            });
         plan.owner_host = Some(OwnerHostSetup {
             supervisor_pid: std::process::id(),
             cgroup: group.placement.clone(),
@@ -464,7 +508,9 @@ fn launch_plan(
     let cwd = setup.workspace.clone();
     match stdio {
         OwnerHostStdio::Pty => plan.terminal = Some(setup),
-        OwnerHostStdio::Pipes => plan.operator_command = Some(harw_job_exec::OperatorCommandSetup(setup)),
+        OwnerHostStdio::Pipes => {
+            plan.operator_command = Some(harw_job_exec::OperatorCommandSetup(setup))
+        }
     }
     Ok((plan, cwd))
 }
@@ -479,7 +525,10 @@ fn contained_plan(
     let mut limits = RlimitSet::new();
     limits.set(RlimitResource::Core, RlimitValue::fixed(0));
     limits.set(RlimitResource::Nofile, RlimitValue::fixed(256));
-    limits.set(RlimitResource::FileSize, RlimitValue::fixed(256 * 1024 * 1024));
+    limits.set(
+        RlimitResource::FileSize,
+        RlimitValue::fixed(256 * 1024 * 1024),
+    );
     let plan = ExecPlanV1::new(program)
         .with_args(args)
         .with_rlimits(limits)
@@ -507,7 +556,8 @@ fn spawn_traced<'a>(
     workspace: &Path,
     configure: impl FnOnce(&mut std::process::Command) -> io::Result<()>,
 ) -> io::Result<(Process<'a>, TerminalTrace)> {
-    let mut launch = TrampolineCommand::new(trampoline, plan, &cgroups.state_dir()).map_err(other)?;
+    let mut launch =
+        TrampolineCommand::new(trampoline, plan, &cgroups.state_dir()).map_err(other)?;
     let result = (|| {
         let command = launch.command_mut();
         command
@@ -515,7 +565,14 @@ fn spawn_traced<'a>(
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8")
             .env("HOME", workspace)
-            .env("TMPDIR", if plan.owner_host.is_some() { Path::new("/tmp") } else { workspace })
+            .env(
+                "TMPDIR",
+                if plan.owner_host.is_some() {
+                    Path::new("/tmp")
+                } else {
+                    workspace
+                },
+            )
             .env("HISTFILE", "/dev/null")
             .env("HISTSIZE", "0")
             .env("HISTFILESIZE", "0")
@@ -545,8 +602,15 @@ fn spawn_traced<'a>(
                 // The sandbox report records the deliberately unrestricted policy.
                 return report == unsandboxed_report();
             }
-            [report.filesystem, report.resource_limits, report.no_new_privs, report.capabilities, report.network]
-                .iter().all(|state| *state == EnforcementState::Enforced)
+            [
+                report.filesystem,
+                report.resource_limits,
+                report.no_new_privs,
+                report.capabilities,
+                report.network,
+            ]
+            .iter()
+            .all(|state| *state == EnforcementState::Enforced)
         });
         if !setup_proven {
             return Err(io::Error::other("launch trampoline did not prove setup"));
@@ -654,7 +718,10 @@ pub(crate) fn resize(fd: impl std::os::fd::AsFd, size: TerminalSize) -> io::Resu
 
 pub(crate) fn terminal_size(fd: impl std::os::fd::AsFd) -> io::Result<TerminalSize> {
     let size = tcgetwinsize(fd)?;
-    Ok(TerminalSize { rows: size.ws_row, cols: size.ws_col })
+    Ok(TerminalSize {
+        rows: size.ws_row,
+        cols: size.ws_col,
+    })
 }
 
 fn other(error: impl std::fmt::Display) -> io::Error {

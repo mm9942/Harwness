@@ -32,53 +32,54 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
-use harw_protocol::methods::{
-    METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
-    METHOD_JOBS_RETRY, METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
-    METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_SECRET_PUT, METHOD_STEPUP_CANCEL,
-    METHOD_STEPUP_CONFIRM,
-};
-use harw_protocol::session_wire::{
-    AgentStopParams, AgentsListParams, AgentsListResult, JobDetail, JobTargetParams,
-    JobsListParams, JobsListResult, ApprovalRespondParams, ArchiveParams, AttachAck, AttachParams, CatalogGetParams, CatalogResult,
-    CommandEffect, CommandRunParams, CommandRunResult, CommandsListParams, CommandsListResult,
-    ConfigGetParams, ConfigGetResult, ConfigResetParams, ConfigSetParams, CreateInParams,
-    CreateParams, DEFAULT_PAGE_LIMIT, GatewayConnectionInfo, GatewayConnectionsResult,
-    GatewayDrainParams, GatewayListenerInfo, GatewayListenerSetParams, GatewayListenersResult,
-    GatewayRevokeParams, GatewayRevokeResult, GatewayStatus, GatewayToolRights,
-    GatewayToolRightsParams, GatewayToolsResult, HelloAck, HelloParams, HistoryParams, HolderInfo,
-    InterruptParams, MANAGE_WIRE_MINOR, MediaGetParams, MediaGetResult, MAX_PAGE_LIMIT, NO_PROJECT_KEY, PROJECTS_WIRE_MINOR,
-    PageParams, PageResult, PrincipalSummary, ProjectsParams, ProjectsResult, ReadOnlyReason,
-    RenameParams, RespondResult, RowOrigin, SESSION_WIRE_MINOR, SecretPutParams, SecretPutResult,
-    SessionRow, SessionRowPurpose, SessionSummary, SetEffortParams, SetModeParams, SetModelParams, SetProjectParams,
-    ShareInfo, StepUpCancelParams, StepUpConfirmParams, SubmitParams, SubmitResult,
-    TOOL_GATEWAY_WIRE_MINOR, ToolCallParams, ToolCallResultFrame, ToolCancelParams, ToolListParams,
-    ToolListResult, features, refusal_codes,
-};
-use harw_protocol::{
-    ApprovalRequest, ClientCaps, Cursor, FrameEnvelope, FrameSource, GatewayPort, HostedState,
-    PortError, PortFuture, PresenceEntry, SessionEvent, SessionFrame, SessionPort, StreamProfile, ToolPort,
-    ToolRefusal, TurnEvent,
-};
-use harw_session_store::{
-    HolderKind, LastOrigin, SessionLease, SessionStoreError, TitleSource, TranscriptStore, meta, peek_holder,
-};
-use harw_types::{APPROVAL_TIMEOUT_REASON, ApprovalId, DeviceId, ReviewDecision, SessionId, TenantId};
 use harw_protocol::dod::ApplicationEvent;
+use harw_protocol::methods::{
+    METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_CATALOG_GET, METHOD_COMMAND_RUN,
+    METHOD_COMMANDS_LIST, METHOD_CONFIG_GET, METHOD_CONFIG_RESET, METHOD_CONFIG_SET,
+    METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST, METHOD_JOBS_RETRY, METHOD_SECRET_PUT,
+    METHOD_STEPUP_CANCEL, METHOD_STEPUP_CONFIRM,
+};
 use harw_protocol::session_wire::{
     ARCHIVE_CHECKPOINT_WIRE_MINOR, ArchiveCheckpointDescribeV1, ArchiveCheckpointInfoV1,
     ArchiveCheckpointIssueV1, ArchiveCheckpointPageV1, ArchiveCheckpointPreviousV1,
     ArchiveCheckpointRowsV1, ArchiveRetainedRevisionV1, ForkInclusiveV1,
 };
+use harw_protocol::session_wire::{
+    AgentStopParams, AgentsListParams, AgentsListResult, ApprovalRespondParams, ArchiveParams,
+    AttachAck, AttachParams, CatalogGetParams, CatalogResult, CommandEffect, CommandRunParams,
+    CommandRunResult, CommandsListParams, CommandsListResult, ConfigGetParams, ConfigGetResult,
+    ConfigResetParams, ConfigSetParams, CreateInParams, CreateParams, DEFAULT_PAGE_LIMIT,
+    GatewayConnectionInfo, GatewayConnectionsResult, GatewayDrainParams, GatewayListenerInfo,
+    GatewayListenerSetParams, GatewayListenersResult, GatewayRevokeParams, GatewayRevokeResult,
+    GatewayStatus, GatewayToolRights, GatewayToolRightsParams, GatewayToolsResult, HelloAck,
+    HelloParams, HistoryParams, HolderInfo, InterruptParams, JobDetail, JobTargetParams,
+    JobsListParams, JobsListResult, MANAGE_WIRE_MINOR, MAX_PAGE_LIMIT, MediaGetParams,
+    MediaGetResult, NO_PROJECT_KEY, PROJECTS_WIRE_MINOR, PageParams, PageResult, PrincipalSummary,
+    ProjectsParams, ProjectsResult, ReadOnlyReason, RenameParams, RespondResult, RowOrigin,
+    SESSION_WIRE_MINOR, SecretPutParams, SecretPutResult, SessionRow, SessionRowPurpose,
+    SessionSummary, SetEffortParams, SetModeParams, SetModelParams, SetProjectParams, ShareInfo,
+    StepUpCancelParams, StepUpConfirmParams, SubmitParams, SubmitResult, TOOL_GATEWAY_WIRE_MINOR,
+    ToolCallParams, ToolCallResultFrame, ToolCancelParams, ToolListParams, ToolListResult,
+    features, refusal_codes,
+};
+use harw_protocol::{
+    ApprovalRequest, ClientCaps, Cursor, FrameEnvelope, FrameSource, GatewayPort, HostedState,
+    PortError, PortFuture, PresenceEntry, SessionEvent, SessionFrame, SessionPort, StreamProfile,
+    ToolPort, ToolRefusal, TurnEvent,
+};
+use harw_session_store::{
+    HolderKind, LastOrigin, SessionLease, SessionStoreError, TitleSource, TranscriptStore, meta,
+    peek_holder,
+};
+use harw_types::{
+    APPROVAL_TIMEOUT_REASON, ApprovalId, DeviceId, ReviewDecision, SessionId, TenantId,
+};
 use tokio::sync::{oneshot, watch};
 
-use harw_protocol::cloud_library::{
-    CLOUD_LIBRARY_WIRE_MINOR, CloudLibraryCommandV1, CloudLibraryReplyV1,
-};
-use crate::cloud_library::{self, CloudLibrary};
 use crate::agents::{AgentRegistry, rights_of};
 use crate::approvals::{ApprovalBackend, ResolveOutcome, same_approval};
 use crate::arbiter::{Arbiter, ArbiterLimits};
+use crate::cloud_library::{self, CloudLibrary};
 use crate::driver::{
     DriverEvent, EventSink, MAX_NOTICE_CHARS, Setting, TurnDriver, TurnInput, TurnOutcome,
     sanitize_notice,
@@ -90,14 +91,17 @@ use crate::identity::{
     tenant_admits,
 };
 use crate::index::{
-    DENIED_NOT_SHARED, DENIED_READ_ONLY, ProfileRow, ProfileShare, ResolvedProject, ShareMode, busy_reason,
-    decode_cursor, encode_cursor, wire_holder, wire_last_origin,
+    DENIED_NOT_SHARED, DENIED_READ_ONLY, ProfileRow, ProfileShare, ResolvedProject, ShareMode,
+    busy_reason, decode_cursor, encode_cursor, wire_holder, wire_last_origin,
 };
 use crate::live_ring::LiveRing;
 use crate::ops::{OpsCaller, OpsPort, OpsRun, OpsSession, SessionAction, tier_for_caps};
 use crate::record::{CreateOutcome, HostedSessionRecord, RecordStore};
 use crate::replay::{TranscriptSource, history_before, replay_page, tail_start};
 use crate::tool_host::{SessionScope, ToolEvents, ToolHost};
+use harw_protocol::cloud_library::{
+    CLOUD_LIBRARY_WIRE_MINOR, CloudLibraryCommandV1, CloudLibraryReplyV1,
+};
 
 /// Host configuration.
 #[derive(Clone, Debug)]
@@ -341,7 +345,8 @@ struct HostInner {
     owner_process: std::sync::OnceLock<owner_relay::ProcessCoordinates>,
     #[cfg(feature = "owner-creation-receipts")]
     owner_creation: std::sync::OnceLock<crate::owner_creation::InstalledOwnerCreation>,
-    direct_owner_placement: std::sync::OnceLock<Arc<dyn owner_relay::DirectOwnerPlacementAuthority>>,
+    direct_owner_placement:
+        std::sync::OnceLock<Arc<dyn owner_relay::DirectOwnerPlacementAuthority>>,
     fleet_turns: std::sync::OnceLock<fleet_turn::HostedFleetTurns>,
     persistent_uia: std::sync::OnceLock<persistent_uia::MountedAssistantAuthority>,
     owner_observation_reservations: owner_relay::reservation::OwnerObservationReservations,
@@ -485,13 +490,19 @@ impl SessionHost {
         authority: crate::owner_creation::OwnerCreationAuthority,
         guard_is_live: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(), HostError> {
-        if self.inner.profile.is_some() || self.inner.is_draining()
+        if self.inner.profile.is_some()
+            || self.inner.is_draining()
             || self.inner.owner_process.get().is_some()
         {
-            return Err(HostError::Denied("owner creation authority requires an isolated writer".into()));
+            return Err(HostError::Denied(
+                "owner creation authority requires an isolated writer".into(),
+            ));
         }
-        let installed = crate::owner_creation::InstalledOwnerCreation::new(authority, guard_is_live)?;
-        self.inner.owner_creation.set(installed)
+        let installed =
+            crate::owner_creation::InstalledOwnerCreation::new(authority, guard_is_live)?;
+        self.inner
+            .owner_creation
+            .set(installed)
             .map_err(|_| HostError::Denied("owner creation authority is already installed".into()))
     }
 
@@ -502,17 +513,24 @@ impl SessionHost {
     /// Refuses absent, inconsistent, stale or unguarded evidence.
     #[cfg(feature = "owner-creation-receipts")]
     pub fn owner_creation_receipt(
-        &self, tenant: &TenantId, session: &SessionId,
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
     ) -> Result<crate::owner_creation::OwnerCreationReceipt, HostError> {
         let unavailable = || HostError::Denied("owner creation evidence is unavailable".into());
         let authority = self.inner.owner_creation.get().ok_or_else(unavailable)?;
-        if self.inner.is_draining() { return Err(unavailable()); }
+        if self.inner.is_draining() {
+            return Err(unavailable());
+        }
         authority.check_live()?;
         let receipt = crate::owner_creation::read_owner_creation_receipt(
-            &self.inner.config.state_dir, tenant, session,
+            &self.inner.config.state_dir,
+            tenant,
+            session,
         )?;
         if receipt.claims().epoch.get() != self.inner.epoch
-            || !authority.verifies(&receipt) || self.inner.is_draining()
+            || !authority.verifies(&receipt)
+            || self.inner.is_draining()
         {
             return Err(unavailable());
         }
@@ -526,7 +544,9 @@ impl SessionHost {
         &self,
         assistant: Arc<crate::cloud_assistant::CloudAssistant>,
     ) -> Result<(), HostError> {
-        self.inner.cloud_assistant.set(assistant)
+        self.inner
+            .cloud_assistant
+            .set(assistant)
             .map_err(|_| HostError::Protocol("Cloud Assistant already configured".into()))
     }
 
@@ -536,9 +556,12 @@ impl SessionHost {
     /// # Errors
     /// A second installation on the same host is rejected.
     pub fn install_user_memberships(
-        &self, resolver: Arc<dyn crate::membership::UserMembershipResolver>,
+        &self,
+        resolver: Arc<dyn crate::membership::UserMembershipResolver>,
     ) -> Result<(), HostError> {
-        self.inner.user_memberships.set(resolver)
+        self.inner
+            .user_memberships
+            .set(resolver)
             .map_err(|_| HostError::Protocol("User membership authority already configured".into()))
     }
 
@@ -567,9 +590,12 @@ impl SessionHost {
         };
         let member = identity.clone();
         let verified = tokio::task::spawn_blocking(move || {
-            resolver.resolve_rollover(&member, policy_revision).map(|result| {
-                result.is_some_and(|row| row.issued_revision == revision && row.matches(&member))
-            })
+            resolver
+                .resolve_rollover(&member, policy_revision)
+                .map(|result| {
+                    result
+                        .is_some_and(|row| row.issued_revision == revision && row.matches(&member))
+                })
         })
         .await
         .map_err(|_| HostError::Storage("Current user membership lookup stopped".into()))??;
@@ -654,7 +680,10 @@ impl SessionHost {
     /// Install the backend of the `overview` feature (`jobs.*`, `agents.*`).
     /// Without it hello never grants the feature and the methods are denied.
     /// Installing twice is refused.
-    pub fn install_overview(&self, overview: Arc<crate::overview::Overview>) -> Result<(), HostError> {
+    pub fn install_overview(
+        &self,
+        overview: Arc<crate::overview::Overview>,
+    ) -> Result<(), HostError> {
         self.inner
             .overview
             .set(overview)
@@ -663,27 +692,43 @@ impl SessionHost {
 
     /// Mount a locally initialized, source-bound Cloud Files policy.
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
-    pub fn install_cloud_files(&self, state_dir: &std::path::Path, source: &str) -> std::io::Result<()> {
+    pub fn install_cloud_files(
+        &self,
+        state_dir: &std::path::Path,
+        source: &str,
+    ) -> std::io::Result<()> {
         let publisher = harw_cloud_files::Publisher::open(state_dir, source)?;
-        self.inner.cloud_files.set(Arc::new(publisher))
+        self.inner
+            .cloud_files
+            .set(Arc::new(publisher))
             .map_err(|_| std::io::Error::other("Cloud Files already configured"))
     }
 
     /// Explicitly mount /root for currently enrolled Owner devices with individual export grants.
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
-    pub fn install_owner_root_files(&self, state_dir: &std::path::Path, source: &str) -> std::io::Result<()> {
+    pub fn install_owner_root_files(
+        &self,
+        state_dir: &std::path::Path,
+        source: &str,
+    ) -> std::io::Result<()> {
         let publisher = harw_cloud_files::Publisher::open_owner_root(state_dir, source)?;
-        self.inner.cloud_files.set(Arc::new(publisher))
+        self.inner
+            .cloud_files
+            .set(Arc::new(publisher))
             .map_err(|_| std::io::Error::other("Cloud Files already configured"))
     }
 
     /// Install Cloud Library only from trusted gateway composition, before listeners start.
     /// The server retains ciphertext under its dedicated host profile and device scopes.
     pub fn install_cloud_library(
-        &self, profile: &std::path::Path, key_file: &std::path::Path,
+        &self,
+        profile: &std::path::Path,
+        key_file: &std::path::Path,
     ) -> Result<(), HostError> {
         let backend = CloudLibrary::open(&self.inner.config.state_dir, profile, key_file)?;
-        self.inner.cloud_library.set(Arc::new(backend))
+        self.inner
+            .cloud_library
+            .set(Arc::new(backend))
             .map_err(|_| HostError::Protocol("cloud library already installed".into()))
     }
 
@@ -693,7 +738,10 @@ impl SessionHost {
         self.connect_with_presence(identity, true)
     }
 
-    pub(crate) fn connect_tool_agent(&self, identity: ClientIdentity) -> Result<HostConnection, HostError> {
+    pub(crate) fn connect_tool_agent(
+        &self,
+        identity: ClientIdentity,
+    ) -> Result<HostConnection, HostError> {
         self.connect_with_presence(identity, false)
     }
 
@@ -703,9 +751,10 @@ impl SessionHost {
         ordinary_presence: bool,
     ) -> Result<HostConnection, HostError> {
         identity.validate()?;
-        let audit = (identity.device.is_some() && identity.authenticated_node.is_some()
+        let audit = (identity.device.is_some()
+            && identity.authenticated_node.is_some()
             && identity.authenticated_key_fingerprint.is_some())
-            .then(|| self.application_audit(identity.tenant.as_ref()));
+        .then(|| self.application_audit(identity.tenant.as_ref()));
         let result = self.connect_validated(identity, ordinary_presence);
         if let Some(audit) = audit {
             audit.record(if result.is_ok() {
@@ -818,10 +867,14 @@ impl SessionHost {
     pub fn revoke_device(&self, device: &DeviceId) {
         let newly_revoked = {
             let _decision = self.inner.human_decision.lock();
-            self.inner.revoked_devices.lock().is_ok_and(|mut revoked| revoked.insert(device.clone()))
+            self.inner
+                .revoked_devices
+                .lock()
+                .is_ok_and(|mut revoked| revoked.insert(device.clone()))
         };
         if newly_revoked {
-            self.inner.audit_device(device, ApplicationEvent::DeviceRevoked);
+            self.inner
+                .audit_device(device, ApplicationEvent::DeviceRevoked);
         }
         for connection in self
             .inner
@@ -879,7 +932,8 @@ impl SessionHost {
     /// be read. This revokes existing connection ids, including detached creator
     /// facts, without banning freshly authenticated connections for the device.
     pub fn invalidate_device_policy(&self, device: &DeviceId) {
-        self.inner.audit_device(device, ApplicationEvent::DevicePolicyInvalidated);
+        self.inner
+            .audit_device(device, ApplicationEvent::DevicePolicyInvalidated);
         let mut connections = self
             .inner
             .connections_where(|entry| entry.device.as_ref() == Some(device));
@@ -950,7 +1004,11 @@ impl SessionHost {
     /// policy, carrier and any operation grant are checked by the effect's
     /// caller. Finish preparation before entry and release the gate before
     /// waiting for confirmation of the effect.
-    pub fn with_current_human<T>(&self, identity: &ClientIdentity, effect: impl FnOnce() -> T) -> Option<T> {
+    pub fn with_current_human<T>(
+        &self,
+        identity: &ClientIdentity,
+        effect: impl FnOnce() -> T,
+    ) -> Option<T> {
         self.inner.with_current_human(identity, effect)
     }
 
@@ -1147,10 +1205,16 @@ impl HostInner {
             .ok_or_else(|| HostError::Busy("approval epoch is being updated".into()))?
     }
 
-    fn with_current_human<T>(&self, identity: &ClientIdentity, effect: impl FnOnce() -> T) -> Option<T> {
+    fn with_current_human<T>(
+        &self,
+        identity: &ClientIdentity,
+        effect: impl FnOnce() -> T,
+    ) -> Option<T> {
         let _decision = self.human_decision.lock().ok()?;
         if identity.principal.kind() != harw_types::PrincipalKind::Human
-            || identity.agent.is_some() || self.is_revoked(identity) || self.is_draining()
+            || identity.agent.is_some()
+            || self.is_revoked(identity)
+            || self.is_draining()
         {
             return None;
         }
@@ -1158,22 +1222,36 @@ impl HostInner {
     }
 
     fn scoped_application_audit(&self, tenant: Option<&TenantId>) -> crate::ApplicationAudit {
-        self.application_audit.get().and_then(std::sync::Weak::upgrade)
+        self.application_audit
+            .get()
+            .and_then(std::sync::Weak::upgrade)
             .filter(|service| service.application.matches(tenant))
-            .map(|service| service.application.clone()).unwrap_or_default()
+            .map(|service| service.application.clone())
+            .unwrap_or_default()
     }
 
     fn audit_device(&self, device: &DeviceId, event: ApplicationEvent) {
-        let Some(service) = self.application_audit.get().and_then(std::sync::Weak::upgrade) else {
+        let Some(service) = self
+            .application_audit
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        else {
             return;
         };
         let matches = |id: &ClientIdentity| {
-            id.device.as_ref() == Some(device) && id.authenticated_node.is_some()
+            id.device.as_ref() == Some(device)
+                && id.authenticated_node.is_some()
                 && id.authenticated_key_fingerprint.is_some()
                 && service.application.matches(id.tenant.as_ref())
         };
-        if self.connections.lock().is_ok_and(|entries| entries.values().any(|entry| matches(&entry.identity)))
-            || self.execution_creators.lock().is_ok_and(|creators| creators.values().any(matches))
+        if self
+            .connections
+            .lock()
+            .is_ok_and(|entries| entries.values().any(|entry| matches(&entry.identity)))
+            || self
+                .execution_creators
+                .lock()
+                .is_ok_and(|creators| creators.values().any(matches))
         {
             service.application.record(event);
         }
@@ -1455,9 +1533,15 @@ impl HostInner {
 
     fn summary(&self, state: &SlotState) -> SessionSummary {
         let record = &state.record;
-        let stored_title = record.fresh_human_origin
-            .then(|| self.share_for(record.tenant.as_ref())).flatten()
-            .and_then(|share| meta::load(share.index.sessions_root(), &record.session_id).ok().flatten())
+        let stored_title = record
+            .fresh_human_origin
+            .then(|| self.share_for(record.tenant.as_ref()))
+            .flatten()
+            .and_then(|share| {
+                meta::load(share.index.sessions_root(), &record.session_id)
+                    .ok()
+                    .flatten()
+            })
             .filter(|stored| stored.title_source != TitleSource::Fallback)
             .and_then(|stored| stored.title);
         SessionSummary {
@@ -1843,9 +1927,10 @@ impl EventSink for SlotSink {
             && (kind != "agent"
                 || work_id.starts_with("trigger-")
                 || work_id.starts_with("work-driver-"))
-            && self.host.upgrade().is_none_or(|host| {
-                host.share().is_some() || host.overview.get().is_some()
-            })
+            && self
+                .host
+                .upgrade()
+                .is_none_or(|host| host.share().is_some() || host.overview.get().is_some())
         {
             return;
         }
@@ -1875,10 +1960,13 @@ impl EventSink for SlotSink {
                     state.durable_head = head;
                     state.ring.end_turn();
                     let cursor = state.head_cursor();
-                    state.publish_side(id, SessionFrame::Resync {
-                        reason: "committed prompt replacement".into(),
-                        head: cursor,
-                    });
+                    state.publish_side(
+                        id,
+                        SessionFrame::Resync {
+                            reason: "committed prompt replacement".into(),
+                            head: cursor,
+                        },
+                    );
                 }
             }
             DriverEvent::DurableAdvanced => {
@@ -1987,7 +2075,10 @@ fn pump(host: Arc<HostInner>, slot: Arc<Slot>) {
             let sink: Arc<dyn EventSink> = Arc::new(SlotSink {
                 host: Arc::downgrade(&host),
                 slot: Arc::clone(&slot),
-                rewrite_receipt: input.rewind_before.as_ref().map(|_| input.client_msg_id.clone()),
+                rewrite_receipt: input
+                    .rewind_before
+                    .as_ref()
+                    .map(|_| input.client_msg_id.clone()),
             });
             let outcome = host
                 .driver
@@ -2025,11 +2116,12 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
     // The driver's state now reflects the transcript up to here (head check
     // before the next leased turn).
     state.driver_head = Some(state.durable_head);
-    let outcome = if state.record.state.is_terminal() && matches!(outcome, TurnOutcome::AwaitingApproval) {
-        &TurnOutcome::Interrupted
-    } else {
-        outcome
-    };
+    let outcome =
+        if state.record.state.is_terminal() && matches!(outcome, TurnOutcome::AwaitingApproval) {
+            &TurnOutcome::Interrupted
+        } else {
+            outcome
+        };
     match outcome {
         TurnOutcome::AwaitingApproval if !state.record.state.is_terminal() => {
             // The lease stays through the approval pause (plan §3.5).
@@ -2101,9 +2193,10 @@ fn schedule_approval_deadline(
     let host = Arc::downgrade(host);
     let slot = Arc::downgrade(slot);
     tokio::spawn(async move {
-        let remaining = || Duration::try_from(
-            request.timeout_at.duration_since(jiff::Timestamp::now()),
-        ).unwrap_or_default();
+        let remaining = || {
+            Duration::try_from(request.timeout_at.duration_since(jiff::Timestamp::now()))
+                .unwrap_or_default()
+        };
         let mut delay = remaining();
         let mut retry = Duration::from_secs(1);
         loop {
@@ -2117,7 +2210,9 @@ fn schedule_approval_deadline(
                 delay = remaining();
                 continue;
             }
-            let (Some(host), Some(slot)) = (host.upgrade(), slot.upgrade()) else { return };
+            let (Some(host), Some(slot)) = (host.upgrade(), slot.upgrade()) else {
+                return;
+            };
             match expire_parked_approval(&host, &slot, &request, now) {
                 Ok(true) => {
                     drop(resume_parked(host, slot, request.id));
@@ -2142,9 +2237,14 @@ fn expire_parked_approval(
     now: jiff::Timestamp,
 ) -> Result<bool, HostError> {
     let mut state = slot.lock()?;
-    if !state.parked || state.approval_deadline.is_none()
-        || state.record.state.is_terminal() || host.is_draining()
-        || !state.driver_approval.as_ref().is_some_and(|pending| same_approval(pending, request))
+    if !state.parked
+        || state.approval_deadline.is_none()
+        || state.record.state.is_terminal()
+        || host.is_draining()
+        || !state
+            .driver_approval
+            .as_ref()
+            .is_some_and(|pending| same_approval(pending, request))
     {
         return Ok(false);
     }
@@ -2154,11 +2254,14 @@ fn expire_parked_approval(
         Err(error) => return Err(error),
     }
     state.approval_deadline = None;
-    state.publish(&slot.id, SessionFrame::ApprovalResolved {
-        request_id: request.id.clone(),
-        decision: ReviewDecision::Rejected,
-        by: "approval timeout".into(),
-    });
+    state.publish(
+        &slot.id,
+        SessionFrame::ApprovalResolved {
+            request_id: request.id.clone(),
+            decision: ReviewDecision::Rejected,
+            by: "approval timeout".into(),
+        },
+    );
     Ok(true)
 }
 
@@ -2205,7 +2308,10 @@ fn resume_parked(
             let mut state = slot.lock().ok()?;
             if !state.parked
                 || state.record.state.is_terminal()
-                || !state.driver_approval.as_ref().is_some_and(|request| request.id == request_id)
+                || !state
+                    .driver_approval
+                    .as_ref()
+                    .is_some_and(|request| request.id == request_id)
             {
                 return None;
             }
@@ -2223,7 +2329,11 @@ fn resume_parked(
                 return None;
             }
             Some(cancel_rx)
-        }).await else { return };
+        })
+        .await
+        else {
+            return;
+        };
         let sink: Arc<dyn EventSink> = Arc::new(SlotSink {
             host: Arc::downgrade(&host),
             slot: Arc::clone(&slot),
@@ -2233,14 +2343,23 @@ fn resume_parked(
             let _ = in_resume_epoch(&host, &slot, || {
                 settle(&host, &slot, &TurnOutcome::Failed(error.to_string()));
                 Some(())
-            }).await;
+            })
+            .await;
             return;
         }
         let Some(resume) = in_resume_epoch(&host, &slot, || {
             Some(host.driver.resume_after_approval(&slot.id, cancel_rx, sink))
-        }).await else { return };
-        let outcome = resume.await.unwrap_or_else(|error| TurnOutcome::Failed(error.to_string()));
-        if in_resume_epoch(&host, &slot, || Some(settle(&host, &slot, &outcome))).await == Some(true) {
+        })
+        .await
+        else {
+            return;
+        };
+        let outcome = resume
+            .await
+            .unwrap_or_else(|error| TurnOutcome::Failed(error.to_string()));
+        if in_resume_epoch(&host, &slot, || Some(settle(&host, &slot, &outcome))).await
+            == Some(true)
+        {
             pump(host, slot);
         }
     })
@@ -2404,7 +2523,10 @@ impl HostConnection {
     #[must_use]
     pub fn identity_is_current(&self) -> bool {
         #[cfg(feature = "read-only-workspace-tools")]
-        if self.workspace_tool_transport_retired.load(Ordering::Acquire) {
+        if self
+            .workspace_tool_transport_retired
+            .load(Ordering::Acquire)
+        {
             return false;
         }
         !self.host.is_revoked(&self.identity)
@@ -2414,8 +2536,11 @@ impl HostConnection {
     #[cfg(feature = "read-only-workspace-tools")]
     pub fn retire_workspace_tool_transport(&self) {
         if self.identity.agent.is_some() && self.host.tools.read_only_workspace_scope().is_some() {
-            self.workspace_tool_transport_retired.store(true, Ordering::Release);
-            self.host.tools.cancel_connection(self.identity.connection, "workspace tool transport retired");
+            self.workspace_tool_transport_retired
+                .store(true, Ordering::Release);
+            self.host
+                .tools
+                .cancel_connection(self.identity.connection, "workspace tool transport retired");
         }
     }
 
@@ -2427,7 +2552,11 @@ impl HostConnection {
     }
 
     fn require_transport_admission(&self) -> Result<(), HostError> {
-        if self.transport_admission.as_ref().is_some_and(|current| !current()) {
+        if self
+            .transport_admission
+            .as_ref()
+            .is_some_and(|current| !current())
+        {
             return Err(HostError::Busy("listener is draining".into()));
         }
         Ok(())
@@ -2457,22 +2586,31 @@ impl HostConnection {
     ) -> Result<Option<crate::membership::VerifiedUserMembership>, HostError> {
         let admit = || {
             let caps = self.granted()?;
-            if !caps.observe || self.identity.zone != harw_types::TrustZone::Remote
+            if !caps.observe
+                || self.identity.zone != harw_types::TrustZone::Remote
                 || self.identity.strength != harw_types::AuthStrength::MutualTls
                 || self.identity.agent.is_some()
             {
-                return Err(HostError::Denied("Current user membership is unavailable".into()));
+                return Err(HostError::Denied(
+                    "Current user membership is unavailable".into(),
+                ));
             }
             Ok(())
         };
         admit()?;
-        let resolver = self.host.user_memberships.get().cloned()
-            .ok_or_else(|| HostError::Denied("Current user membership is unavailable".into()))?;
+        let resolver =
+            self.host.user_memberships.get().cloned().ok_or_else(|| {
+                HostError::Denied("Current user membership is unavailable".into())
+            })?;
         let identity = self.identity.clone();
         let member = tokio::task::spawn_blocking(move || resolver.resolve_current(&identity))
-            .await.map_err(|_| HostError::Storage("Current user membership lookup stopped".into()))??;
+            .await
+            .map_err(|_| HostError::Storage("Current user membership lookup stopped".into()))??;
         admit()?;
-        if member.as_ref().is_some_and(|row| !row.matches(&self.identity)) {
+        if member
+            .as_ref()
+            .is_some_and(|row| !row.matches(&self.identity))
+        {
             return Err(HostError::Revoked);
         }
         Ok(member)
@@ -2480,15 +2618,21 @@ impl HostConnection {
 
     fn cloud_assistant_owner(
         &self,
-    ) -> Result<(
-        &Arc<crate::cloud_assistant::CloudAssistant>,
-        crate::cloud_assistant::CloudAssistantGrant,
-    ), HostError> {
+    ) -> Result<
+        (
+            &Arc<crate::cloud_assistant::CloudAssistant>,
+            crate::cloud_assistant::CloudAssistantGrant,
+        ),
+        HostError,
+    > {
         let caps = self.granted()?;
         if !self.cloud_assistant.load(Ordering::SeqCst) {
             return Err(HostError::Denied("Cloud Assistant not negotiated".into()));
         }
-        let store = self.host.cloud_assistant.get()
+        let store = self
+            .host
+            .cloud_assistant
+            .get()
             .ok_or_else(|| HostError::Denied("Cloud Assistant not configured".into()))?;
         let host = Arc::downgrade(&self.host);
         let identity = self.identity.clone();
@@ -2497,21 +2641,27 @@ impl HostConnection {
             if host.is_revoked(&identity) {
                 return Err(HostError::Revoked);
             }
-            let current = host.connections.lock()
+            let current = host
+                .connections
+                .lock()
                 .map_err(|_| HostError::Revoked)?
                 .get(&identity.connection)
                 .is_some_and(|entry| {
                     let now = &entry.identity;
-                    now.principal == identity.principal && now.tenant == identity.tenant
+                    now.principal == identity.principal
+                        && now.tenant == identity.tenant
                         && now.device == identity.device
                         && now.authenticated_node == identity.authenticated_node
-                        && now.authenticated_key_fingerprint == identity.authenticated_key_fingerprint
+                        && now.authenticated_key_fingerprint
+                            == identity.authenticated_key_fingerprint
                 });
             if !current {
                 return Err(HostError::Revoked);
             }
             if host.is_draining() {
-                return Err(HostError::Busy("Cloud Assistant gateway is draining".into()));
+                return Err(HostError::Busy(
+                    "Cloud Assistant gateway is draining".into(),
+                ));
             }
             Ok(())
         })?;
@@ -2535,7 +2685,11 @@ impl HostConnection {
         current: Arc<dyn Fn() -> bool + Send + Sync>,
         policy_gate: crate::dod_read::DodDecisionGate,
     ) -> bool {
-        if !self.host.dod_read.get().is_some_and(|service| service.grant.admits(&self.identity))
+        if !self
+            .host
+            .dod_read
+            .get()
+            .is_some_and(|service| service.grant.admits(&self.identity))
             || !current()
         {
             return false;
@@ -2562,66 +2716,120 @@ impl HostConnection {
     fn dod_read_service(&self) -> Option<crate::dod_read::AdmittedDodService<'_>> {
         use crate::dod_read::AdmittedDodService;
         if let Some(service) = &self.local_dod {
-            return service.admits(&self.identity).then_some(AdmittedDodService::Unix(service));
+            return service
+                .admits(&self.identity)
+                .then_some(AdmittedDodService::Unix(service));
         }
         let service = self.host.dod_read.get()?;
         (service.grant.admits(&self.identity)
-            && self.dod_read_current.as_ref().is_some_and(|current| current()))
-            .then_some(AdmittedDodService::Onion(service))
+            && self
+                .dod_read_current
+                .as_ref()
+                .is_some_and(|current| current()))
+        .then_some(AdmittedDodService::Onion(service))
     }
 
-    fn dod_feature(&self, feature: &str, requested: &[String], wire_minor: u32, observe: bool) -> bool {
+    fn dod_feature(
+        &self,
+        feature: &str,
+        requested: &[String],
+        wire_minor: u32,
+        observe: bool,
+    ) -> bool {
         if wire_minor < harw_protocol::dod::WIRE_MINOR || !observe {
             return false;
         }
-        let Some(service) = self.dod_read_service() else { return false; };
-        if feature == features::DOD_READ_V1 { return true; }
-        if !requested.iter().any(|name| name == features::DOD_READ_V1) { return false; }
+        let Some(service) = self.dod_read_service() else {
+            return false;
+        };
+        if feature == features::DOD_READ_V1 {
+            return true;
+        }
+        if !requested.iter().any(|name| name == features::DOD_READ_V1) {
+            return false;
+        }
         if feature == features::DOD_OVERVIEW_V1 {
-            return self.dod_projection_visit && self.host.dod_overview.get().is_some()
+            return self.dod_projection_visit
+                && self.host.dod_overview.get().is_some()
                 && matches!(service, crate::dod_read::AdmittedDodService::Onion(_));
         }
-        if matches!(feature, features::DOD_FEED_V1 | features::DOD_VERDICTS_V1) { return true; }
+        if matches!(feature, features::DOD_FEED_V1 | features::DOD_VERDICTS_V1) {
+            return true;
+        }
         // Hello describes the mounted authority. Source freshness changes
         // during a connection and is evaluated by the owner for each answer.
-        if !service.inbox_mounted() { return false; }
-        if feature == features::DOD_INBOX_V1 { return true; }
-        if !requested.iter().any(|name| name == features::DOD_INBOX_V1) { return false; }
+        if !service.inbox_mounted() {
+            return false;
+        }
+        if feature == features::DOD_INBOX_V1 {
+            return true;
+        }
+        if !requested.iter().any(|name| name == features::DOD_INBOX_V1) {
+            return false;
+        }
         match feature {
             features::DOD_INBOX_PAGES_V1 => true,
-            features::DOD_ASSIGNED_V1 => self.dod_projection_visit
-                && self.host.user_memberships.get().is_some()
-                && matches!(service, crate::dod_read::AdmittedDodService::Onion(_)),
+            features::DOD_ASSIGNED_V1 => {
+                self.dod_projection_visit
+                    && self.host.user_memberships.get().is_some()
+                    && matches!(service, crate::dod_read::AdmittedDodService::Onion(_))
+            }
             features::DOD_ANSWER_V1 => service.answer(&self.identity).is_some(),
             features::DOD_ANSWER_RECEIPT_V1 => {
                 requested.iter().any(|name| name == features::DOD_ANSWER_V1)
                     && matches!(service, crate::dod_read::AdmittedDodService::Onion(service)
-                        if service.answer.as_ref().is_some_and(|answer| {
-                            answer.receipt.is_some() && answer.grant.admits(&self.identity)
-                        }))
+                    if service.answer.as_ref().is_some_and(|answer| {
+                        answer.receipt.is_some() && answer.grant.admits(&self.identity)
+                    }))
             }
             _ => false,
         }
     }
 
-    fn dod_answer_authority(&self) -> Result<(&crate::dod_read::DodAnswerService, crate::dod_read::DodAuthority), PortError> {
+    fn dod_answer_authority(
+        &self,
+    ) -> Result<
+        (
+            &crate::dod_read::DodAnswerService,
+            crate::dod_read::DodAuthority,
+        ),
+        PortError,
+    > {
         self.require_decision_visit()?;
         let caps = self.granted()?;
-        if !caps.observe || self.dod_read_service().is_none()
+        if !caps.observe
+            || self.dod_read_service().is_none()
             || !self.dod_read_negotiated.load(Ordering::Acquire)
             || !self.dod_inbox_negotiated.load(Ordering::Acquire)
-            || !self.dod_answer_negotiated.load(Ordering::Acquire) || self.host.is_draining() {
+            || !self.dod_answer_negotiated.load(Ordering::Acquire)
+            || self.host.is_draining()
+        {
             return Err(PortError::Denied("DoD answer unavailable".into()));
         }
-        let service = self.host.dod_read.get().and_then(|service| service.answer.as_ref())
+        let service = self
+            .host
+            .dod_read
+            .get()
+            .and_then(|service| service.answer.as_ref())
             .ok_or_else(|| PortError::Denied("DoD answer unavailable".into()))?;
-        if !service.grant.admits(&self.identity) { return Err(PortError::Revoked); }
-        let mapper = self.dod_read_current.as_ref().cloned().ok_or(PortError::Revoked)?;
+        if !service.grant.admits(&self.identity) {
+            return Err(PortError::Revoked);
+        }
+        let mapper = self
+            .dod_read_current
+            .as_ref()
+            .cloned()
+            .ok_or(PortError::Revoked)?;
         let host = Arc::clone(&self.host);
         let identity = self.identity.clone();
         let current = Arc::new(move || {
-            !host.is_draining() && !host.is_revoked(&identity) && mapper()
-                && host.dod_read.get().and_then(|service| service.answer.as_ref())
+            !host.is_draining()
+                && !host.is_revoked(&identity)
+                && mapper()
+                && host
+                    .dod_read
+                    .get()
+                    .and_then(|service| service.answer.as_ref())
                     .is_some_and(|service| service.grant.admits(&identity))
         });
         Ok((service, current))
@@ -2630,38 +2838,54 @@ impl HostConnection {
     /// Bind only the session derived from this exact accepted Onion stream.
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     pub fn bind_cloud_files(
-        &mut self, _ingress: &harw_onion::AcceptedOnionIngress,
+        &mut self,
+        _ingress: &harw_onion::AcceptedOnionIngress,
         enrolled: Arc<dyn Fn(bool) -> bool + Send + Sync>,
     ) {
         let id = &self.identity;
-        let (Some(publisher), Some(tenant), Some(device), Some(key)) =
-            (self.host.cloud_files.get(), &id.tenant, &id.device, id.authenticated_key_fingerprint)
-        else { return };
+        let (Some(publisher), Some(tenant), Some(device), Some(key)) = (
+            self.host.cloud_files.get(),
+            &id.tenant,
+            &id.device,
+            id.authenticated_key_fingerprint,
+        ) else {
+            return;
+        };
         let owner_only = !publisher.allows_role(false);
         let enrolled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || enrolled(owner_only));
         if !publisher.allows_role(id.principal.tier() == harw_types::PermissionTier::Owner)
-            || id.zone != harw_types::TrustZone::Remote || id.strength != harw_types::AuthStrength::MutualTls
-            || id.agent.is_some() || id.authenticated_node.is_none()
-            || key == [0; 32] || id.principal.id() != format!("device:{}", device.as_str()) || !enrolled()
+            || id.zone != harw_types::TrustZone::Remote
+            || id.strength != harw_types::AuthStrength::MutualTls
+            || id.agent.is_some()
+            || id.authenticated_node.is_none()
+            || key == [0; 32]
+            || id.principal.id() != format!("device:{}", device.as_str())
+            || !enrolled()
         {
             return;
         }
         let session = publisher.session(tenant.as_str(), device.as_str(), key);
         self.files_session = Some(FilesSession {
-            session: Arc::new(tokio::sync::Mutex::new(session)), enrolled,
+            session: Arc::new(tokio::sync::Mutex::new(session)),
+            enrolled,
         });
     }
 
     fn cloud_files_admitted(&self) -> bool {
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
-        { self.files_session.is_some() }
+        {
+            self.files_session.is_some()
+        }
         #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
-        { false }
+        {
+            false
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     async fn with_files_session<T: Send + 'static>(
-        &self, run: impl FnOnce(&mut harw_cloud_files::BrowseSession) -> Result<T, PortError> + Send + 'static,
+        &self,
+        run: impl FnOnce(&mut harw_cloud_files::BrowseSession) -> Result<T, PortError> + Send + 'static,
     ) -> Result<T, PortError> {
         self.granted()?;
         if !self.cloud_files.load(Ordering::SeqCst) {
@@ -2671,18 +2895,25 @@ impl HostConnection {
         // admitted work. Across all connections only eight blocking workers
         // may enter the local filesystem or policy store at once.
         static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-        let FilesSession { session, enrolled } = self.files_session.clone().ok_or(PortError::NotFound)?;
+        let FilesSession { session, enrolled } =
+            self.files_session.clone().ok_or(PortError::NotFound)?;
         let (mut state, permit) = tokio::time::timeout(Duration::from_secs(5), async {
             let state = session.lock_owned().await;
             let permit = WORKERS.acquire().await.map_err(|_| PortError::Revoked)?;
             Ok::<_, PortError>((state, permit))
-        }).await.map_err(|_| PortError::Busy("cloud_files.busy".into()))??;
+        })
+        .await
+        .map_err(|_| PortError::Busy("cloud_files.busy".into()))??;
         let host = self.host.clone();
         let identity = self.identity.clone();
         tokio::task::spawn_blocking(move || {
             let live = || {
-                if host.is_revoked(&identity) || !enrolled() { return Err(PortError::Revoked); }
-                if host.is_draining() { return Err(PortError::Denied("host draining".into())); }
+                if host.is_revoked(&identity) || !enrolled() {
+                    return Err(PortError::Revoked);
+                }
+                if host.is_draining() {
+                    return Err(PortError::Denied("host draining".into()));
+                }
                 Ok(())
             };
             live()?;
@@ -2690,19 +2921,30 @@ impl HostConnection {
             let result = run(&mut state)?;
             live()?;
             Ok(result)
-        }).await.map_err(|_| PortError::Transport("Cloud Files unavailable".into()))?
+        })
+        .await
+        .map_err(|_| PortError::Transport("Cloud Files unavailable".into()))?
     }
 
     async fn run_cloud_library(
-        &self, input: CloudLibraryCommandV1,
+        &self,
+        input: CloudLibraryCommandV1,
     ) -> Result<CloudLibraryReplyV1, HostError> {
         let caps = self.granted()?;
-        if !self.cloud_library.load(Ordering::SeqCst) || !caps.observe || !caps.steer
-            || !cloud_library::authorised(&self.identity) || self.host.is_draining()
+        if !self.cloud_library.load(Ordering::SeqCst)
+            || !caps.observe
+            || !caps.steer
+            || !cloud_library::authorised(&self.identity)
+            || self.host.is_draining()
         {
             return Err(HostError::Denied("cloud library is unavailable".into()));
         }
-        let backend = self.host.cloud_library.get().cloned().ok_or(HostError::NotFound)?;
+        let backend = self
+            .host
+            .cloud_library
+            .get()
+            .cloned()
+            .ok_or(HostError::NotFound)?;
         let domain = self.client_domain.clone();
         let permit = backend.admit_worker()?;
         let host = Arc::clone(&self.host);
@@ -2710,22 +2952,37 @@ impl HostConnection {
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let live = || {
-                if host.is_revoked(&identity) { return Err(HostError::Revoked); }
-                if host.is_draining() { return Err(HostError::Denied("host is draining".into())); }
+                if host.is_revoked(&identity) {
+                    return Err(HostError::Revoked);
+                }
+                if host.is_draining() {
+                    return Err(HostError::Denied("host is draining".into()));
+                }
                 Ok(())
             };
             backend.run(&identity, input, live, |path, wire| {
                 let publish = || {
                     // This short fence excludes both revocation writers through
                     // atomic publication, including on the local carrier.
-                    let devices = host.revoked_devices.lock().map_err(|_| HostError::Revoked)?;
-                    let connections = host.revoked_connections.lock().map_err(|_| HostError::Revoked)?;
-                    if identity.device.as_ref().is_none_or(|device| devices.contains(device))
+                    let devices = host
+                        .revoked_devices
+                        .lock()
+                        .map_err(|_| HostError::Revoked)?;
+                    let connections = host
+                        .revoked_connections
+                        .lock()
+                        .map_err(|_| HostError::Revoked)?;
+                    if identity
+                        .device
+                        .as_ref()
+                        .is_none_or(|device| devices.contains(device))
                         || connections.contains(&identity.connection)
                     {
                         return Err(HostError::Revoked);
                     }
-                    if host.is_draining() { return Err(HostError::Denied("host is draining".into())); }
+                    if host.is_draining() {
+                        return Err(HostError::Denied("host is draining".into()));
+                    }
                     cloud_library::write_encrypted(path, wire)
                 };
                 match &domain {
@@ -2733,7 +2990,9 @@ impl HostConnection {
                     None => publish(),
                 }
             })
-        }).await.map_err(|_| HostError::Storage("cloud library worker stopped".into()))??;
+        })
+        .await
+        .map_err(|_| HostError::Storage("cloud library worker stopped".into()))??;
         self.granted()?;
         Ok(result)
     }
@@ -2742,7 +3001,11 @@ impl HostConnection {
         self.identity.validate()?;
         if let Some(domain) = &self.client_domain {
             self.require_transport_admission()?;
-            if !params.requested_caps.is_some_and(|caps| domain.channel.domain_hello(params.wire_minor, caps, &params.features)) {
+            if !params.requested_caps.is_some_and(|caps| {
+                domain
+                    .channel
+                    .domain_hello(params.wire_minor, caps, &params.features)
+            }) {
                 return Err(HostError::Denied("unexpected client channel hello".into()));
             }
         }
@@ -2777,7 +3040,9 @@ impl HostConnection {
             .map_or(ceiling, |requested| requested.intersect(ceiling))
             .for_wire_minor(wire_minor);
         if self.client_domain.is_some() && params.requested_caps != Some(caps) {
-            return Err(HostError::Denied("insufficient client channel authority".into()));
+            return Err(HostError::Denied(
+                "insufficient client channel authority".into(),
+            ));
         }
         *granted = Some(caps);
         if self.ordinary_presence
@@ -2787,110 +3052,228 @@ impl HostConnection {
             entry.granted = Some(caps);
         }
         let archive_supported = wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
-            && caps.observe && caps.steer
+            && caps.observe
+            && caps.steer
             && self.identity.agent.is_none()
             && self.host.driver.supports_archive_checkpoints()
-            && self.host.share_for(self.identity.tenant.as_ref())
+            && self
+                .host
+                .share_for(self.identity.tenant.as_ref())
                 .is_some_and(|share| share.settings.mode == ShareMode::Continue);
         let retained_rewrites_supported = archive_supported
-            && params.features.iter().any(|feature| feature == features::ARCHIVE_CHECKPOINT_V1);
+            && params
+                .features
+                .iter()
+                .any(|feature| feature == features::ARCHIVE_CHECKPOINT_V1);
         let mut granted_features: Vec<String> = params
             .features
             .iter()
             .filter(|feature| HOST_FEATURES.contains(&feature.as_str()))
             .filter(|feature| !managed_status || feature.as_str() == MANAGED_OWNER_STATUS_FEATURE)
-            .filter(|feature| {
-                match feature.as_str() {
-                    harw_protocol::fleet_turn::FEATURE => caps.observe && caps.steer
-                        && self.supports_fleet_turn(),
-                    features::EXISTING_PROJECT_ASSIGNMENT_V1 => wire_minor >= PROJECTS_WIRE_MINOR
-                        && caps.observe && caps.steer && self.identity.agent.is_none()
-                        && params.features.iter().any(|name| name == features::PROJECTS)
-                        && self.host.share_for(self.identity.tenant.as_ref()).is_some_and(|share| {
-                            share.settings.mode == ShareMode::Continue
-                                && share.index.supports_existing_project_assignment()
-                        }),
-                    features::AUTO_TITLE_CAS_V1 | features::AUTO_TITLE_SEED_V1 => wire_minor >= PROJECTS_WIRE_MINOR
-                        && caps.observe && caps.steer && self.identity.agent.is_none()
-                        && self.host.share_for(self.identity.tenant.as_ref()).is_some_and(|share| {
-                            share.settings.mode == ShareMode::Continue
-                        }),
-                    features::SESSION_DREAM_ROWS_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
-                        && caps.observe && self.identity.agent.is_none()
-                        && params.features.iter().any(|name| name == features::PROJECTS)
-                        && self.host.share_for(self.identity.tenant.as_ref())
-                            .is_some_and(|share| share.index.supports_dream_session_rows()),
-                    features::SESSION_SYSTEM_ROWS_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
-                        && caps.observe && self.identity.agent.is_none()
-                        && params.features.iter().any(|name| name == features::PROJECTS)
-                        && self.host.share_for(self.identity.tenant.as_ref())
-                            .is_some_and(|share| share.index.supports_system_session_rows()),
-                    features::CLOUD_ASSISTANT_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
-                        && self.host.cloud_assistant.get().is_some()
-                        && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps),
-                    features::CLOUD_ASSISTANT_RECALL_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
+            .filter(|feature| match feature.as_str() {
+                harw_protocol::fleet_turn::FEATURE => {
+                    caps.observe && caps.steer && self.supports_fleet_turn()
+                }
+                features::EXISTING_PROJECT_ASSIGNMENT_V1 => {
+                    wire_minor >= PROJECTS_WIRE_MINOR
+                        && caps.observe
+                        && caps.steer
+                        && self.identity.agent.is_none()
+                        && params
+                            .features
+                            .iter()
+                            .any(|name| name == features::PROJECTS)
+                        && self
+                            .host
+                            .share_for(self.identity.tenant.as_ref())
+                            .is_some_and(|share| {
+                                share.settings.mode == ShareMode::Continue
+                                    && share.index.supports_existing_project_assignment()
+                            })
+                }
+                features::AUTO_TITLE_CAS_V1 | features::AUTO_TITLE_SEED_V1 => {
+                    wire_minor >= PROJECTS_WIRE_MINOR
+                        && caps.observe
+                        && caps.steer
+                        && self.identity.agent.is_none()
+                        && self
+                            .host
+                            .share_for(self.identity.tenant.as_ref())
+                            .is_some_and(|share| share.settings.mode == ShareMode::Continue)
+                }
+                features::SESSION_DREAM_ROWS_V1 => {
+                    wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
+                        && caps.observe
+                        && self.identity.agent.is_none()
+                        && params
+                            .features
+                            .iter()
+                            .any(|name| name == features::PROJECTS)
+                        && self
+                            .host
+                            .share_for(self.identity.tenant.as_ref())
+                            .is_some_and(|share| share.index.supports_dream_session_rows())
+                }
+                features::SESSION_SYSTEM_ROWS_V1 => {
+                    wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
+                        && caps.observe
+                        && self.identity.agent.is_none()
+                        && params
+                            .features
+                            .iter()
+                            .any(|name| name == features::PROJECTS)
+                        && self
+                            .host
+                            .share_for(self.identity.tenant.as_ref())
+                            .is_some_and(|share| share.index.supports_system_session_rows())
+                }
+                features::CLOUD_ASSISTANT_V1 => {
+                    wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
                         && self.host.cloud_assistant.get().is_some()
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
-                        && params.features.iter().any(|name| name == features::CLOUD_ASSISTANT_V1),
-                    features::CLOUD_ASSISTANT_MODELS_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
-                        && self.host.cloud_assistant.get().is_some_and(|store| store.has_model_choices())
+                }
+                features::CLOUD_ASSISTANT_RECALL_V1 => {
+                    wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
+                        && self.host.cloud_assistant.get().is_some()
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
-                        && params.features.iter().any(|name| name == features::CLOUD_ASSISTANT_V1),
-                    features::CLOUD_ASSISTANT_SHARED_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
+                        && params
+                            .features
+                            .iter()
+                            .any(|name| name == features::CLOUD_ASSISTANT_V1)
+                }
+                features::CLOUD_ASSISTANT_MODELS_V1 => {
+                    wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
+                        && self
+                            .host
+                            .cloud_assistant
+                            .get()
+                            .is_some_and(|store| store.has_model_choices())
+                        && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
+                        && params
+                            .features
+                            .iter()
+                            .any(|name| name == features::CLOUD_ASSISTANT_V1)
+                }
+                features::CLOUD_ASSISTANT_SHARED_V1 => {
+                    wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
                         && self.host.cloud_assistant.get().is_some()
                         && self.host.user_memberships.get().is_some()
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
-                        && params.features.iter().any(|name| name == features::CLOUD_ASSISTANT_V1),
-                    features::BACKGROUND_RESULTS_V1 => caps.observe,
-                    features::SESSION_FILES_V1 => caps.observe && self.identity.agent.is_none(),
-                    features::SESSION_MEDIA_PREVIEW_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
-                        && caps.observe && self.identity.agent.is_none()
-                        && self.host.driver.archive_media_store().is_some(),
-                    features::ARCHIVE_CHECKPOINT_V1 => archive_supported,
-                    features::ARCHIVE_RETAINED_REWRITE_V1 => retained_rewrites_supported,
-                    features::EXACT_REWIND_V1 => retained_rewrites_supported
+                        && params
+                            .features
+                            .iter()
+                            .any(|name| name == features::CLOUD_ASSISTANT_V1)
+                }
+                features::BACKGROUND_RESULTS_V1 => caps.observe,
+                features::SESSION_FILES_V1 => caps.observe && self.identity.agent.is_none(),
+                features::SESSION_MEDIA_PREVIEW_V1 => {
+                    wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
+                        && caps.observe
+                        && self.identity.agent.is_none()
+                        && self.host.driver.archive_media_store().is_some()
+                }
+                features::ARCHIVE_CHECKPOINT_V1 => archive_supported,
+                features::ARCHIVE_RETAINED_REWRITE_V1 => retained_rewrites_supported,
+                features::EXACT_REWIND_V1 => {
+                    retained_rewrites_supported
                         && self.host.driver.supports_exact_rewind()
-                        && params.features.iter().any(|name| name == features::ARCHIVE_RETAINED_REWRITE_V1),
-                    features::EXACT_TURN_INTERRUPT_V1 => caps.steer,
-                    features::EXACT_REWIND_RECEIPT_V1 => retained_rewrites_supported
+                        && params
+                            .features
+                            .iter()
+                            .any(|name| name == features::ARCHIVE_RETAINED_REWRITE_V1)
+                }
+                features::EXACT_TURN_INTERRUPT_V1 => caps.steer,
+                features::EXACT_REWIND_RECEIPT_V1 => {
+                    retained_rewrites_supported
                         && self.host.driver.supports_exact_rewind()
-                        && params.features.iter().any(|name| name == features::EXACT_REWIND_V1)
-                        && params.features.iter().any(|name| name == features::ARCHIVE_RETAINED_REWRITE_V1),
-                    features::MANUAL_CLOUD_WORK_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
+                        && params
+                            .features
+                            .iter()
+                            .any(|name| name == features::EXACT_REWIND_V1)
+                        && params
+                            .features
+                            .iter()
+                            .any(|name| name == features::ARCHIVE_RETAINED_REWRITE_V1)
+                }
+                features::MANUAL_CLOUD_WORK_V1 => {
+                    wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
-                        && self.host.share_for(self.identity.tenant.as_ref())
-                            .is_some_and(|share| share.settings.mode == ShareMode::Continue),
-                    MANAGED_OWNER_STATUS_FEATURE => managed_status
+                        && self
+                            .host
+                            .share_for(self.identity.tenant.as_ref())
+                            .is_some_and(|share| share.settings.mode == ShareMode::Continue)
+                }
+                MANAGED_OWNER_STATUS_FEATURE => {
+                    managed_status
                         && wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
                         && caps.observe
-                        && self.host.direct_owner_placement.get().is_some_and(|authority| authority.supports_managed_status())
-                        && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::reservable)
-                        && self.host.user_memberships.get().is_some(),
-                    features::DIRECT_OWNER_STATUS_FENCED_V1 =>
-                        wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
-                        && caps.observe && self.host.direct_owner_placement.get().is_some()
-                        && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::reservable)
-                        && self.host.user_memberships.get().is_some(),
-                    features::DIRECT_OWNER_STATUS_V1 => wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
-                        && caps.observe && self.host.direct_owner_placement.get().is_none()
-                        && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::is_live)
-                        && self.host.user_memberships.get().is_some(),
-                    features::DOD_OVERVIEW_V1 => caps == ClientCaps::OBSERVE
-                        && harw_protocol::channel::ClientChannel::Dod.dod_overview_hello(
-                            params.wire_minor, params.requested_caps, &params.features)
-                        && self.dod_feature(feature.as_str(), &params.features, wire_minor, caps.observe),
-                    features::DOD_READ_V1 | features::DOD_VERDICTS_V1 | features::DOD_FEED_V1
-                    | features::DOD_INBOX_V1 | features::DOD_INBOX_PAGES_V1 | features::DOD_ASSIGNED_V1 | features::DOD_ANSWER_V1
-                    | features::DOD_ANSWER_RECEIPT_V1 =>
-                        self.dod_feature(feature.as_str(), &params.features, wire_minor, caps.observe),
-                    features::CLOUD_FILES_V1 => wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
-                        && self.cloud_files_admitted(),
-                    features::CLOUD_LIBRARY_V1 => wire_minor >= CLOUD_LIBRARY_WIRE_MINOR
-                        && caps.observe && caps.steer
-                        && cloud_library::authorised(&self.identity)
-                        && self.host.cloud_library.get().is_some(),
-                    _ => true,
+                        && self
+                            .host
+                            .direct_owner_placement
+                            .get()
+                            .is_some_and(|authority| authority.supports_managed_status())
+                        && self
+                            .direct_owner_status
+                            .as_ref()
+                            .is_some_and(owner_relay::DirectOwnerStatus::reservable)
+                        && self.host.user_memberships.get().is_some()
                 }
+                features::DIRECT_OWNER_STATUS_FENCED_V1 => {
+                    wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
+                        && caps.observe
+                        && self.host.direct_owner_placement.get().is_some()
+                        && self
+                            .direct_owner_status
+                            .as_ref()
+                            .is_some_and(owner_relay::DirectOwnerStatus::reservable)
+                        && self.host.user_memberships.get().is_some()
+                }
+                features::DIRECT_OWNER_STATUS_V1 => {
+                    wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
+                        && caps.observe
+                        && self.host.direct_owner_placement.get().is_none()
+                        && self
+                            .direct_owner_status
+                            .as_ref()
+                            .is_some_and(owner_relay::DirectOwnerStatus::is_live)
+                        && self.host.user_memberships.get().is_some()
+                }
+                features::DOD_OVERVIEW_V1 => {
+                    caps == ClientCaps::OBSERVE
+                        && harw_protocol::channel::ClientChannel::Dod.dod_overview_hello(
+                            params.wire_minor,
+                            params.requested_caps,
+                            &params.features,
+                        )
+                        && self.dod_feature(
+                            feature.as_str(),
+                            &params.features,
+                            wire_minor,
+                            caps.observe,
+                        )
+                }
+                features::DOD_READ_V1
+                | features::DOD_VERDICTS_V1
+                | features::DOD_FEED_V1
+                | features::DOD_INBOX_V1
+                | features::DOD_INBOX_PAGES_V1
+                | features::DOD_ASSIGNED_V1
+                | features::DOD_ANSWER_V1
+                | features::DOD_ANSWER_RECEIPT_V1 => {
+                    self.dod_feature(feature.as_str(), &params.features, wire_minor, caps.observe)
+                }
+                features::CLOUD_FILES_V1 => {
+                    wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
+                        && self.cloud_files_admitted()
+                }
+                features::CLOUD_LIBRARY_V1 => {
+                    wire_minor >= CLOUD_LIBRARY_WIRE_MINOR
+                        && caps.observe
+                        && caps.steer
+                        && cloud_library::authorised(&self.identity)
+                        && self.host.cloud_library.get().is_some()
+                }
+                _ => true,
             })
             .filter(|feature| {
                 wire_minor >= TOOL_GATEWAY_WIRE_MINOR || !R18_FEATURES.contains(&feature.as_str())
@@ -2933,7 +3316,9 @@ impl HostConnection {
             granted_features.retain(|feature| feature.as_str() != features::OVERVIEW);
         }
         if self.client_domain.as_ref().is_some_and(|visit| {
-            !visit.channel.domain_hello(wire_minor, caps, &granted_features)
+            !visit
+                .channel
+                .domain_hello(wire_minor, caps, &granted_features)
         }) {
             *granted = None;
             return Err(HostError::Denied("client domain is unavailable".into()));
@@ -2943,74 +3328,160 @@ impl HostConnection {
             .any(|feature| feature.as_str() == features::OVERVIEW);
         self.overview.store(overview, Ordering::SeqCst);
         self.existing_project_assignment.store(
-            granted_features.iter().any(|feature| feature == features::EXISTING_PROJECT_ASSIGNMENT_V1),
+            granted_features
+                .iter()
+                .any(|feature| feature == features::EXISTING_PROJECT_ASSIGNMENT_V1),
             Ordering::SeqCst,
         );
         self.auto_title_seed.store(
-            granted_features.iter().any(|feature| feature == features::AUTO_TITLE_SEED_V1),
+            granted_features
+                .iter()
+                .any(|feature| feature == features::AUTO_TITLE_SEED_V1),
             Ordering::SeqCst,
         );
         self.auto_title.store(
-            granted_features.iter().any(|feature| feature == features::AUTO_TITLE_CAS_V1),
+            granted_features
+                .iter()
+                .any(|feature| feature == features::AUTO_TITLE_CAS_V1),
             Ordering::SeqCst,
         );
         self.dream_session_rows.store(
-            granted_features.iter().any(|feature| feature == features::SESSION_DREAM_ROWS_V1),
+            granted_features
+                .iter()
+                .any(|feature| feature == features::SESSION_DREAM_ROWS_V1),
             Ordering::SeqCst,
         );
         self.system_session_rows.store(
-            granted_features.iter().any(|feature| feature == features::SESSION_SYSTEM_ROWS_V1),
+            granted_features
+                .iter()
+                .any(|feature| feature == features::SESSION_SYSTEM_ROWS_V1),
             Ordering::SeqCst,
         );
         self.cloud_assistant.store(
-            granted_features.iter().any(|feature| feature == features::CLOUD_ASSISTANT_V1),
+            granted_features
+                .iter()
+                .any(|feature| feature == features::CLOUD_ASSISTANT_V1),
             Ordering::SeqCst,
         );
         self.cloud_assistant_recall.store(
-            granted_features.iter().any(|feature| feature == features::CLOUD_ASSISTANT_RECALL_V1),
+            granted_features
+                .iter()
+                .any(|feature| feature == features::CLOUD_ASSISTANT_RECALL_V1),
             Ordering::SeqCst,
         );
         self.cloud_assistant_models.store(
-            granted_features.iter().any(|feature| feature == features::CLOUD_ASSISTANT_MODELS_V1),
+            granted_features
+                .iter()
+                .any(|feature| feature == features::CLOUD_ASSISTANT_MODELS_V1),
             Ordering::SeqCst,
         );
         self.cloud_assistant_shared.store(
-            granted_features.iter().any(|feature| feature == features::CLOUD_ASSISTANT_SHARED_V1),
+            granted_features
+                .iter()
+                .any(|feature| feature == features::CLOUD_ASSISTANT_SHARED_V1),
             Ordering::SeqCst,
         );
-        self.session_files.store(granted_features.iter().any(|f| f == features::SESSION_FILES_V1), Ordering::Release);
-        self.media_preview.set_negotiated(granted_features.iter()
-            .any(|feature| feature == features::SESSION_MEDIA_PREVIEW_V1));
-        self.archive_checkpoints.store(granted_features.iter()
-            .any(|feature| feature == features::ARCHIVE_CHECKPOINT_V1), Ordering::SeqCst);
-        self.manual_cloud_work.store(granted_features.iter()
-            .any(|feature| feature == features::MANUAL_CLOUD_WORK_V1), Ordering::SeqCst);
-        self.dod_read_negotiated.store(granted_features.iter()
-            .any(|feature| feature == features::DOD_READ_V1), Ordering::Release);
-        self.dod_verdicts_negotiated.store(granted_features.iter()
-            .any(|feature| feature == features::DOD_VERDICTS_V1), Ordering::Release);
-        self.dod_feed_negotiated.store(granted_features.iter()
-            .any(|feature| feature == features::DOD_FEED_V1), Ordering::Release);
-        self.dod_inbox_negotiated.store(granted_features.iter()
-            .any(|feature| feature == features::DOD_INBOX_V1), Ordering::Release);
-        self.dod_pages_negotiated.store(granted_features.iter()
-            .any(|feature| feature == features::DOD_INBOX_PAGES_V1), Ordering::Release);
-        self.dod_assigned_negotiated.store(granted_features.iter()
-            .any(|feature| feature == features::DOD_ASSIGNED_V1), Ordering::Release);
-        self.dod_overview.negotiated.store(granted_features.iter()
-            .any(|feature| feature == features::DOD_OVERVIEW_V1), Ordering::Release);
-        self.dod_answer_negotiated.store(granted_features.iter()
-            .any(|feature| feature == features::DOD_ANSWER_V1), Ordering::Release);
-        self.dod_receipt_negotiated.store(granted_features.iter()
-            .any(|feature| feature == features::DOD_ANSWER_RECEIPT_V1), Ordering::Release);
-        self.cloud_files.store(granted_features.iter()
-            .any(|feature| feature == features::CLOUD_FILES_V1), Ordering::SeqCst);
-        self.cloud_library.store(granted_features.iter()
-            .any(|feature| feature == features::CLOUD_LIBRARY_V1), Ordering::SeqCst);
-        self.archive_retained_rewrites.store(granted_features.iter()
-            .any(|feature| feature == features::ARCHIVE_RETAINED_REWRITE_V1), Ordering::SeqCst);
-        self.exact_rewind.store(granted_features.iter()
-            .any(|feature| feature == features::EXACT_REWIND_V1), Ordering::SeqCst);
+        self.session_files.store(
+            granted_features
+                .iter()
+                .any(|f| f == features::SESSION_FILES_V1),
+            Ordering::Release,
+        );
+        self.media_preview.set_negotiated(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::SESSION_MEDIA_PREVIEW_V1),
+        );
+        self.archive_checkpoints.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::ARCHIVE_CHECKPOINT_V1),
+            Ordering::SeqCst,
+        );
+        self.manual_cloud_work.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::MANUAL_CLOUD_WORK_V1),
+            Ordering::SeqCst,
+        );
+        self.dod_read_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_READ_V1),
+            Ordering::Release,
+        );
+        self.dod_verdicts_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_VERDICTS_V1),
+            Ordering::Release,
+        );
+        self.dod_feed_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_FEED_V1),
+            Ordering::Release,
+        );
+        self.dod_inbox_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_INBOX_V1),
+            Ordering::Release,
+        );
+        self.dod_pages_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_INBOX_PAGES_V1),
+            Ordering::Release,
+        );
+        self.dod_assigned_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_ASSIGNED_V1),
+            Ordering::Release,
+        );
+        self.dod_overview.negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_OVERVIEW_V1),
+            Ordering::Release,
+        );
+        self.dod_answer_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_ANSWER_V1),
+            Ordering::Release,
+        );
+        self.dod_receipt_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_ANSWER_RECEIPT_V1),
+            Ordering::Release,
+        );
+        self.cloud_files.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::CLOUD_FILES_V1),
+            Ordering::SeqCst,
+        );
+        self.cloud_library.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::CLOUD_LIBRARY_V1),
+            Ordering::SeqCst,
+        );
+        self.archive_retained_rewrites.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::ARCHIVE_RETAINED_REWRITE_V1),
+            Ordering::SeqCst,
+        );
+        self.exact_rewind.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::EXACT_REWIND_V1),
+            Ordering::SeqCst,
+        );
         self.fenced_direct_owner_status_negotiated.store(
             granted_features.iter().any(|feature| {
                 feature == features::DIRECT_OWNER_STATUS_FENCED_V1
@@ -3019,11 +3490,15 @@ impl HostConnection {
             Ordering::Release,
         );
         self.direct_owner_status_negotiated.store(
-            granted_features.iter().any(|feature| feature == features::DIRECT_OWNER_STATUS_V1),
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DIRECT_OWNER_STATUS_V1),
             Ordering::Release,
         );
         self.fleet_turn_negotiated.store(
-            granted_features.iter().any(|feature| feature == harw_protocol::fleet_turn::FEATURE),
+            granted_features
+                .iter()
+                .any(|feature| feature == harw_protocol::fleet_turn::FEATURE),
             Ordering::Release,
         );
         self.manage.store(manage, Ordering::SeqCst);
@@ -3162,8 +3637,9 @@ impl HostConnection {
         let floor = self.host.transcripts.canonical_floor(&slot.id, head)?;
         let tail = tail_start(head, params.tail_items).max(floor);
         let (start, resync) = match params.from {
-            Some(cursor) if cursor.generation == generation && cursor.durable >= floor =>
-                (cursor.durable.min(head), false),
+            Some(cursor) if cursor.generation == generation && cursor.durable >= floor => {
+                (cursor.durable.min(head), false)
+            }
             Some(_) => (tail, true),
             None => (tail, false),
         };
@@ -3172,7 +3648,8 @@ impl HostConnection {
             durable: start,
             live: 0,
         };
-        let no_room = || HostError::Busy("session attachment exceeds the configured delivery budget".into());
+        let no_room =
+            || HostError::Busy("session attachment exceeds the configured delivery budget".into());
         if resync
             && !queue.try_attach([FrameEnvelope {
                 session_id: slot.id.clone(),
@@ -3194,7 +3671,11 @@ impl HostConnection {
         )?;
         let mut next_sequence = page.next_sequence.min(head);
         let mut last_visible = start;
-        for frame in page.frames.into_iter().take_while(|frame| frame.cursor.durable <= head) {
+        for frame in page
+            .frames
+            .into_iter()
+            .take_while(|frame| frame.cursor.durable <= head)
+        {
             let after = frame.cursor.durable;
             if !queue.try_attach([frame]) {
                 next_sequence = after.saturating_sub(1);
@@ -3299,13 +3780,19 @@ impl HostConnection {
                 .filter(|c| c.generation == generation)
                 .map(|c| c.live);
             if !state.record.state.is_terminal() && state.ring.active_turn().is_some() {
-                let resumed = live_from.and_then(|live| state.ring.since(live)).is_some_and(|frames| {
-                    queue.try_attach(frames.into_iter().map(|(live, frame)| FrameEnvelope {
-                        session_id: slot.id.clone(),
-                        cursor: Cursor { generation, durable: head, live },
-                        frame,
-                    }))
-                });
+                let resumed = live_from
+                    .and_then(|live| state.ring.since(live))
+                    .is_some_and(|frames| {
+                        queue.try_attach(frames.into_iter().map(|(live, frame)| FrameEnvelope {
+                            session_id: slot.id.clone(),
+                            cursor: Cursor {
+                                generation,
+                                durable: head,
+                                live,
+                            },
+                            frame,
+                        }))
+                    });
                 if !resumed {
                     if let Some((live, frame)) = state.ring.terminal_frame() {
                         let _ = queue.try_attach([FrameEnvelope {
@@ -3360,7 +3847,9 @@ impl HostConnection {
                     }
                 }
             }
-            let mut attached = state.attachments.iter()
+            let mut attached = state
+                .attachments
+                .iter()
                 .filter(|entry| entry.connection != connection && !entry.queue.is_closed())
                 .map(|entry| entry.presence.clone())
                 .collect::<Vec<_>>();
@@ -3379,7 +3868,9 @@ impl HostConnection {
                 incomplete_notice,
                 incomplete,
             ) {
-                return Err(HostError::Protocol("session attachment controls exceed the delivery budget".into()));
+                return Err(HostError::Protocol(
+                    "session attachment controls exceed the delivery budget".into(),
+                ));
             }
             Some(ready)
         };
@@ -3439,7 +3930,11 @@ impl HostConnection {
         Ok(())
     }
 
-    fn create_sync(&self, params: &CreateParams, destination: SessionId) -> Result<HostedSessionRecord, HostError> {
+    fn create_sync(
+        &self,
+        params: &CreateParams,
+        destination: SessionId,
+    ) -> Result<HostedSessionRecord, HostError> {
         let granted = self.granted()?;
         if !granted.steer {
             return Err(HostError::Denied("capability `steer` not granted".into()));
@@ -3457,19 +3952,28 @@ impl HostConnection {
     // Initialize only as part of fresh creation before the record is published.
     // This is optional evidence: inability to index must not block session creation.
     fn initialize_title_source(&self, record: &HostedSessionRecord) {
-        if !record.fresh_human_origin || record.title.is_some() || record.generation != 0
+        if !record.fresh_human_origin
+            || record.title.is_some()
+            || record.generation != 0
             || !self.auto_title_seed.load(Ordering::SeqCst)
         {
             return;
         }
-        let Ok(share) = self.steering_share() else { return; };
-        let Ok(binding) = self.host.driver.archive_journal_binding(&record.session_id) else { return; };
+        let Ok(share) = self.steering_share() else {
+            return;
+        };
+        let Ok(binding) = self.host.driver.archive_journal_binding(&record.session_id) else {
+            return;
+        };
         let (Ok(root), Ok(shared)) = (
             std::fs::canonicalize(&binding.root),
             std::fs::canonicalize(share.index.sessions_root()),
-        ) else { return; };
-        if root == shared &&
-            harw_session_store::title_seed::initialize_title_seed(&root, &record.session_id).is_err()
+        ) else {
+            return;
+        };
+        if root == shared
+            && harw_session_store::title_seed::initialize_title_seed(&root, &record.session_id)
+                .is_err()
         {
             tracing::warn!("automatic title source initialization was not confirmed");
         }
@@ -3540,7 +4044,12 @@ impl HostConnection {
             ));
         }
         if params.rewind_before.is_some() && !self.exact_rewind.load(Ordering::SeqCst) {
-            return Ok((SubmitResult::Denied { reason: "exact retained prompt editing is not available on this host".into() }, None));
+            return Ok((
+                SubmitResult::Denied {
+                    reason: "exact retained prompt editing is not available on this host".into(),
+                },
+                None,
+            ));
         }
         if let Some(reason) = refuse_images(&params.images) {
             return Ok((SubmitResult::Denied { reason }, None));
@@ -3561,7 +4070,10 @@ impl HostConnection {
             origin: self.identity.connection,
             rewrite_replacement_id: params.rewind_before.as_deref().map(|target| {
                 harw_protocol::session_wire::exact_rewrite_item_id(
-                    &params.session_id, target, params.expect_head, &client_msg_id,
+                    &params.session_id,
+                    target,
+                    params.expect_head,
+                    &client_msg_id,
                 )
             }),
             rewind_before: params.rewind_before,
@@ -3569,26 +4081,38 @@ impl HostConnection {
         // A receipt is a historical fact, never a new authorization. Current
         // steering admission ran above; still bind to the exact original peer,
         // request payload, and displayed durable revision before reporting it.
-        if let Some(receipt) = state.record.exact_rewrites.iter()
+        if let Some(receipt) = state
+            .record
+            .exact_rewrites
+            .iter()
             .find(|receipt| receipt.id == input.client_msg_id)
         {
             let binding = crate::record::CreatorExecutionBinding::from_identity(&self.identity);
-            if receipt.principal != self.identity.principal.id() || receipt.binding != binding
-                || receipt.fingerprint != *crate::arbiter::fingerprint(&input, params.expect_head, params.force).as_bytes()
+            if receipt.principal != self.identity.principal.id()
+                || receipt.binding != binding
+                || receipt.fingerprint
+                    != *crate::arbiter::fingerprint(&input, params.expect_head, params.force)
+                        .as_bytes()
             {
-                return Ok((SubmitResult::Denied {
-                    reason: "submission ID is bound to another exact edit".into(),
-                }, None));
+                return Ok((
+                    SubmitResult::Denied {
+                        reason: "submission ID is bound to another exact edit".into(),
+                    },
+                    None,
+                ));
             }
-            return Ok((if receipt.committed {
-                SubmitResult::Accepted { position: 0 }
-            } else if let Some(position) = state.arbiter.active_position(&input.client_msg_id) {
-                SubmitResult::Accepted { position }
-            } else {
-                SubmitResult::Denied {
+            return Ok((
+                if receipt.committed {
+                    SubmitResult::Accepted { position: 0 }
+                } else if let Some(position) = state.arbiter.active_position(&input.client_msg_id) {
+                    SubmitResult::Accepted { position }
+                } else {
+                    SubmitResult::Denied {
                     reason: "the previous exact edit has no confirmed commit; reload the conversation before starting a new edit".into(),
                 }
-            }, None));
+                },
+                None,
+            ));
         }
         match state.record.state {
             HostedState::Closed => {
@@ -3610,7 +4134,12 @@ impl HostConnection {
             _ => {}
         }
         if input.rewind_before.is_some() && state.parked {
-            return Ok((SubmitResult::Denied { reason: "an exact edit needs an idle session".into() }, None));
+            return Ok((
+                SubmitResult::Denied {
+                    reason: "an exact edit needs an idle session".into(),
+                },
+                None,
+            ));
         }
         if state.ephemeral {
             // Profile sessions are adopted before a submit reaches here.
@@ -3635,7 +4164,8 @@ impl HostConnection {
                 Ok(head) => state.durable_head = head,
                 Err(error) => {
                     if leased_now {
-                        self.host.release_lease(&params.session_id, &mut state, false);
+                        self.host
+                            .release_lease(&params.session_id, &mut state, false);
                     }
                     return Err(error);
                 }
@@ -3646,46 +4176,66 @@ impl HostConnection {
             durable: state.durable_head,
             live: 0,
         };
-        let SlotState { arbiter, record, .. } = &mut *state;
-        let result = arbiter.submit_reserved(input, params.expect_head, params.force, head, |input, fingerprint| {
-            if input.rewind_before.is_none() {
-                if !input.files.is_empty() {
-                    session_files::retain_files(
-                        &self.files_root(record.tenant.as_ref()), input,
-                        self.upload_binding(&input.session_id, record.generation)?,
-                    )?;
+        let SlotState {
+            arbiter, record, ..
+        } = &mut *state;
+        let result = arbiter.submit_reserved(
+            input,
+            params.expect_head,
+            params.force,
+            head,
+            |input, fingerprint| {
+                if input.rewind_before.is_none() {
+                    if !input.files.is_empty() {
+                        session_files::retain_files(
+                            &self.files_root(record.tenant.as_ref()),
+                            input,
+                            self.upload_binding(&input.session_id, record.generation)?,
+                        )?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            const RECEIPT_WINDOW: usize = 64;
-            if record.exact_rewrites.len() >= RECEIPT_WINDOW {
-                // Never evict a reservation at the same revision: an uncertain
-                // old packet must not be able to rewrite this boundary again.
-                let old = record.exact_rewrites.iter().position(|receipt| {
-                    receipt.original_generation != head.generation
-                        || receipt.original_durable < head.durable
-                }).ok_or_else(|| HostError::Busy("too many unresolved edits at this revision".into()))?;
-                record.exact_rewrites.remove(old);
-            }
-            record.exact_rewrites.push(crate::record::ExactRewriteReceipt {
-                id: input.client_msg_id.clone(),
-                principal: self.identity.principal.id().to_owned(),
-                binding: crate::record::CreatorExecutionBinding::from_identity(&self.identity),
-                fingerprint: *fingerprint.as_bytes(),
-                original_generation: head.generation,
-                original_durable: head.durable,
-                committed: false,
-            });
-            // Reserve before queueing. Uncertain writes intentionally keep the
-            // reservation locally and do not queue; only a later explicit new
-            // request with a new ID and a freshly examined boundary can run.
-            self.host.records.save(record)
-        });
+                const RECEIPT_WINDOW: usize = 64;
+                if record.exact_rewrites.len() >= RECEIPT_WINDOW {
+                    // Never evict a reservation at the same revision: an uncertain
+                    // old packet must not be able to rewrite this boundary again.
+                    let old = record
+                        .exact_rewrites
+                        .iter()
+                        .position(|receipt| {
+                            receipt.original_generation != head.generation
+                                || receipt.original_durable < head.durable
+                        })
+                        .ok_or_else(|| {
+                            HostError::Busy("too many unresolved edits at this revision".into())
+                        })?;
+                    record.exact_rewrites.remove(old);
+                }
+                record
+                    .exact_rewrites
+                    .push(crate::record::ExactRewriteReceipt {
+                        id: input.client_msg_id.clone(),
+                        principal: self.identity.principal.id().to_owned(),
+                        binding: crate::record::CreatorExecutionBinding::from_identity(
+                            &self.identity,
+                        ),
+                        fingerprint: *fingerprint.as_bytes(),
+                        original_generation: head.generation,
+                        original_durable: head.durable,
+                        committed: false,
+                    });
+                // Reserve before queueing. Uncertain writes intentionally keep the
+                // reservation locally and do not queue; only a later explicit new
+                // request with a new ID and a freshly examined boundary can run.
+                self.host.records.save(record)
+            },
+        );
         let result = match result {
             Ok(result) => result,
             Err(error) => {
                 if leased_now {
-                    self.host.release_lease(&params.session_id, &mut state, false);
+                    self.host
+                        .release_lease(&params.session_id, &mut state, false);
                 }
                 return Err(error);
             }
@@ -3717,14 +4267,16 @@ impl HostConnection {
             // Do not let a delayed mobile Stop hit a different turn in
             // the same session. Hold the same slot lock as TurnStarted.
             if state.ring.active_turn() != Some(expected) {
-                return Err(HostError::Denied("The displayed turn is no longer active".into()));
+                return Err(HostError::Denied(
+                    "The displayed turn is no longer active".into(),
+                ));
             }
             let cancel = state.cancel.as_ref().ok_or_else(|| {
                 HostError::Denied("The displayed turn cannot currently be interrupted".into())
             })?;
-            return cancel.send(true).map_err(|_| {
-                HostError::Denied("The displayed turn has already finished".into())
-            });
+            return cancel
+                .send(true)
+                .map_err(|_| HostError::Denied("The displayed turn has already finished".into()));
         }
         // Older session-wide callers retain the legacy semantics.
         if let Some(cancel) = &state.cancel {
@@ -3807,17 +4359,30 @@ impl HostConnection {
         };
         let slot = self.host.slot(&session)?;
         let mut state = slot.lock()?;
-        admit(&self.identity, granted, state.record.tenant.as_ref(), Need::Approve)?;
-        let driver_request = state.driver_approval.as_ref().is_some_and(|request| {
-            request.id == params.request_id
-        });
+        admit(
+            &self.identity,
+            granted,
+            state.record.tenant.as_ref(),
+            Need::Approve,
+        )?;
+        let driver_request = state
+            .driver_approval
+            .as_ref()
+            .is_some_and(|request| request.id == params.request_id);
         if driver_request && state.record.state.is_terminal() {
             return Ok((RespondResult::Expired, None));
         }
         if driver_request && !state.parked {
-            return Err(HostError::Busy("The turn is still preparing the request".into()));
+            return Err(HostError::Busy(
+                "The turn is still preparing the request".into(),
+            ));
         }
-        if !driver_request && self.host.approvals.is_pending_hosted_turn(&session, &params.request_id)? {
+        if !driver_request
+            && self
+                .host
+                .approvals
+                .is_pending_hosted_turn(&session, &params.request_id)?
+        {
             // A durable row can outlive its in-memory continuation. An
             // answer after restart must never claim to have resumed it.
             return Ok((RespondResult::Expired, None));
@@ -3825,7 +4390,9 @@ impl HostConnection {
         if params.decision == ReviewDecision::Rejected
             && params.reason.as_deref() == Some(APPROVAL_TIMEOUT_REASON)
         {
-            return Err(HostError::Protocol("approval timeout is host-managed".into()));
+            return Err(HostError::Protocol(
+                "approval timeout is host-managed".into(),
+            ));
         }
         self.require_transport_admission()?;
         let outcome = self.host.with_approval_epoch(|| {
@@ -3853,7 +4420,9 @@ impl HostConnection {
                         by: self.identity.actor_label(),
                     },
                 );
-                let resume = state.parked && driver_request && !tool_approval
+                let resume = state.parked
+                    && driver_request
+                    && !tool_approval
                     && !state.record.state.is_terminal();
                 if resume {
                     state.approval_deadline = None;
@@ -3980,12 +4549,7 @@ impl HostConnection {
         if share.index.workdir(id)?.is_none() {
             return Err(HostError::Denied(DENIED_NO_WORKDIR.into()));
         }
-        let record = self.new_record(
-            id.clone(),
-            Some(&row.title),
-            None,
-            self.record_tenant(),
-        );
+        let record = self.new_record(id.clone(), Some(&row.title), None, self.record_tenant());
         match self.host.records.create_if_absent(&record)? {
             CreateOutcome::Created => {
                 tracing::info!(session = %id.as_str(), "session host: profile session adopted");
@@ -4081,10 +4645,14 @@ impl HostConnection {
         Need::Observe.require(granted)?;
         let selection = crate::index::ProfileSessionSelection::from_page(params)?;
         if params.include_system && !self.system_session_rows.load(Ordering::SeqCst) {
-            return Err(HostError::Denied("System session metadata is not available".into()));
+            return Err(HostError::Denied(
+                "System session metadata is not available".into(),
+            ));
         }
         if params.include_dreams && !self.dream_session_rows.load(Ordering::SeqCst) {
-            return Err(HostError::Denied("Dream session metadata is not available".into()));
+            return Err(HostError::Denied(
+                "Dream session metadata is not available".into(),
+            ));
         }
         match self.host.share_for(self.identity.tenant.as_ref()) {
             Some(share) => {
@@ -4320,12 +4888,16 @@ impl HostConnection {
 
     fn check_displayed_fork_attachment(&self, state: &SlotState) -> Result<(), HostError> {
         self.granted()?;
-        if self.identity.agent.is_some() || self.host.is_draining()
+        if self.identity.agent.is_some()
+            || self.host.is_draining()
             || state.record.tenant != self.identity.tenant
-            || !state.attachments.iter().any(|attachment|
-                attachment.connection == self.identity.connection && !attachment.queue.is_closed())
+            || !state.attachments.iter().any(|attachment| {
+                attachment.connection == self.identity.connection && !attachment.queue.is_closed()
+            })
         {
-            return Err(HostError::Denied("This chat is not attached to the current profile".into()));
+            return Err(HostError::Denied(
+                "This chat is not attached to the current profile".into(),
+            ));
         }
         Ok(())
     }
@@ -4333,26 +4905,52 @@ impl HostConnection {
     fn check_displayed_fork_source(&self, slot: &Slot, head: Cursor) -> Result<(), HostError> {
         let state = slot.lock()?;
         self.check_displayed_fork_attachment(&state)?;
-        if state.record.generation != head.generation || state.durable_head != head.durable
-            || !matches!(state.record.state, HostedState::Idle | HostedState::Interrupted)
+        if state.record.generation != head.generation
+            || state.durable_head != head.durable
+            || !matches!(
+                state.record.state,
+                HostedState::Idle | HostedState::Interrupted
+            )
         {
-            return Err(HostError::Busy("Displayed chat changed or is still running; refresh it and try Fork again".into()));
+            return Err(HostError::Busy(
+                "Displayed chat changed or is still running; refresh it and try Fork again".into(),
+            ));
         }
         Ok(())
     }
 
     async fn prepare_displayed_fork(
-        &self, fork: &harw_protocol::session_wire::ForkFrom,
-    ) -> Result<(Vec<harw_protocol::items::TurnItem>, Option<ResolvedProject>, std::path::PathBuf), HostError> {
+        &self,
+        fork: &harw_protocol::session_wire::ForkFrom,
+    ) -> Result<
+        (
+            Vec<harw_protocol::items::TurnItem>,
+            Option<ResolvedProject>,
+            std::path::PathBuf,
+        ),
+        HostError,
+    > {
         use harw_protocol::items::{ContentPart, TurnItem};
         use harw_protocol::session_wire::DISPLAYED_FORK_MAX_ROWS;
-        let picked = fork.displayed.as_ref().ok_or_else(|| HostError::Protocol("missing displayed fork".into()))?;
-        if !(1..=DISPLAYED_FORK_MAX_ROWS).contains(&picked.rows.len()) || picked.head.durable == 0
-            || picked.rows.last().is_none_or(|row| row.item_id != fork.before_item)
-            || picked.rows.iter().any(|row| row.item_id.is_empty() || row.item_id.len() > 128
-                || !row.item_id.bytes().all(|b| b.is_ascii_graphic()))
+        let picked = fork
+            .displayed
+            .as_ref()
+            .ok_or_else(|| HostError::Protocol("missing displayed fork".into()))?;
+        if !(1..=DISPLAYED_FORK_MAX_ROWS).contains(&picked.rows.len())
+            || picked.head.durable == 0
+            || picked
+                .rows
+                .last()
+                .is_none_or(|row| row.item_id != fork.before_item)
+            || picked.rows.iter().any(|row| {
+                row.item_id.is_empty()
+                    || row.item_id.len() > 128
+                    || !row.item_id.bytes().all(|b| b.is_ascii_graphic())
+            })
         {
-            return Err(HostError::Denied("The entire displayed fork selection is unavailable".into()));
+            return Err(HostError::Denied(
+                "The entire displayed fork selection is unavailable".into(),
+            ));
         }
         let share = self.profile_target(&fork.session_id)?;
         let slot = self.observed_slot(&fork.session_id)?;
@@ -4360,16 +4958,30 @@ impl HostConnection {
         let binding = self.host.driver.archive_journal_binding(&fork.session_id)?;
         let root = std::fs::canonicalize(&binding.root)?;
         if root != std::fs::canonicalize(share.index.sessions_root())? {
-            return Err(HostError::Denied("The displayed chat belongs to a different profile".into()));
+            return Err(HostError::Denied(
+                "The displayed chat belongs to a different profile".into(),
+            ));
         }
         let project = match meta::load(&root, &fork.session_id)? {
             Some(source) if source.project_key.is_some() => {
-                let key = source.project_key.filter(|key| !key.is_empty()).ok_or(HostError::NotFound)?;
-                let workdir = share.index.workdir(&fork.session_id)?.ok_or(HostError::NotFound)?;
+                let key = source
+                    .project_key
+                    .filter(|key| !key.is_empty())
+                    .ok_or(HostError::NotFound)?;
+                let workdir = share
+                    .index
+                    .workdir(&fork.session_id)?
+                    .ok_or(HostError::NotFound)?;
                 if source.project_root.as_deref() != Some(workdir.as_path()) {
-                    return Err(HostError::Denied("The displayed chat project could not be verified".into()));
+                    return Err(HostError::Denied(
+                        "The displayed chat project could not be verified".into(),
+                    ));
                 }
-                Some(ResolvedProject { project_key: key.clone(), project_root: workdir, label: key })
+                Some(ResolvedProject {
+                    project_key: key.clone(),
+                    project_root: workdir,
+                    label: key,
+                })
             }
             _ => None,
         };
@@ -4419,26 +5031,40 @@ impl HostConnection {
         &self,
         params: CreateParams,
         destination: SessionId,
-        displayed: Option<(Vec<harw_protocol::items::TurnItem>, Option<ResolvedProject>, std::path::PathBuf)>,
+        displayed: Option<(
+            Vec<harw_protocol::items::TurnItem>,
+            Option<ResolvedProject>,
+            std::path::PathBuf,
+        )>,
     ) -> Result<SessionSummary, HostError> {
         let record = self.create_sync(&params, destination)?;
         #[cfg(feature = "owner-creation-receipts")]
         let creation_authority = self.host.owner_creation.get().filter(|_| {
-            displayed.is_none() && record.fresh_human_origin && record.generation == 0
+            displayed.is_none()
+                && record.fresh_human_origin
+                && record.generation == 0
                 && self.identity.zone == harw_types::TrustZone::Remote
                 && self.identity.strength == harw_types::AuthStrength::MutualTls
-                && self.identity.device.is_some() && self.identity.authenticated_node.is_some()
-                && self.identity.authenticated_key_fingerprint.is_some_and(|key| key != [0; 32])
+                && self.identity.device.is_some()
+                && self.identity.authenticated_node.is_some()
+                && self
+                    .identity
+                    .authenticated_key_fingerprint
+                    .is_some_and(|key| key != [0; 32])
                 && record.tenant.is_some()
         });
         #[cfg(feature = "owner-creation-receipts")]
         let _creator_gate = if let Some(authority) = creation_authority {
-            let gate = authority.gate.try_lock()
+            let gate = authority
+                .gate
+                .try_lock()
                 .map_err(|_| HostError::Busy("isolated writer is publishing a record".into()))?;
             authority.check_live()?;
             self.host.records.require_absent(&record.session_id)?;
             if self.host.loaded_slot(&record.session_id).is_some() || self.host.is_draining() {
-                return Err(HostError::Denied("isolated writer cannot publish this record".into()));
+                return Err(HostError::Denied(
+                    "isolated writer cannot publish this record".into(),
+                ));
             }
             Some(gate)
         } else {
@@ -4463,9 +5089,14 @@ impl HostConnection {
         }
         self.granted()?;
         if let Some((_, project, root)) = &displayed {
-            let target = self.host.driver.archive_journal_binding(&record.session_id)?;
+            let target = self
+                .host
+                .driver
+                .archive_journal_binding(&record.session_id)?;
             if std::fs::canonicalize(&target.root)? != *root {
-                return Err(HostError::Denied("Fork destination is outside the source profile".into()));
+                return Err(HostError::Denied(
+                    "Fork destination is outside the source profile".into(),
+                ));
             }
             if let Some(project) = project {
                 meta::update(root, &record.session_id, |meta| {
@@ -4497,9 +5128,16 @@ impl HostConnection {
         let head = match (displayed, &params.fork_from) {
             (Some((items, _, _)), Some(fork)) => {
                 let source = self.observed_slot(&fork.session_id)?;
-                let head = fork.displayed.as_ref().ok_or_else(|| HostError::Protocol("missing displayed fork".into()))?.head;
+                let head = fork
+                    .displayed
+                    .as_ref()
+                    .ok_or_else(|| HostError::Protocol("missing displayed fork".into()))?
+                    .head;
                 self.check_displayed_fork_source(&source, head)?;
-                self.host.driver.seed_fork_history(&record.session_id, items).await?
+                self.host
+                    .driver
+                    .seed_fork_history(&record.session_id, items)
+                    .await?
             }
             (None, Some(fork)) => self.fork_into(&record.session_id, fork).await?,
             (None, None) => 0,
@@ -4516,8 +5154,13 @@ impl HostConnection {
                     return Err(HostError::Denied("isolated writer is draining".into()));
                 }
                 // No existing or uncertain record is removed in rollback.
-                if !matches!(self.host.records.create_if_absent(&record)?, CreateOutcome::Created) {
-                    return Err(HostError::Denied("isolated writer record already exists".into()));
+                if !matches!(
+                    self.host.records.create_if_absent(&record)?,
+                    CreateOutcome::Created
+                ) {
+                    return Err(HostError::Denied(
+                        "isolated writer record already exists".into(),
+                    ));
                 }
                 publication.remove_record = true;
             }
@@ -4530,7 +5173,8 @@ impl HostConnection {
         publication.armed = false;
         #[cfg(feature = "owner-creation-receipts")]
         if let Some(authority) = creation_authority
-            && !self.host.is_draining() && self.granted().is_ok()
+            && !self.host.is_draining()
+            && self.granted().is_ok()
         {
             // Complete the ordinary create regardless of sidecar availability.
             // Returning an error now could cause a duplicate user-visible create.
@@ -4666,17 +5310,23 @@ impl HostConnection {
 
     fn set_existing_project_sync(&self, params: &SetProjectParams) -> Result<(), HostError> {
         if !self.existing_project_assignment.load(Ordering::SeqCst) || self.host.is_draining() {
-            return Err(HostError::Denied("Existing project assignment unavailable".into()));
+            return Err(HostError::Denied(
+                "Existing project assignment unavailable".into(),
+            ));
         }
         if params.project_key.is_empty() || params.project_key.len() > 128 {
             return Err(HostError::Denied(DENIED_UNKNOWN_PROJECT.into()));
         }
         let share = self.profile_target(&params.session_id)?;
-        let project = share.index.resolve_existing_project(&params.project_key)?
+        let project = share
+            .index
+            .resolve_existing_project(&params.project_key)?
             .ok_or_else(|| HostError::Denied(DENIED_UNKNOWN_PROJECT.into()))?;
         self.granted()?;
         if self.host.is_draining() {
-            return Err(HostError::Denied("Existing project assignment unavailable".into()));
+            return Err(HostError::Denied(
+                "Existing project assignment unavailable".into(),
+            ));
         }
         meta::set_project(
             share.index.sessions_root(),
@@ -4773,7 +5423,10 @@ impl HostConnection {
         let mut effective = self.identity.clone();
         effective.agent = live.as_ref().map(|state| state.principal.clone());
         let standalone = !self.ordinary_presence;
-        if live.as_ref().is_some_and(|state| state.standalone_lease != standalone) {
+        if live
+            .as_ref()
+            .is_some_and(|state| state.standalone_lease != standalone)
+        {
             return Err(HostError::NotFound);
         }
         let known = tool.map(|name| (name, self.host.tools.serves_on_route(name, standalone)));
@@ -4794,10 +5447,10 @@ impl HostConnection {
     fn list_tools_sync(&self, params: &ToolListParams) -> Result<ToolListResult, HostError> {
         let admission = self.tool_admission(&params.session_id, None)?;
         Ok(ToolListResult {
-            tools: self.host.tools.descriptors_on_route(
-                &admission.principal.tools,
-                !self.ordinary_presence,
-            ),
+            tools: self
+                .host
+                .tools
+                .descriptors_on_route(&admission.principal.tools, !self.ordinary_presence),
         })
     }
 
@@ -4813,14 +5466,20 @@ impl HostConnection {
         params: ToolCallParams,
         authority: Option<crate::tool_host::StandaloneToolAuthority>,
     ) -> Result<ToolCallResultFrame, HostError> {
-        let audit = self.host.scoped_application_audit(self.identity.tenant.as_ref());
-        self.call_tool_audited(params, authority, &audit).await.inspect_err(|error| {
-            audit.record(match error {
-                HostError::ToolRefused { refusal: ToolRefusal::SandboxUnavailable, .. } =>
-                    ApplicationEvent::SandboxRefused,
-                _ => ApplicationEvent::ToolRefused,
-            });
-        })
+        let audit = self
+            .host
+            .scoped_application_audit(self.identity.tenant.as_ref());
+        self.call_tool_audited(params, authority, &audit)
+            .await
+            .inspect_err(|error| {
+                audit.record(match error {
+                    HostError::ToolRefused {
+                        refusal: ToolRefusal::SandboxUnavailable,
+                        ..
+                    } => ApplicationEvent::SandboxRefused,
+                    _ => ApplicationEvent::ToolRefused,
+                });
+            })
     }
 
     async fn call_tool_audited(
@@ -4879,7 +5538,11 @@ impl HostConnection {
             if !authority.is_current() {
                 return Err(HostError::Revoked);
             }
-            return Ok(self.host.tools.run(call, None, Some(authority), audit).await);
+            return Ok(self
+                .host
+                .tools
+                .run(call, None, Some(authority), audit)
+                .await);
         }
         let events = SlotEvents {
             slot: admission.slot,
@@ -4889,7 +5552,11 @@ impl HostConnection {
 
     pub(crate) fn cancel_scoped_tool(&self, params: &ToolCancelParams) -> Result<(), HostError> {
         self.tool_admission(&params.session_id, None)?;
-        self.host.tools.cancel_scoped_call(&params.session_id, &params.call_id, self.identity.connection);
+        self.host.tools.cancel_scoped_call(
+            &params.session_id,
+            &params.call_id,
+            self.identity.connection,
+        );
         Ok(())
     }
 
@@ -5063,9 +5730,14 @@ impl HostConnection {
     ) -> Result<GatewayListenerInfo, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
         self.require_unscoped()?;
-        let _decision = self.host.human_decision.lock()
+        let _decision = self
+            .host
+            .human_decision
+            .lock()
             .map_err(|_| HostError::Storage("human authority gate unavailable".into()))?;
-        self.host.listeners.set_enabled(&params.name, params.enabled)
+        self.host
+            .listeners
+            .set_enabled(&params.name, params.enabled)
     }
 
     /// Admission of `gateway.tools.*`: admin cap and the agent visible to
@@ -5339,7 +6011,9 @@ impl HostConnection {
             "overview call"
         );
         if !self.overview.load(Ordering::SeqCst) {
-            return Err(HostError::Denied("feature `overview` not negotiated".into()));
+            return Err(HostError::Denied(
+                "feature `overview` not negotiated".into(),
+            ));
         }
         let overview = self
             .host
@@ -5550,8 +6224,11 @@ impl HostConnection {
 
     async fn stepup_cancel_inner(&self, params: StepUpCancelParams) -> Result<(), HostError> {
         // Observe only: the registry cancels the caller's own step-ups only.
-        let (ops, caller) =
-            self.manage_admit(METHOD_STEPUP_CANCEL, ManageFeature::StepupDecision, NEED_OBSERVE)?;
+        let (ops, caller) = self.manage_admit(
+            METHOD_STEPUP_CANCEL,
+            ManageFeature::StepupDecision,
+            NEED_OBSERVE,
+        )?;
         ops.stepup_cancel(caller, params).await
     }
 }
@@ -5565,38 +6242,52 @@ fn port<T: Send + 'static>(result: Result<T, HostError>) -> PortFuture<'static, 
 }
 
 impl SessionPort for HostConnection {
-    fn dod_wake(&self, request: harw_protocol::dod::WakeRequest)
-        -> PortFuture<'_, harw_protocol::dod::WakeReply> {
+    fn dod_wake(
+        &self,
+        request: harw_protocol::dod::WakeRequest,
+    ) -> PortFuture<'_, harw_protocol::dod::WakeReply> {
         Box::pin(self.serve_wake(request))
     }
 
-    fn while_dod_wake_current(&self, write: &mut dyn FnMut() -> Result<(), PortError>)
-        -> Result<(), PortError> {
+    fn while_dod_wake_current(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
         self.guard_wake(write)
     }
 
-    fn dod_overview(&self, request: harw_protocol::dod::OverviewRequest)
-        -> PortFuture<'_, harw_protocol::dod::OverviewReply> {
+    fn dod_overview(
+        &self,
+        request: harw_protocol::dod::OverviewRequest,
+    ) -> PortFuture<'_, harw_protocol::dod::OverviewReply> {
         Box::pin(self.serve_overview(request))
     }
 
-    fn while_dod_overview_current(&self, write: &mut dyn FnMut() -> Result<(), PortError>)
-        -> Result<(), PortError> {
+    fn while_dod_overview_current(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
         self.guard_overview(write)
     }
 
-    fn dod_snapshot(&self, request: harw_protocol::dod::SnapshotRequest)
-        -> PortFuture<'_, harw_protocol::dod::Snapshot> {
+    fn dod_snapshot(
+        &self,
+        request: harw_protocol::dod::SnapshotRequest,
+    ) -> PortFuture<'_, harw_protocol::dod::Snapshot> {
         Box::pin(async move {
             if self.dod_overview.negotiated.load(Ordering::Acquire) {
                 return Err(PortError::Denied("overview visit is summary only".into()));
             }
             let caps = self.granted()?;
-            if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
-                || self.host.is_draining() {
+            if !caps.observe
+                || !self.dod_read_negotiated.load(Ordering::Acquire)
+                || self.host.is_draining()
+            {
                 return Err(PortError::Denied("DoD read unavailable".into()));
             }
-            let service = self.dod_read_service().ok_or_else(|| PortError::Denied("DoD read unavailable".into()))?;
+            let service = self
+                .dod_read_service()
+                .ok_or_else(|| PortError::Denied("DoD read unavailable".into()))?;
             request.validate()?;
             if request.include_inbox && !self.dod_inbox_negotiated.load(Ordering::Acquire) {
                 return Err(PortError::Denied("DoD inbox not negotiated".into()));
@@ -5609,24 +6300,30 @@ impl SessionPort for HostConnection {
             }
             // Fixed global limit; no unbounded blocking workers on slow exports.
             static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD read busy".into()))?;
+            let permit = WORKERS
+                .try_acquire()
+                .map_err(|_| PortError::Busy("DoD read busy".into()))?;
             let question_paging = self.dod_pages_negotiated.load(Ordering::Acquire);
             if request.receipt_request_id.is_some() {
                 self.require_decision_visit()?;
             }
-            if !question_paging && (request.question_after.is_some() || request.receipt_request_id.is_some()) {
+            if !question_paging
+                && (request.question_after.is_some() || request.receipt_request_id.is_some())
+            {
                 return Err(PortError::Denied("DoD inbox paging not negotiated".into()));
             }
             let actor = service.answer(&self.identity).map(|(_, actor)| actor);
-            let answer_scope = if question_paging && self.dod_answer_negotiated.load(Ordering::Acquire) {
-                actor.clone()
-            } else {
-                None
-            };
+            let answer_scope =
+                if question_paging && self.dod_answer_negotiated.load(Ordering::Acquire) {
+                    actor.clone()
+                } else {
+                    None
+                };
             if request.receipt_request_id.is_some() && answer_scope.is_none() {
                 return Err(PortError::Denied("DoD receipt read unavailable".into()));
             }
-            let assigned = request.include_inbox && request.receipt_request_id.is_none()
+            let assigned = request.include_inbox
+                && request.receipt_request_id.is_none()
                 && self.dod_assigned_negotiated.load(Ordering::Acquire);
             let assignments_only = request.assignments_only;
             if assignments_only && !assigned {
@@ -5638,7 +6335,8 @@ impl SessionPort for HostConnection {
                 None
             };
             let options = crate::dod_read::DodReadOptions {
-                question_paging, actor: if assignments_only { None } else { actor },
+                question_paging,
+                actor: if assignments_only { None } else { actor },
                 assignment_reader: member.clone(),
             };
             let expected_receipt = request.receipt_request_id.clone();
@@ -5646,9 +6344,12 @@ impl SessionPort for HostConnection {
             let mut snapshot = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 read(request, options)
-            }).await.map_err(|_| PortError::Busy("DoD read failed".into()))??;
+            })
+            .await
+            .map_err(|_| PortError::Busy("DoD read failed".into()))??;
             if !snapshot.assignments.is_empty()
-                && (member.is_none() || self.authenticated_membership().await.ok().flatten() != member)
+                && (member.is_none()
+                    || self.authenticated_membership().await.ok().flatten() != member)
             {
                 // Optional assistance cannot suppress an ordinary alert.
                 snapshot.assignments.clear();
@@ -5660,17 +6361,28 @@ impl SessionPort for HostConnection {
             if assignments_only {
                 return snapshot.into_assignment_view();
             }
-            if let Some(inbox) = &mut snapshot.inbox { inbox.answer_scope = answer_scope; }
+            if let Some(inbox) = &mut snapshot.inbox {
+                inbox.answer_scope = answer_scope;
+            }
             // Never forward provider-supplied service evidence or expose the
             // host's observations to a remote read grant.
             snapshot.application = self.local_dod.as_ref().and_then(|local| {
                 let active = self.host.application_audit.get()?.upgrade()?;
-                if !Arc::ptr_eq(&active, local) { return None; }
-                local.application.snapshot(self.host.epoch, snapshot.as_of_unix)
+                if !Arc::ptr_eq(&active, local) {
+                    return None;
+                }
+                local
+                    .application
+                    .snapshot(self.host.epoch, snapshot.as_of_unix)
             });
             snapshot.validate()?;
-            if snapshot.inbox.as_ref().and_then(|inbox| inbox.receipt.as_ref())
-                .is_some_and(|receipt| expected_receipt.as_deref() != Some(receipt.request.request_id.as_str()))
+            if snapshot
+                .inbox
+                .as_ref()
+                .and_then(|inbox| inbox.receipt.as_ref())
+                .is_some_and(|receipt| {
+                    expected_receipt.as_deref() != Some(receipt.request.request_id.as_str())
+                })
             {
                 return Err(PortError::Protocol("DoD receipt query mismatch".into()));
             }
@@ -5678,21 +6390,33 @@ impl SessionPort for HostConnection {
         })
     }
 
-    fn dod_answer(&self, request: harw_protocol::dod::AnswerRequest)
-        -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
+    fn dod_answer(
+        &self,
+        request: harw_protocol::dod::AnswerRequest,
+    ) -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
         Box::pin(async move {
             self.require_decision_visit()?;
             let caps = self.granted()?;
-            if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
+            if !caps.observe
+                || !self.dod_read_negotiated.load(Ordering::Acquire)
                 || !self.dod_inbox_negotiated.load(Ordering::Acquire)
-                || !self.dod_answer_negotiated.load(Ordering::Acquire) || self.host.is_draining() {
+                || !self.dod_answer_negotiated.load(Ordering::Acquire)
+                || self.host.is_draining()
+            {
                 return Err(PortError::Denied("DoD answer unavailable".into()));
             }
             request.validate()?;
             static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD answer busy".into()))?;
-            let (answer, actor) = self.dod_read_service()
-                .and_then(|service| service.answer(&self.identity).map(|(answer, actor)| (Arc::clone(answer), actor)))
+            let permit = WORKERS
+                .try_acquire()
+                .map_err(|_| PortError::Busy("DoD answer busy".into()))?;
+            let (answer, actor) = self
+                .dod_read_service()
+                .and_then(|service| {
+                    service
+                        .answer(&self.identity)
+                        .map(|(answer, actor)| (Arc::clone(answer), actor))
+                })
                 .ok_or_else(|| PortError::Denied("DoD answer unavailable".into()))?;
             let unix = self.local_dod.clone();
             let onion = self.dod_read_current.clone();
@@ -5708,69 +6432,92 @@ impl SessionPort for HostConnection {
                 }
                 current_host.dod_read.get().is_some_and(|service| {
                     service.grant.admits(&identity)
-                        && service.answer.as_ref().is_some_and(|answer| answer.grant.admits(&identity))
+                        && service
+                            .answer
+                            .as_ref()
+                            .is_some_and(|answer| answer.grant.admits(&identity))
                 })
             });
             let check = Arc::clone(&permits);
             let current_host = Arc::clone(&host);
             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                !current_host.is_draining() && !current_host.is_revoked(&current_identity)
-                    && check() && (local || onion.as_ref().is_some_and(|current| current()))
+                !current_host.is_draining()
+                    && !current_host.is_revoked(&current_identity)
+                    && check()
+                    && (local || onion.as_ref().is_some_and(|current| current()))
             });
             let carrier = self.dod_carrier_gate.get().cloned();
             let policy = self.dod_policy_gate.clone();
-            let authority = crate::dod_read::DodAnswerAuthority::new(Arc::clone(&current), Arc::new(move |write| {
-                // Lock order: in-process authority, carrier retirement,
-                // connection, node policy, managed publication, then exact listener registration.
-                // No remote prepare, apply or journal fsync under these guards.
-                let carrier = carrier.as_ref().ok_or(PortError::Revoked)?;
-                host.with_current_human(&decision_identity, || {
-                    if !permits() {
-                        return Err(PortError::Revoked);
-                    }
-                    if local {
-                        carrier(write)
-                    } else {
-                        let policy = policy.as_ref().ok_or(PortError::Revoked)?;
-                        carrier(&mut || policy(write))
-                    }
-                }).ok_or(PortError::Revoked)?
-            }));
+            let authority = crate::dod_read::DodAnswerAuthority::new(
+                Arc::clone(&current),
+                Arc::new(move |write| {
+                    // Lock order: in-process authority, carrier retirement,
+                    // connection, node policy, managed publication, then exact listener registration.
+                    // No remote prepare, apply or journal fsync under these guards.
+                    let carrier = carrier.as_ref().ok_or(PortError::Revoked)?;
+                    host.with_current_human(&decision_identity, || {
+                        if !permits() {
+                            return Err(PortError::Revoked);
+                        }
+                        if local {
+                            carrier(write)
+                        } else {
+                            let policy = policy.as_ref().ok_or(PortError::Revoked)?;
+                            carrier(&mut || policy(write))
+                        }
+                    })
+                    .ok_or(PortError::Revoked)?
+                }),
+            );
             let worker_authority = authority.clone();
             let expected = request.clone();
             let receipt = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 answer(&actor, request, worker_authority)
-            }).await.map_err(|_| PortError::Busy("DoD answer outcome unknown".into()))??;
+            })
+            .await
+            .map_err(|_| PortError::Busy("DoD answer outcome unknown".into()))??;
             if !authority.committed() && !current() {
                 self.granted()?;
                 return Err(PortError::Denied("DoD answer admission changed".into()));
             }
             receipt.validate()?;
-            if receipt.request != expected { return Err(PortError::Protocol("DoD receipt mismatch".into())); }
+            if receipt.request != expected {
+                return Err(PortError::Protocol("DoD receipt mismatch".into()));
+            }
             Ok(receipt)
         })
     }
 
-    fn dod_answer_receipt(&self, request: harw_protocol::dod::AnswerRequest)
-        -> PortFuture<'_, Option<harw_protocol::dod::AnswerReceipt>> {
+    fn dod_answer_receipt(
+        &self,
+        request: harw_protocol::dod::AnswerRequest,
+    ) -> PortFuture<'_, Option<harw_protocol::dod::AnswerReceipt>> {
         Box::pin(async move {
             let (service, current) = self.dod_answer_authority()?;
-            let lookup = service.receipt.as_ref()
+            let lookup = service
+                .receipt
+                .as_ref()
                 .filter(|_| self.dod_receipt_negotiated.load(Ordering::Acquire))
                 .cloned()
                 .ok_or_else(|| PortError::Denied("DoD answer receipt unavailable".into()))?;
             request.validate()?;
             static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD receipt lookup busy".into()))?;
+            let permit = WORKERS
+                .try_acquire()
+                .map_err(|_| PortError::Busy("DoD receipt lookup busy".into()))?;
             let actor = service.grant.answer_actor();
             let check = Arc::clone(&current);
             let expected = request.clone();
             let receipt = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 lookup(&actor, &request, check)
-            }).await.map_err(|_| PortError::Busy("DoD receipt lookup failed".into()))??;
-            if !current() { return Err(PortError::Revoked); }
+            })
+            .await
+            .map_err(|_| PortError::Busy("DoD receipt lookup failed".into()))??;
+            if !current() {
+                return Err(PortError::Revoked);
+            }
             if let Some(receipt) = &receipt {
                 receipt.validate()?;
                 if receipt.request != expected {
@@ -5782,44 +6529,71 @@ impl SessionPort for HostConnection {
     }
 
     fn manual_cloud_work(
-        &self, command: harw_protocol::session_wire::ManualCloudWorkCommandV1,
+        &self,
+        command: harw_protocol::session_wire::ManualCloudWorkCommandV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::ManualCloudWorkReplyV1> {
-        Box::pin(async move { self.run_manual_cloud_work(command).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.run_manual_cloud_work(command)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
-    fn direct_owner_status(&self, session: SessionId) -> PortFuture<'_, harw_protocol::session_wire::OwnerObservationStatus> {
-        Box::pin(async move { self.direct_owner_status_for(&session).await.map_err(PortError::from) })
+    fn direct_owner_status(
+        &self,
+        session: SessionId,
+    ) -> PortFuture<'_, harw_protocol::session_wire::OwnerObservationStatus> {
+        Box::pin(async move {
+            self.direct_owner_status_for(&session)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     fn reserve_owner_observation(
         &self,
         session: SessionId,
     ) -> PortFuture<'_, harw_protocol::owner_placement::OwnerObservationReservationReceipt> {
-        Box::pin(async move { self.reserve_direct_owner_observation(session).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.reserve_direct_owner_observation(session)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     fn fenced_direct_owner_status(
         &self,
         selection: harw_protocol::owner_placement::FencedDirectOwnerStatus,
     ) -> PortFuture<'_, harw_protocol::session_wire::OwnerObservationStatus> {
-        Box::pin(async move { self.fenced_direct_owner_status_for(selection).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.fenced_direct_owner_status_for(selection)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
-    fn cloud_assistant_status(&self) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_status(
+        &self,
+    ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
             store.status(grant).await.map_err(PortError::from)
         })
     }
 
-    fn cloud_assistant_provision(&self) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_provision(
+        &self,
+    ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
             store.provision(grant).await.map_err(PortError::from)
         })
     }
 
-    fn cloud_assistant_submit(&self, params: harw_protocol::session_wire::CloudAssistantSubmit) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_submit(
+        &self,
+        params: harw_protocol::session_wire::CloudAssistantSubmit,
+    ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
             store.submit(grant, params).await.map_err(PortError::from)
@@ -5827,14 +6601,20 @@ impl SessionPort for HostConnection {
     }
 
     fn cloud_assistant_submit_with_recall(
-        &self, params: harw_protocol::session_wire::CloudAssistantRecallSubmit,
+        &self,
+        params: harw_protocol::session_wire::CloudAssistantRecallSubmit,
     ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
             if !self.cloud_assistant_recall.load(Ordering::SeqCst) {
-                return Err(HostError::Denied("Cloud Assistant recall not negotiated".into()).into());
+                return Err(
+                    HostError::Denied("Cloud Assistant recall not negotiated".into()).into(),
+                );
             }
-            store.submit_with_recall(grant, params).await.map_err(PortError::from)
+            store
+                .submit_with_recall(grant, params)
+                .await
+                .map_err(PortError::from)
         })
     }
 
@@ -5842,52 +6622,77 @@ impl SessionPort for HostConnection {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
             if !self.cloud_assistant_models.load(Ordering::SeqCst) {
-                return Err(HostError::Denied("Cloud Assistant model selection not negotiated".into()).into());
+                return Err(HostError::Denied(
+                    "Cloud Assistant model selection not negotiated".into(),
+                )
+                .into());
             }
             store.models(grant).await.map_err(PortError::from)
         })
     }
 
     fn cloud_assistant_submit_model(
-        &self, params: harw_protocol::session_wire::CloudAssistantModelSubmitV1,
+        &self,
+        params: harw_protocol::session_wire::CloudAssistantModelSubmitV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
             if !self.cloud_assistant_models.load(Ordering::SeqCst)
-                || (!params.recall_message_ids.is_empty() && !self.cloud_assistant_recall.load(Ordering::SeqCst))
+                || (!params.recall_message_ids.is_empty()
+                    && !self.cloud_assistant_recall.load(Ordering::SeqCst))
             {
-                return Err(HostError::Denied("Cloud Assistant model or recall selection not negotiated".into()).into());
+                return Err(HostError::Denied(
+                    "Cloud Assistant model or recall selection not negotiated".into(),
+                )
+                .into());
             }
-            store.submit_model(grant, params).await.map_err(PortError::from)
+            store
+                .submit_model(grant, params)
+                .await
+                .map_err(PortError::from)
         })
     }
 
     fn cloud_assistant_shared(
-        &self, input: harw_protocol::session_wire::CloudAssistantSharedCommandV1,
+        &self,
+        input: harw_protocol::session_wire::CloudAssistantSharedCommandV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSharedSnapshotV1> {
         Box::pin(async move {
             let (store, device_grant) = self.cloud_assistant_owner()?;
             if !self.cloud_assistant_shared.load(Ordering::SeqCst) {
-                return Err(HostError::Denied("Shared Cloud Assistant not negotiated".into()).into());
+                return Err(
+                    HostError::Denied("Shared Cloud Assistant not negotiated".into()).into(),
+                );
             }
-            let member = self.authenticated_membership().await?
-                .ok_or_else(|| HostError::Denied("Shared Cloud Assistant requires current user membership".into()))?;
-            let resolver = self.host.user_memberships.get().cloned()
-                .ok_or_else(|| HostError::Denied("Current user membership unavailable".into()))?;
+            let member = self.authenticated_membership().await?.ok_or_else(|| {
+                HostError::Denied("Shared Cloud Assistant requires current user membership".into())
+            })?;
+            let resolver =
+                self.host.user_memberships.get().cloned().ok_or_else(|| {
+                    HostError::Denied("Current user membership unavailable".into())
+                })?;
             let identity = self.identity.clone();
             let expected = member.clone();
             let pending_resolver = resolver.clone();
-            let grant = store.shared_grant(device_grant, &member, move || {
-                match resolver.resolve_current(&identity)? {
+            let grant = store.shared_grant(
+                device_grant,
+                &member,
+                move || match resolver.resolve_current(&identity)? {
                     Some(current) if current == expected => Ok(()),
                     _ => Err(HostError::Revoked),
-                }
-            }, move |pending| pending_resolver.binding_is_current(pending))?;
-            store.shared_command(grant, input).await.map_err(PortError::from)
+                },
+                move |pending| pending_resolver.binding_is_current(pending),
+            )?;
+            store
+                .shared_command(grant, input)
+                .await
+                .map_err(PortError::from)
         })
     }
 
-    fn cloud_assistant_revoke(&self) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_revoke(
+        &self,
+    ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
             store.revoke(grant).await.map_err(PortError::from)
@@ -5897,7 +6702,11 @@ impl SessionPort for HostConnection {
     fn hello(&self, params: HelloParams) -> PortFuture<'_, HelloAck> {
         // Wake is an exclusive visit. It never grants ordinary session caps
         // or enters the general feature intersection, even for mixed offers.
-        if params.features.iter().any(|name| name == features::DOD_WAKE_V1) {
+        if params
+            .features
+            .iter()
+            .any(|name| name == features::DOD_WAKE_V1)
+        {
             return Box::pin(self.hello_wake(params));
         }
         port(self.hello_sync(params))
@@ -5908,13 +6717,20 @@ impl SessionPort for HostConnection {
     }
 
     fn create(&self, params: CreateParams) -> PortFuture<'_, SessionSummary> {
-        Box::pin(async move {
-            if params.fork_from.as_ref().is_some_and(|source| source.displayed.is_some()) {
-                self.create_displayed_once(params).await
-            } else {
-                self.create_prepared(params, SessionId::new(), None).await
+        Box::pin(
+            async move {
+                if params
+                    .fork_from
+                    .as_ref()
+                    .is_some_and(|source| source.displayed.is_some())
+                {
+                    self.create_displayed_once(params).await
+                } else {
+                    self.create_prepared(params, SessionId::new(), None).await
+                }
             }
-        }.map_err_port())
+            .map_err_port(),
+        )
     }
 
     fn attach(&self, params: AttachParams) -> PortFuture<'_, (AttachAck, Box<dyn FrameSource>)> {
@@ -5932,52 +6748,76 @@ impl SessionPort for HostConnection {
         &self,
         params: ArchiveCheckpointIssueV1,
     ) -> PortFuture<'_, ArchiveCheckpointInfoV1> {
-        Box::pin(async move { self.issue_checkpoint_wire(params).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.issue_checkpoint_wire(params)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     fn archive_checkpoint_describe(
         &self,
         params: ArchiveCheckpointDescribeV1,
     ) -> PortFuture<'_, ArchiveCheckpointInfoV1> {
-        Box::pin(async move { self.describe_checkpoint_wire(params).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.describe_checkpoint_wire(params)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     fn archive_checkpoint_page(
-        &self, params: ArchiveCheckpointPageV1,
+        &self,
+        params: ArchiveCheckpointPageV1,
     ) -> PortFuture<'_, ArchiveCheckpointRowsV1> {
-        Box::pin(async move { self.page_checkpoint_wire(params).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.page_checkpoint_wire(params)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     fn archive_checkpoint_previous(
         &self,
         params: ArchiveCheckpointPreviousV1,
     ) -> PortFuture<'_, Option<ArchiveRetainedRevisionV1>> {
-        Box::pin(async move { self.previous_checkpoint_wire(params).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.previous_checkpoint_wire(params)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
-    fn cloud_files(&self, input: harw_protocol::cloud_files::FilesCommand)
-        -> PortFuture<'_, harw_protocol::cloud_files::FilesReply>
-    {
+    fn cloud_files(
+        &self,
+        input: harw_protocol::cloud_files::FilesCommand,
+    ) -> PortFuture<'_, harw_protocol::cloud_files::FilesReply> {
         Box::pin(self.with_files_session(move |session| Ok(session.command(input))))
     }
 
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
-    fn cloud_file_chunk(&self, input: harw_protocol::cloud_files::ChunkRequest)
-        -> PortFuture<'_, harw_protocol::cloud_files::FileChunk>
-    {
-        Box::pin(self.with_files_session(move |session| session.chunk(input)
-            .map_err(harw_protocol::cloud_files::FilesError::into_port_error)))
+    fn cloud_file_chunk(
+        &self,
+        input: harw_protocol::cloud_files::ChunkRequest,
+    ) -> PortFuture<'_, harw_protocol::cloud_files::FileChunk> {
+        Box::pin(self.with_files_session(move |session| {
+            session
+                .chunk(input)
+                .map_err(harw_protocol::cloud_files::FilesError::into_port_error)
+        }))
     }
 
     fn cloud_library(&self, input: CloudLibraryCommandV1) -> PortFuture<'_, CloudLibraryReplyV1> {
-        Box::pin(async move {
-            self.run_cloud_library(input).await.map_err(PortError::from)
-        })
+        Box::pin(async move { self.run_cloud_library(input).await.map_err(PortError::from) })
     }
 
     fn fork_inclusive(&self, params: ForkInclusiveV1) -> PortFuture<'_, SessionSummary> {
-        Box::pin(async move { self.fork_inclusive_wire(params).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.fork_inclusive_wire(params)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     fn history(&self, params: HistoryParams) -> PortFuture<'_, Vec<FrameEnvelope>> {
@@ -6006,7 +6846,10 @@ impl SessionPort for HostConnection {
             async move {
                 // A denied edit must not adopt or otherwise mutate a source.
                 if params.rewind_before.is_some() && !self.exact_rewind.load(Ordering::SeqCst) {
-                    return Ok(SubmitResult::Denied { reason: "exact retained prompt editing is not available on this host".into() });
+                    return Ok(SubmitResult::Denied {
+                        reason: "exact retained prompt editing is not available on this host"
+                            .into(),
+                    });
                 }
                 // A profile session without a record is adopted first (same
                 // code as `session.adopt`).
@@ -6027,13 +6870,22 @@ impl SessionPort for HostConnection {
         &self,
         params: harw_protocol::fleet_turn::FleetTurnRequest,
     ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
-        Box::pin(async move { self.submit_fleet_turn_for(params).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.submit_fleet_turn_for(params)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     fn fleet_turn_receipt(
-        &self, prior: harw_protocol::fleet_turn::FleetTurnReceiptRef,
+        &self,
+        prior: harw_protocol::fleet_turn::FleetTurnReceiptRef,
     ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
-        Box::pin(async move { self.read_fleet_turn_receipt(prior).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.read_fleet_turn_receipt(prior)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     fn interrupt(&self, params: InterruptParams) -> PortFuture<'_, ()> {
@@ -6056,7 +6908,11 @@ impl SessionPort for HostConnection {
     fn respond(&self, params: ApprovalRespondParams) -> PortFuture<'_, RespondResult> {
         let result = self.respond_sync(&params).map(|(result, resume)| {
             if let Some(slot) = resume {
-                drop(resume_parked(Arc::clone(&self.host), slot, params.request_id));
+                drop(resume_parked(
+                    Arc::clone(&self.host),
+                    slot,
+                    params.request_id,
+                ));
             }
             result
         });
@@ -6088,23 +6944,38 @@ impl SessionPort for HostConnection {
         port(self.projects_sync(&params))
     }
 
-    fn file_begin(&self, params: harw_protocol::session_wire::FileBeginParams) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
+    fn file_begin(
+        &self,
+        params: harw_protocol::session_wire::FileBeginParams,
+    ) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
         Box::pin(async move { self.session_file_begin(params).await }.map_err_port())
     }
 
-    fn file_chunk(&self, params: harw_protocol::session_wire::FileChunkParams) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
+    fn file_chunk(
+        &self,
+        params: harw_protocol::session_wire::FileChunkParams,
+    ) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
         Box::pin(async move { self.session_file_chunk(params).await }.map_err_port())
     }
 
-    fn file_finish(&self, params: harw_protocol::session_wire::FileFinishParams) -> PortFuture<'_, harw_protocol::session_wire::SessionFileRef> {
+    fn file_finish(
+        &self,
+        params: harw_protocol::session_wire::FileFinishParams,
+    ) -> PortFuture<'_, harw_protocol::session_wire::SessionFileRef> {
         Box::pin(async move { self.session_file_finish(params).await }.map_err_port())
     }
 
-    fn file_read(&self, params: harw_protocol::session_wire::FileReadParams) -> PortFuture<'_, harw_protocol::session_wire::FileReadResult> {
+    fn file_read(
+        &self,
+        params: harw_protocol::session_wire::FileReadParams,
+    ) -> PortFuture<'_, harw_protocol::session_wire::FileReadResult> {
         Box::pin(async move { self.session_file_read(params).await }.map_err_port())
     }
 
-    fn attachment_read(&self, params: harw_protocol::channel::AttachmentRead) -> PortFuture<'_, harw_protocol::channel::AttachmentChunk> {
+    fn attachment_read(
+        &self,
+        params: harw_protocol::channel::AttachmentRead,
+    ) -> PortFuture<'_, harw_protocol::channel::AttachmentChunk> {
         Box::pin(self.read_attachment_inner(params).map_err_port())
     }
 
@@ -6112,11 +6983,19 @@ impl SessionPort for HostConnection {
         &self,
         params: harw_protocol::session_wire::SessionMediaPreviewV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::SessionMediaPreviewReplyV1> {
-        Box::pin(async move { self.preview_session_media(params).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.preview_session_media(params)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     fn media_get(&self, params: MediaGetParams) -> PortFuture<'_, MediaGetResult> {
-        Box::pin(async move { self.read_legacy_session_media(params).await.map_err(PortError::from) })
+        Box::pin(async move {
+            self.read_legacy_session_media(params)
+                .await
+                .map_err(PortError::from)
+        })
     }
 
     fn page(&self, params: PageParams) -> PortFuture<'_, PageResult> {
@@ -6146,19 +7025,24 @@ impl SessionPort for HostConnection {
         port(self.set_existing_project_sync(&params))
     }
 
-    fn auto_title_probe(&self, scope: harw_protocol::session_wire::AutoTitleSession) -> PortFuture<'_, bool> {
+    fn auto_title_probe(
+        &self,
+        scope: harw_protocol::session_wire::AutoTitleSession,
+    ) -> PortFuture<'_, bool> {
         port(self.auto_title_probe_sync(&scope))
     }
 
-    fn auto_title_seed(&self, scope: harw_protocol::session_wire::AutoTitleSession)
-        -> PortFuture<'_, Option<harw_protocol::session_wire::AutoTitleSeed>>
-    {
+    fn auto_title_seed(
+        &self,
+        scope: harw_protocol::session_wire::AutoTitleSession,
+    ) -> PortFuture<'_, Option<harw_protocol::session_wire::AutoTitleSeed>> {
         port(self.auto_title_seed_sync(&scope))
     }
 
-    fn auto_title_publish(&self, params: harw_protocol::session_wire::AutoTitlePublish)
-        -> PortFuture<'_, harw_protocol::session_wire::AutoTitlePublication>
-    {
+    fn auto_title_publish(
+        &self,
+        params: harw_protocol::session_wire::AutoTitlePublish,
+    ) -> PortFuture<'_, harw_protocol::session_wire::AutoTitlePublication> {
         port(self.auto_title_publish_sync(&params))
     }
 
@@ -6214,15 +7098,24 @@ impl SessionPort for HostConnection {
         Box::pin(self.jobs_get_inner(params).map_err_port())
     }
 
-    fn job_table(&self, params: JobsListParams) -> PortFuture<'_, harw_protocol::channel::JobTable> {
+    fn job_table(
+        &self,
+        params: JobsListParams,
+    ) -> PortFuture<'_, harw_protocol::channel::JobTable> {
         Box::pin(self.job_table_inner(params).map_err_port())
     }
 
-    fn job_events(&self, params: harw_protocol::channel::JobEvents) -> PortFuture<'_, harw_protocol::channel::JobObservation> {
+    fn job_events(
+        &self,
+        params: harw_protocol::channel::JobEvents,
+    ) -> PortFuture<'_, harw_protocol::channel::JobObservation> {
         Box::pin(self.job_events_inner(params).map_err_port())
     }
 
-    fn job_control(&self, params: harw_protocol::channel::JobControl) -> PortFuture<'_, CommandRunResult> {
+    fn job_control(
+        &self,
+        params: harw_protocol::channel::JobControl,
+    ) -> PortFuture<'_, CommandRunResult> {
         Box::pin(self.job_control_inner(params).map_err_port())
     }
 
@@ -6326,61 +7219,77 @@ where
     }
 }
 
-#[allow(dead_code, reason = "archived fork is an internal host capability, not negotiated by wire")]
-mod manual_cloud_work;
-mod media_preview;
-mod session_files;
 mod client_domains;
 mod dod_overview;
 mod dod_wake;
-mod owner_relay;
-mod fleet_turn;
-mod persistent_uia;
-mod profile_journals;
 mod endpoint_diagnostics;
 mod endpoint_sample;
-pub use endpoint_sample::EndpointSessionSample;
+mod fleet_turn;
+#[allow(
+    dead_code,
+    reason = "archived fork is an internal host capability, not negotiated by wire"
+)]
+mod manual_cloud_work;
+mod media_preview;
+mod owner_relay;
+mod persistent_uia;
+mod profile_journals;
+mod session_files;
 pub use endpoint_diagnostics::{
     EndpointDiagnosticIdentity, EndpointDiagnosticScope, EndpointDiagnosticTransport,
     EndpointDiagnostics, PassiveEndpointGrant, PassiveEndpointGrants, PassiveEndpointStatus,
     PassiveMetadataState,
 };
-pub use persistent_uia::{
-    AssistantInteractionCheck, AssistantInteractionHorizon, AssistantInteractionReceipt,
-    CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
-    AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard,
-    AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
-    AssistantWorkbenchProjection, AssistantWorkbenchProvider,
-    AssistantLearningProvider, AssistantMemoryProvider, AssistantPlanningProvider, AssistantOutreachProvider, AssistantSchedulingProvider,
-    AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
-    AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
-    AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
-    AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
-    AssistantHistoryRole, AssistantSubmitHorizon, AssistantSubmitStatus,
-    MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
+pub use endpoint_sample::EndpointSessionSample;
+pub use fleet_turn::{
+    FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner,
 };
-pub use fleet_turn::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
 pub use owner_relay::{
-    ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, OwnerObservationScope,
-    ManagedOwnerStatusPublication, OwnerObservationStatus, OwnerProcessPin,
+    ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority,
+    ManagedOwnerStatusPublication, OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin,
+};
+pub use persistent_uia::{
+    AssistantAdmission, AssistantDeliveryGuard, AssistantDeliveryScope, AssistantDeviceGrant,
+    AssistantGrantAuthority, AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
+    AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
+    AssistantHistoryRole, AssistantInboxDeliveryGuard, AssistantInteractionCheck,
+    AssistantInteractionHorizon, AssistantInteractionReceipt, AssistantJobStatusProvider,
+    AssistantLearningProvider, AssistantMemoryProvider, AssistantNotebookDeliveryGuard,
+    AssistantNotebookWitness, AssistantOutreachProvider, AssistantPlanningProvider,
+    AssistantPresentationProvider, AssistantSchedulingProvider, AssistantSendGate,
+    AssistantSetupProjection, AssistantSetupProvider, AssistantSubmitHorizon,
+    AssistantSubmitStatus, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
+    AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider, AssistantWorkbenchProjection,
+    AssistantWorkbenchProvider, CompletedPersonalUiaReceipt, MAX_ASSISTANT_HISTORY_MESSAGES,
+    PersonalUiaReceiptRequest, canonical_persistent_uia_user_message_id,
+    read_persistent_uia_completed_receipt,
 };
 mod archived_import;
 mod auto_title;
 
 impl SessionHost {
     /// Install one explicitly scoped read provider; never grants execution.
-    pub fn install_dod_read(&self, grant: crate::dod_read::DodReadGrant,
-        read: crate::dod_read::DodReadProvider) -> Result<(), HostError> {
+    pub fn install_dod_read(
+        &self,
+        grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider,
+    ) -> Result<(), HostError> {
         self.install_dod_owner(grant, read, false, None)
     }
 
     /// Optional inbox and independent answer grant. Read-only and older
     /// clients remain unchanged. A different identity needs its own read
     /// grant; one startup grant cannot silently widen to another tenant.
-    pub fn install_dod_owner(&self, grant: crate::dod_read::DodReadGrant,
-        read: crate::dod_read::DodReadProvider, inbox_mounted: bool,
-        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>) -> Result<(), HostError> {
+    pub fn install_dod_owner(
+        &self,
+        grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider,
+        inbox_mounted: bool,
+        answer: Option<(
+            crate::dod_read::DodReadGrant,
+            crate::dod_read::DodAnswerProvider,
+        )>,
+    ) -> Result<(), HostError> {
         self.install_dod_owner_with_receipts(grant, read, inbox_mounted, answer, None)
     }
 
@@ -6390,17 +7299,38 @@ impl SessionHost {
         grant: crate::dod_read::DodReadGrant,
         read: crate::dod_read::DodReadProvider,
         inbox_mounted: bool,
-        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>,
+        answer: Option<(
+            crate::dod_read::DodReadGrant,
+            crate::dod_read::DodAnswerProvider,
+        )>,
         receipt: Option<crate::dod_read::DodReceiptProvider>,
     ) -> Result<(), HostError> {
         if receipt.is_some() && answer.is_none() {
-            return Err(HostError::Denied("DoD receipt requires the exact answer grant".into()));
+            return Err(HostError::Denied(
+                "DoD receipt requires the exact answer grant".into(),
+            ));
         }
-        if answer.as_ref().is_some_and(|(other, _)| !inbox_mounted || other != &grant) {
-            return Err(HostError::Denied("DoD answer grant does not match read identity".into()));
+        if answer
+            .as_ref()
+            .is_some_and(|(other, _)| !inbox_mounted || other != &grant)
+        {
+            return Err(HostError::Denied(
+                "DoD answer grant does not match read identity".into(),
+            ));
         }
-        let answer = answer.map(|(grant, answer)| crate::dod_read::DodAnswerService { grant, answer, receipt });
-        self.inner.dod_read.set(crate::dod_read::DodReadService { grant, read, inbox_mounted, answer })
+        let answer = answer.map(|(grant, answer)| crate::dod_read::DodAnswerService {
+            grant,
+            answer,
+            receipt,
+        });
+        self.inner
+            .dod_read
+            .set(crate::dod_read::DodReadService {
+                grant,
+                read,
+                inbox_mounted,
+                answer,
+            })
             .map_err(|_| HostError::Denied("DoD read already installed".into()))
     }
 }
@@ -6703,14 +7633,19 @@ mod share_tests {
                 cycle,
                 serde_json::json!({"personal_execution": source, "title": "private task"}),
             )?)?;
-            fx.host.install_overview(Arc::new(Overview::new(Some(store), None)))?;
-            let caller = fx.host.connect(scoped(22, PermissionTier::Observer, &fx.tenant))?;
-            let ack = caller.hello(HelloParams {
-                client_label: "profile observer".into(),
-                wire_minor: SESSION_WIRE_MINOR,
-                features: vec![features::OVERVIEW.into(), features::JOB_FRAMES.into()],
-                requested_caps: None,
-            }).await?;
+            fx.host
+                .install_overview(Arc::new(Overview::new(Some(store), None)))?;
+            let caller = fx
+                .host
+                .connect(scoped(22, PermissionTier::Observer, &fx.tenant))?;
+            let ack = caller
+                .hello(HelloParams {
+                    client_label: "profile observer".into(),
+                    wire_minor: SESSION_WIRE_MINOR,
+                    features: vec![features::OVERVIEW.into(), features::JOB_FRAMES.into()],
+                    requested_caps: None,
+                })
+                .await?;
             assert!(ack.features.iter().any(|name| name == features::OVERVIEW));
             let list = caller.jobs_list(JobsListParams::default()).await?;
             let [ordinary] = list.jobs.as_slice() else {
@@ -6721,13 +7656,23 @@ mod share_tests {
                 work_id: work_id.to_owned(),
                 client_msg_id: String::new(),
             };
-            assert!(matches!(caller.jobs_get(target(&private)).await, Err(PortError::NotFound)));
-            assert_eq!(&caller.jobs_get(target("trigger-ordinary")).await?.job, ordinary);
+            assert!(matches!(
+                caller.jobs_get(target(&private)).await,
+                Err(PortError::NotFound)
+            ));
+            assert_eq!(
+                &caller.jobs_get(target("trigger-ordinary")).await?.job,
+                ordinary
+            );
 
             let (_, mut frames) = caller.attach(attach(&session)).await?;
             let sink = super::SlotSink {
                 host: Arc::downgrade(&fx.host.inner),
-                slot: fx.host.inner.loaded_slot(&session).ok_or("missing profile slot")?,
+                slot: fx
+                    .host
+                    .inner
+                    .loaded_slot(&session)
+                    .ok_or("missing profile slot")?,
                 rewrite_receipt: None,
             };
             for (work_id, kind) in [
@@ -6759,58 +7704,124 @@ mod share_tests {
 
     #[tokio::test]
     async fn dream_rows_require_negotiation_and_do_not_grant_transcript_actions() -> TestResult {
-        use harw_protocol::session_wire::{SessionRowPurpose, SESSION_WIRE_MINOR};
+        use harw_protocol::session_wire::{SESSION_WIRE_MINOR, SessionRowPurpose};
         let fx = share_fixture(ShareMode::Continue, 20)?;
         let normal = fx.add_row(ThreadOrigin::Cli, None, "Dream")?;
         // Deliberately attach unredacted private metadata to the mock index
         // row. The wire must redact it independently from the real indexes.
-        let dream = fx.add_row(ThreadOrigin::System(SystemSessionCategory::Dream), None, "INTERNAL CONTEXT")?;
+        let dream = fx.add_row(
+            ThreadOrigin::System(SystemSessionCategory::Dream),
+            None,
+            "INTERNAL CONTEXT",
+        )?;
         let legacy = connect(
-            &fx.host, scoped(10, PermissionTier::Operator, &fx.tenant), SESSION_WIRE_MINOR, true,
-        ).await?;
-        let invalid = legacy.page(PageParams { include_dreams: true, ..PageParams::default() }).await;
+            &fx.host,
+            scoped(10, PermissionTier::Operator, &fx.tenant),
+            SESSION_WIRE_MINOR,
+            true,
+        )
+        .await?;
+        let invalid = legacy
+            .page(PageParams {
+                include_dreams: true,
+                ..PageParams::default()
+            })
+            .await;
         assert!(matches!(invalid, Err(PortError::Denied(_))));
-        assert!(legacy.page(PageParams::default()).await?.sessions.into_iter()
-            .all(|row| row.session_id != dream));
+        assert!(
+            legacy
+                .page(PageParams::default())
+                .await?
+                .sessions
+                .into_iter()
+                .all(|row| row.session_id != dream)
+        );
 
-        let caller = fx.host.connect(scoped(11, PermissionTier::Observer, &fx.tenant))?;
-        let ack = caller.hello(HelloParams {
-            client_label: "Dream metadata fixture".into(),
-            wire_minor: SESSION_WIRE_MINOR,
-            features: vec![features::PROJECTS.into(), features::SESSION_DREAM_ROWS_V1.into()],
-            requested_caps: None,
-        }).await?;
-        assert!(ack.features.iter().any(|feature| feature == features::SESSION_DREAM_ROWS_V1));
-        let rows = caller.page(PageParams { include_dreams: true, ..PageParams::default() }).await?.sessions;
-        assert!(rows.iter().any(|row| row.session_id == normal && row.purpose == SessionRowPurpose::Unknown));
-        let row = rows.iter().find(|row| row.session_id == dream).ok_or("missing Dream row")?;
+        let caller = fx
+            .host
+            .connect(scoped(11, PermissionTier::Observer, &fx.tenant))?;
+        let ack = caller
+            .hello(HelloParams {
+                client_label: "Dream metadata fixture".into(),
+                wire_minor: SESSION_WIRE_MINOR,
+                features: vec![
+                    features::PROJECTS.into(),
+                    features::SESSION_DREAM_ROWS_V1.into(),
+                ],
+                requested_caps: None,
+            })
+            .await?;
+        assert!(
+            ack.features
+                .iter()
+                .any(|feature| feature == features::SESSION_DREAM_ROWS_V1)
+        );
+        let rows = caller
+            .page(PageParams {
+                include_dreams: true,
+                ..PageParams::default()
+            })
+            .await?
+            .sessions;
+        assert!(
+            rows.iter()
+                .any(|row| row.session_id == normal && row.purpose == SessionRowPurpose::Unknown)
+        );
+        let row = rows
+            .iter()
+            .find(|row| row.session_id == dream)
+            .ok_or("missing Dream row")?;
         assert_eq!(row.purpose, SessionRowPurpose::Dream);
         assert_eq!(row.title.as_deref(), Some("Dream"));
         assert_eq!(row.reason, Some(ReadOnlyReason::ForeignOrigin));
         assert!(!row.continuable && row.first_message.is_none() && row.model.is_none());
-        assert!(matches!(caller.attach(attach(&dream)).await, Err(PortError::NotFound)));
+        assert!(matches!(
+            caller.attach(attach(&dream)).await,
+            Err(PortError::NotFound)
+        ));
         Ok(())
     }
 
     #[tokio::test]
     async fn system_metadata_is_negotiated_redacted_and_profile_scoped() -> TestResult {
-        use harw_protocol::session_wire::{SessionRowPurpose, SESSION_WIRE_MINOR};
+        use harw_protocol::session_wire::{SESSION_WIRE_MINOR, SessionRowPurpose};
         let fx = share_fixture(ShareMode::Read, 20)?;
         fx.add_row(ThreadOrigin::Cli, None, "Ledger")?;
         let internal = fx.add_row(
-            ThreadOrigin::System(SystemSessionCategory::Ledger), None, "PRIVATE CONTEXT",
+            ThreadOrigin::System(SystemSessionCategory::Ledger),
+            None,
+            "PRIVATE CONTEXT",
         )?;
         let hello = || HelloParams {
-            client_label: "System metadata fixture".into(), wire_minor: SESSION_WIRE_MINOR,
-            features: vec![features::PROJECTS.into(), features::SESSION_SYSTEM_ROWS_V1.into()],
+            client_label: "System metadata fixture".into(),
+            wire_minor: SESSION_WIRE_MINOR,
+            features: vec![
+                features::PROJECTS.into(),
+                features::SESSION_SYSTEM_ROWS_V1.into(),
+            ],
             requested_caps: None,
         };
-        let caller = fx.host.connect(scoped(22, PermissionTier::Observer, &fx.tenant))?;
+        let caller = fx
+            .host
+            .connect(scoped(22, PermissionTier::Observer, &fx.tenant))?;
         let ack = caller.hello(hello()).await?;
-        assert!(ack.features.iter().any(|name| name == features::SESSION_SYSTEM_ROWS_V1));
-        assert!(caller.page(PageParams::default()).await?.sessions.iter()
-            .all(|row| row.purpose == SessionRowPurpose::Unknown));
-        let params = PageParams { include_system: true, ..PageParams::default() };
+        assert!(
+            ack.features
+                .iter()
+                .any(|name| name == features::SESSION_SYSTEM_ROWS_V1)
+        );
+        assert!(
+            caller
+                .page(PageParams::default())
+                .await?
+                .sessions
+                .iter()
+                .all(|row| row.purpose == SessionRowPurpose::Unknown)
+        );
+        let params = PageParams {
+            include_system: true,
+            ..PageParams::default()
+        };
         let page = caller.page(params.clone()).await?;
         assert_eq!(page.sessions.len(), 1);
         let row = &page.sessions[0];
@@ -6818,15 +7829,32 @@ mod share_tests {
         assert_eq!(row.purpose, SessionRowPurpose::Ledger);
         assert_eq!(row.title.as_deref(), Some("Ledger"));
         assert!(row.first_message.is_none() && row.model.is_none() && !row.continuable);
-        assert!(matches!(caller.attach(attach(&internal)).await, Err(PortError::NotFound)));
-        let invalid = caller.page(PageParams { include_dreams: true, ..params.clone() }).await;
+        assert!(matches!(
+            caller.attach(attach(&internal)).await,
+            Err(PortError::NotFound)
+        ));
+        let invalid = caller
+            .page(PageParams {
+                include_dreams: true,
+                ..params.clone()
+            })
+            .await;
         assert!(matches!(invalid, Err(PortError::Protocol(_))));
 
         let other = TenantId::try_from_str("other-profile")?;
-        let foreign = fx.host.connect(scoped(23, PermissionTier::Observer, &other))?;
+        let foreign = fx
+            .host
+            .connect(scoped(23, PermissionTier::Observer, &other))?;
         let ack = foreign.hello(hello()).await?;
-        assert!(!ack.features.iter().any(|name| name == features::SESSION_SYSTEM_ROWS_V1));
-        assert!(matches!(foreign.page(params).await, Err(PortError::Denied(_))));
+        assert!(
+            !ack.features
+                .iter()
+                .any(|name| name == features::SESSION_SYSTEM_ROWS_V1)
+        );
+        assert!(matches!(
+            foreign.page(params).await,
+            Err(PortError::Denied(_))
+        ));
         Ok(())
     }
 
@@ -6896,16 +7924,28 @@ mod share_tests {
     }
 
     #[tokio::test]
-    async fn manual_cloud_work_lost_ack_resolves_same_blank_session_after_reconnect() -> TestResult {
-        use harw_protocol::session_wire::{ManualCloudWorkCommandV1 as Command, ManualCloudWorkReplyV1 as Reply};
-        use harw_types::{ApprovalActor, AuthStrength, DeviceId, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
+    async fn manual_cloud_work_lost_ack_resolves_same_blank_session_after_reconnect() -> TestResult
+    {
+        use harw_protocol::session_wire::{
+            ManualCloudWorkCommandV1 as Command, ManualCloudWorkReplyV1 as Reply,
+        };
+        use harw_types::{
+            ApprovalActor, AuthStrength, DeviceId, IngressSurface, NodeId, Principal,
+            PrincipalKind, TrustZone,
+        };
         let fx = share_fixture(ShareMode::Continue, 100)?;
         let caller = |id, key| -> TestResult<ClientIdentity> {
             let mut identity = scoped(id, PermissionTier::Operator, &fx.tenant);
             let device = DeviceId::try_from_str("work-fixture-phone")?;
             identity.principal = Principal::trusted_ingress(
-                PrincipalKind::Human, format!("device:{}", device.as_str()), IngressSurface::Web, PermissionTier::Operator);
-            identity.actor = ApprovalActor::Operator { id: format!("device:{}", device.as_str()) };
+                PrincipalKind::Human,
+                format!("device:{}", device.as_str()),
+                IngressSurface::Web,
+                PermissionTier::Operator,
+            );
+            identity.actor = ApprovalActor::Operator {
+                id: format!("device:{}", device.as_str()),
+            };
             identity.device = Some(device);
             identity.zone = TrustZone::Remote;
             identity.strength = AuthStrength::MutualTls;
@@ -6919,22 +7959,41 @@ mod share_tests {
             features: vec![features::MANUAL_CLOUD_WORK_V1.into()],
             requested_caps: None,
         };
-        let command = Command::CreateEmpty { operation_id: "lost-ack-op".into() };
+        let command = Command::CreateEmpty {
+            operation_id: "lost-ack-op".into(),
+        };
         let remote = fx.host.connect(caller(1001, 1)?)?;
         let ack = remote.hello(init("first".into())).await?;
-        assert!(ack.features.iter().any(|feature| feature == features::MANUAL_CLOUD_WORK_V1));
-        let Reply::Created { session: original } = remote.manual_cloud_work(command.clone()).await? else {
+        assert!(
+            ack.features
+                .iter()
+                .any(|feature| feature == features::MANUAL_CLOUD_WORK_V1)
+        );
+        let Reply::Created { session: original } =
+            remote.manual_cloud_work(command.clone()).await?
+        else {
             return Err("create failed".into());
         };
         drop(remote);
         let reconnect = fx.host.connect(caller(1002, 1)?)?;
         reconnect.hello(init("reconnect".into())).await?;
-        let resolved = reconnect.manual_cloud_work(Command::Resolve { operation_id: "lost-ack-op".into() }).await?;
-        assert!(matches!(resolved, Reply::Created { session } if session.session_id == original.session_id));
-        assert!(matches!(reconnect.manual_cloud_work(command.clone()).await?, Reply::Created { session } if session.session_id == original.session_id));
+        let resolved = reconnect
+            .manual_cloud_work(Command::Resolve {
+                operation_id: "lost-ack-op".into(),
+            })
+            .await?;
+        assert!(
+            matches!(resolved, Reply::Created { session } if session.session_id == original.session_id)
+        );
+        assert!(
+            matches!(reconnect.manual_cloud_work(command.clone()).await?, Reply::Created { session } if session.session_id == original.session_id)
+        );
         let rotated = fx.host.connect(caller(1003, 2)?)?;
         rotated.hello(init("new key".into())).await?;
-        assert!(matches!(rotated.manual_cloud_work(command).await, Err(PortError::Denied(_))));
+        assert!(matches!(
+            rotated.manual_cloud_work(command).await,
+            Err(PortError::Denied(_))
+        ));
         assert_eq!(reconnect.list().await?.len(), 1);
         Ok(())
     }

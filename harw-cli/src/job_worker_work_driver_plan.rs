@@ -6,7 +6,9 @@ use harw_plan::PathOrSymbol;
 use harw_plan_bridge::WorkScope;
 
 fn admitted_plan(input: &WorkDriverPlanJobInput, ports: &DrivePorts<'_>) -> Result<Plan, String> {
-    let plan = ports.goals.plan(Some(&input.target.plan_id))?
+    let plan = ports
+        .goals
+        .plan(Some(&input.target.plan_id))?
         .ok_or("work-driver: admitted plan unavailable")?;
     input.validate_snapshot(&plan)?;
     ports.goals.require_plan_unbound(&plan)?;
@@ -21,7 +23,10 @@ fn covers_path(scope: &PathOrSymbol, target: &str) -> bool {
     let path = match scope {
         PathOrSymbol::Path(path) | PathOrSymbol::Symbol { path, .. } => path,
     };
-    target == path.as_str() || target.strip_prefix(path.as_str()).is_some_and(|tail| tail.starts_with('/'))
+    target == path.as_str()
+        || target
+            .strip_prefix(path.as_str())
+            .is_some_and(|tail| tail.starts_with('/'))
 }
 
 fn node_scope(plan: &Plan, node: &PlanNode) -> Result<WorkScope, String> {
@@ -35,12 +40,19 @@ fn node_scope(plan: &Plan, node: &PlanNode) -> Result<WorkScope, String> {
             return Err("symbol writes cannot be represented by the candidate broker".into());
         };
         harw_plan_bridge::source_collection::validate_source_path(path)?;
-        if node.forbidden_scope.iter().any(|entry| covers_path(entry, path)) {
+        if node
+            .forbidden_scope
+            .iter()
+            .any(|entry| covers_path(entry, path))
+        {
             return Err("a candidate path overlaps a forbidden plan scope".into());
         }
-        if !node.read_scope.is_empty() && !node.read_scope.iter().any(|entry| {
-            matches!(entry, PathOrSymbol::Path(_)) && covers_path(entry, path)
-        }) {
+        if !node.read_scope.is_empty()
+            && !node
+                .read_scope
+                .iter()
+                .any(|entry| matches!(entry, PathOrSymbol::Path(_)) && covers_path(entry, path))
+        {
             return Err("a candidate path is outside the plan node's declared read scope".into());
         }
         owned_paths.insert(path.clone());
@@ -60,7 +72,10 @@ fn node_scope(plan: &Plan, node: &PlanNode) -> Result<WorkScope, String> {
 }
 
 fn task_text(plan: &Plan, node: &PlanNode) -> String {
-    let mut text = format!("## Admitted plan\n{}\n\n## Plan node {}\n{}", plan.goal_statement, node.id, node.objective);
+    let mut text = format!(
+        "## Admitted plan\n{}\n\n## Plan node {}\n{}",
+        plan.goal_statement, node.id, node.objective
+    );
     for (index, criterion) in node.acceptance_criteria.iter().enumerate() {
         text.push_str(&format!("\n[{index}] {}", criterion.description));
     }
@@ -68,7 +83,8 @@ fn task_text(plan: &Plan, node: &PlanNode) -> String {
 }
 
 fn complete(node: &PlanNode, verified: &BTreeSet<TaskId>) -> bool {
-    verified.contains(&node.id) || (node.status == PlanNodeStatus::Completed && !node.evidence.is_empty())
+    verified.contains(&node.id)
+        || (node.status == PlanNodeStatus::Completed && !node.evidence.is_empty())
 }
 
 fn worker_issue(worker: &WorkerState) -> Option<&str> {
@@ -78,7 +94,12 @@ fn worker_issue(worker: &WorkerState) -> Option<&str> {
     }
 }
 
-fn check_limits(spec: &WorkDriverSpec, state: &WorkDriverState, memory: &RunMemory, now: Timestamp) -> Option<RoundEnd> {
+fn check_limits(
+    spec: &WorkDriverSpec,
+    state: &WorkDriverState,
+    memory: &RunMemory,
+    now: Timestamp,
+) -> Option<RoundEnd> {
     let limits = limits_from_spec(spec);
     let elapsed = offset_from_timestamp(now) - offset_from_timestamp(memory.started_at);
     let reason = if state.iteration >= limits.max_iterations {
@@ -97,18 +118,32 @@ fn check_limits(spec: &WorkDriverSpec, state: &WorkDriverState, memory: &RunMemo
     }))
 }
 
-fn verification_steps_for_node(spec: &WorkDriverSpec, node: &PlanNode) -> Result<Vec<VerificationStep>, String> {
+fn verification_steps_for_node(
+    spec: &WorkDriverSpec,
+    node: &PlanNode,
+) -> Result<Vec<VerificationStep>, String> {
     let mut steps = steps_from_commands(&spec.verify);
     for criterion in &node.acceptance_criteria {
-        if criterion.verification.is_empty() || criterion.verification.iter().any(|check| {
-            !matches!(check, VerificationStep::Command { .. } | VerificationStep::Artifact { .. })
-        }) {
-            return Err(format!("Plan node '{}' needs review of criterion '{}'.", node.id, criterion.description));
+        if criterion.verification.is_empty()
+            || criterion.verification.iter().any(|check| {
+                !matches!(
+                    check,
+                    VerificationStep::Command { .. } | VerificationStep::Artifact { .. }
+                )
+            })
+        {
+            return Err(format!(
+                "Plan node '{}' needs review of criterion '{}'.",
+                node.id, criterion.description
+            ));
         }
         steps.extend(criterion.verification.iter().cloned());
     }
     if steps.is_empty() {
-        return Err(format!("Plan node '{}' has no central verification steps.", node.id));
+        return Err(format!(
+            "Plan node '{}' has no central verification steps.",
+            node.id
+        ));
     }
     Ok(steps)
 }
@@ -133,7 +168,10 @@ async fn verify_node(
                 progress.verified_nodes.insert(node.id.clone());
             }
             state.verification = VerificationState::Passed;
-            state.last_rationale = vec![format!("Central verification passed for plan node '{}'", node.id)];
+            state.last_rationale = vec![format!(
+                "Central verification passed for plan node '{}'",
+                node.id
+            )];
             state.usage.iterations_without_progress = 0;
             state.iteration = state.iteration.saturating_add(1);
             RoundEnd::Next
@@ -144,7 +182,9 @@ async fn verify_node(
         }
         _ => RoundEnd::Finish(needs_input(&format!(
             "Central verification for plan node '{}' is unconfirmed: {} {}",
-            node.id, report.failing.join("; "), report.unverifiable.join("; "),
+            node.id,
+            report.failing.join("; "),
+            report.unverifiable.join("; "),
         ))),
     }
 }
@@ -161,18 +201,30 @@ pub(super) async fn drive_round(
         Err(reason) => return RoundEnd::Finish(needs_input(&reason)),
     };
     let Some(progress) = state.plan_progress.as_ref() else {
-        return RoundEnd::Finish(JobOutcome::Failed { reason: "work-driver plan progress unavailable".into() });
+        return RoundEnd::Finish(JobOutcome::Failed {
+            reason: "work-driver plan progress unavailable".into(),
+        });
     };
-    let active: Vec<_> = plan.nodes.iter().filter(|node| node.status != PlanNodeStatus::Superseded).collect();
-    if !active.is_empty() && active.iter().all(|node| complete(node, &progress.verified_nodes)) {
-        return RoundEnd::Finish(JobOutcome::Succeeded { result: serde_json::json!({
-            "source": "work-driver",
-            "job_id": state.work_id,
-            "plan_id": input.target.plan_id,
-            "plan_revision": input.target.plan_revision,
-            "proposal": { "status": "completed", "verified_nodes": progress.verified_nodes },
-            "summary": "The admitted plan has verified nodes. Review the evidence and confirm completion in the plan.",
-        }) });
+    let active: Vec<_> = plan
+        .nodes
+        .iter()
+        .filter(|node| node.status != PlanNodeStatus::Superseded)
+        .collect();
+    if !active.is_empty()
+        && active
+            .iter()
+            .all(|node| complete(node, &progress.verified_nodes))
+    {
+        return RoundEnd::Finish(JobOutcome::Succeeded {
+            result: serde_json::json!({
+                "source": "work-driver",
+                "job_id": state.work_id,
+                "plan_id": input.target.plan_id,
+                "plan_revision": input.target.plan_revision,
+                "proposal": { "status": "completed", "verified_nodes": progress.verified_nodes },
+                "summary": "The admitted plan has verified nodes. Review the evidence and confirm completion in the plan.",
+            }),
+        });
     }
     let issues: Vec<_> = state.workers.iter().filter_map(worker_issue).collect();
     if !issues.is_empty() {
@@ -198,21 +250,43 @@ pub(super) async fn drive_round(
     for node in ready {
         let scope = match node_scope(&scheduled, node) {
             Ok(scope) => scope,
-            Err(reason) => return RoundEnd::Finish(needs_input(&format!("Plan node '{}': {reason}", node.id))),
-        };
-        if let Some(worker) = state.workers.iter().find(|worker| worker.scope.id == scope.id) {
-            if worker.scope != scope {
-                return RoundEnd::Finish(needs_input("The stored worker scope differs from the admitted plan."));
+            Err(reason) => {
+                return RoundEnd::Finish(needs_input(&format!(
+                    "Plan node '{}': {reason}",
+                    node.id
+                )));
             }
-            if worker.last_result.as_ref().is_some_and(|report| report.outcome == WorkerOutcome::Done) {
+        };
+        if let Some(worker) = state
+            .workers
+            .iter()
+            .find(|worker| worker.scope.id == scope.id)
+        {
+            if worker.scope != scope {
+                return RoundEnd::Finish(needs_input(
+                    "The stored worker scope differs from the admitted plan.",
+                ));
+            }
+            if worker
+                .last_result
+                .as_ref()
+                .is_some_and(|report| report.outcome == WorkerOutcome::Done)
+            {
                 return verify_node(input, node, state, ports).await;
             }
         }
-        let existing = state.workers.iter().position(|worker| worker.scope.id == scope.id);
+        let existing = state
+            .workers
+            .iter()
+            .position(|worker| worker.scope.id == scope.id);
         if let Some(index) = existing {
             let worker = &state.workers[index];
-            if !memory.rate_limit_pending.contains(&worker.worker_id) || worker.attempts >= input.spec.max_attempts_per_worker.max(1) {
-                return RoundEnd::Finish(needs_input("The prior candidate turn has no verified result. Review its output before retrying."));
+            if !memory.rate_limit_pending.contains(&worker.worker_id)
+                || worker.attempts >= input.spec.max_attempts_per_worker.max(1)
+            {
+                return RoundEnd::Finish(needs_input(
+                    "The prior candidate turn has no verified result. Review its output before retrying.",
+                ));
             }
         }
         if candidates.len() < memory.parallel_now()
@@ -229,7 +303,9 @@ pub(super) async fn drive_round(
     }
     let role = worker_role_of(&input.spec);
     if matches!(role_access(&role), RoleAccess::ReadOnly) {
-        return RoundEnd::Finish(needs_input("The admitted plan needs a candidate writer role."));
+        return RoundEnd::Finish(needs_input(
+            "The admitted plan needs a candidate writer role.",
+        ));
     }
     let mut wave = Vec::with_capacity(candidates.len());
     for (node, scope, existing) in candidates {
@@ -263,8 +339,14 @@ pub(super) async fn drive_round(
             criteria_total: scope.criteria.len(),
         });
     }
-    state.last_rationale = vec![format!("Running admitted plan candidate wave at revision {}", plan.revision)];
-    let wave_ids: BTreeSet<_> = wave.iter().map(|request| request.worker_id.clone()).collect();
+    state.last_rationale = vec![format!(
+        "Running admitted plan candidate wave at revision {}",
+        plan.revision
+    )];
+    let wave_ids: BTreeSet<_> = wave
+        .iter()
+        .map(|request| request.worker_id.clone())
+        .collect();
     let end = execute_wave(state, memory, ports, wave).await;
     state.effective_parallel = memory.published_parallel(spec_parallel(&input.spec));
     if let Some(end) = end {
@@ -274,7 +356,9 @@ pub(super) async fn drive_round(
         return RoundEnd::Finish(needs_input(&reason));
     }
     state.iteration = state.iteration.saturating_add(1);
-    let issues: Vec<_> = state.workers.iter()
+    let issues: Vec<_> = state
+        .workers
+        .iter()
         .filter(|worker| wave_ids.contains(&worker.worker_id))
         .filter_map(worker_issue)
         .collect();
@@ -283,6 +367,7 @@ pub(super) async fn drive_round(
         // the just-executed wave used the final available round.
         return RoundEnd::Finish(needs_input(&issues.join(" / ")));
     }
-    state.usage.iterations_without_progress = state.usage.iterations_without_progress.saturating_add(1);
+    state.usage.iterations_without_progress =
+        state.usage.iterations_without_progress.saturating_add(1);
     RoundEnd::Next
 }

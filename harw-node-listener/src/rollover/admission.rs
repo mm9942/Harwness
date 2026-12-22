@@ -69,7 +69,7 @@ pub struct RolloverAdmission {
     receipts: mpsc::Sender<CommitReceiptRequest>,
     pub(super) policy_revision: u64,
     others: Arc<[RequiredRecipient]>,
-    pub(super) roster: Option<Arc<dyn Fn()->bool+Send+Sync>>,
+    pub(super) roster: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 struct RequiredRecipient {
@@ -121,7 +121,12 @@ impl AuthenticatedCommitAck {
             && self.witness.is_live()
             && !self.witness.is_dialer()
             && !self.host.is_draining()
-            && self.route.admission.roster.as_ref().is_none_or(|check|check())
+            && self
+                .route
+                .admission
+                .roster
+                .as_ref()
+                .is_none_or(|check| check())
             && matches_version(&self.ack.candidate, &self.route.publication)
     }
 
@@ -201,33 +206,43 @@ impl RolloverAdmission {
         mut self,
         policy_revision: u64,
         participants: Vec<(Self, watch::Receiver<Vec<RolloverProbeRoute>>)>,
-        roster: Arc<dyn Fn()->bool+Send+Sync>,
-    ) -> Result<Self,ListenerError> {
-        if participants.is_empty() || participants.len() > 8 || !self.others.is_empty()
+        roster: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Self, ListenerError> {
+        if participants.is_empty()
+            || participants.len() > 8
+            || !self.others.is_empty()
             || policy_revision < self.scope.policy_revision
         {
             return Err(ListenerError::UnknownPeer);
         }
         let mut others: Vec<RequiredRecipient> = Vec::new();
-        for (mut child,probes) in participants {
+        for (mut child, probes) in participants {
             let scope = child.scope.as_ref();
             if !child.others.is_empty()
-                || scope.deployment != self.scope.deployment || scope.node != self.scope.node
-                || scope.tenant != self.scope.tenant || scope.service != self.scope.service
+                || scope.deployment != self.scope.deployment
+                || scope.node != self.scope.node
+                || scope.tenant != self.scope.tenant
+                || scope.service != self.scope.service
                 || scope.plane != self.scope.plane
                 || scope.transport_fingerprint != self.scope.transport_fingerprint
                 || scope.policy_revision > policy_revision
                 || self.routes.borrow().active != child.routes.borrow().active
-                || std::iter::once(self.scope.as_ref()).chain(others.iter().map(|r| r.admission.scope.as_ref())).any(|other|
-                      other.recipient_node == scope.recipient_node ||
-                      other.recipient_fingerprint == scope.recipient_fingerprint)
+                || std::iter::once(self.scope.as_ref())
+                    .chain(others.iter().map(|r| r.admission.scope.as_ref()))
+                    .any(|other| {
+                        other.recipient_node == scope.recipient_node
+                            || other.recipient_fingerprint == scope.recipient_fingerprint
+                    })
             {
                 return Err(ListenerError::UnknownPeer);
             }
             child.receipts = self.receipts.clone();
             child.policy_revision = policy_revision;
             child.roster = Some(Arc::clone(&roster));
-            others.push(RequiredRecipient { admission: child, probes });
+            others.push(RequiredRecipient {
+                admission: child,
+                probes,
+            });
         }
         self.policy_revision = policy_revision;
         self.roster = Some(roster);
@@ -236,8 +251,12 @@ impl RolloverAdmission {
     }
 
     async fn enrolled_group(&self) -> bool {
-        let Some(check) = self.roster.clone() else { return true; };
-        tokio::task::spawn_blocking(move || check()).await.unwrap_or(false)
+        let Some(check) = self.roster.clone() else {
+            return true;
+        };
+        tokio::task::spawn_blocking(move || check())
+            .await
+            .unwrap_or(false)
     }
 
     /// Check the exact live publisher currently admitted for new work.
@@ -329,7 +348,8 @@ impl ScopedPublication {
     /// Hold the active publication through an immediate local mutation.
     #[cfg(target_os = "linux")]
     pub(crate) fn with_mutation<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
-        self.admission.with_current_publication(&self.publication, effect)
+        self.admission
+            .with_current_publication(&self.publication, effect)
     }
 
     pub(crate) fn is_same_launch(&self, accepted: &OnionPublication) -> bool {
@@ -438,22 +458,27 @@ impl ScopedPublication {
                 && let Some(other) = self.admission.others.iter().find(|recipient| {
                     let scope = &recipient.admission.scope;
                     witness.peer().node_id.as_str() == scope.recipient_node
-                        && witness.verified_peer_key_fingerprint() == Some(scope.recipient_fingerprint)
+                        && witness.verified_peer_key_fingerprint()
+                            == Some(scope.recipient_fingerprint)
                 })
             {
                 let mut selected = self.clone();
                 selected.admission = other.admission.clone();
                 selected.probe = self.probe.as_ref().and_then(|probe| {
                     let mut probe = probe.clone();
-                    probe.route = other.probes.borrow().iter()
-                        .find(|route| route.matches_publication(&self.publication))?.clone();
+                    probe.route = other
+                        .probes
+                        .borrow()
+                        .iter()
+                        .find(|route| route.matches_publication(&self.publication))?
+                        .clone();
                     probe.rollover = Some(selected.admission.clone());
                     Some(probe)
                 });
-                return selected.scoped_control(handler,listener,request).await;
+                return selected.scoped_control(handler, listener, request).await;
             }
         }
-        self.scoped_control(handler,listener,request).await
+        self.scoped_control(handler, listener, request).await
     }
 
     async fn scoped_control(
@@ -524,7 +549,9 @@ impl ScopedPublication {
         let Some(witness) = owner_process_channel_binding_of(&request) else {
             return denied();
         };
-        let Some(identity) = current_member(handler, scope, &witness, self.admission.policy_revision).await else {
+        let Some(identity) =
+            current_member(handler, scope, &witness, self.admission.policy_revision).await
+        else {
             return denied();
         };
         let action = if request.method() == Method::GET {
@@ -566,7 +593,11 @@ impl ScopedPublication {
         if self
             .admission
             .receipts
-            .try_send(CommitReceiptRequest { scope: Arc::clone(scope), action, result })
+            .try_send(CommitReceiptRequest {
+                scope: Arc::clone(scope),
+                action,
+                result,
+            })
             .is_err()
         {
             return unavailable();
@@ -576,7 +607,8 @@ impl ScopedPublication {
                 if !self.controls()
                     || !listener.enabled()
                     || !self.admission.enrolled_group().await
-                    || !member_is_current(handler, scope, &witness, self.admission.policy_revision).await
+                    || !member_is_current(handler, scope, &witness, self.admission.policy_revision)
+                        .await
                 {
                     return denied();
                 }
@@ -640,7 +672,9 @@ impl StreamIntake {
             let carrier = crate::managed_status::Carrier::new();
             service.managed_status_carrier = Some(carrier.clone());
             let guard = carrier.clone();
-            let io = crate::managed_status::FencedIo::new(io, move |write: &mut dyn FnMut()| guard.write(write));
+            let io = crate::managed_status::FencedIo::new(io, move |write: &mut dyn FnMut()| {
+                guard.write(write)
+            });
             return tokio::select! {
                 biased;
                 () = listener.retired() => Ok(()),
@@ -703,7 +737,9 @@ mod tests {
 
     #[test]
     fn hub_successor_requires_the_exact_completed_commit() {
-        use harw_protocol::onion_rollover::{HandoverProgress, RouteDecision, RouteOffer, SignedDecision};
+        use harw_protocol::onion_rollover::{
+            HandoverProgress, RouteDecision, RouteOffer, SignedDecision,
+        };
 
         let scope = RouteScope {
             deployment: "deployment".into(),
@@ -751,9 +787,19 @@ mod tests {
         };
         let record = decision.commitment().expect("decision");
         let commit = HandoverState {
-            offer: SignedOffer { offer, signature: Vec::new() },
-            decision: Some(SignedDecision { decision, signature: Vec::new() }),
-            progress: HandoverProgress { required: 1, staged: 1, committed: 1 },
+            offer: SignedOffer {
+                offer,
+                signature: Vec::new(),
+            },
+            decision: Some(SignedDecision {
+                decision,
+                signature: Vec::new(),
+            }),
+            progress: HandoverProgress {
+                required: 1,
+                staged: 1,
+                committed: 1,
+            },
         };
         let mut routes = CommittedRoutes {
             active: active.clone(),
@@ -775,7 +821,12 @@ mod tests {
         routes.completed = Arc::from([commit.clone(), commit.clone()]);
         assert_eq!(hub_successor_record(&routes, &scope), None);
         let mut aborted = commit;
-        aborted.decision.as_mut().expect("existing decision").decision.kind = DecisionKind::Abort;
+        aborted
+            .decision
+            .as_mut()
+            .expect("existing decision")
+            .decision
+            .kind = DecisionKind::Abort;
         routes.completed = Arc::from([aborted]);
         assert_eq!(hub_successor_record(&routes, &scope), None);
     }
@@ -783,7 +834,10 @@ mod tests {
     #[test]
     fn rollover_hold_waits_for_current_mutation_and_refuses_the_next() {
         let (sender, routes) = watch::channel(CommittedRoutes {
-            active: RouteVersion { generation: 1, locator: "fixture".into() },
+            active: RouteVersion {
+                generation: 1,
+                locator: "fixture".into(),
+            },
             admit_mutations: true,
             candidate: None,
             draining: None,
@@ -796,12 +850,18 @@ mod tests {
             let (paused, pause_seen) = mpsc::channel();
             let (resume, decision_released) = mpsc::channel();
             let active = routes.clone();
-            let decision = threads.spawn(move || with_mutating_routes(&active, |route| {
-                paused.send(()).expect("decision reached its effect");
-                decision_released.recv_timeout(timeout).expect("test released decision");
-                Some(route.active.generation)
-            }));
-            pause_seen.recv_timeout(timeout).expect("decision paused under route guard");
+            let decision = threads.spawn(move || {
+                with_mutating_routes(&active, |route| {
+                    paused.send(()).expect("decision reached its effect");
+                    decision_released
+                        .recv_timeout(timeout)
+                        .expect("test released decision");
+                    Some(route.active.generation)
+                })
+            });
+            pause_seen
+                .recv_timeout(timeout)
+                .expect("decision paused under route guard");
 
             let (attempting, hold_started) = mpsc::channel();
             let (finished, hold_finished) = mpsc::channel();
@@ -811,9 +871,13 @@ mod tests {
                 owner.hold_current_mutations();
                 finished.send(()).expect("rollover hold finished");
             });
-            hold_started.recv_timeout(timeout).expect("hold reached its entry");
-            assert!(matches!(hold_finished.recv_timeout(Duration::from_millis(100)),
-                Err(mpsc::RecvTimeoutError::Timeout)));
+            hold_started
+                .recv_timeout(timeout)
+                .expect("hold reached its entry");
+            assert!(matches!(
+                hold_finished.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
             resume.send(()).expect("decision still paused");
             assert_eq!(decision.join().expect("decision thread"), Some(1));
             hold.join().expect("hold thread");

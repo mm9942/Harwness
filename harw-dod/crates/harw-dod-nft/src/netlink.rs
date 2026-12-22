@@ -306,7 +306,8 @@ impl NftNetlink {
         target: &CgroupRule,
         verify_target: impl FnOnce() -> bool,
     ) -> NftResult<()> {
-        self.isolate_with_generation(target, verify_target).map(|_| ())
+        self.isolate_with_generation(target, verify_target)
+            .map(|_| ())
     }
 
     /// Return the exact generation of the two rules after the existing

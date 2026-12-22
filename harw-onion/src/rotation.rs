@@ -139,7 +139,10 @@ mod tests {
     const B: &str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443";
     const C: &str = "ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqoyyd.onion:443";
 
-    fn record(generation: u64, locator: &str) -> Result<LocatorVersion, Box<dyn std::error::Error>> {
+    fn record(
+        generation: u64,
+        locator: &str,
+    ) -> Result<LocatorVersion, Box<dyn std::error::Error>> {
         Ok(LocatorVersion::new(
             LocatorGeneration::new(generation)?,
             locator.parse()?,
@@ -148,7 +151,10 @@ mod tests {
 
     #[test]
     fn generation_is_nonzero_and_checked() -> TestResult {
-        assert_eq!(LocatorGeneration::new(0), Err(RotationShapeError::ZeroGeneration));
+        assert_eq!(
+            LocatorGeneration::new(0),
+            Err(RotationShapeError::ZeroGeneration)
+        );
         assert_eq!(LocatorGeneration::FIRST.get(), 1);
         assert_eq!(LocatorGeneration::FIRST.next()?.get(), 2);
         assert_eq!(

@@ -117,7 +117,12 @@ impl TerminalClient {
         }
         let (local, verifier) = self.context.shared_carrier_identity();
         let connection = harw_session_remote::connect_terminal_over(
-            stream, &self.profile.0, local, verifier, transport, cancellation,
+            stream,
+            &self.profile.0,
+            local,
+            verifier,
+            transport,
+            cancellation,
         )
         .await
         .map_err(RemoteConnectError::from_remote)?;

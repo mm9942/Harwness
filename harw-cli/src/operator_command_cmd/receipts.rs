@@ -5,7 +5,8 @@ use std::os::{fd::AsFd as _, unix::fs::PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use harw_fsutil::{
-    AtomicWriteOptions, AtomicWriteOutcome, ensure_owned_directory, mkdir_at, open_dir_at, open_dir_nofollow,
+    AtomicWriteOptions, AtomicWriteOutcome, ensure_owned_directory, mkdir_at, open_dir_at,
+    open_dir_nofollow,
 };
 use harwness_sdk::OperatorCommandReceipt;
 
@@ -37,7 +38,10 @@ fn store(state_dir: &Path, alias: &str, token: &str) -> io::Result<PathBuf> {
     let name = format!("{alias}-{id}.receipt");
     let text = format!("{token}\n");
     match harw_fsutil::write_atomic_at_with_outcome(
-        dir.as_fd(), OsStr::new(&name), text.as_bytes(), AtomicWriteOptions::private(),
+        dir.as_fd(),
+        OsStr::new(&name),
+        text.as_bytes(),
+        AtomicWriteOptions::private(),
     )? {
         AtomicWriteOutcome::Committed => Ok(state_dir.join(RECEIPT_DIR).join(name)),
         AtomicWriteOutcome::DurabilityUncertain(error) => Err(error),

@@ -8,8 +8,8 @@ use harw_protocol::{
     },
     methods::{METHOD_ASSISTANT_JOB_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS},
     uia::{
-        AssistantJobStatusReply, AssistantJobStatusRequest, AssistantWorkDriverStatusRequest,
-        AssistantWorkDriverStatusReply,
+        AssistantJobStatusReply, AssistantJobStatusRequest, AssistantWorkDriverStatusReply,
+        AssistantWorkDriverStatusRequest,
     },
 };
 

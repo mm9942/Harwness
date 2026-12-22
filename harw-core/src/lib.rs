@@ -31,9 +31,9 @@ pub mod child_controller;
 // Runde 5, Teil J: Übergabe-Verdichtung am Budget-Ende eines Kindes.
 pub mod child_handoff;
 // Runde 5, Teil O: Lease-Herzschlag laufender Kinder.
+pub mod attachments;
 pub mod child_lease_heartbeat;
 pub mod compaction;
-pub mod attachments;
 pub mod context_budget;
 pub mod delegation_visibility;
 // PL-100 Phase 4 (B22, O1): DoD-Taint je Turn.

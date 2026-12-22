@@ -23,8 +23,8 @@ use harw_job_runtime::{JobOutcome, StoredJob};
 use harw_macros::operation;
 use harw_operations::{OpContext, OpError, OpOutput};
 use harw_plan_bridge::WorkerOutcome;
-use harw_session_store::{JobStore, SessionStoreResult, job_store::WorkDriverPause};
 use harw_session_store::error::SessionStoreError;
+use harw_session_store::{JobStore, SessionStoreResult, job_store::WorkDriverPause};
 use harw_types::{ApprovalActor, IngressSurface, PermissionTier, Principal, PrincipalKind, WorkId};
 use std::sync::Arc;
 

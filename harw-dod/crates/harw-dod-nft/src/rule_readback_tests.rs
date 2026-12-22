@@ -1,6 +1,6 @@
 use crate::rule_readback::{
-    NFTA_COUNTER_BYTES, NFTA_COUNTER_PACKETS, NFTA_COUNTER_PAD, NFTA_RULE_HANDLE,
-    NLM_F_MULTI, ObservedRuleDirection, verify_observed_drop_rule,
+    NFTA_COUNTER_BYTES, NFTA_COUNTER_PACKETS, NFTA_COUNTER_PAD, NFTA_RULE_HANDLE, NLM_F_MULTI,
+    ObservedRuleDirection, verify_observed_drop_rule,
 };
 use crate::uapi::*;
 use crate::wire::{MessageHeader, NlWriter};
@@ -79,15 +79,24 @@ fn observed_drop_row_requires_exact_expectation() -> NftResult<()> {
     let row = row(NF_DROP, false, false)?;
     let target = CgroupRule::new(ID, LEVEL, "6a6f62")?;
     verify_observed_drop_rule(&row, SEQ, 0, &target, ObservedRuleDirection::Output)?;
-    assert!(verify_observed_drop_rule(&row, SEQ + 1, 0, &target, ObservedRuleDirection::Output).is_err());
-    assert!(verify_observed_drop_rule(&row, SEQ, 1, &target, ObservedRuleDirection::Output).is_err());
-    assert!(verify_observed_drop_rule(&row, SEQ, 0, &target, ObservedRuleDirection::Input).is_err());
+    assert!(
+        verify_observed_drop_rule(&row, SEQ + 1, 0, &target, ObservedRuleDirection::Output)
+            .is_err()
+    );
+    assert!(
+        verify_observed_drop_rule(&row, SEQ, 1, &target, ObservedRuleDirection::Output).is_err()
+    );
+    assert!(
+        verify_observed_drop_rule(&row, SEQ, 0, &target, ObservedRuleDirection::Input).is_err()
+    );
     for wrong in [
         CgroupRule::new(ID + 1, LEVEL, "6a6f62")?,
         CgroupRule::new(ID, LEVEL + 1, "6a6f62")?,
         CgroupRule::new(ID, LEVEL, "6a6f63")?,
     ] {
-        assert!(verify_observed_drop_rule(&row, SEQ, 0, &wrong, ObservedRuleDirection::Output).is_err());
+        assert!(
+            verify_observed_drop_rule(&row, SEQ, 0, &wrong, ObservedRuleDirection::Output).is_err()
+        );
     }
     Ok(())
 }
@@ -95,9 +104,8 @@ fn observed_drop_row_requires_exact_expectation() -> NftResult<()> {
 #[test]
 fn observed_drop_row_rejects_interrupted_ambiguous_and_unknown_rows() -> NftResult<()> {
     let target = CgroupRule::new(ID, LEVEL, "6a6f62")?;
-    let verify = |row: &[u8]| {
-        verify_observed_drop_rule(row, SEQ, 0, &target, ObservedRuleDirection::Output)
-    };
+    let verify =
+        |row: &[u8]| verify_observed_drop_rule(row, SEQ, 0, &target, ObservedRuleDirection::Output);
     let valid = row(NF_DROP, false, false)?;
     for invalid in [
         row(NF_ACCEPT, false, false)?,

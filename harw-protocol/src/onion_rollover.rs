@@ -373,20 +373,23 @@ impl RouteVersion {
     /// reviewed reservation floor. Ordinary enrollments retain their v1 root.
     pub fn anchor_at_floor(
         &self,
-        scope:&RouteScope,
-        authority_key_digest:Digest,
-        high_water:u64,
-    )->Result<Digest,ShapeError> {
-        let anchor=self.anchor(scope,authority_key_digest)?;
-        if high_water==self.generation {return Ok(anchor);}
-        if high_water<self.generation || scope.plane!=RolloverPlane::Client
-            || scope.service!=crate::channel::CLIENT_ONION_SERVICE
+        scope: &RouteScope,
+        authority_key_digest: Digest,
+        high_water: u64,
+    ) -> Result<Digest, ShapeError> {
+        let anchor = self.anchor(scope, authority_key_digest)?;
+        if high_water == self.generation {
+            return Ok(anchor);
+        }
+        if high_water < self.generation
+            || scope.plane != RolloverPlane::Client
+            || scope.service != crate::channel::CLIENT_ONION_SERVICE
         {
             return Err(ShapeError::Generation);
         }
-        let mut bytes=b"harw:onion-rollover:client-anchor-floor:v1\0".to_vec();
+        let mut bytes = b"harw:onion-rollover:client-anchor-floor:v1\0".to_vec();
         bytes.extend(anchor);
-        append_u64(&mut bytes,high_water);
+        append_u64(&mut bytes, high_water);
         Ok(digest(&bytes))
     }
 

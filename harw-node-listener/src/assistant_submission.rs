@@ -115,7 +115,10 @@ impl SubmitProofSlot {
         {
             return Err(PortError::Revoked);
         }
-        current.take().map(|pending| pending.horizon).ok_or(PortError::Revoked)
+        current
+            .take()
+            .map(|pending| pending.horizon)
+            .ok_or(PortError::Revoked)
     }
 }
 

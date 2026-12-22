@@ -16,13 +16,14 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{ConnectionProfile, NodeContext};
 
+mod compile;
 mod handover;
 mod process;
 mod turn;
-mod compile;
 
 pub use compile::{
-    FleetCompile, FleetCompileArtifact, FleetCompileArtifactProblem, FleetCompileAttempt, FleetCompileOutcome, FleetCompileReceipt,
+    FleetCompile, FleetCompileArtifact, FleetCompileArtifactProblem, FleetCompileAttempt,
+    FleetCompileOutcome, FleetCompileReceipt,
 };
 pub use handover::{
     FleetHandover, FleetHandoverOutcome, FleetHandoverReceipt, FleetLocalCandidate,

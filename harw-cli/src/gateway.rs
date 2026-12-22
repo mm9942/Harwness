@@ -136,17 +136,23 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::home::resolve_home;
 use crate::runtime_gateway::{GatewayEntry, channel_principal, gateway_assembly};
 
-mod telegram_attachments;
-#[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+))]
 #[path = "gateway/embedded.rs"]
 mod embedded;
-#[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
-pub(crate) use embedded::run as run_embedded;
+mod telegram_attachments;
 #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
 pub(crate) use embedded::children::{
     attach as attach_remote_child, prepare as prepare_remote_child,
     worker_current as remote_worker_current,
 };
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+))]
+pub(crate) use embedded::run as run_embedded;
 mod telegram_callbacks;
 mod telegram_commands;
 mod telegram_session;
@@ -474,10 +480,18 @@ pub fn run(
     };
 
     #[cfg(target_os = "linux")]
-    let dod_watch = match crate::runtime_gateway::mount_dod_watch(&home, &roots.profile, Arc::clone(&telemetry_sinks.dod_metrics)) {
+    let dod_watch = match crate::runtime_gateway::mount_dod_watch(
+        &home,
+        &roots.profile,
+        Arc::clone(&telemetry_sinks.dod_metrics),
+    ) {
         Ok(watch) => watch,
-        Err(error) if std::env::var_os("HARW_DOD_OWNER_CONFIG").is_some()
-            || std::env::var_os("HARW_DOD_ADVISORY_MODEL").is_some() => return Err(error),
+        Err(error)
+            if std::env::var_os("HARW_DOD_OWNER_CONFIG").is_some()
+                || std::env::var_os("HARW_DOD_ADVISORY_MODEL").is_some() =>
+        {
+            return Err(error);
+        }
         Err(error) => {
             tracing::warn!(reason = %harw_ops::dod::bounded(&error), "DoD dispatcher owner unavailable");
             None
@@ -555,9 +569,18 @@ pub fn run(
         #[cfg(all(unix, feature = "onion"))]
         let internal_only = if remote.is_none() {
             if let Some(settings) = crate::onion_internal::Settings::load()? {
-                let service = crate::onion_internal::PreparedService::prepare(&home, settings, config.infrastructure.as_ref(), None).await?;
-                let manager = harw_onion::OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, [service.spec.clone()])
-                    .map_err(|error| error.to_string())?;
+                let service = crate::onion_internal::PreparedService::prepare(
+                    &home,
+                    settings,
+                    config.infrastructure.as_ref(),
+                    None,
+                )
+                .await?;
+                let manager = harw_onion::OnionServiceManager::new(
+                    crate::onion_internal::DUAL_LIMITS,
+                    [service.spec.clone()],
+                )
+                .map_err(|error| error.to_string())?;
                 Some(service.start(&manager)?)
             } else {
                 None
@@ -584,12 +607,18 @@ pub fn run(
             None => None,
         };
         #[cfg(target_os = "linux")]
-        let dod_task = dod_watch.as_ref().and_then(|owner| owner.as_local()).map(|watch| {
-            tracing::info!(status = watch.route_status(), "DoD dispatcher owner mounted");
-            let cancel = harw_types::cancel::CancelToken::new();
-            let task = tokio::spawn(Arc::clone(watch).run(cancel.clone()));
-            (cancel, task)
-        });
+        let dod_task = dod_watch
+            .as_ref()
+            .and_then(|owner| owner.as_local())
+            .map(|watch| {
+                tracing::info!(
+                    status = watch.route_status(),
+                    "DoD dispatcher owner mounted"
+                );
+                let cancel = harw_types::cancel::CancelToken::new();
+                let task = tokio::spawn(Arc::clone(watch).run(cancel.clone()));
+                (cancel, task)
+            });
         let result = supervise(
             &home,
             Arc::clone(&config),
@@ -603,7 +632,9 @@ pub fn run(
         #[cfg(target_os = "linux")]
         if let Some((cancel, task)) = dod_task {
             cancel.cancel(harw_types::cancel::CancelReason::Shutdown);
-            if task.await.is_err() { tracing::warn!("DoD dispatcher worker stopped unexpectedly"); }
+            if task.await.is_err() {
+                tracing::warn!("DoD dispatcher worker stopped unexpectedly");
+            }
         }
         // `supervise` returns on the gateway's shutdown signal; drain the
         // session host (and remove its socket) before the runtime ends.
@@ -819,7 +850,9 @@ fn mount_gateway_assembly(
         home,
         cwd,
         dream_principal,
-        Arc::new(harw_runtime::dream_run::build_dream_state_store(sessions_root)),
+        Arc::new(harw_runtime::dream_run::build_dream_state_store(
+            sessions_root,
+        )),
         secret_resolver.as_ref().map(Arc::clone),
     )?;
 
@@ -2284,22 +2317,20 @@ async fn supervise_telegram_binding(
         )
         .await
         {
-            Ok(RunningTelegramIngress::LongPoll(mut runner)) => {
-                match (&mut runner.joined).await {
-                    Ok(Ok(Ok(()))) => {
-                        tracing::warn!(binding = %binding_id, "Telegram long-poll runner stopped cleanly; restarting with backoff");
-                    }
-                    Ok(Ok(Err(error))) => {
-                        tracing::error!(binding = %binding_id, error = %error, "Telegram long-poll runner stopped; restarting with backoff");
-                    }
-                    Ok(Err(_)) => {
-                        tracing::error!(binding = %binding_id, "Telegram long-poll runner panicked; restarting with backoff");
-                    }
-                    Err(_) => {
-                        tracing::error!(binding = %binding_id, "Telegram long-poll supervision task panicked; restarting with backoff");
-                    }
+            Ok(RunningTelegramIngress::LongPoll(mut runner)) => match (&mut runner.joined).await {
+                Ok(Ok(Ok(()))) => {
+                    tracing::warn!(binding = %binding_id, "Telegram long-poll runner stopped cleanly; restarting with backoff");
                 }
-            }
+                Ok(Ok(Err(error))) => {
+                    tracing::error!(binding = %binding_id, error = %error, "Telegram long-poll runner stopped; restarting with backoff");
+                }
+                Ok(Err(_)) => {
+                    tracing::error!(binding = %binding_id, "Telegram long-poll runner panicked; restarting with backoff");
+                }
+                Err(_) => {
+                    tracing::error!(binding = %binding_id, "Telegram long-poll supervision task panicked; restarting with backoff");
+                }
+            },
             Ok(RunningTelegramIngress::Webhook(config)) => {
                 match run_webhook_server_with_shutdown(config, std::future::pending::<()>()).await {
                     Ok(()) => {

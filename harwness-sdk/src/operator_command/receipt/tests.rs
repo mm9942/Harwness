@@ -19,14 +19,34 @@ fn managed_receipt_survives_a_restart_but_rejects_reenrollment_and_unscoped_impo
     let restored = OperatorCommandReceipt::parse(&token).expect("exact managed reference");
     assert_eq!(restored.token(), token);
     assert_eq!(restored.wire(), &wire);
-    assert_eq!(restored.require_source(&pins.clone().with_enrollment(first)), Ok(()));
-    assert_eq!(old.require_source(&scope), Err(OperatorCommandError::ForeignSource));
-    assert_eq!(restored.require_source(&pins), Err(OperatorCommandError::ForeignSource));
+    assert_eq!(
+        restored.require_source(&pins.clone().with_enrollment(first)),
+        Ok(())
+    );
+    assert_eq!(
+        old.require_source(&scope),
+        Err(OperatorCommandError::ForeignSource)
+    );
+    assert_eq!(
+        restored.require_source(&pins),
+        Err(OperatorCommandError::ForeignSource)
+    );
     let other = pins.with_enrollment(ContentDigest::of(b"new authority with the same keys"));
-    assert_eq!(restored.require_source(&other), Err(OperatorCommandError::ForeignSource));
-    for changed in ["0".repeat(64), "ab".repeat(33), "AB".repeat(32), String::new()] {
+    assert_eq!(
+        restored.require_source(&other),
+        Err(OperatorCommandError::ForeignSource)
+    );
+    for changed in [
+        "0".repeat(64),
+        "ab".repeat(33),
+        "AB".repeat(32),
+        String::new(),
+    ] {
         let invalid = token.replacen(&first.to_string(), &changed, 1);
-        assert!(matches!(OperatorCommandReceipt::parse(&invalid), Err(OperatorCommandError::Invalid)));
+        assert!(matches!(
+            OperatorCommandReceipt::parse(&invalid),
+            Err(OperatorCommandError::Invalid)
+        ));
     }
 }
 

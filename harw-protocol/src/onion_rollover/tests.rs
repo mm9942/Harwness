@@ -10,8 +10,14 @@ fn handover_selectors_require_one_canonical_digest() {
     assert_eq!(offer_query.and_then(handover_offer_id), Some(digest));
     assert_eq!(lineage_query.and_then(handover_lineage), Some(digest));
     assert_eq!(offer_query.and_then(handover_lineage), None);
-    assert_eq!(handover_lineage(&format!("after={}", "AB".repeat(32))), None);
-    assert_eq!(handover_offer_id(&format!("offer={}&after=0", "ab".repeat(32))), None);
+    assert_eq!(
+        handover_lineage(&format!("after={}", "AB".repeat(32))),
+        None
+    );
+    assert_eq!(
+        handover_offer_id(&format!("offer={}&after=0", "ab".repeat(32))),
+        None
+    );
 }
 
 #[test]

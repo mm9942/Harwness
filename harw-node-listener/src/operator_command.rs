@@ -7,13 +7,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use harw_node_transport::{owner_process_channel_binding_of, peer_of};
+use harw_protocol::dod::ApplicationEvent;
 use harw_protocol::fleet_process::{C1Origin, ProcessAdmission, ProcessAuthorizer, ProcessCurrent};
 use harw_protocol::operator_command::{
     Client, CommandSpec, MAX_CONTROL_BYTES, PATH, ProfileInfo, Receipt, Refusal, SUBPROTOCOL,
     Server, decode,
 };
 use harw_session_host::{ApplicationAudit, ConnectionId};
-use harw_protocol::dod::ApplicationEvent;
 use harw_session_ws::upgrade;
 use harw_terminal::operator_command::{
     OperatorCommandAccess, OperatorCommandIdentity, OperatorCommandRun, OperatorCommandService,
@@ -126,8 +126,11 @@ impl CommandRoute {
         let current_host = Arc::clone(&host);
         let (release_gate, owner_connection) = if requires_owner {
             let (gate, connection) = crate::owner_execution::gate(
-                Arc::clone(&host), port.identity().clone(), Arc::clone(&mapper),
-                scope.clone(), closed.clone(),
+                Arc::clone(&host),
+                port.identity().clone(),
+                Arc::clone(&mapper),
+                scope.clone(),
+                closed.clone(),
                 |mapper, identity| mapper.operator_command_identity_current(identity),
             );
             (Some(gate), Some(connection))
@@ -146,21 +149,26 @@ impl CommandRoute {
                 && mapper.operator_command_identity_current(port.identity())
         });
         let service = self.service;
-        let fleet = self.fleet.get().filter(|_| !requires_owner).cloned().map(|authorizer| FleetIngress {
-            authorizer,
-            origin: C1Origin {
-                tenant: tenant.clone(),
-                device: device.clone(),
-                node: peer_node.clone(),
-                fingerprint: key_fingerprint,
-            },
-            current: {
-                let current = current.clone();
-                let scope = scope.clone();
-                Arc::new(move || scope.current() && current())
-            },
-            target: service.node().clone(),
-        });
+        let fleet = self
+            .fleet
+            .get()
+            .filter(|_| !requires_owner)
+            .cloned()
+            .map(|authorizer| FleetIngress {
+                authorizer,
+                origin: C1Origin {
+                    tenant: tenant.clone(),
+                    device: device.clone(),
+                    node: peer_node.clone(),
+                    fingerprint: key_fingerprint,
+                },
+                current: {
+                    let current = current.clone();
+                    let scope = scope.clone();
+                    Arc::new(move || scope.current() && current())
+                },
+                target: service.node().clone(),
+            });
         let identity = OperatorCommandIdentity {
             tenant,
             device,
@@ -181,7 +189,9 @@ impl CommandRoute {
             } else {
                 service.admit(identity, current)
             }
-        }).await {
+        })
+        .await
+        {
             Ok(access) => access,
             Err(Refusal::Denied) => return status(StatusCode::FORBIDDEN, ""),
             Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE, ""),
@@ -476,7 +486,8 @@ async fn fleet_submit<S: AsyncRead + AsyncWrite + Unpin>(
         .offer(origin, profile, receipt.clone(), current.clone(), ready)
         .await?;
     let offer = ticket.offer();
-    if !current() || !ticket.current()
+    if !current()
+        || !ticket.current()
         || offer.placement.receipt != receipt
         || offer.placement.profile != spec.profile
         || offer.placement.profile_fingerprint != fingerprint
@@ -517,7 +528,10 @@ async fn fleet_submit<S: AsyncRead + AsyncWrite + Unpin>(
             ProcessAdmission::Fresh(permit) => {
                 blocking(move || {
                     access.submit_on_fleet_ingress(
-                        spec, receipt, &|| current() && permit.current(), permit.release_checks(),
+                        spec,
+                        receipt,
+                        &|| current() && permit.current(),
+                        permit.release_checks(),
                     )
                 })
                 .await

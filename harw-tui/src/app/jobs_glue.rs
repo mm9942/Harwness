@@ -135,7 +135,10 @@ fn work_driver_source(
     let runtime = app.runtime().filter(|runtime| {
         runtime.principal().kind() == harw_types::PrincipalKind::Human
             && runtime.job_store().is_some()
-            && runtime.operations().find_by_name("work_driver.status").is_some()
+            && runtime
+                .operations()
+                .find_by_name("work_driver.status")
+                .is_some()
     })?;
     Some((runtime, filter))
 }
@@ -160,7 +163,10 @@ pub(super) fn work_driver_line(activity: &WorkDriverActivity) -> String {
         line.push_str(&format!(" · round {round}"));
     }
     for detail in [
-        activity.reason.as_deref().or(activity.work_scope.as_deref()),
+        activity
+            .reason
+            .as_deref()
+            .or(activity.work_scope.as_deref()),
         activity.verification,
     ]
     .into_iter()
@@ -221,10 +227,10 @@ fn refresh_work_driver(app: &mut ChatApp) -> bool {
                 runtime.sandbox().workspace(),
                 |work_id| filter(store, work_id),
             )
-                .unwrap_or_else(|error| {
-                    tracing::debug!(%error, "could not refresh WorkDriver activity");
-                    None
-                })
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, "could not refresh WorkDriver activity");
+                None
+            })
         });
         let _ = send.send(activity);
     });
@@ -404,7 +410,9 @@ fn poll_scoped(app: &mut ChatApp) -> bool {
             auto_turn,
             "tui.jobs.root_note"
         );
-        if let Some(record) = harw_runtime::job_wiring::job_background_result(&notification, app.session_id()) {
+        if let Some(record) =
+            harw_runtime::job_wiring::job_background_result(&notification, app.session_id())
+        {
             enqueue_background_notice(app, record, auto_turn);
         }
     }

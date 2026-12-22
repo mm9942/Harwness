@@ -227,8 +227,8 @@ fn recover_ready_matching(
     let began = Instant::now();
     let window = Duration::from_secs(crate::job_worker::LEASE_TTL_SECONDS.unsigned_abs());
     for (expiry, observed, route) in interrupted {
-        let wait = Duration::try_from(expiry.duration_since(jiff::Timestamp::now()))
-            .unwrap_or_default();
+        let wait =
+            Duration::try_from(expiry.duration_since(jiff::Timestamp::now())).unwrap_or_default();
         if wait > window.saturating_sub(began.elapsed()) {
             continue;
         }
@@ -238,7 +238,9 @@ fn recover_ready_matching(
             .map_err(|error| error.to_string())?
             || require_launch_binding(&metadata, cwd, id).ok().as_ref() != Some(&route)
             || !eligible(id, route.as_deref())
-            || !jobs.reconcile_expired_exact(&observed).map_err(|error| error.to_string())?
+            || !jobs
+                .reconcile_expired_exact(&observed)
+                .map_err(|error| error.to_string())?
         {
             continue;
         }
@@ -286,9 +288,7 @@ fn prepare(jobs: &JobStore, cwd: &Path, work_id: &WorkId, personal: bool) -> Res
         }
     }
     metadata
-        .write_sidecar_checked::<StoreError>(LAUNCHES, work_id.as_str(), &binding, || {
-            Ok(())
-        })
+        .write_sidecar_checked::<StoreError>(LAUNCHES, work_id.as_str(), &binding, || Ok(()))
         .map_err(|error| error.to_string())
 }
 
@@ -389,7 +389,11 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
 }
 
 pub(crate) fn remaining_wall(record: &StoredJob) -> Duration {
-    let wall = record.job.budget.max_wall.unwrap_or(DEFAULT_WORK_DRIVER_WALL);
+    let wall = record
+        .job
+        .budget
+        .max_wall
+        .unwrap_or(DEFAULT_WORK_DRIVER_WALL);
     let elapsed = jiff::Timestamp::now().duration_since(record.submitted_at);
     Duration::try_from(wall.saturating_sub(elapsed.max(record.job.usage.wall))).unwrap_or_default()
 }
@@ -472,7 +476,7 @@ fn run_detached_claim(
     launch: DetachedLaunch,
     personal_route: Option<&[u8]>,
 ) -> Result<(), String> {
-    let options = JobWorkerOptions::for_profile(&home,&jobs)?;
+    let options = JobWorkerOptions::for_profile(&home, &jobs)?;
     harw_job_runtime::lanes::profile::read_limits_checked(jobs.root())
         .map_err(|error| error.to_string())?;
     let spec = crate::runtime_entry::runtime_spec(
@@ -625,12 +629,17 @@ pub(crate) fn personal_activity_route(
 /// lock, which the detached worker may hold throughout the run.
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) fn personal_activity_binding(
-    jobs: &JobStore, work_id: &WorkId,
+    jobs: &JobStore,
+    work_id: &WorkId,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     validate_proposal_id(work_id.as_str())?;
     let store = launch_store(jobs)?;
-    let read = |name| store.read_sidecar(name, work_id.as_str())
-        .map_err(|error| error.to_string())?.ok_or_else(|| "No approved personal WorkDriver launch.".to_owned());
+    let read = |name| {
+        store
+            .read_sidecar(name, work_id.as_str())
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "No approved personal WorkDriver launch.".to_owned())
+    };
     let origin = read(PERSONAL_ROUTES)?;
     let binding = read(LAUNCHES)?;
     if binding.len() != 64 || binding[32..] != ContentDigest::of(&origin).as_bytes()[..] {
@@ -772,11 +781,17 @@ pub(crate) fn released_pause(
         JobState::Ready
             if row.lease_epoch == fence
                 && row.revision == release.revision
-                && row.job.updated_at == release.approved_at => Some(release),
+                && row.job.updated_at == release.approved_at =>
+        {
+            Some(release)
+        }
         JobState::Running
             if row.lease_epoch == fence.checked_add(1)?
                 && row.revision > release.revision
-                && row.lease.as_ref()?.acquired_at >= release.approved_at => Some(release),
+                && row.lease.as_ref()?.acquired_at >= release.approved_at =>
+        {
+            Some(release)
+        }
         _ => None,
     }
 }
@@ -838,8 +853,8 @@ mod tests {
     };
     #[cfg(all(target_os = "linux", feature = "onion"))]
     use super::{
-        PERSONAL_ROUTES, bind_personal_route_in_profile, launch_store,
-        personal_activity_route, require_launch_binding, serve_can_claim,
+        PERSONAL_ROUTES, bind_personal_route_in_profile, launch_store, personal_activity_route,
+        require_launch_binding, serve_can_claim,
     };
     use crate::test_support::{TestError, TestResult, ctx, some_or};
     use harw_job_runtime::{Budget, Job, JobKind, JobScope, RetryPolicy, StoredJob};
@@ -913,8 +928,16 @@ mod tests {
         let reopened = JobStore::new(&root);
         assert!(ordinary_activity_matches(&reopened, &first, &work));
         assert!(!ordinary_activity_matches(&reopened, &second, &work));
-        assert!(reopened.prepared_local_work_driver(&work, &first).map_err(ctx("first"))?);
-        assert!(!reopened.prepared_local_work_driver(&work, &second).map_err(ctx("second"))?);
+        assert!(
+            reopened
+                .prepared_local_work_driver(&work, &first)
+                .map_err(ctx("first"))?
+        );
+        assert!(
+            !reopened
+                .prepared_local_work_driver(&work, &second)
+                .map_err(ctx("second"))?
+        );
         Ok(())
     }
 
@@ -1696,7 +1719,9 @@ mod tests {
                 launches += 1;
                 assert!(launches <= 2);
                 launch.check(&jobs, cwd, &row)?;
-                let claim = jobs.claim_exact(&row, &request()).map_err(|e| e.to_string())?;
+                let claim = jobs
+                    .claim_exact(&row, &request())
+                    .map_err(|e| e.to_string())?;
                 assert_eq!(claim.lease.epoch, row.lease_epoch + 1);
                 if launches == 1 {
                     pause(&claim, Some(&follow_up)).map_err(|e| e.to_string())?;
@@ -1711,8 +1736,12 @@ mod tests {
                 if let Some(release) = publishing.take() {
                     assert!(replace(&release).is_ok());
                 } else {
-                    let actor = ApprovalActor::Operator { id: "gateway".into() };
-                    let current = gateway.get(id).and_then(|row| gateway.work_driver_pause(&row));
+                    let actor = ApprovalActor::Operator {
+                        id: "gateway".into(),
+                    };
+                    let current = gateway
+                        .get(id)
+                        .and_then(|row| gateway.work_driver_pause(&row));
                     let Ok(Some(current)) = current else {
                         return;
                     };

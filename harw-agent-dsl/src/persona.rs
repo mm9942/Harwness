@@ -42,9 +42,11 @@ impl TryFrom<PersonaSections> for PersonaDefinition {
             optional_label("identity.gender", &identity.gender)?;
             labels("identity.pronouns", &identity.pronouns)?;
             optional_label("identity.form_of_address", &identity.form_of_address)?;
-            if identity.self_description.as_deref().is_some_and(|text| {
-                !safe_text(text, MAX_DESCRIPTION_CHARS)
-            }) {
+            if identity
+                .self_description
+                .as_deref()
+                .is_some_and(|text| !safe_text(text, MAX_DESCRIPTION_CHARS))
+            {
                 return Err(PersonaError::Text("identity.self_description"));
             }
             if let Some(age) = &identity.age {
@@ -55,12 +57,21 @@ impl TryFrom<PersonaSections> for PersonaDefinition {
             labels("personality.traits", &personality.traits)?;
             labels("personality.interests", &personality.interests)?;
             optional_label("personality.humor", &personality.humor)?;
-            optional_label("personality.communication_style", &personality.communication_style)?;
+            optional_label(
+                "personality.communication_style",
+                &personality.communication_style,
+            )?;
         }
         if let Some(interaction) = &sections.interaction {
-            optional_label("interaction.relationship_style", &interaction.relationship_style)?;
+            optional_label(
+                "interaction.relationship_style",
+                &interaction.relationship_style,
+            )?;
             optional_label("interaction.language", &interaction.language)?;
-            optional_label("interaction.user_form_of_address", &interaction.user_form_of_address)?;
+            optional_label(
+                "interaction.user_form_of_address",
+                &interaction.user_form_of_address,
+            )?;
         }
         if let Some(evolution) = &sections.evolution {
             let has_allowlist = !evolution.automatic_fields.is_empty();
@@ -243,10 +254,17 @@ impl PersonaAge {
         }
         let (start, annual, rule) = match self {
             Self::Unspecified {} | Self::Fixed { .. } => return None,
-            Self::BirthDate { birth_date, leap_day, .. } => {
-                (*birth_date, MonthDay::of(birth_date.0), *leap_day)
-            }
-            Self::Anchored { as_of_local_date, birthday, leap_day, .. } => (
+            Self::BirthDate {
+                birth_date,
+                leap_day,
+                ..
+            } => (*birth_date, MonthDay::of(birth_date.0), *leap_day),
+            Self::Anchored {
+                as_of_local_date,
+                birthday,
+                leap_day,
+                ..
+            } => (
                 *as_of_local_date,
                 birthday.unwrap_or_else(|| MonthDay::of(as_of_local_date.0)),
                 *leap_day,
@@ -266,7 +284,9 @@ impl PersonaAge {
             Self::Unspecified {} => return None,
             Self::Fixed { years } => return Some(*years),
             Self::BirthDate {
-                birth_date, leap_day, ..
+                birth_date,
+                leap_day,
+                ..
             } => elapsed_years(birth_date.0, current, MonthDay::of(birth_date.0), *leap_day)?,
             Self::Anchored {
                 years,
@@ -379,7 +399,13 @@ impl PersonaDate {
 
 impl fmt::Display for PersonaDate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:04}-{:02}-{:02}", self.0.year(), self.0.month() as u8, self.0.day())
+        write!(
+            f,
+            "{:04}-{:02}-{:02}",
+            self.0.year(),
+            self.0.month() as u8,
+            self.0.day()
+        )
     }
 }
 
@@ -400,9 +426,9 @@ impl<'de> Deserialize<'de> for PersonaDate {
         match DateInput::deserialize(deserializer)? {
             DateInput::Text(text) => Self::parse(&text),
             DateInput::Toml(value) => match (value.date, value.time, value.offset) {
-                (Some(date), None, None) => Self::from_calendar_date(
-                    i32::from(date.year), date.month, date.day,
-                ),
+                (Some(date), None, None) => {
+                    Self::from_calendar_date(i32::from(date.year), date.month, date.day)
+                }
                 _ => Err(PersonaError::Date),
             },
         }
@@ -422,10 +448,13 @@ fn validate_years(years: u16) -> Result<(), PersonaError> {
 fn validate_timezone(zone: &str) -> Result<(), PersonaError> {
     if zone.len() > MAX_TIMEZONE_BYTES
         || !zone.split('/').all(|segment| {
-            segment.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && segment.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+')
-                })
+            segment
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+'))
         })
     {
         return Err(PersonaError::Timezone);
@@ -434,7 +463,10 @@ fn validate_timezone(zone: &str) -> Result<(), PersonaError> {
 }
 
 fn optional_label(field: &'static str, text: &Option<String>) -> Result<(), PersonaError> {
-    if text.as_deref().is_some_and(|text| !safe_text(text, MAX_LABEL_CHARS)) {
+    if text
+        .as_deref()
+        .is_some_and(|text| !safe_text(text, MAX_LABEL_CHARS))
+    {
         return Err(PersonaError::Text(field));
     }
     Ok(())
@@ -445,7 +477,10 @@ fn labels(field: &'static str, text: &[String]) -> Result<(), PersonaError> {
         return Err(PersonaError::List(field));
     }
     let mut distinct = BTreeSet::new();
-    if text.iter().any(|label| !safe_text(label, MAX_LABEL_CHARS) || !distinct.insert(label)) {
+    if text
+        .iter()
+        .any(|label| !safe_text(label, MAX_LABEL_CHARS) || !distinct.insert(label))
+    {
         return Err(PersonaError::List(field));
     }
     Ok(())
@@ -479,11 +514,20 @@ impl fmt::Display for PersonaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text(field) => write!(f, "{field} must be bounded, nonempty safe text"),
-            Self::List(field) => write!(f, "{field} must contain at most {MAX_LABELS} distinct safe labels"),
-            Self::Date => f.write_str("persona date must be a valid Gregorian date in years 0001 to 9999"),
+            Self::List(field) => write!(
+                f,
+                "{field} must contain at most {MAX_LABELS} distinct safe labels"
+            ),
+            Self::Date => {
+                f.write_str("persona date must be a valid Gregorian date in years 0001 to 9999")
+            }
             Self::Age => write!(f, "persona age must be between 0 and {MAX_AGE_YEARS}"),
-            Self::Timezone => f.write_str("persona calendar requires a bounded timezone identifier"),
-            Self::Evolution => f.write_str("automatic persona evolution requires a nonempty distinct allow-list"),
+            Self::Timezone => {
+                f.write_str("persona calendar requires a bounded timezone identifier")
+            }
+            Self::Evolution => {
+                f.write_str("automatic persona evolution requires a nonempty distinct allow-list")
+            }
         }
     }
 }

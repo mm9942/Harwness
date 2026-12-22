@@ -1035,7 +1035,9 @@ pub enum ManualCloudWorkCommandV1 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManualCloudWorkReplyV1 {
-    Created { session: SessionSummary },
+    Created {
+        session: SessionSummary,
+    },
     /// No durable intent in this exact scope; never implies the client should re-submit.
     Missing,
     /// Intent exists, but its original target cannot be confirmed; never create a replacement.
@@ -1060,7 +1062,10 @@ pub const DISPLAYED_FORK_MAX_ROWS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DisplayedForkRoleV1 { User, Assistant }
+pub enum DisplayedForkRoleV1 {
+    User,
+    Assistant,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1083,15 +1088,29 @@ pub struct DisplayedForkV1 {
 }
 
 /// Canonical encoding shared by the phone projection and host verifier.
-pub fn displayed_fork_body_v1(text: &str, media: &[crate::MediaRef]) -> Result<Vec<u8>, serde_json::Error> {
+pub fn displayed_fork_body_v1(
+    text: &str,
+    media: &[crate::MediaRef],
+) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&("harw/displayed-fork-body/v1", text, media))
 }
 
 /// Body proof for a displayed row with original-file attachments. Rows without
 /// files preserve their historical digest across client versions.
-pub fn displayed_fork_body_with_files_v1(text: &str, media: &[crate::MediaRef], files: &[SessionFileRef]) -> Result<Vec<u8>, serde_json::Error> {
-    if files.is_empty() { return displayed_fork_body_v1(text, media); }
-    serde_json::to_vec(&("harw/displayed-fork-body/session-files/v1", text, media, files))
+pub fn displayed_fork_body_with_files_v1(
+    text: &str,
+    media: &[crate::MediaRef],
+    files: &[SessionFileRef],
+) -> Result<Vec<u8>, serde_json::Error> {
+    if files.is_empty() {
+        return displayed_fork_body_v1(text, media);
+    }
+    serde_json::to_vec(&(
+        "harw/displayed-fork-body/session-files/v1",
+        text,
+        media,
+        files,
+    ))
 }
 
 /// Default number of durable items sent on an attach without a cursor.
@@ -1276,7 +1295,9 @@ pub struct ArchivedDisplayedPrefixV1 {
     pub digest: [u8; 32],
 }
 
-pub fn archived_displayed_prefix_v1(rows: &[DisplayedForkRowV1]) -> Result<Vec<u8>, serde_json::Error> {
+pub fn archived_displayed_prefix_v1(
+    rows: &[DisplayedForkRowV1],
+) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&("harw/archived-displayed-fork-prefix/v1", rows))
 }
 
@@ -1417,8 +1438,13 @@ pub const MEDIA_PREVIEW_MAX_BYTES: usize = 7 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionMediaSourceV1 {
-    Canonical { item_id: harw_types::ItemId },
-    Archive { checkpoint_id: String, row: ArchiveRowLocatorV1 },
+    Canonical {
+        item_id: harw_types::ItemId,
+    },
+    Archive {
+        checkpoint_id: String,
+        row: ArchiveRowLocatorV1,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1475,7 +1501,10 @@ pub fn exact_rewrite_item_id(
         material.extend_from_slice(&(value.len() as u64).to_be_bytes());
         material.extend_from_slice(value.as_bytes());
     }
-    harw_types::ItemId::from_str(format!("rewrite-{}", harw_types::ContentDigest::of(&material)))
+    harw_types::ItemId::from_str(format!(
+        "rewrite-{}",
+        harw_types::ContentDigest::of(&material)
+    ))
 }
 
 /// Most images one `turn.submit` may carry.
@@ -2812,10 +2841,22 @@ mod tests {
             "opt-in page request",
         )?;
         assert!(opted.include_dreams);
-        assert!(serde_json::from_str::<PageParams>(r#"{"include_dreams":true,"tenant":"test"}"#).is_err());
-        assert_eq!(ctx(serde_json::to_value(SessionRowPurpose::Dream), "Dream purpose")?, "dream");
+        assert!(
+            serde_json::from_str::<PageParams>(r#"{"include_dreams":true,"tenant":"test"}"#)
+                .is_err()
+        );
         assert_eq!(
-            ctx(serde_json::from_str::<SessionRowPurpose>(r#""future_purpose""#), "future purpose")?,
+            ctx(
+                serde_json::to_value(SessionRowPurpose::Dream),
+                "Dream purpose"
+            )?,
+            "dream"
+        );
+        assert_eq!(
+            ctx(
+                serde_json::from_str::<SessionRowPurpose>(r#""future_purpose""#),
+                "future purpose"
+            )?,
             SessionRowPurpose::Unknown,
         );
         Ok(())
@@ -2825,14 +2866,23 @@ mod tests {
     fn system_page_flag_is_strict_and_wire_compatible_by_default() -> TestResult {
         let default = ctx(serde_json::to_value(PageParams::default()), "default page")?;
         assert!(default.get("include_system").is_none());
-        let system: PageParams = ctx(serde_json::from_str(r#"{"include_system":true}"#), "System page")?;
+        let system: PageParams = ctx(
+            serde_json::from_str(r#"{"include_system":true}"#),
+            "System page",
+        )?;
         assert!(system.include_system && !system.include_dreams);
-        assert!(serde_json::from_str::<PageParams>(r#"{"include_system":true,"scope":"other"}"#).is_err());
+        assert!(
+            serde_json::from_str::<PageParams>(r#"{"include_system":true,"scope":"other"}"#)
+                .is_err()
+        );
         for (purpose, tag) in [
             (SessionRowPurpose::Dream, "dream"),
             (SessionRowPurpose::Diary, "diary"),
             (SessionRowPurpose::Ledger, "ledger"),
-            (SessionRowPurpose::MemoryReconciliation, "memory_reconciliation"),
+            (
+                SessionRowPurpose::MemoryReconciliation,
+                "memory_reconciliation",
+            ),
             (SessionRowPurpose::AutomaticWorkbench, "automatic_workbench"),
         ] {
             assert_eq!(ctx(serde_json::to_value(purpose), "System tag")?, tag);
@@ -3149,7 +3199,6 @@ mod tests {
     }
 }
 
-
 /// No target, source history, attachments or permissions in Assistant requests.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -3182,9 +3231,16 @@ pub struct CloudAssistantModelSubmitV1 {
 /// model ID may itself contain slashes.
 #[must_use]
 pub fn valid_cloud_assistant_model_route(value: &str) -> bool {
-    let Some((provider, model)) = value.split_once('/') else { return false; };
-    !provider.is_empty() && provider.len() <= 128 && !model.is_empty() && value.len() <= 384
-        && provider.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    let Some((provider, model)) = value.split_once('/') else {
+        return false;
+    };
+    !provider.is_empty()
+        && provider.len() <= 128
+        && !model.is_empty()
+        && value.len() <= 384
+        && provider
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         && model.bytes().all(|b| b.is_ascii_graphic() && b != b',')
 }
 
@@ -3219,10 +3275,17 @@ pub enum CloudAssistantSharedCommandV1 {
     Status,
     Provision,
     RequestJoin,
-    Approve { request_id: String },
-    WithdrawOrRemove { request_id: String },
+    Approve {
+        request_id: String,
+    },
+    WithdrawOrRemove {
+        request_id: String,
+    },
     RevokeRoom,
-    Submit { client_message_id: String, text: String },
+    Submit {
+        client_message_id: String,
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

@@ -13,9 +13,9 @@ mod storage;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::simulate_receipt_loss;
-#[cfg(test)]
 pub(crate) use remote::fixture as remote_fixture;
+#[cfg(test)]
+pub(crate) use tests::simulate_receipt_loss;
 
 use std::{fs::File, path::Path};
 
@@ -35,10 +35,10 @@ use crate::{
 
 pub(crate) use calendar::CalendarContact;
 pub(crate) use driver::tick;
-pub(crate) use remote::install;
 use inbox::Kind;
 pub(crate) use inbox::{enqueue_reminder, withdraw_reminder};
 use policy::{Outbox, State, Suppression, Timing, Topic};
+pub(crate) use remote::install;
 use storage::{Transaction, invalid};
 
 #[derive(Args, Debug)]

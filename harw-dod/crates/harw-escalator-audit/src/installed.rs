@@ -5,8 +5,8 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::time::Duration;
 
-use harw_fsutil::{OpenMode, open_beneath, open_dir_at, open_dir_nofollow, same_file_at};
 use harw_dod_warden_proto::{FreezeReceipt, TimedFreezeStatus, WardenAction};
+use harw_fsutil::{OpenMode, open_beneath, open_dir_at, open_dir_nofollow, same_file_at};
 use harw_types::dod_audit::{
     DEFENSE_AUDIT_DIR, DEFENSE_AUDIT_FILE, DefenseAudit, DefenseOutcome, MAX_DEFENSE_AUDIT_BYTES,
     TimedHoldReadback,
@@ -63,10 +63,7 @@ pub struct AuditPublisher<'owner> {
 impl<'owner> AuditPublisher<'owner> {
     /// Attach to the installed journal using the service's lock descriptor.
     /// Keep the existing owner lock alive throughout the session.
-    pub fn attach_active_owner(
-        state: &'owner File,
-        owner_lock: &'owner File,
-    ) -> io::Result<Self> {
+    pub fn attach_active_owner(state: &'owner File, owner_lock: &'owner File) -> io::Result<Self> {
         Self::attach(Installation::open()?, state, owner_lock)
     }
 
@@ -91,7 +88,9 @@ impl<'owner> AuditPublisher<'owner> {
         let report = self.journal.snapshot()?;
         self.confirm_current()?;
         if directory_stamp(self.state)? != initial_stamp {
-            return Err(io::Error::other("Escalator journal changed during audit publication"));
+            return Err(io::Error::other(
+                "Escalator journal changed during audit publication",
+            ));
         }
         write_report(&self.installation.output, &report)
     }
@@ -119,12 +118,19 @@ impl<'owner> AuditPublisher<'owner> {
             entries.partition_point(|(name, _)| name.as_str() <= previous)
         });
         let held = |entry: &crate::journal::Entry| {
-            matches!(&entry.authorization.action, WardenAction::FreezeCgroup { .. })
-                && !entry.hold_settled
-                && matches!(entry.outcome, DefenseOutcome::ObservedFrozen | DefenseOutcome::RecordedExecution)
+            matches!(
+                &entry.authorization.action,
+                WardenAction::FreezeCgroup { .. }
+            ) && !entry.hold_settled
+                && matches!(
+                    entry.outcome,
+                    DefenseOutcome::ObservedFrozen | DefenseOutcome::RecordedExecution
+                )
         };
         let newest = if active {
-            entries.iter().filter(|(_, entry)| held(entry))
+            entries
+                .iter()
+                .filter(|(_, entry)| held(entry))
                 .max_by_key(|(_, entry)| entry.authorization.issued_at)
         } else {
             None
@@ -153,22 +159,24 @@ impl<'owner> AuditPublisher<'owner> {
         Ok(changed)
     }
 
-    fn refresh(&self, name: &str, entry: &crate::journal::Entry, has_hold: bool) -> io::Result<bool> {
+    fn refresh(
+        &self,
+        name: &str,
+        entry: &crate::journal::Entry,
+        has_hold: bool,
+    ) -> io::Result<bool> {
         let (outcome, settled) = self.reconciled(entry, has_hold);
         if outcome == entry.outcome && settled == entry.hold_settled {
             return Ok(false);
         }
         self.confirm_current()?;
-        self.journal.record_reconciliation(name, entry, outcome, settled)?;
+        self.journal
+            .record_reconciliation(name, entry, outcome, settled)?;
         Ok(true)
     }
 
-    fn reconciled(
-        &self,
-        entry: &crate::journal::Entry,
-        has_hold: bool,
-    ) -> (DefenseOutcome, bool) {
-        use crate::warden_receipts::{WardenReceipts, ReceiptResponse};
+    fn reconciled(&self, entry: &crate::journal::Entry, has_hold: bool) -> (DefenseOutcome, bool) {
+        use crate::warden_receipts::{ReceiptResponse, WardenReceipts};
         let warden = || -> io::Result<WardenReceipts> {
             let uid = installed_uid(&self.installation.root, "harw-warden")?;
             if uid == 0 || uid == self.installation.uid {
@@ -182,8 +190,12 @@ impl<'owner> AuditPublisher<'owner> {
                 DefenseOutcome::Denied
             } else {
                 match warden().and_then(|peer| peer.receipt(entry.authorization.clone())) {
-                    Ok(ReceiptResponse::Report(FreezeReceipt::Executed)) => DefenseOutcome::RecordedExecution,
-                    Ok(ReceiptResponse::Report(FreezeReceipt::Failed)) => DefenseOutcome::RecordedFailure,
+                    Ok(ReceiptResponse::Report(FreezeReceipt::Executed)) => {
+                        DefenseOutcome::RecordedExecution
+                    }
+                    Ok(ReceiptResponse::Report(FreezeReceipt::Failed)) => {
+                        DefenseOutcome::RecordedFailure
+                    }
                     _ => DefenseOutcome::Unresolved,
                 }
             };
@@ -210,9 +222,14 @@ impl<'owner> AuditPublisher<'owner> {
         } else {
             let _ = unlinkat(output, slot.as_str(), AtFlags::empty());
         }
-        let settled = matches!(status, Ok(ReceiptResponse::Report(
-            TimedFreezeStatus::Released | TimedFreezeStatus::Dropped | TimedFreezeStatus::Settled
-        )));
+        let settled = matches!(
+            status,
+            Ok(ReceiptResponse::Report(
+                TimedFreezeStatus::Released
+                    | TimedFreezeStatus::Dropped
+                    | TimedFreezeStatus::Settled
+            ))
+        );
         (entry.outcome, entry.hold_settled || settled)
     }
 
@@ -237,7 +254,10 @@ impl Installation {
         let root = File::from(open_dir_nofollow(Path::new("/"))?);
         check_root(&root)?;
         let uid = rustix::process::geteuid().as_raw();
-        if uid == 0 || uid != rustix::process::getuid().as_raw() || uid != installed_uid(&root, ACCOUNT)? {
+        if uid == 0
+            || uid != rustix::process::getuid().as_raw()
+            || uid != installed_uid(&root, ACCOUNT)?
+        {
             return Err(refused());
         }
         let var = root_dir(&root, "var")?;
@@ -245,11 +265,25 @@ impl Installation {
         let run = root_dir(&root, "run")?;
         let output_parent = root_dir(&run, ACCOUNT)?;
         let output = open_dir_at(output_parent.as_fd(), output_leaf()?)?;
-        Ok(Self { uid, root, var, state_parent, run, output_parent, output })
+        Ok(Self {
+            uid,
+            root,
+            var,
+            state_parent,
+            run,
+            output_parent,
+            output,
+        })
     }
 
     fn confirm_paths(&self, state: &File) -> io::Result<()> {
-        for dir in [&self.root, &self.var, &self.state_parent, &self.run, &self.output_parent] {
+        for dir in [
+            &self.root,
+            &self.var,
+            &self.state_parent,
+            &self.run,
+            &self.output_parent,
+        ] {
             check_root(dir)?;
         }
         let meta = self.output.metadata()?;
@@ -269,7 +303,9 @@ impl Installation {
 }
 
 fn output_leaf() -> io::Result<&'static Path> {
-    let leaf = Path::new(DEFENSE_AUDIT_DIR).file_name().ok_or_else(refused)?;
+    let leaf = Path::new(DEFENSE_AUDIT_DIR)
+        .file_name()
+        .ok_or_else(refused)?;
     Ok(Path::new(leaf))
 }
 
@@ -298,7 +334,8 @@ fn installed_uid(root: &File, account_name: &str) -> io::Result<u32> {
     let file = open_beneath(etc.as_fd(), name, OpenMode::read_only())?;
     check_root(&file)?;
     let mut passwd = String::new();
-    file.take(MAX_PASSWD_BYTES + 1).read_to_string(&mut passwd)?;
+    file.take(MAX_PASSWD_BYTES + 1)
+        .read_to_string(&mut passwd)?;
     if passwd.len() as u64 > MAX_PASSWD_BYTES {
         return Err(refused());
     }
@@ -310,7 +347,11 @@ fn installed_uid(root: &File, account_name: &str) -> io::Result<u32> {
     if accounts.next().is_some() {
         return Err(refused());
     }
-    account.split(':').nth(1).and_then(|uid| uid.parse().ok()).ok_or_else(refused)
+    account
+        .split(':')
+        .nth(1)
+        .and_then(|uid| uid.parse().ok())
+        .ok_or_else(refused)
 }
 
 fn write_report(directory: &File, report: &DefenseAudit) -> io::Result<()> {
@@ -346,5 +387,8 @@ fn write_projection(directory: &File, name: &str, temporary: &str, bytes: &[u8])
 }
 
 fn refused() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, "Escalator audit installation refused")
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Escalator audit installation refused",
+    )
 }

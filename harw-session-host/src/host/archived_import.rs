@@ -142,7 +142,11 @@ impl HostConnection {
 
     // Direct Fork also supported an attached read-only profile-view source.
     // This does not adopt it or grant archive/checkpoint authority.
-    fn fork_source_scope(&self, id: &SessionId, allow_profile_view: bool) -> Result<ArchiveSourceScope, HostError> {
+    fn fork_source_scope(
+        &self,
+        id: &SessionId,
+        allow_profile_view: bool,
+    ) -> Result<ArchiveSourceScope, HostError> {
         self.granted()?;
         if self.host.is_draining() || self.identity.agent.is_some() {
             return Err(HostError::Denied(
@@ -153,7 +157,9 @@ impl HostConnection {
         let source = self.observed_slot(id)?;
         let (tenant, generation, owner) = {
             let state = source.lock()?;
-            if (!allow_profile_view && state.ephemeral) || state.record.tenant != self.identity.tenant {
+            if (!allow_profile_view && state.ephemeral)
+                || state.record.tenant != self.identity.tenant
+            {
                 return Err(HostError::NotFound);
             }
             (

@@ -35,9 +35,9 @@ impl AssistantSubmitStatusRequest {
     pub fn validate(&self) -> Result<(), UiaProtocolError> {
         self.instance.validate()?;
         if !valid_request_id(&self.request_id)
-            || self.historical.is_some_and(|witness| {
-                witness.original_epoch >= self.instance.coordinator.epoch
-            })
+            || self
+                .historical
+                .is_some_and(|witness| witness.original_epoch >= self.instance.coordinator.epoch)
         {
             return Err(UiaProtocolError::Submit);
         }
@@ -52,8 +52,13 @@ pub enum AssistantSubmitStatus {
     /// This snapshot did not confirm the user's record. The original turn
     /// might still be running, so this never authorizes another submission.
     Unknown,
-    UserCommitted { user_message: ItemId },
-    Completed { user_message: ItemId, assistant_message: ItemId },
+    UserCommitted {
+        user_message: ItemId,
+    },
+    Completed {
+        user_message: ItemId,
+        assistant_message: ItemId,
+    },
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -76,7 +81,10 @@ impl AssistantSubmitStatusReply {
         let status_is_valid = match &self.status {
             AssistantSubmitStatus::Unknown => true,
             AssistantSubmitStatus::UserCommitted { user_message } => valid_item(user_message),
-            AssistantSubmitStatus::Completed { user_message, assistant_message } => {
+            AssistantSubmitStatus::Completed {
+                user_message,
+                assistant_message,
+            } => {
                 user_message != assistant_message
                     && valid_item(user_message)
                     && valid_item(assistant_message)

@@ -53,9 +53,9 @@ mod approval;
 #[cfg(feature = "onion")]
 mod assistant_activity;
 #[cfg(feature = "onion")]
-mod assistant_conversation;
-#[cfg(feature = "onion")]
 mod assistant_artifact;
+#[cfg(feature = "onion")]
+mod assistant_conversation;
 #[cfg(feature = "onion")]
 mod assistant_cycle_start;
 #[cfg(feature = "onion")]
@@ -72,10 +72,10 @@ mod deployment;
 mod dod;
 mod error;
 mod event;
-mod harwness;
-mod ids;
 #[cfg(all(unix, feature = "fleet"))]
 pub mod fleet;
+mod harwness;
+mod ids;
 mod media;
 mod session;
 mod tool;
@@ -85,6 +85,8 @@ mod uia_selection;
 mod agent_tools;
 #[cfg(feature = "remote")]
 mod node_credentials;
+#[cfg(feature = "operator-command")]
+mod operator_command;
 #[cfg(feature = "remote")]
 mod remote;
 #[cfg(feature = "remote")]
@@ -101,8 +103,6 @@ mod remote_workspace;
 mod rollover;
 #[cfg(feature = "onion")]
 mod rollover_error;
-#[cfg(feature = "operator-command")]
-mod operator_command;
 #[cfg(feature = "operator-command")]
 pub use operator_command::{
     OperatorCommandChannel, OperatorCommandClient, OperatorCommandConnection, OperatorCommandError,
@@ -130,62 +130,27 @@ pub use assistant_activity::{
     MAX_ASSISTANT_ACTIVITY_REFERENCE_BYTES,
 };
 #[cfg(feature = "onion")]
+pub use assistant_artifact::{AssistantArtifactDraft, AssistantArtifactKind};
+#[cfg(feature = "onion")]
 pub use assistant_conversation::{
-    AssistantConversation, AssistantConversationObservation, AssistantConversationPage, AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
+    AssistantConversation, AssistantConversationObservation, AssistantConversationPage,
+    AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 #[cfg(feature = "onion")]
 pub use assistant_cycle_start::AssistantCycleConfirmation;
 #[cfg(feature = "onion")]
-pub use harw_protocol::uia::{AssistantCycleOffer, AssistantCycleStartReply, AssistantCycleStartState};
-#[cfg(feature = "onion")]
 pub use assistant_history::{
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryObservation, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
-    AssistantHistoryPartCursor, AssistantHistoryReader, AssistantHistoryRole, AssistantHistoryVisit,
-    MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryObservation,
+    AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
+    AssistantHistoryPartCursor, AssistantHistoryReader, AssistantHistoryRole,
+    AssistantHistoryVisit, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
 };
 #[cfg(feature = "onion")]
 pub use assistant_presentation::{AssistantPresentationClient, DodReader, EndpointVisit};
 #[cfg(feature = "onion")]
-pub use assistant_artifact::{AssistantArtifactDraft, AssistantArtifactKind};
-#[cfg(feature = "onion")]
-pub use harw_protocol::endpoint::{
-    CaptureState, DiagnosticDomain, DiagnosticEvent, DiagnosticOperation, DiagnosticResult, DiagnosticStage,
-    DiagnosticViewer, EndpointDescriptor, EndpointKind, EndpointRef,
-};
-#[cfg(feature = "onion")]
-pub use harw_protocol::uia::{
-    ASSISTANT_LEARNING_MAX_ROWS, AssistantLearningAction, AssistantLearningField,
-    AssistantLearningProposal, AssistantLearningReply, AssistantLearningRequest,
-    AssistantLearningResult, AssistantLearningScope, AssistantLearningValue,
-    AssistantOperatorRoute, AssistantRouteInput, AssistantRouteStatus,
-    ASSISTANT_OUTREACH_MAX_CONTACTS, ASSISTANT_OUTREACH_PAUSE_HOURS, ASSISTANT_OUTREACH_REVIEW_SECS,
-    AssistantOutreachAction, AssistantOutreachChange, AssistantOutreachContact, AssistantOutreachReply,
-    AssistantOutreachRequest, AssistantOutreachResult,
-    AssistantModelChoice, AssistantInboxReply, AssistantPermissionsReply, AssistantPersonaRevisionReply, AssistantSettingsReply,
-    AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupReply,
-    ASSISTANT_PLANNING_PAGE, ASSISTANT_PLANNING_REVIEW_SECS, ASSISTANT_PLANNING_TEXT_BYTES,
-    AssistantGoalRow, AssistantPlanRow, AssistantPlanningAction, AssistantPlanningChange,
-    AssistantPlanningReply, AssistantPlanningRequest, AssistantPlanningResult, AssistantTaskRow,
-    ASSISTANT_SCHEDULING_PAGE, ASSISTANT_SCHEDULING_REVIEW_SECS, ASSISTANT_REMINDER_BYTES,
-    AssistantScheduleChange, AssistantSchedulingAction, AssistantSchedulingReply,
-    AssistantSchedulingRequest, AssistantSchedulingResult,
-    ASSISTANT_NOTE_BYTES, ASSISTANT_WORKBENCH_PAGE, AssistantNoteAuthor, AssistantNoteRow,
-    AssistantNoteSuggestion,
-    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryReply,
-    AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRight, AssistantMemoryRow,
-    AssistantMemorySource,
-    AssistantScheduleKind, AssistantScheduleRow, AssistantScheduleStatus,
-    AssistantWorkbenchAction, AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult,
-    AssistantLifecycleAction, AssistantLifecycleChange, AssistantLifecycleReply, AssistantLifecycleRequest,
-};
-#[cfg(feature = "onion")]
-pub use assistant_submit_receipt::{AssistantSubmitIntent, AssistantSubmitReceipt, AssistantSubmitStatus};
-pub use harw_protocol::uia::{
-    AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,
-    AssistantInstanceRef, AssistantOwnerWorkReference, AssistantPresentationSnapshot,
-    AssistantScope, CoordinatorRef, DefinitionRef, DiscoveryCursor, DiscoveryLimit, DiscoveryPage,
-    DiscoveryRequest, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES, UiaProtocolError,
+pub use assistant_submit_receipt::{
+    AssistantSubmitIntent, AssistantSubmitReceipt, AssistantSubmitStatus,
 };
 pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
 #[cfg(feature = "cloud-files")]
@@ -197,13 +162,56 @@ pub use cloud_files::{
 pub use deployment::{DeploymentProfile, TransportProfile};
 #[cfg(feature = "onion")]
 pub use dod::{
-    AssignedIncident, AssignmentAdvice, DodAssignmentOverview, DodOverviewSource,
-    DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDefenseAuditState, DodDisposition, DodError, DodFinding,
-    DodInbox, DodPageCursor, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor,
-    DodSnapshot, DodSourceIdentity, DodVerdict, DodWakeState,
+    AssignedIncident, AssignmentAdvice, DodAnswerIntent, DodAssignmentOverview, DodChoice,
+    DodClient, DodCoverage, DodDefenseAuditState, DodDisposition, DodError, DodFinding, DodInbox,
+    DodOverviewSource, DodPageCursor, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery,
+    DodSensor, DodSnapshot, DodSourceIdentity, DodVerdict, DodWakeState,
 };
 pub use error::{Result, SdkError};
-pub use event::{BackgroundResultOrigin, EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage};
+pub use event::{
+    BackgroundResultOrigin, EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage,
+};
+#[cfg(feature = "onion")]
+pub use harw_protocol::endpoint::{
+    CaptureState, DiagnosticDomain, DiagnosticEvent, DiagnosticOperation, DiagnosticResult,
+    DiagnosticStage, DiagnosticViewer, EndpointDescriptor, EndpointKind, EndpointRef,
+};
+#[cfg(feature = "onion")]
+pub use harw_protocol::uia::{
+    ASSISTANT_LEARNING_MAX_ROWS, ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE,
+    ASSISTANT_NOTE_BYTES, ASSISTANT_OUTREACH_MAX_CONTACTS, ASSISTANT_OUTREACH_PAUSE_HOURS,
+    ASSISTANT_OUTREACH_REVIEW_SECS, ASSISTANT_PLANNING_PAGE, ASSISTANT_PLANNING_REVIEW_SECS,
+    ASSISTANT_PLANNING_TEXT_BYTES, ASSISTANT_REMINDER_BYTES, ASSISTANT_SCHEDULING_PAGE,
+    ASSISTANT_SCHEDULING_REVIEW_SECS, ASSISTANT_WORKBENCH_PAGE, AssistantGoalRow,
+    AssistantInboxReply, AssistantLearningAction, AssistantLearningField,
+    AssistantLearningProposal, AssistantLearningReply, AssistantLearningRequest,
+    AssistantLearningResult, AssistantLearningScope, AssistantLearningValue,
+    AssistantLifecycleAction, AssistantLifecycleChange, AssistantLifecycleReply,
+    AssistantLifecycleRequest, AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryReply,
+    AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRight, AssistantMemoryRow,
+    AssistantMemorySource, AssistantModelChoice, AssistantNoteAuthor, AssistantNoteRow,
+    AssistantNoteSuggestion, AssistantOperatorRoute, AssistantOutreachAction,
+    AssistantOutreachChange, AssistantOutreachContact, AssistantOutreachReply,
+    AssistantOutreachRequest, AssistantOutreachResult, AssistantPermissionsReply,
+    AssistantPersonaRevisionReply, AssistantPlanRow, AssistantPlanningAction,
+    AssistantPlanningChange, AssistantPlanningReply, AssistantPlanningRequest,
+    AssistantPlanningResult, AssistantRouteInput, AssistantRouteStatus, AssistantScheduleChange,
+    AssistantScheduleKind, AssistantScheduleRow, AssistantScheduleStatus,
+    AssistantSchedulingAction, AssistantSchedulingReply, AssistantSchedulingRequest,
+    AssistantSchedulingResult, AssistantSettingsReply, AssistantSetupHandoff, AssistantSetupHealth,
+    AssistantSetupReply, AssistantTaskRow, AssistantWorkbenchAction, AssistantWorkbenchReply,
+    AssistantWorkbenchRequest, AssistantWorkbenchResult,
+};
+pub use harw_protocol::uia::{
+    AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,
+    AssistantInstanceRef, AssistantOwnerWorkReference, AssistantPresentationSnapshot,
+    AssistantScope, CoordinatorRef, DefinitionRef, DiscoveryCursor, DiscoveryLimit, DiscoveryPage,
+    DiscoveryRequest, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES, UiaProtocolError,
+};
+#[cfg(feature = "onion")]
+pub use harw_protocol::uia::{
+    AssistantCycleOffer, AssistantCycleStartReply, AssistantCycleStartState,
+};
 pub use harwness::Harwness;
 pub use ids::SessionId;
 pub use media::{Image, MAX_IMAGES_PER_MESSAGE};
@@ -216,7 +224,8 @@ pub use uia_selection::{PersonalUiaRefresh, PersonalUiaSelection, PersonalUiaUpd
 #[cfg(feature = "agent-tools")]
 pub use agent_tools::{
     AgentRuntimeProof, AgentTool, AgentToolCall, AgentToolContext, AgentToolDescriptor,
-    AgentToolProfile, AgentToolResult, AgentToolSession, AgentToolTarget, AgentToolTrust, InternalServiceSigner,
+    AgentToolProfile, AgentToolResult, AgentToolSession, AgentToolTarget, AgentToolTrust,
+    InternalServiceSigner,
 };
 #[cfg(feature = "remote")]
 pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
@@ -239,16 +248,16 @@ pub use remote_workspace::{
 };
 #[cfg(feature = "onion")]
 pub use rollover::{
-    CheckpointOwner, LocatorAuthority, LocatorGeneration, ManagedRolloverTarget, PinCheckpoint, PinMount,
-    RolloverError, RolloverPhase, RolloverPlane, RolloverScope, RolloverStatus,
+    CheckpointOwner, LocatorAuthority, LocatorGeneration, ManagedRolloverTarget, PinCheckpoint,
+    PinMount, RolloverError, RolloverPhase, RolloverPlane, RolloverScope, RolloverStatus,
 };
 #[cfg(feature = "onion")]
 pub use rollover_error::RolloverFailure;
 #[cfg(feature = "terminal")]
 pub use terminal::{
-    PartialInputReceipt, TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError, TerminalEvent,
-    TerminalLimits, TerminalOpenIntent, TerminalOutput, TerminalProfile, TerminalRef,
-    TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
+    PartialInputReceipt, TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError,
+    TerminalEvent, TerminalLimits, TerminalOpenIntent, TerminalOutput, TerminalProfile,
+    TerminalRef, TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
 };
 
 /// `serde_json`, in der Fassung, die die SDK-Signaturen verwenden.

@@ -569,7 +569,12 @@ impl Group {
         for member in &mut self.members {
             if member.stage.is_some() {
                 let now = now_ms()?;
-                if member.journal.current()?.stage_until_ms.is_none_or(|until| now > until) {
+                if member
+                    .journal
+                    .current()?
+                    .stage_until_ms
+                    .is_none_or(|until| now > until)
+                {
                     return Err("required recipient stage expired while waiting for quorum");
                 }
                 continue;

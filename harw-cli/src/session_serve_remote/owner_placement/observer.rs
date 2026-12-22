@@ -92,8 +92,11 @@ impl ConfiguredObserver {
         let scope = enrollment.scope;
         scope.commitment().map_err(|_| unavailable())?;
         let client_authority = pins.client_authority.ok_or_else(unavailable)?;
-        let hub = pins.hub_onion.ok_or_else(unavailable)?
-            .parse::<OnionLocator>().map_err(|_| unavailable())?;
+        let hub = pins
+            .hub_onion
+            .ok_or_else(unavailable)?
+            .parse::<OnionLocator>()
+            .map_err(|_| unavailable())?;
         if scope.client_authority_key != client_authority
             || scope.hub_node != pins.hub.hub.as_str()
             || scope.hub_transport_key != pins.hub.hub_key
@@ -165,14 +168,20 @@ fn verify_candidate(
     signed: &SignedCheckpoint,
 ) -> Result<(), PortError> {
     let candidate = &signed.checkpoint;
-    let locator = candidate.owner_route.locator.parse::<OnionLocator>().map_err(|_| unavailable())?;
+    let locator = candidate
+        .owner_route
+        .locator
+        .parse::<OnionLocator>()
+        .map_err(|_| unavailable())?;
     if signed.signature.len() != ML_DSA_87_SIGNATURE_BYTES
         || locator.to_string() != candidate.owner_route.locator
     {
         return Err(unavailable());
     }
     let transcript = candidate.transcript(scope).map_err(|_| unavailable())?;
-    authority.verify_sig(&transcript, &signed.signature).map_err(|_| unavailable())
+    authority
+        .verify_sig(&transcript, &signed.signature)
+        .map_err(|_| unavailable())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,11 +233,17 @@ fn read_private_version(
         return Err(unavailable());
     }
     let mut bytes = Vec::new();
-    (&file).take(limit + 1).read_to_end(&mut bytes).map_err(|_| unavailable())?;
+    (&file)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unavailable())?;
     let after = ArtifactMetadata::from(file.metadata().map_err(|_| unavailable())?);
     directory.require_file(&file).map_err(|_| unavailable())?;
-    if bytes.len() as u64 != before.length || before != after
-        || !directory.same_file(name, &file).map_err(|_| unavailable())?
+    if bytes.len() as u64 != before.length
+        || before != after
+        || !directory
+            .same_file(name, &file)
+            .map_err(|_| unavailable())?
     {
         return Err(unavailable());
     }
@@ -247,7 +262,9 @@ impl HubSuccessorProofHandler for ConfiguredOwnerProof {
         publication: &'a HubSuccessorPublication,
     ) -> Pin<Box<dyn Future<Output = Response<NodeBody>> + Send + 'a>> {
         Box::pin(async move {
-            let Some(observer) = &self.observer else { return refusal() };
+            let Some(observer) = &self.observer else {
+                return refusal();
+            };
             // Do not open the local checkpoint or use a signing slot for other
             // authenticated nodes, including enrolled Client devices.
             let expected_hub = |request: &Request<Incoming>| {
@@ -267,31 +284,36 @@ impl HubSuccessorProofHandler for ConfiguredOwnerProof {
                 let (candidate, version) = pin_read(move || {
                     gate.current()?;
                     read.candidate()
-                }).await?;
+                })
+                .await?;
                 if !publication.is_current() {
                     return Err(unavailable());
                 }
                 let publication_current = || publication.is_current();
-                let result = self.signer.handle_hub_successor(
-                    request,
-                    LocalHubSuccessorPolicy {
-                        scope: &observer.scope,
-                        candidate: &candidate,
-                        active_client_scope: publication.client_scope(),
-                        active_client_authority: observer.client_authority,
-                        active_route: publication.active_route(),
-                        active_client_record: publication.active_client_record(),
-                        expires_at,
-                        publication_current: &publication_current,
-                    },
-                ).await;
+                let result = self
+                    .signer
+                    .handle_hub_successor(
+                        request,
+                        LocalHubSuccessorPolicy {
+                            scope: &observer.scope,
+                            candidate: &candidate,
+                            active_client_scope: publication.client_scope(),
+                            active_client_authority: observer.client_authority,
+                            active_route: publication.active_route(),
+                            active_client_record: publication.active_client_record(),
+                            expires_at,
+                            publication_current: &publication_current,
+                        },
+                    )
+                    .await;
                 if result.status() == StatusCode::OK {
                     let gate = Arc::clone(&self.gate);
                     let read = Arc::clone(observer);
                     pin_read(move || {
                         gate.current()?;
                         read.candidate_current(version)
-                    }).await?;
+                    })
+                    .await?;
                     if !publication.is_current() {
                         return Err(unavailable());
                     }
@@ -315,10 +337,7 @@ fn refusal() -> Response<NodeBody> {
 #[cfg(test)]
 mod tests {
     use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
-    use harw_protocol::onion_rollover::{
-        RouteVersion,
-        hub_observer::HUB_OBSERVER_VERSION,
-    };
+    use harw_protocol::onion_rollover::{RouteVersion, hub_observer::HUB_OBSERVER_VERSION};
 
     use super::*;
     use crate::test_support::{TestResult, ctx};
@@ -328,8 +347,8 @@ mod tests {
         let key = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &[7; 32])
             .map_err(ctx("observer authority"))?;
         let public = key.public_key().as_ref();
-        let authority = ParsedPublicKey::new(&ML_DSA_87, public)
-            .map_err(ctx("parse observer public key"))?;
+        let authority =
+            ParsedPublicKey::new(&ML_DSA_87, public).map_err(ctx("parse observer public key"))?;
         let scope = HubObserverScope {
             deployment: "test".into(),
             client_scope: [1; 32],
@@ -339,7 +358,8 @@ mod tests {
             owner_process_key: [4; 32],
             hub_node: "hub".into(),
             hub_transport_key: [5; 32],
-            hub_onion: "ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqoyyd.onion:65535".into(),
+            hub_onion: "ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqoyyd.onion:65535"
+                .into(),
             observer_authority_id: "observer".into(),
             observer_authority_version: 1,
             observer_authority_key: digest(public),
@@ -350,17 +370,24 @@ mod tests {
             prior: Some([6; 32]),
             owner_route: RouteVersion {
                 generation: 2,
-                locator: "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443".into(),
+                locator: "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443"
+                    .into(),
             },
             client_record: [9; 32],
         };
         let mut signature = vec![0; ML_DSA_87_SIGNATURE_BYTES];
-        let transcript = checkpoint.transcript(&scope).map_err(ctx("checkpoint transcript"))?;
+        let transcript = checkpoint
+            .transcript(&scope)
+            .map_err(ctx("checkpoint transcript"))?;
         assert_eq!(
-            key.sign(&transcript, &mut signature).map_err(ctx("sign observer checkpoint"))?,
+            key.sign(&transcript, &mut signature)
+                .map_err(ctx("sign observer checkpoint"))?,
             ML_DSA_87_SIGNATURE_BYTES,
         );
-        let mut record = SignedCheckpoint { checkpoint, signature };
+        let mut record = SignedCheckpoint {
+            checkpoint,
+            signature,
+        };
         verify_candidate(&scope, &authority, &record).map_err(ctx("exact candidate"))?;
         record.checkpoint.client_record = [10; 32];
         assert!(verify_candidate(&scope, &authority, &record).is_err());

@@ -11,7 +11,9 @@ use std::{
 };
 
 use harw_authority::WorkspaceBinding;
-use harw_plan_bridge::trigger_cycle::{PersonalTriggerCycles, TriggerCycleRequest, TriggerCycleReview};
+use harw_plan_bridge::trigger_cycle::{
+    PersonalTriggerCycles, TriggerCycleRequest, TriggerCycleReview,
+};
 use harw_protocol::{
     PortError,
     uia::{

@@ -1329,12 +1329,18 @@ impl AgentSession {
     }
 
     pub(crate) fn scoped_tool_model_current(&self) -> bool {
-        self.scoped_tool_model.as_ref().is_some_and(|(provider, models)| {
-            self.active_provider.as_ref().is_none_or(|selected| selected.as_str() == provider)
-                && self.active_model.as_ref().is_none_or(|selected| models.contains(selected.as_str()))
-        })
+        self.scoped_tool_model
+            .as_ref()
+            .is_some_and(|(provider, models)| {
+                self.active_provider
+                    .as_ref()
+                    .is_none_or(|selected| selected.as_str() == provider)
+                    && self
+                        .active_model
+                        .as_ref()
+                        .is_none_or(|selected| models.contains(selected.as_str()))
+            })
     }
-
 
     /// Sitzungsweiter Wächter-Zustand (Runde 7, Teile A2/A5).
     #[must_use]

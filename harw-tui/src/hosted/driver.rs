@@ -67,8 +67,8 @@ pub(crate) struct AttachmentRef {
 }
 
 impl AttachmentRef {
-    pub(crate) fn same(&self, other:&Self) -> bool {
-        self.session == other.session && Arc::ptr_eq(&self.view,&other.view)
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.session == other.session && Arc::ptr_eq(&self.view, &other.view)
     }
 
     #[cfg(test)]
@@ -735,15 +735,17 @@ impl RemoteSessionOps {
             return;
         }
         let decision = match &action {
-            Action::Approval(target, params, _) => Some((target.clone(), params.request_id.clone())),
+            Action::Approval(target, params, _) => {
+                Some((target.clone(), params.request_id.clone()))
+            }
             _ => None,
         };
         let result = self.perform(action).await;
         if let Err(error) = result {
-            if let Some((target,id)) = decision
+            if let Some((target, id)) = decision
                 && !matches!(error, PortError::Transport(_) | PortError::Revoked)
             {
-                self.emit(DriverEvent::ApprovalRefused(target,id)).await;
+                self.emit(DriverEvent::ApprovalRefused(target, id)).await;
             }
             self.notice(error.to_string()).await;
             match error {
@@ -889,11 +891,10 @@ impl RemoteSessionOps {
             }
             Action::Approval(reference, params, observed) => {
                 let selected = self.current(&reference)?;
-                let approval =
-                    selected
-                        .approvals
-                        .get(params.request_id.as_str())
-                        .filter(|request| response::allowed(request,&params,observed));
+                let approval = selected
+                    .approvals
+                    .get(params.request_id.as_str())
+                    .filter(|request| response::allowed(request, &params, observed));
                 if !selected.caps.approve || approval.is_none() {
                     return Err(PortError::Denied(
                         "that approval is no longer available on this attachment".into(),
@@ -913,11 +914,10 @@ impl RemoteSessionOps {
                         if let Some(selected) = self.selected.as_mut() {
                             selected.approvals.remove(id.as_str());
                         }
-                        self.emit(DriverEvent::ApprovalDone(reference, id))
-                            .await;
+                        self.emit(DriverEvent::ApprovalDone(reference, id)).await;
                     }
                     RespondResult::Denied { reason } => {
-                        self.emit(DriverEvent::ApprovalRefused(reference,id)).await;
+                        self.emit(DriverEvent::ApprovalRefused(reference, id)).await;
                         self.notice(reason).await;
                     }
                 }

@@ -69,7 +69,9 @@ fn owner_host_profile_binds_reserved_id_root_account_and_exact_cwd() {
         ("maintenance", "isolated", "scratch", true),
     ] {
         let profile = ProfileInfo {
-            id: id.into(), account: account.into(), cwd: cwd.into(),
+            id: id.into(),
+            account: account.into(),
+            cwd: cwd.into(),
             argv: vec!["/usr/bin/id".into()],
         };
         assert_eq!(profile.fingerprint().is_ok(), valid, "{id} {account} {cwd}");

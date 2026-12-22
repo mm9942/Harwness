@@ -644,7 +644,11 @@ pub fn run_tui_with_work_driver(
     options: TuiRunOptions,
     launcher: WorkDriverLauncher,
 ) -> Result<(), TuiError> {
-    run_tui_with_sources(assembly, options, TuiClientSources::default().with_work_driver(launcher))
+    run_tui_with_sources(
+        assembly,
+        options,
+        TuiClientSources::default().with_work_driver(launcher),
+    )
 }
 
 /// Optional human client capabilities composed by the application.
@@ -724,9 +728,8 @@ pub fn run_tui_with_sources(
         // Personal UIA route or authorize direct enqueue on sidecar loss.
         sources.work_driver.as_ref()?;
         let root = assembly.sandbox().workspace().canonical_root().to_owned();
-        let local: WorkDriverActivityFilter = Arc::new(move |jobs, id| {
-            jobs.prepared_local_work_driver(id, &root).unwrap_or(false)
-        });
+        let local: WorkDriverActivityFilter =
+            Arc::new(move |jobs, id| jobs.prepared_local_work_driver(id, &root).unwrap_or(false));
         Some(local)
     });
     // Keep the original root paired with this host's filter on /new and
@@ -757,21 +760,30 @@ pub fn run_tui_with_sources(
         .build()
         .map_err(TuiError::from)?;
 
-    #[cfg(all(unix, any(feature = "onion-terminal", feature = "onion-operator-command")))]
+    #[cfg(all(
+        unix,
+        any(feature = "onion-terminal", feature = "onion-operator-command")
+    ))]
     let network = {
         let enabled = false;
         #[cfg(feature = "onion-terminal")]
         let enabled = enabled || sources.terminal.is_some();
         #[cfg(feature = "onion-operator-command")]
         let enabled = enabled || sources.commands.is_some();
-        enabled.then(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-        }).transpose().map_err(TuiError::from)?
+        enabled
+            .then(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+            })
+            .transpose()
+            .map_err(TuiError::from)?
     };
-    #[cfg(not(all(unix, any(feature = "onion-terminal", feature = "onion-operator-command"))))]
+    #[cfg(not(all(
+        unix,
+        any(feature = "onion-terminal", feature = "onion-operator-command")
+    )))]
     let _ = sources;
 
     let RootRuntime {
@@ -1972,7 +1984,10 @@ pub(crate) mod tests {
                 runtime.app.interface_language(),
                 Some(&assembly),
                 runtime.app.adapters(),
-                runtime.app.sandbox().map_err(ctx("fixture workspace authority"))?,
+                runtime
+                    .app
+                    .sandbox()
+                    .map_err(ctx("fixture workspace authority"))?,
                 runtime.app.session_id(),
                 "/settings set tui.language ja",
             )

@@ -12,7 +12,17 @@ fn explicit_reminders_stay_separate_and_tombstones_survive_reordering_and_reopen
     let message = "Practice piano at noon";
     let revision = NonZeroU64::MIN;
     let enqueue = |actor, event, text| {
-        enqueue_reminder(&dir, &record, actor, event, text, now, now, revision, Timestamp::MAX)
+        enqueue_reminder(
+            &dir,
+            &record,
+            actor,
+            event,
+            text,
+            now,
+            now,
+            revision,
+            Timestamp::MAX,
+        )
     };
     let read = || storage::read::<Reminders>(&dir, &record.instance);
     enqueue(&member, &id, message)?;
@@ -38,7 +48,8 @@ fn explicit_reminders_stay_separate_and_tombstones_survive_reordering_and_reopen
             message,
             Timestamp::MAX,
             now,
-            revision, Timestamp::MAX
+            revision,
+            Timestamp::MAX
         )
         .is_err()
     );

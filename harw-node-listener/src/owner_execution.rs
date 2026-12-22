@@ -49,19 +49,27 @@ pub(crate) fn gate(
                         return Err(Refusal::Denied);
                     }
                     let mut result = None;
-                    mapper.with_human_policy(&mut || {
-                        if !identity_current(mapper.as_ref(), &identity) {
-                            return Err(PortError::Revoked);
-                        }
-                        result = Some(decide());
-                        Ok(())
-                    }).map_err(|_| Refusal::Denied)?;
+                    mapper
+                        .with_human_policy(&mut || {
+                            if !identity_current(mapper.as_ref(), &identity) {
+                                return Err(PortError::Revoked);
+                            }
+                            result = Some(decide());
+                            Ok(())
+                        })
+                        .map_err(|_| Refusal::Denied)?;
                     drop(revoked);
                     result.unwrap_or(Err(Refusal::Denied))
-                }).ok_or(Refusal::Denied)?
-            }).ok_or(Refusal::Denied)?
+                })
+                .ok_or(Refusal::Denied)?
+            })
+            .ok_or(Refusal::Denied)?
         },
-        move |release| scope.with_live_mutation(&mut *release).ok_or(Refusal::Denied)?,
+        move |release| {
+            scope
+                .with_live_mutation(&mut *release)
+                .ok_or(Refusal::Denied)?
+        },
     );
     (Arc::new(ordered), connection)
 }

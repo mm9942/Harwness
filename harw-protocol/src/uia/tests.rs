@@ -46,35 +46,57 @@ fn inbox_and_permissions_are_exact_and_read_acknowledgements_need_a_review() -> 
 
     let view = presentation()?;
     let request = AssistantPermissionsRequest {
-        instance:view.instance.clone(), definition:view.definition.clone(), config_revision:view.config_revision,
+        instance: view.instance.clone(),
+        definition: view.definition.clone(),
+        config_revision: view.config_revision,
     };
     let mut permissions = AssistantPermissionsReply {
-        instance:view.instance.clone(), definition:view.definition.clone(), config_revision:view.config_revision,
-        grant_revision:NonZeroU64::MIN, capabilities:view.capabilities.clone(),
-        checked_at: jiff::Timestamp::UNIX_EPOCH, expires_at: jiff::Timestamp::MAX,
+        instance: view.instance.clone(),
+        definition: view.definition.clone(),
+        config_revision: view.config_revision,
+        grant_revision: NonZeroU64::MIN,
+        capabilities: view.capabilities.clone(),
+        checked_at: jiff::Timestamp::UNIX_EPOCH,
+        expires_at: jiff::Timestamp::MAX,
     };
     assert!(permissions.validate_for(&request).is_ok());
     permissions.expires_at = permissions.checked_at;
     assert!(permissions.validate_for(&request).is_err());
     permissions.expires_at = jiff::Timestamp::MAX;
-    permissions.capabilities.push(AssistantCapability::Configure);
+    permissions
+        .capabilities
+        .push(AssistantCapability::Configure);
     assert!(permissions.validate_for(&request).is_err());
-    permissions.capabilities.push(AssistantCapability::SendMessage);
+    permissions
+        .capabilities
+        .push(AssistantCapability::SendMessage);
     assert!(permissions.validate_for(&request).is_ok());
-    permissions.capabilities.push(AssistantCapability::SendMessage);
+    permissions
+        .capabilities
+        .push(AssistantCapability::SendMessage);
     assert!(permissions.validate_for(&request).is_err());
 
     let mut request = AssistantInboxRequest {
-        instance:view.instance.clone(), definition:view.definition.clone(), config_revision:view.config_revision,
-        grant_revision:None, through:Some(ItemId::from_str("latest")),
+        instance: view.instance.clone(),
+        definition: view.definition.clone(),
+        config_revision: view.config_revision,
+        grant_revision: None,
+        through: Some(ItemId::from_str("latest")),
     };
     assert!(request.validate().is_err());
     request.grant_revision = Some(NonZeroU64::MIN);
     let mut reply = AssistantInboxReply {
-        instance:view.instance, definition:view.definition, config_revision:view.config_revision,
-        grant_revision:NonZeroU64::MIN, unread_count:0, latest_unread:None, initials:"M".into(),
-        avatar_png:None, through:request.through.clone(),
-        checked_at: jiff::Timestamp::UNIX_EPOCH, expires_at: jiff::Timestamp::MAX,
+        instance: view.instance,
+        definition: view.definition,
+        config_revision: view.config_revision,
+        grant_revision: NonZeroU64::MIN,
+        unread_count: 0,
+        latest_unread: None,
+        initials: "M".into(),
+        avatar_png: None,
+        through: request.through.clone(),
+        checked_at: jiff::Timestamp::UNIX_EPOCH,
+        expires_at: jiff::Timestamp::MAX,
     };
     assert!(reply.validate_for(&request).is_ok());
     reply.expires_at = reply.checked_at;
@@ -291,7 +313,10 @@ fn presentation_uses_stable_identity_and_bounds_visible_fields() -> TestResult {
         )
         .map_err(ctx("avatar media reference"))?,
     );
-    assert_eq!(invalid_avatar.validate(), Err(UiaProtocolError::Presentation));
+    assert_eq!(
+        invalid_avatar.validate(),
+        Err(UiaProtocolError::Presentation)
+    );
 
     let mut observer = original;
     observer

@@ -84,7 +84,9 @@ pub struct OwnerObservationReservationReceipt {
 impl OwnerObservationReservationReceipt {
     #[must_use]
     pub fn new(id: OwnerObservationReservationId) -> Self {
-        Self { reservation_id: *id.as_bytes() }
+        Self {
+            reservation_id: *id.as_bytes(),
+        }
     }
 
     #[must_use]
@@ -141,8 +143,12 @@ impl FencedDirectOwnerStatus {
     }
 
     #[must_use]
-    pub fn into_selection(self) -> Option<(
-        DirectOwnerStatusExpectation, OwnerPlacementLookupPair, OwnerObservationReservationId,
+    pub fn into_selection(
+        self,
+    ) -> Option<(
+        DirectOwnerStatusExpectation,
+        OwnerPlacementLookupPair,
+        OwnerObservationReservationId,
     )> {
         if !valid_instance(&self.owner_instance) {
             return None;
@@ -151,17 +157,23 @@ impl FencedDirectOwnerStatus {
             OwnerPlacementLookupId::from_bytes(self.before_id)?,
             OwnerPlacementLookupId::from_bytes(self.after_id)?,
         )?;
-        Some((DirectOwnerStatusExpectation {
-            session_id: self.session_id,
-            owner_instance: self.owner_instance,
-            placement_generation: self.placement_generation,
-            owner_epoch: self.owner_epoch,
-        }, pair, OwnerObservationReservationId::from_bytes(self.reservation_id)?))
+        Some((
+            DirectOwnerStatusExpectation {
+                session_id: self.session_id,
+                owner_instance: self.owner_instance,
+                placement_generation: self.placement_generation,
+                owner_epoch: self.owner_epoch,
+            },
+            pair,
+            OwnerObservationReservationId::from_bytes(self.reservation_id)?,
+        ))
     }
 }
 
 fn valid_instance(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 255
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b':'))
+    !value.is_empty()
+        && value.len() <= 255
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }

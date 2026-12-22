@@ -12,8 +12,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use harw_node_transport::{
-    NodeBody, NodeTransportServer, OwnerProcessChannelBinding, TransportError, empty_body, full_body,
-    owner_process_channel_binding_of,
+    NodeBody, NodeTransportServer, OwnerProcessChannelBinding, TransportError, empty_body,
+    full_body, owner_process_channel_binding_of,
 };
 use harw_session_host::HostError;
 use harw_session_host::owner_creation::ML_DSA_65_SIGNATURE_LEN;
@@ -105,13 +105,18 @@ where
                     return None;
                 }
                 let size = request_len(
-                    &request, OWNER_READINESS_PATH, MAX_OWNER_READINESS_REQUEST_BYTES,
-                ).ok()?;
-                let encoded = read_json(
-                    request.body_mut(), size, MAX_OWNER_READINESS_REQUEST_BYTES,
-                ).await.ok()?;
+                    &request,
+                    OWNER_READINESS_PATH,
+                    MAX_OWNER_READINESS_REQUEST_BYTES,
+                )
+                .ok()?;
+                let encoded =
+                    read_json(request.body_mut(), size, MAX_OWNER_READINESS_REQUEST_BYTES)
+                        .await
+                        .ok()?;
                 let challenge: OwnerReadinessChallenge = serde_json::from_slice(&encoded).ok()?;
-                if challenge.nonce == [0; 32] || challenge.receipt_digest == [0; 32]
+                if challenge.nonce == [0; 32]
+                    || challenge.receipt_digest == [0; 32]
                     || !binding.same_live_channel(&service.accepted_binding(&request)?)
                 {
                     return None;
@@ -126,11 +131,16 @@ where
                 if body.len() > MAX_OWNER_READINESS_RESPONSE_BYTES {
                     return None;
                 }
-                Response::builder().status(StatusCode::OK)
+                Response::builder()
+                    .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::CONTENT_LENGTH, body.len().to_string())
-                    .body(full_body(body)).ok()
-            }).await.ok().flatten();
+                    .body(full_body(body))
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten();
             Ok(proof.unwrap_or_else(refusal))
         })
     }
@@ -150,13 +160,21 @@ pub async fn serve_guarded_owner_readiness_io<F: Future<Output = ()>>(
     let valid_hub = !lane.hub_node.is_empty()
         && lane.hub_node.len() <= 128
         && !lane.hub_node.starts_with('.')
-        && lane.hub_node.bytes()
+        && lane
+            .hub_node
+            .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    if !lane.local_socket.is_absolute() || !valid_hub || lane.hub_key_fingerprint == [0; 32]
+    if !lane.local_socket.is_absolute()
+        || !valid_hub
+        || lane.hub_key_fingerprint == [0; 32]
         || stream.local_addr()?.as_pathname() != Some(lane.local_socket)
         || stream.peer_cred()?.uid() != lane.expected_peer_uid
     {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "proof-only Unix lane refused").into());
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "proof-only Unix lane refused",
+        )
+        .into());
     }
     let service = ReadinessService {
         hub_node: Arc::from(lane.hub_node),

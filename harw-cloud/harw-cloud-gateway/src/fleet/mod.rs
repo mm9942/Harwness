@@ -28,13 +28,16 @@ pub use onion::{
 };
 #[cfg(feature = "hub-fleet-protected-service")]
 pub use onion::{
-    ProtectedFleetHub, ProtectedFleetIngressPins, ProtectedFleetOwnerClient, ProtectedFleetOwnerConfig,
-    launch_fleet_onion_protected, launch_fleet_onion_protected_owned,
+    ProtectedFleetHub, ProtectedFleetIngressPins, ProtectedFleetOwnerClient,
+    ProtectedFleetOwnerConfig, launch_fleet_onion_protected, launch_fleet_onion_protected_owned,
 };
 #[cfg(feature = "hub-fleet-onion")]
 pub use runtime::FleetRuntime;
 #[cfg(feature = "hub-fleet-compile")]
-pub use runtime::compile_runtime::{CompileAdmission, CompileConfirmation, CompileCurrent, CompileFuture, CompileLookup, FleetCompileOwner};
+pub use runtime::compile_runtime::{
+    CompileAdmission, CompileConfirmation, CompileCurrent, CompileFuture, CompileLookup,
+    FleetCompileOwner,
+};
 
 #[cfg(feature = "hub-fleet-role-keys")]
 pub use surrender::{

@@ -10,7 +10,8 @@ use harw_onion::rotation::LocatorGeneration;
 use harw_protocol::onion_rollover::{
     COMMITTED_PATH, CandidateChallenge, CandidateResponse, CommittedAck, DecisionKind, Digest,
     INTERNAL_STAGE_QUERY, INTERNAL_STAGED_QUERY, MAX_ROLLOVER_MESSAGE, ML_DSA_87_SIGNATURE_BYTES,
-    PROBE_PATH, STATE_PATH, RolloverPlane, RouteScope, RouteVersion, SignedDecision, SignedOffer, VERSION,
+    PROBE_PATH, RolloverPlane, RouteScope, RouteVersion, STATE_PATH, SignedDecision, SignedOffer,
+    VERSION,
 };
 use http_body_util::Limited;
 use tokio::sync::{mpsc, oneshot};
@@ -135,7 +136,11 @@ pub struct InternalStageObservation {
 }
 
 impl InternalStageObservation {
-    pub fn receipt(&self, offer: Digest, publication: &OnionPublication) -> Option<(Digest, Digest, Option<u64>)> {
+    pub fn receipt(
+        &self,
+        offer: Digest,
+        publication: &OnionPublication,
+    ) -> Option<(Digest, Digest, Option<u64>)> {
         if !publication.same_launch(&self.publication)
             || offer != self.probe.challenge.offer_digest
             || !self.route.admits(publication, &self.channel)
@@ -143,7 +148,11 @@ impl InternalStageObservation {
         {
             return None;
         }
-        Some((self.probe.challenge.challenge, self.probe.challenge.staged_checkpoint, Some(self.observed_at_ms)))
+        Some((
+            self.probe.challenge.challenge,
+            self.probe.challenge.staged_checkpoint,
+            Some(self.observed_at_ms),
+        ))
     }
 }
 
@@ -500,9 +509,9 @@ impl InternalCandidateRoute {
     fn acknowledgement_for(&self, commitment: Digest) -> Option<CommittedAck> {
         let mode = self.reservation.activation.lock().ok()?;
         match &*mode {
-            Activation::Committed { acknowledgement, .. }
-                if acknowledgement.commitment().ok() == Some(commitment) =>
-            {
+            Activation::Committed {
+                acknowledgement, ..
+            } if acknowledgement.commitment().ok() == Some(commitment) => {
                 Some(acknowledgement.as_ref().clone())
             }
             _ => None,
@@ -684,11 +693,16 @@ impl CandidateService {
             return refuse();
         }
         if request.method() != Method::GET
-            || request.uri().query().and_then(harw_protocol::onion_rollover::handover_offer_id)
+            || request
+                .uri()
+                .query()
+                .and_then(harw_protocol::onion_rollover::handover_offer_id)
                 != Some(self.route.reservation.digest)
             || !request.body().is_end_stream()
             || request.headers().contains_key(http::header::UPGRADE)
-            || request.headers().contains_key(http::header::CONTENT_ENCODING)
+            || request
+                .headers()
+                .contains_key(http::header::CONTENT_ENCODING)
             || !self.route.active(&self.publication)
         {
             return missing();
@@ -696,15 +710,25 @@ impl CandidateService {
         let Ok(mode) = self.route.reservation.activation.lock() else {
             return refuse();
         };
-        let Activation::Committed { signed, .. } = &*mode else { return missing(); };
-        let Ok(body) = serde_json::to_vec(signed) else { return refuse(); };
+        let Activation::Committed { signed, .. } = &*mode else {
+            return missing();
+        };
+        let Ok(body) = serde_json::to_vec(signed) else {
+            return refuse();
+        };
         drop(mode);
         if body.len() > MAX_ROLLOVER_MESSAGE || !self.route.admits(&self.publication, &channel) {
             return refuse();
         }
         let mut response = Response::new(harw_node_transport::full_body(body));
-        response.headers_mut().insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/json"));
-        response.headers_mut().insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
         response
     }
 
@@ -738,7 +762,11 @@ impl CandidateService {
         {
             return refuse();
         }
-        let limit = if lookup.is_some() { 0 } else { MAX_ROLLOVER_MESSAGE };
+        let limit = if lookup.is_some() {
+            0
+        } else {
+            MAX_ROLLOVER_MESSAGE
+        };
         let Ok(body) = Limited::new(request.into_body(), limit).collect().await else {
             return bad_request();
         };
@@ -782,7 +810,9 @@ impl CandidateService {
         match result.await {
             Ok(CommitReply::Present) => box_response(status(StatusCode::NO_CONTENT, "")),
             Ok(CommitReply::Missing) => missing(),
-            Ok(CommitReply::Unavailable) => box_response(status(StatusCode::SERVICE_UNAVAILABLE, "")),
+            Ok(CommitReply::Unavailable) => {
+                box_response(status(StatusCode::SERVICE_UNAVAILABLE, ""))
+            }
             Ok(CommitReply::Denied) | Err(_) => refuse(),
         }
     }

@@ -457,9 +457,18 @@ struct AttestedLedger {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl AttemptCgroups {
     /// Records that `attempt_id` runs in its own cgroup below `root`.
-    fn record(&self, attempt_id: &str, root: String, observation: Option<harw_types::ContentDigest>) {
+    fn record(
+        &self,
+        attempt_id: &str,
+        root: String,
+        observation: Option<harw_types::ContentDigest>,
+    ) {
         let mut ledger = self.attested.lock().unwrap_or_else(PoisonError::into_inner);
-        if ledger.roots.insert(attempt_id.to_owned(), (root, observation)).is_some() {
+        if ledger
+            .roots
+            .insert(attempt_id.to_owned(), (root, observation))
+            .is_some()
+        {
             return;
         }
         ledger.order.push_back(attempt_id.to_owned());
@@ -1259,9 +1268,12 @@ impl HostCommandExecutor {
             ctx.attempt_id.as_str(),
             observed,
         ) {
-            let observation = started.identity.as_ref()
+            let observation = started
+                .identity
+                .as_ref()
                 .and_then(|identity| executor.observed_cgroup(ctx, identity));
-            self.cgroups.record(ctx.attempt_id.as_str(), root, observation);
+            self.cgroups
+                .record(ctx.attempt_id.as_str(), root, observation);
         }
     }
 

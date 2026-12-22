@@ -249,7 +249,10 @@ pub fn project_containment<'a>(
             {
                 return Err(ContradictoryEvidence);
             }
-            Ok((Some(sample.observed_at), FilesystemCoverage::LaunchReported(report)))
+            Ok((
+                Some(sample.observed_at),
+                FilesystemCoverage::LaunchReported(report),
+            ))
         })
         .transpose()?
         .unwrap_or((None, FilesystemCoverage::Unknown));

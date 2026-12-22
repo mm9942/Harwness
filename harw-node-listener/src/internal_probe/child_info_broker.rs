@@ -26,7 +26,10 @@ use harw_fsutil::{
     ensure_private_regular, open_beneath, open_dir_nofollow, same_file_at,
     write_atomic_at_with_outcome,
 };
-use harw_node_transport::{NodeBody, OwnerProcessChannelBinding, empty_body, full_body, owner_process_channel_binding_of};
+use harw_node_transport::{
+    NodeBody, OwnerProcessChannelBinding, empty_body, full_body, owner_process_channel_binding_of,
+};
+use harw_onion::OnionPublication;
 use harw_protocol::channel::{
     INTERNAL_CHILD_INFO_BROKER_CONTENT_TYPE, INTERNAL_CHILD_INFO_BROKER_DEPOSIT,
     INTERNAL_CHILD_INFO_BROKER_FETCH, INTERNAL_CHILD_INFO_BROKER_PROOF_SOURCE_CONTENT_TYPE,
@@ -41,7 +44,6 @@ use harw_protocol::e2ee::{
     receipt::{SEALED_CHILD_INFO_RECEIPT_BYTES, SignedChildInfoReceipt},
 };
 use harw_types::{ContentDigest, NodeId};
-use harw_onion::OnionPublication;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
@@ -359,8 +361,12 @@ impl BrokerAdmission {
 fn child_info_reply(status: StatusCode) -> Response<NodeBody> {
     let mut response = Response::new(empty_body());
     *response.status_mut() = status;
-    response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -444,7 +450,10 @@ impl Operation {
         {
             return child_info_reply(StatusCode::BAD_REQUEST);
         }
-        if !connection.readiness.get().is_some_and(|channel| channel.same_live_channel(&admission.channel))
+        if !connection
+            .readiness
+            .get()
+            .is_some_and(|channel| channel.same_live_channel(&admission.channel))
             || connection.used.swap(true, Ordering::AcqRel)
         {
             return child_info_reply(StatusCode::FORBIDDEN);

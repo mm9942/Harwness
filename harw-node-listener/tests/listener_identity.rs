@@ -17,15 +17,22 @@ use harw_node_transport::{
 };
 use harw_protocol::methods::METHOD_SESSION_HELLO;
 use harw_protocol::session_wire::{GatewayListenerSetParams, HelloAck, HelloParams};
-use harw_protocol::{GatewayPort, ProtocolVersion, RequestEnvelope, ResponseEnvelope, SessionPort, WireMessage};
+use harw_protocol::{
+    GatewayPort, ProtocolVersion, RequestEnvelope, ResponseEnvelope, SessionPort, WireMessage,
+};
 use harw_session_host::approvals::MemoryApprovals;
 use harw_session_host::driver::{
     CancelSignal, DriverFuture, EventSink, Setting, TurnDriver, TurnInput, TurnOutcome,
 };
 use harw_session_host::replay::MemoryTranscripts;
-use harw_session_host::{ClientIdentity, ConnectionId, HostConfig, SessionHost, caps_for_tier, gateway_caps_for_tier};
+use harw_session_host::{
+    ClientIdentity, ConnectionId, HostConfig, SessionHost, caps_for_tier, gateway_caps_for_tier,
+};
 use harw_session_ws::{WsLimits, upgrade};
-use harw_types::{ApprovalActor, AuthStrength, DeviceId, IngressSurface, NodeId, PermissionTier, Principal, PrincipalKind, SessionId, TenantId, TrustZone};
+use harw_types::{
+    ApprovalActor, AuthStrength, DeviceId, IngressSurface, NodeId, PermissionTier, Principal,
+    PrincipalKind, SessionId, TenantId, TrustZone,
+};
 use http_body_util::Empty;
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
@@ -378,8 +385,8 @@ fn test_node(name: &str, seed: u8) -> TestResult<TestNode> {
 
 fn node_from_seed(name: &str, seed: &[u8; 32]) -> TestResult<TestNode> {
     let id = NodeId::try_from_str(name)?;
-    let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
-        .map_err(|_| "ML-DSA-65 key from seed")?;
+    let key =
+        PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed).map_err(|_| "ML-DSA-65 key from seed")?;
     let identity = NodeIdentity {
         node_id: id.clone(),
         public_key: key.public_key().as_ref().to_vec(),
@@ -492,7 +499,12 @@ impl Rig {
     async fn set_ingress_enabled(&self, enabled: bool) -> TestResult {
         let owner = PermissionTier::Owner;
         let operator = self.host.connect(ClientIdentity {
-            principal: Principal::trusted_ingress(PrincipalKind::Human, "uid:1", IngressSurface::Tui, owner),
+            principal: Principal::trusted_ingress(
+                PrincipalKind::Human,
+                "uid:1",
+                IngressSurface::Tui,
+                owner,
+            ),
             tenant: None,
             caps: caps_for_tier(owner).with(gateway_caps_for_tier(owner)),
             device: None,
@@ -505,8 +517,20 @@ impl Rig {
             connection: ConnectionId::next(),
             agent: None,
         })?;
-        operator.hello(HelloParams { client_label: "operator".into(), wire_minor: 2, features: Vec::new(), requested_caps: None }).await?;
-        let listener = operator.set_listener(GatewayListenerSetParams { name: "node".into(), enabled }).await?;
+        operator
+            .hello(HelloParams {
+                client_label: "operator".into(),
+                wire_minor: 2,
+                features: Vec::new(),
+                requested_caps: None,
+            })
+            .await?;
+        let listener = operator
+            .set_listener(GatewayListenerSetParams {
+                name: "node".into(),
+                enabled,
+            })
+            .await?;
         assert_eq!(listener.enabled, enabled);
         Ok(())
     }
@@ -517,7 +541,11 @@ impl Rig {
         self.dial_through(self.listener.intake(), client).await
     }
 
-    async fn dial_through(&self, intake: harw_node_listener::StreamIntake, client: &TestNode) -> TestResult<Result<IntakeWs, u16>> {
+    async fn dial_through(
+        &self,
+        intake: harw_node_listener::StreamIntake,
+        client: &TestNode,
+    ) -> TestResult<Result<IntakeWs, u16>> {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
             let _ = intake.serve(server_io, Duration::from_secs(5)).await;
@@ -597,22 +625,40 @@ async fn intake_upgrades_an_enrolled_device_into_the_live_table() -> TestResult 
 
 #[tokio::test]
 async fn generic_stream_refuses_files_even_with_an_onion_label() -> TestResult {
-    use harw_protocol::{methods::METHOD_CLOUD_FILES, session_wire::{HelloAck, SESSION_WIRE_MINOR, features}};
+    use harw_protocol::{
+        methods::METHOD_CLOUD_FILES,
+        session_wire::{HelloAck, SESSION_WIRE_MINOR, features},
+    };
 
     let rig = Rig::new()?;
     let (_stop, _task) = rig.start_serve().await?;
-    let mut ws = rig.dial(&rig.enrolled).await?.map_err(|s| format!("upgrade {s}"))?;
+    let mut ws = rig
+        .dial(&rig.enrolled)
+        .await?
+        .map_err(|s| format!("upgrade {s}"))?;
     for (method, params) in [
-        (METHOD_SESSION_HELLO, serde_json::json!({
-            "client_label": "onion", "wire_minor": SESSION_WIRE_MINOR, "features": [features::CLOUD_FILES_V1]
-        })),
+        (
+            METHOD_SESSION_HELLO,
+            serde_json::json!({
+                "client_label": "onion", "wire_minor": SESSION_WIRE_MINOR, "features": [features::CLOUD_FILES_V1]
+            }),
+        ),
         (METHOD_CLOUD_FILES, serde_json::json!({"op":"list_exports"})),
     ] {
-        let req = RequestEnvelope { jsonrpc: "2.0".into(), id: "rpc".into(),
-            method: method.into(), params, protocol: ProtocolVersion::default() };
+        let req = RequestEnvelope {
+            jsonrpc: "2.0".into(),
+            id: "rpc".into(),
+            method: method.into(),
+            params,
+            protocol: ProtocolVersion::default(),
+        };
         ws.send(Message::text(serde_json::to_string(&req)?)).await?;
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await?.ok_or("closed")??;
-        let Message::Text(text) = msg else { return Err("unexpected frame".into()) };
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await?
+            .ok_or("closed")??;
+        let Message::Text(text) = msg else {
+            return Err("unexpected frame".into());
+        };
         let WireMessage::Response(resp) = serde_json::from_str(&text)? else {
             return Err("expected response".into());
         };
@@ -672,9 +718,14 @@ async fn logical_listener_abort_drains_unattached_socket_and_retires_stale_intak
     assert_eq!(rig.host.listener_enabled("node"), Some(true));
     let listener = rig.listener.clone();
     let serving = tokio::spawn(async move {
-        listener.serve_activated(None, activation, std::future::pending()).await
+        listener
+            .serve_activated(None, activation, std::future::pending())
+            .await
     });
-    let mut ws = rig.dial_through(old.clone(), &rig.enrolled).await?.map_err(|status| format!("upgrade refused with {status}"))?;
+    let mut ws = rig
+        .dial_through(old.clone(), &rig.enrolled)
+        .await?
+        .map_err(|status| format!("upgrade refused with {status}"))?;
     assert_eq!(rig.listener.handler().live().len(), 1);
     serving.abort();
     assert!(serving.await.is_err_and(|error| error.is_cancelled()));
@@ -685,12 +736,22 @@ async fn logical_listener_abort_drains_unattached_socket_and_retires_stale_intak
     let mut server_pins = PinnedPeers::new();
     server_pins.pin_identity(&rig.enrolled.identity)?;
     let replacement = NodeListener::new(
-        NodeTransportServer::new(rig.gateway.local.clone(), Arc::new(server_pins), ServerOptions::default())?,
-        rig.host.clone(), Arc::new(RegistryIdentityMapper::new(rig._dir.path())), WsLimits::default(),
+        NodeTransportServer::new(
+            rig.gateway.local.clone(),
+            Arc::new(server_pins),
+            ServerOptions::default(),
+        )?,
+        rig.host.clone(),
+        Arc::new(RegistryIdentityMapper::new(rig._dir.path())),
+        WsLimits::default(),
     );
     let _activated = replacement.activate_accepted()?;
     assert!(rig.dial_through(old, &rig.enrolled).await.is_err());
-    assert!(rig.dial_through(replacement.intake(), &rig.enrolled).await?.is_ok());
+    assert!(
+        rig.dial_through(replacement.intake(), &rig.enrolled)
+            .await?
+            .is_ok()
+    );
     Ok(())
 }
 
@@ -745,7 +806,6 @@ async fn intake_refuses_a_device_missing_from_the_registry_with_403() -> TestRes
     Ok(())
 }
 
-
 #[cfg(all(target_os = "linux", feature = "live-onion-files"))]
 #[path = "listener_identity/live_files.rs"]
 mod live_files;
@@ -774,15 +834,23 @@ async fn authenticated_generic_stream_cannot_reach_the_rollover_probe() -> TestR
     let intake = rig.listener.intake();
     let task = tokio::spawn(async move { intake.serve(server_io, Duration::from_secs(5)).await });
     let mut transport = NodeTransportClient::connect_over(
-        client_io, &rig.enrolled.local, &rig.gateway.id, &rig.client_verifier, &ClientOptions::default(),
-    ).await?;
+        client_io,
+        &rig.enrolled.local,
+        &rig.gateway.id,
+        &rig.client_verifier,
+        &ClientOptions::default(),
+    )
+    .await?;
     // Let the server close the HTTP/1 connection after its refusal. Dropping
     // the client first aborts the driver and can race the TLS shutdown write.
     let request = http::Request::post(harw_protocol::onion_rollover::PROBE_PATH)
         .header(http::header::HOST, "localhost")
         .header(http::header::CONNECTION, "close")
         .body(harw_node_transport::empty_body())?;
-    assert_eq!(transport.send_request(request).await?.status(), http::StatusCode::NOT_FOUND);
+    assert_eq!(
+        transport.send_request(request).await?.status(),
+        http::StatusCode::NOT_FOUND
+    );
     tokio::time::timeout(Duration::from_secs(5), task).await???;
     drop(transport);
     Ok(())

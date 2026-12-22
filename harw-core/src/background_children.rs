@@ -39,7 +39,10 @@ use std::time::{Duration, Instant};
 
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_extension_api::{AgentSpawnError, FAIL_FAST_CONSEQUENCE, SpawnRejectionKind};
-use harw_types::{ItemId, SessionId, ToolCallId, background_result::{BackgroundResult, BackgroundSource}};
+use harw_types::{
+    ItemId, SessionId, ToolCallId,
+    background_result::{BackgroundResult, BackgroundSource},
+};
 use jiff::Timestamp;
 
 use crate::agent_events::{AgentEvent, AgentEventKind};
@@ -723,7 +726,9 @@ impl BackgroundChildren {
     /// Acknowledge only exact delivered immutable results.
     pub fn acknowledge_results(&self, parent: &SessionId, ids: &[ItemId]) {
         self.with_state(|state| {
-            state.notices.retain(|notice| &notice.parent != parent || !ids.contains(&notice.id));
+            state
+                .notices
+                .retain(|notice| &notice.parent != parent || !ids.contains(&notice.id));
         });
     }
 
@@ -898,10 +903,13 @@ impl ManagedAgentSpawner {
             kind: Default::default(),
             message: format!("child {child} is not admitted; it cannot run in the background"),
         })?;
-        if !self
-            .background
-            .register_handoff(child, &record.parent, &record.role, task, Some(record.handoff_call_id.clone()))
-        {
+        if !self.background.register_handoff(
+            child,
+            &record.parent,
+            &record.role,
+            task,
+            Some(record.handoff_call_id.clone()),
+        ) {
             return Err(AgentSpawnError {
                 kind: Default::default(),
                 message: format!("child {child} already runs in the background"),

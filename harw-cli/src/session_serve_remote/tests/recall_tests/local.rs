@@ -648,11 +648,12 @@ impl PersonalPersonaDisclosureAuthority for LocalPersonaDisclosure {
         &self,
         check: &PersonalPersonaCheck<'_>,
     ) -> Option<PersonalPersonaApproval> {
-        (check.projection_digest == self.digest && check.processor_route == self.route)
-            .then(|| PersonalPersonaApproval {
+        (check.projection_digest == self.digest && check.processor_route == self.route).then(|| {
+            PersonalPersonaApproval {
                 allow_canonical_readership: true,
                 revalidate: Arc::new(|| true),
-            })
+            }
+        })
     }
 
     fn commit_gate(

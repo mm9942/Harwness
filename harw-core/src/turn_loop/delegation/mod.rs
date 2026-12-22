@@ -276,7 +276,10 @@ pub(super) fn handoff_properties() -> BTreeMap<String, JsonSchema> {
 }
 
 /// Ein geschlossenes Objekt-Schema mit Pflichtfeldern.
-pub(super) fn closed_object(properties: BTreeMap<String, JsonSchema>, required: &[&str]) -> JsonSchema {
+pub(super) fn closed_object(
+    properties: BTreeMap<String, JsonSchema>,
+    required: &[&str],
+) -> JsonSchema {
     JsonSchema {
         schema_type: Some(JsonSchemaType::Object),
         properties: Some(properties),
@@ -386,7 +389,11 @@ pub(super) fn agents_catalog_tool_spec() -> ToolSpec {
 /// Werkzeug gleichen Namens existiert (die Registry gewinnt) oder die
 /// Session-Aktivierung genau dieses Werkzeug ausdrücklich abgeschaltet hat
 /// (das Profil ließe es zu, `is_tool_enabled` verneint).
-pub(super) fn may_offer_generated_tool(session: &AgentSession, tools: &[ToolSpec], name: &ToolName) -> bool {
+pub(super) fn may_offer_generated_tool(
+    session: &AgentSession,
+    tools: &[ToolSpec],
+    name: &ToolName,
+) -> bool {
     !session.activation().explicitly_denies_tool(name)
         && !tools.iter().any(|spec| spec.name() == name.as_str())
         && !registry_owns_tool_name(session, name)
@@ -654,7 +661,9 @@ pub(super) fn agents_catalog_result(
 /// # Returns
 /// `None` für jeden anderen Werkzeugnamen; `Some(Err(meldung))` für einen
 /// `agents.delegate`-Aufruf ohne gültiges `agent`.
-pub(super) fn delegate_tool_role(call: &ToolCall) -> Option<Result<(String, serde_json::Value), String>> {
+pub(super) fn delegate_tool_role(
+    call: &ToolCall,
+) -> Option<Result<(String, serde_json::Value), String>> {
     if call.name.as_str() != AGENTS_DELEGATE_TOOL {
         return None;
     }

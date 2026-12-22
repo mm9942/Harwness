@@ -141,26 +141,42 @@ mod client_onion {
         #[doc(hidden)]
         pub fn endpoint_member(&self) -> Option<VerifiedUserMembership> {
             let id = self.identity();
-            if !self.ordinary_presence || self.transport_admission.is_none()
+            if !self.ordinary_presence
+                || self.transport_admission.is_none()
                 || !self.granted().is_ok_and(|caps| caps.observe)
-                || !self.identity_is_current() || self.host.is_draining()
-                || id.zone != TrustZone::Remote || id.strength != AuthStrength::MutualTls
+                || !self.identity_is_current()
+                || self.host.is_draining()
+                || id.zone != TrustZone::Remote
+                || id.strength != AuthStrength::MutualTls
                 || id.principal.kind() != PrincipalKind::Human
-                || id.principal.surface() != IngressSurface::Gateway || id.agent.is_some()
-                || !id.device.as_ref().is_some_and(|device| id.principal.id() == format!("device:{device}"))
+                || id.principal.surface() != IngressSurface::Gateway
+                || id.agent.is_some()
+                || !id
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| id.principal.id() == format!("device:{device}"))
             {
                 return None;
             }
-            self.host.user_memberships.get()?.resolve_current(id).ok().flatten().filter(|binding| {
-                binding.matches(id) && binding.issued_revision != 0 && binding.key_fingerprint != [0; 32]
-            })
+            self.host
+                .user_memberships
+                .get()?
+                .resolve_current(id)
+                .ok()
+                .flatten()
+                .filter(|binding| {
+                    binding.matches(id)
+                        && binding.issued_revision != 0
+                        && binding.key_fingerprint != [0; 32]
+                })
         }
 
         #[doc(hidden)]
         pub fn endpoint_member_current(&self, binding: &VerifiedUserMembership) -> bool {
-            self.host.user_memberships.get().is_some_and(|registry| {
-                registry.binding_is_current(binding).unwrap_or(false)
-            })
+            self.host
+                .user_memberships
+                .get()
+                .is_some_and(|registry| registry.binding_is_current(binding).unwrap_or(false))
         }
 
         #[doc(hidden)]
@@ -169,12 +185,18 @@ mod client_onion {
             members: &[VerifiedUserMembership],
             write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
         ) -> Result<(), harw_protocol::PortError> {
-            if !members.first().is_some_and(|member| member.matches(self.identity()))
-                || !self.identity_is_current() || self.host.is_draining()
+            if !members
+                .first()
+                .is_some_and(|member| member.matches(self.identity()))
+                || !self.identity_is_current()
+                || self.host.is_draining()
             {
                 return Err(harw_protocol::PortError::Revoked);
             }
-            self.host.user_memberships.get().ok_or(harw_protocol::PortError::Revoked)?
+            self.host
+                .user_memberships
+                .get()
+                .ok_or(harw_protocol::PortError::Revoked)?
                 .with_endpoint_members(members, write)
         }
     }
@@ -198,7 +220,8 @@ mod client_onion {
             listener: ListenerAdmission,
             grants: Arc<dyn PassiveEndpointGrants>,
         ) -> Result<Self, HostError> {
-            let unavailable = || HostError::Denied("passive endpoint diagnostics unavailable".into());
+            let unavailable =
+                || HostError::Denied("passive endpoint diagnostics unavailable".into());
             if endpoint.issuer_key_fingerprint == [0; 32]
                 || endpoint.node_key_fingerprint == [0; 32]
                 || !valid_id(endpoint.issuer.as_str())
@@ -222,7 +245,10 @@ mod client_onion {
             Ok(Self {
                 mount: Some(ClientEndpoint {
                     host,
-                    scope: EndpointDiagnosticScope { endpoint, transport },
+                    scope: EndpointDiagnosticScope {
+                        endpoint,
+                        transport,
+                    },
                     publication,
                     listener,
                     grants,
@@ -249,26 +275,28 @@ mod client_onion {
             let Some(grant) = mount.read_grant(port).await else {
                 return PassiveEndpointStatus::Unavailable;
             };
-            if !current()
-                || mount.read_grant(port).await.as_ref() != Some(&grant)
-                || !current()
-            {
+            if !current() || mount.read_grant(port).await.as_ref() != Some(&grant) || !current() {
                 return PassiveEndpointStatus::Unavailable;
             }
             // Return only an exact current listener's local metadata, without
             // calling status_view (which includes unrelated tenant counters).
-            mount.listener.with_live_registration(|| {
-                let now = Timestamp::now();
-                if mount.publication.is_live()
-                    && mount.host.admits_owner_epoch(mount.scope.endpoint.runtime_epoch)
-                    && port.identity_is_current()
-                    && now < grant.expires_at
-                {
-                    observed(&mount.scope, now)
-                } else {
-                    PassiveEndpointStatus::Unavailable
-                }
-            }).unwrap_or_default()
+            mount
+                .listener
+                .with_live_registration(|| {
+                    let now = Timestamp::now();
+                    if mount.publication.is_live()
+                        && mount
+                            .host
+                            .admits_owner_epoch(mount.scope.endpoint.runtime_epoch)
+                        && port.identity_is_current()
+                        && now < grant.expires_at
+                    {
+                        observed(&mount.scope, now)
+                    } else {
+                        PassiveEndpointStatus::Unavailable
+                    }
+                })
+                .unwrap_or_default()
         }
     }
 
@@ -292,13 +320,20 @@ mod client_onion {
                 && id.agent.is_none()
                 && id.tenant.as_ref() == Some(&self.scope.endpoint.tenant)
                 && id.authenticated_node.is_some()
-                && id.authenticated_key_fingerprint.is_some_and(|pin| pin != [0; 32])
-                && id.device.as_ref().is_some_and(|device| id.principal.id() == format!("device:{device}"))
+                && id
+                    .authenticated_key_fingerprint
+                    .is_some_and(|pin| pin != [0; 32])
+                && id
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| id.principal.id() == format!("device:{device}"))
                 && ingress.is_client()
                 && self.publication.same_launch(ingress.publication())
                 && self.publication.is_live()
                 && self.listener.enabled()
-                && self.host.admits_owner_epoch(self.scope.endpoint.runtime_epoch)
+                && self
+                    .host
+                    .admits_owner_epoch(self.scope.endpoint.runtime_epoch)
         }
 
         async fn read_grant(&self, port: &HostConnection) -> Option<PassiveEndpointGrant> {
@@ -318,21 +353,29 @@ mod client_onion {
                 }
                 let grant = grants.current_grant(&scope, &viewer).ok().flatten()?;
                 if !admitted_grant(&grant, &scope, &viewer, Timestamp::now())
-                    || membership.resolve_current(&identity).ok().flatten().as_ref() != Some(&viewer)
+                    || membership
+                        .resolve_current(&identity)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        != Some(&viewer)
                 {
                     return None;
                 }
                 Some(grant)
-            }).await.ok()?
+            })
+            .await
+            .ok()?
         }
-
     }
 
     fn valid_id(value: &str) -> bool {
         !value.is_empty()
             && value.len() <= 256
             && value.trim() == value
-            && !value.chars().any(|ch| ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            && !value.chars().any(|ch| {
+                ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
     }
 }
 
@@ -406,14 +449,20 @@ mod tests {
         grant.expires_at = epoch;
         assert!(!admitted_grant(&grant, &scope, &viewer, epoch));
 
-        assert_eq!(PassiveEndpointStatus::default(), PassiveEndpointStatus::Unavailable);
-        assert_eq!(observed(&scope, epoch), PassiveEndpointStatus::Observed {
-            observed_at: epoch,
-            runtime_epoch: first,
-            transport: PassiveMetadataState::Ready,
-            runtime: PassiveMetadataState::Ready,
-            session: PassiveMetadataState::Unknown,
-        });
+        assert_eq!(
+            PassiveEndpointStatus::default(),
+            PassiveEndpointStatus::Unavailable
+        );
+        assert_eq!(
+            observed(&scope, epoch),
+            PassiveEndpointStatus::Observed {
+                observed_at: epoch,
+                runtime_epoch: first,
+                transport: PassiveMetadataState::Ready,
+                runtime: PassiveMetadataState::Ready,
+                session: PassiveMetadataState::Unknown,
+            }
+        );
         Ok(())
     }
 }

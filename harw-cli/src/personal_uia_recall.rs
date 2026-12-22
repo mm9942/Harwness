@@ -14,9 +14,9 @@ use harw_runtime::{
     },
     personal_recall::{
         CurrentFactAccess, MemoryStorageScope, PersonalFactNamespace, PersonalRecallAuthority,
-        PersonalRecallCheck, PersonalRecallCommitGate, PersonalRecallSendCheck, PersonalRecallSelection,
-        PersonalSpaceAuthority, PersonalSpaceDisclosure, ProcessorDestination,
-        RemoteProcessingAuthority, processor_route_for_config,
+        PersonalRecallCheck, PersonalRecallCommitGate, PersonalRecallSelection,
+        PersonalRecallSendCheck, PersonalSpaceAuthority, PersonalSpaceDisclosure,
+        ProcessorDestination, RemoteProcessingAuthority, processor_route_for_config,
     },
 };
 use harw_session_host::{
@@ -51,7 +51,8 @@ impl ProcessorRoutePolicy {
             IngressSurface::Gateway,
             PermissionTier::Observer,
         );
-        let mut spec = crate::runtime_entry::runtime_spec(EntryKind::OneShot, home, profile_dir, principal);
+        let mut spec =
+            crate::runtime_entry::runtime_spec(EntryKind::OneShot, home, profile_dir, principal);
         spec.embedded = None;
         Ok(Self { spec, profile })
     }
@@ -76,7 +77,10 @@ impl ProcessorRoutePolicy {
         let route = &request.target.model_route;
         if !request.record.is_active()
             || !crate::personal_uia_lifecycle::hosted_here(&self.spec.home, &request.record)
-            || !request.record.lifecycle.visible_at(request.target.instance.coordinator.epoch)
+            || !request
+                .record
+                .lifecycle
+                .visible_at(request.target.instance.coordinator.epoch)
         {
             return false;
         }
@@ -254,14 +258,24 @@ fn bind_request(
 impl Request {
     fn current(&self) -> Option<MemoryRecord> {
         self.with_current_sender(|| {
-            self.directory.with_current_disclosure(&self.admission.member().device, &self.name, |grant| {
-                self.revalidate_grant(grant)
-            })
-        }).ok()
+            self.directory.with_current_disclosure(
+                &self.admission.member().device,
+                &self.name,
+                |grant| self.revalidate_grant(grant),
+            )
+        })
+        .ok()
     }
 
-    fn with_current_sender<T>(&self, effect: impl FnOnce() -> Result<T, HostError>) -> Result<T, HostError> {
-        self.connection.with_current_persistent_uia_send_target(&self.admission, &self.target, effect)
+    fn with_current_sender<T>(
+        &self,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.connection.with_current_persistent_uia_send_target(
+            &self.admission,
+            &self.target,
+            effect,
+        )
     }
 
     // The caller acquires current sender authority before the disclosure lock.
@@ -308,7 +322,8 @@ impl Request {
             fact_name,
             store,
             authority,
-        }.into())
+        }
+        .into())
     }
 
     pub(crate) fn open_persona(
@@ -388,7 +403,11 @@ impl SpaceGrant {
             return Err(HostError::Revoked);
         }
         self.selected.with_authorized(
-            (&self.processor.spec.home, &request.directory), &request.record, &request.admission, &request.route, expected,
+            (&self.processor.spec.home, &request.directory),
+            &request.record,
+            &request.admission,
+            &request.route,
+            expected,
             |hits, proof, expiry| {
                 if !self.processor.matches(request) || Timestamp::now() >= expiry {
                     return Err(HostError::Revoked);
@@ -408,26 +427,38 @@ impl PersonalSpaceAuthority for SpaceGrant {
         if !self.request.matches_turn(turn) || self.request.route != processor_route {
             return None;
         }
-        let (evidence, proof, expires_at) = self.request.with_current_sender(|| {
-            self.with_current(None, |hits, proof, expiry| Ok((hits, proof, expiry)))
-        }).ok()?;
+        let (evidence, proof, expires_at) = self
+            .request
+            .with_current_sender(|| {
+                self.with_current(None, |hits, proof, expiry| Ok((hits, proof, expiry)))
+            })
+            .ok()?;
         let dispatch = self.clone();
         let provider_check = Arc::new(move || {
-            dispatch.request.with_current_sender(|| {
-                dispatch.with_current(Some(proof), |_, _, _| Ok(()))
-            }).is_ok()
+            dispatch
+                .request
+                .with_current_sender(|| dispatch.with_current(Some(proof), |_, _, _| Ok(())))
+                .is_ok()
         });
         let commit = self.clone();
         let commit_gate: PersonalRecallCommitGate = Arc::new(move |append| {
             // The host writer already holds the send grant. Retain the
             // selected spaces' shared lock until the transcript append ends.
-            commit.with_current(Some(proof), |_, _, _| Ok(append())).map_err(|_| {
-                SessionStoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied, "personal space disclosure unavailable",
-                ))
-            })?
+            commit
+                .with_current(Some(proof), |_, _, _| Ok(append()))
+                .map_err(|_| {
+                    SessionStoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "personal space disclosure unavailable",
+                    ))
+                })?
         });
-        Some(PersonalSpaceDisclosure { evidence, provider_check, commit_gate, expires_at })
+        Some(PersonalSpaceDisclosure {
+            evidence,
+            provider_check,
+            commit_gate,
+            expires_at,
+        })
     }
 }
 
@@ -578,10 +609,16 @@ impl PersonalPersonaDisclosureAuthority for PersonaGrant {
         let revalidate = Arc::new(move || {
             let request = &bound.request;
             bound.processor.matches(request)
-                && request.with_current_sender(|| {
-                    request.directory.revalidate_persona_disclosure(&request.record, &expected, &bound.grant,
-                        |grant| request.revalidate_grant(grant))
-                }).is_ok()
+                && request
+                    .with_current_sender(|| {
+                        request.directory.revalidate_persona_disclosure(
+                            &request.record,
+                            &expected,
+                            &bound.grant,
+                            |grant| request.revalidate_grant(grant),
+                        )
+                    })
+                    .is_ok()
         });
         if !revalidate() {
             return None;
@@ -609,7 +646,11 @@ mod tests {
                 false,
             ),
             ("/recall tea /persona is quoted", Some("tea"), false),
-            ("/recall-spaces one:x,two:x Compare these", Some("one:x,two:x"), false),
+            (
+                "/recall-spaces one:x,two:x Compare these",
+                Some("one:x,two:x"),
+                false,
+            ),
             ("/recall-spaces+persona one:x Compare", Some("one:x"), true),
             ("/persona /recall tea is quoted", None, true),
             (

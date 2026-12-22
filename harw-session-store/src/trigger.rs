@@ -268,7 +268,9 @@ impl TriggerAdmissionStore {
         }
         let due_at = schedule.due_at.ok_or(TriggerStoreError::NotDue)?;
         let occurrence = TriggerOccurrence {
-            work_id: schedule.key.occurrence_id(schedule.fence.trigger_revision, due_at),
+            work_id: schedule
+                .key
+                .occurrence_id(schedule.fence.trigger_revision, due_at),
             fence: schedule.fence,
             due_at,
             payload: job_commitment(job)?,
@@ -368,8 +370,8 @@ impl TriggerAdmissionStore {
         &self,
         key: &TriggerKey,
     ) -> TriggerStoreResult<(RecordStore<()>, String, TriggerRecord, RecordLock)> {
-        let store = RecordStore::open_existing_ambient(&self.root)?
-            .ok_or(TriggerStoreError::Missing)?;
+        let store =
+            RecordStore::open_existing_ambient(&self.root)?.ok_or(TriggerStoreError::Missing)?;
         let id = key.storage_key();
         let lock = store.lock(&id)?;
         let record = load(&store, key, &id)?.ok_or(TriggerStoreError::Missing)?;
@@ -405,7 +407,12 @@ impl TriggerAdmissionClaim {
             Err(error) => return Err(error.into()),
         }
         #[cfg(feature = "admission-test-barrier")]
-        test_barrier::arrive(test_barrier::Point::Job, &self.record.schedule, occurrence, job);
+        test_barrier::arrive(
+            test_barrier::Point::Job,
+            &self.record.schedule,
+            occurrence,
+            job,
+        );
         let stored = jobs.get(&occurrence.work_id)?;
         acknowledge(jobs, occurrence, &stored)?;
         let acknowledged = occurrence.clone();
@@ -548,7 +555,9 @@ mod tests {
     pub(super) fn job(schedule: &TriggerSchedule) -> TestResult<StoredJob> {
         let due = schedule.due_at.ok_or(TestError::Missing("due time"))?;
         let mut job = Job::new(
-            schedule.occurrence_id().ok_or(TestError::Missing("work ID"))?,
+            schedule
+                .occurrence_id()
+                .ok_or(TestError::Missing("work ID"))?,
             JobKind::Worker,
             Budget::unbounded(),
             RetryPolicy {
@@ -566,7 +575,9 @@ mod tests {
             scope: JobScope::new(
                 schedule.key.tenant.clone(),
                 WorkspaceId::from_str("workspace"),
-                ApprovalActor::Operator { id: "owner".to_owned() },
+                ApprovalActor::Operator {
+                    id: "owner".to_owned(),
+                },
             ),
             input: json!({"reminder": "read the review"}),
             submitted_at: due,
@@ -615,10 +626,16 @@ mod tests {
             .ok_or(TestError::Missing("acknowledged occurrence"))?;
         assert!(ack.admitted());
         assert_eq!(ack.work_id(), occurrence.work_id());
-        assert!(reopened.claim(&schedule, &occurrence).map_err(ctx("repeated claim"))?.is_none());
+        assert!(
+            reopened
+                .claim(&schedule, &occurrence)
+                .map_err(ctx("repeated claim"))?
+                .is_none()
+        );
         assert_eq!(
             ack,
-            reopened.commit_due(&schedule, &job, Timestamp::UNIX_EPOCH)
+            reopened
+                .commit_due(&schedule, &job, Timestamp::UNIX_EPOCH)
                 .map_err(ctx("identical replay"))?
         );
         let mut before = job.clone();
@@ -647,15 +664,31 @@ mod tests {
         second.fence.trigger_revision += 1;
         second.fence.grant_revision += 1;
         let second_job = job(&second)?;
-        store.replace(&first.fence, &second).map_err(ctx("replace original revision"))?;
-        assert!(matches!(store.claim(&first, &old), Err(TriggerStoreError::Stale)));
-        assert!(matches!(store.replace(&first.fence, &second), Err(TriggerStoreError::Stale)));
+        store
+            .replace(&first.fence, &second)
+            .map_err(ctx("replace original revision"))?;
+        assert!(matches!(
+            store.claim(&first, &old),
+            Err(TriggerStoreError::Stale)
+        ));
+        assert!(matches!(
+            store.replace(&first.fence, &second),
+            Err(TriggerStoreError::Stale)
+        ));
         assert!(matches!(
             store.commit_due(&second, &second_job, Timestamp::UNIX_EPOCH),
             Err(TriggerStoreError::PreviousAdmissionPending)
         ));
-        assert!(store.reconcile(&first.key, &jobs).map_err(ctx("reconcile fenced intent"))?.is_none());
-        assert!(matches!(jobs.get(old.work_id()), Err(SessionStoreError::JobNotFound { .. })));
+        assert!(
+            store
+                .reconcile(&first.key, &jobs)
+                .map_err(ctx("reconcile fenced intent"))?
+                .is_none()
+        );
+        assert!(matches!(
+            jobs.get(old.work_id()),
+            Err(SessionStoreError::JobNotFound { .. })
+        ));
 
         let occurrence = store
             .commit_due(&second, &second_job, Timestamp::UNIX_EPOCH)
@@ -673,9 +706,13 @@ mod tests {
         let mut third = second.clone();
         third.fence.trigger_revision += 1;
         let third_job = job(&third)?;
-        store.replace(&second.fence, &third).map_err(ctx("edit while prior job is active"))?;
+        store
+            .replace(&second.fence, &third)
+            .map_err(ctx("edit while prior job is active"))?;
         assert_eq!(
-            store.reconcile(&third.key, &jobs).map_err(ctx("observe active prior job"))?,
+            store
+                .reconcile(&third.key, &jobs)
+                .map_err(ctx("observe active prior job"))?,
             Some(acknowledged.clone())
         );
         assert!(matches!(
@@ -686,12 +723,20 @@ mod tests {
             acknowledged.work_id(),
             &CancelRequest {
                 cancelled_at: Timestamp::UNIX_EPOCH,
-                cancelled_by: ApprovalActor::Operator { id: "owner".to_owned() },
+                cancelled_by: ApprovalActor::Operator {
+                    id: "owner".to_owned(),
+                },
                 reason: "test cancellation".to_owned(),
             },
         )?;
-        assert!(store.reconcile(&third.key, &jobs).map_err(ctx("reconcile terminal job"))?.is_none());
-        store.commit_due(&third, &third_job, Timestamp::UNIX_EPOCH)
+        assert!(
+            store
+                .reconcile(&third.key, &jobs)
+                .map_err(ctx("reconcile terminal job"))?
+                .is_none()
+        );
+        store
+            .commit_due(&third, &third_job, Timestamp::UNIX_EPOCH)
             .map_err(ctx("commit after prior job finished"))?;
         Ok(())
     }

@@ -108,9 +108,10 @@ impl ManagedOnionRollover {
             hub_link
                 .require_live()
                 .map_err(|_| RolloverError::ManagedStatus(ManagedStatusStage::HubClosed))?;
-            let reservation = owner_link.reserve(session).await.map_err(|_| {
-                RolloverError::ManagedStatus(ManagedStatusStage::OwnerReservation)
-            })?;
+            let reservation = owner_link
+                .reserve(session)
+                .await
+                .map_err(|_| RolloverError::ManagedStatus(ManagedStatusStage::OwnerReservation))?;
             reservation
                 .read_managed(&mut hub_link, tuple)
                 .await
@@ -261,7 +262,9 @@ mod tests {
             assert!(error.source().is_none());
             assert!(labels.insert(error.to_string()));
         }
-        assert!(labels.contains("managed Owner status failed during Owner observation reservation"));
+        assert!(
+            labels.contains("managed Owner status failed during Owner observation reservation")
+        );
     }
 
     #[test]

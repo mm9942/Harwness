@@ -152,10 +152,18 @@ pub fn format_request_diagnostics(d: &harw_types::RequestDiagnostics) -> String 
         let model = i.model_id.as_deref().unwrap_or("n/v");
         let revision = i.revision.as_deref().unwrap_or("n/v");
         let compacted = if i.preflight_compaction { "ja" } else { "nein" };
-        let residual = d.residual_tokens().map_or_else(|| "n/v".to_owned(), |v| format!("{v:+}"));
-        let cost = i.ceiling.map_or_else(|| "n/v".to_owned(), |c| {
-            format!("{} von {} Kosteneinheiten (gewährt {})", c.spent, c.limit, c.granted)
-        });
+        let residual = d
+            .residual_tokens()
+            .map_or_else(|| "n/v".to_owned(), |v| format!("{v:+}"));
+        let cost = i.ceiling.map_or_else(
+            || "n/v".to_owned(),
+            |c| {
+                format!(
+                    "{} von {} Kosteneinheiten (gewährt {})",
+                    c.spent, c.limit, c.granted
+                )
+            },
+        );
         report.push_str(&format!(
             "\n  Runde {} · {} · {} · Modell {} · Quellrevision {}\n  Geschätzte Tokens für System {}, Instruktionen {}, Daten {}, Verlauf {}, Medien {}, Tool-Schemas {}\n  Abweichung zum gemeldeten Prompt {} Tokens (u. a. Rahmen, Replay, Tokenisierung)\n  Kontextbudget {} · vor dem Senden verdichtet {}\n  Ausgelassen wegen Budget {}, Obergrenze {}, Programm {}, Ersetzung {}, sonstige {}",
             i.round, i.mode, i.role, model, revision, e.system, e.instructions, e.data, e.history,
@@ -702,11 +710,17 @@ mod tests {
                 role: "agent".to_owned(),
                 skill_ids: vec!["a2b3c4d5e6f78901".to_owned()],
                 skill_count: 1,
-                ceiling: Some(harw_types::AdmittedContextCost { spent: 5, limit: 6, granted: 20 }),
+                ceiling: Some(harw_types::AdmittedContextCost {
+                    spent: 5,
+                    limit: 6,
+                    granted: 20,
+                }),
                 ..Default::default()
             })),
             observed_usage: Some(harw_types::TokenUsage {
-                input_tokens: 10, cached_tokens: Some(90), cache_write_tokens: Some(5),
+                input_tokens: 10,
+                cached_tokens: Some(90),
+                cache_write_tokens: Some(5),
                 cache_separate: true,
                 ..Default::default()
             }),

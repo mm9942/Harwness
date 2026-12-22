@@ -472,12 +472,21 @@ impl Binding {
             return Err(PortError::NotFound);
         }
         let member = self.carrier.member()?;
-        let source = self.relay.server.get().cloned().ok_or(PortError::NotFound)?;
+        let source = self
+            .relay
+            .server
+            .get()
+            .cloned()
+            .ok_or(PortError::NotFound)?;
         let carrier = self.carrier.clone();
         let route = carrier.route_epoch();
-        let value = source.session_context(&member, route, &request)
-            .filter(|reply| reply.valid_for(&request) && reply.viewer == viewer(&member)
-                && reply.target.route_epoch == route)
+        let value = source
+            .session_context(&member, route, &request)
+            .filter(|reply| {
+                reply.valid_for(&request)
+                    && reply.viewer == viewer(&member)
+                    && reply.target.route_epoch == route
+            })
             .ok_or(PortError::NotFound)?;
         let expected = value.clone();
         let guard = PrivateResponseGuard::new(move |write| {

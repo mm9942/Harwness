@@ -239,8 +239,7 @@ async fn build_host_permit_dialog_preselects_session_lease() -> TestResult {
 /// bestehenden Verweigern der Frage kooperativ ab, statt nur die Frage
 /// abzulehnen.
 #[tokio::test]
-async fn ctrl_c_with_open_host_permit_dialog_cancels_turn_and_still_denies_prompt() -> TestResult
-{
+async fn ctrl_c_with_open_host_permit_dialog_cancels_turn_and_still_denies_prompt() -> TestResult {
     let (prompt, answer) = build_host_permit_prompt(HostPermitVariant::SingleExecution);
     let dialog = build_host_permit_dialog(&prompt);
     let mut app = test_chat_app()?;
@@ -393,13 +392,11 @@ fn host_permit_prompt_arrival_opens_the_dialog_during_a_running_turn() -> TestRe
 #[tokio::test]
 async fn open_host_permit_prompt_denies_a_stale_open_prompt() -> TestResult {
     let mut app = test_chat_app()?;
-    let (stale_prompt, stale_answer) =
-        build_host_permit_prompt(HostPermitVariant::SingleExecution);
+    let (stale_prompt, stale_answer) = build_host_permit_prompt(HostPermitVariant::SingleExecution);
     open_host_permit_prompt(&mut app, stale_prompt);
     assert!(app.pending_host_permit.is_some());
 
-    let (fresh_prompt, _fresh_answer) =
-        build_host_permit_prompt(HostPermitVariant::SessionLease);
+    let (fresh_prompt, _fresh_answer) = build_host_permit_prompt(HostPermitVariant::SessionLease);
     open_host_permit_prompt(&mut app, fresh_prompt);
 
     assert_eq!(

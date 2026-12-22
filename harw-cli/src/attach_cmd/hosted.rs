@@ -26,16 +26,16 @@ pub(crate) use dod::AssignmentVisit;
 mod files;
 #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
 mod fleet;
+pub(super) mod in_process;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) mod personal;
-pub(super) mod in_process;
 mod receipts;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod rollover;
-#[cfg(all(test, target_os = "linux", feature = "onion"))]
-pub(crate) use rollover::FixtureCheckpoint;
 #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
 pub(crate) use rollover::FileCheckpointOwner;
+#[cfg(all(test, target_os = "linux", feature = "onion"))]
+pub(crate) use rollover::FixtureCheckpoint;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(super) use rollover::present as rollover_present;
 
@@ -201,7 +201,14 @@ impl PinnedSource {
         target: Target,
         pins: &str,
     ) -> Result<Self, String> {
-        #[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                feature = "eop-client",
+                feature = "eop-client-gateway",
+                feature = "eop-dual-plane"
+            )
+        ))]
         crate::embedded_uia::profiled::client_target(&target, &enrollment.local.identity, pins)?;
         let Target::Node {
             alias,
@@ -350,56 +357,93 @@ impl PinnedSource {
     }
 
     #[cfg(all(target_os = "linux", feature = "onion"))]
-    async fn rollover(&self) -> Result<Option<&Arc<harw_session_remote::rollover::MountedRollover>>, PortError> {
+    async fn rollover(
+        &self,
+    ) -> Result<Option<&Arc<harw_session_remote::rollover::MountedRollover>>, PortError> {
         self.mount_rollover(rollover::Mount::Configured).await
     }
 
     #[cfg(all(target_os = "linux", feature = "onion"))]
-    async fn mount_rollover(&self, mode: rollover::Mount) -> Result<Option<&Arc<harw_session_remote::rollover::MountedRollover>>, PortError> {
-        let Some(role) = self.rollover_role.as_ref() else { return Ok(None); };
-        let owner = self.rollover.get_or_try_init(|| async {
-            self.verify()?;
-            let connector = self.enrollment.onion().await?;
-            role.mount(self, connector, mode).map_err(rollover_failure)
-        }).await?;
+    async fn mount_rollover(
+        &self,
+        mode: rollover::Mount,
+    ) -> Result<Option<&Arc<harw_session_remote::rollover::MountedRollover>>, PortError> {
+        let Some(role) = self.rollover_role.as_ref() else {
+            return Ok(None);
+        };
+        let owner = self
+            .rollover
+            .get_or_try_init(|| async {
+                self.verify()?;
+                let connector = self.enrollment.onion().await?;
+                role.mount(self, connector, mode).map_err(rollover_failure)
+            })
+            .await?;
         Ok(Some(owner))
     }
 
     #[cfg(all(target_os = "linux", feature = "onion"))]
-    pub(super) async fn rollover_preflight(&self) -> Result<harw_session_remote::rollover::RolloverStatus, PortError> {
+    pub(super) async fn rollover_preflight(
+        &self,
+    ) -> Result<harw_session_remote::rollover::RolloverStatus, PortError> {
         self.verify_caller().await?;
         self.verify()?;
-        let owner = self.mount_rollover(rollover::Mount::Preflight).await?.ok_or_else(|| {
-            PortError::Denied("this exact target has no explicitly managed Onion enrollment".into())
-        })?;
-        let status = owner.preflight(&ConnectCancellation::new()).await.map_err(rollover_failure)?;
+        let owner = self
+            .mount_rollover(rollover::Mount::Preflight)
+            .await?
+            .ok_or_else(|| {
+                PortError::Denied(
+                    "this exact target has no explicitly managed Onion enrollment".into(),
+                )
+            })?;
+        let status = owner
+            .preflight(&ConnectCancellation::new())
+            .await
+            .map_err(rollover_failure)?;
         self.verify_caller().await?;
         Ok(status)
     }
 
     #[cfg(all(target_os = "linux", feature = "onion"))]
-    pub(super) async fn rollover_recover(&self, path: &Path) -> Result<harw_session_remote::rollover::RolloverStatus, PortError> {
-        use std::io::Read as _;
+    pub(super) async fn rollover_recover(
+        &self,
+        path: &Path,
+    ) -> Result<harw_session_remote::rollover::RolloverStatus, PortError> {
         use harw_fsutil::{OpenMode, open_nofollow};
         use harw_session_remote::rollover::{MAX_RECOVERY_BUNDLE_BYTES, RecoveryBundle};
+        use std::io::Read as _;
 
         self.verify_caller().await?;
         let file = open_nofollow(path, OpenMode::read_only())
             .map_err(|_| PortError::Denied("The signed recovery bundle is unavailable".into()))?;
-        if !file.metadata().map_err(|error| PortError::Denied(error.to_string()))?.is_file() {
-            return Err(PortError::Denied("The signed recovery bundle must be a regular file".into()));
+        if !file
+            .metadata()
+            .map_err(|error| PortError::Denied(error.to_string()))?
+            .is_file()
+        {
+            return Err(PortError::Denied(
+                "The signed recovery bundle must be a regular file".into(),
+            ));
         }
         let mut bytes = Vec::new();
-        file.take(MAX_RECOVERY_BUNDLE_BYTES as u64 + 1).read_to_end(&mut bytes)
+        file.take(MAX_RECOVERY_BUNDLE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(|error| PortError::Denied(error.to_string()))?;
         let bundle = RecoveryBundle::from_json(&bytes)
             .map_err(|error| PortError::Denied(error.to_string()))?;
-        let owner = self.mount_rollover(rollover::Mount::Recovery).await?.ok_or_else(|| {
-            PortError::Denied("this exact target has no explicitly managed Onion enrollment".into())
-        })?;
+        let owner = self
+            .mount_rollover(rollover::Mount::Recovery)
+            .await?
+            .ok_or_else(|| {
+                PortError::Denied(
+                    "this exact target has no explicitly managed Onion enrollment".into(),
+                )
+            })?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-        let status = owner.recover_from_chain(bundle.transitions(), deadline, &ConnectCancellation::new())
-            .await.map_err(rollover_failure)?;
+        let status = owner
+            .recover_from_chain(bundle.transitions(), deadline, &ConnectCancellation::new())
+            .await
+            .map_err(rollover_failure)?;
         self.verify_caller().await?;
         Ok(status)
     }
@@ -468,7 +512,10 @@ impl PinnedSource {
         )))
     }
 
-    pub(super) async fn connect_port(&self, options: ConnectOptions) -> Result<RemotePort, PortError> {
+    pub(super) async fn connect_port(
+        &self,
+        options: ConnectOptions,
+    ) -> Result<RemotePort, PortError> {
         self.verify_caller().await?;
         self.verify()?;
         let cancellation = ConnectCancellation::new();
@@ -510,9 +557,7 @@ impl PinnedSource {
                 .map_err(|_| PortError::Transport("selected endpoint lookup timed out".into()))?
                 .map_err(|_| PortError::Transport("selected endpoint lookup failed".into()))?
                 .next()
-                .ok_or_else(|| {
-                    PortError::Transport("selected endpoint has no address".into())
-                })?;
+                .ok_or_else(|| PortError::Transport("selected endpoint has no address".into()))?;
                 connect_pinned_direct(
                     NodeEndpoint {
                         addr,
@@ -548,7 +593,6 @@ impl PinnedSource {
         }
         Ok(RemotePort::new(connection))
     }
-
 }
 
 impl HostedConnector for PinnedSource {
@@ -561,7 +605,14 @@ impl HostedConnector for PinnedSource {
     }
 
     fn verify(&self) -> Result<(), PortError> {
-        #[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                feature = "eop-client",
+                feature = "eop-client-gateway",
+                feature = "eop-dual-plane"
+            )
+        ))]
         if !crate::embedded_uia::profiled::current() {
             return Err(PortError::Revoked);
         }
@@ -676,7 +727,8 @@ impl HostedConnector for PinnedSource {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             if self.rollover_role.is_some() {
                 let hello = port.connection().hello_ack();
-                if !hello.granted.observe || port.connection().route_retired()
+                if !hello.granted.observe
+                    || port.connection().route_retired()
                     || *self.managed_host_epoch.get_or_init(|| hello.host_epoch) != hello.host_epoch
                 {
                     port.connection().abort_transport();

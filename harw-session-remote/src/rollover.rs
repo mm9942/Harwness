@@ -14,8 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ConnectionProfile;
 
-mod store;
 pub mod archive;
+mod store;
 pub use store::{PinCheckpoint, RoutePinStore, VerifiedHubClientHistory};
 const HISTORY_LIMIT: usize = harw_protocol::onion_rollover::MAX_RETAINED_DECISIONS;
 #[cfg(feature = "onion")]
@@ -25,11 +25,14 @@ pub use recovery_bundle::{MAX_RECOVERY_BUNDLE_BYTES, RecoveryBundle};
 #[cfg(feature = "onion")]
 mod managed;
 #[cfg(feature = "onion")]
-pub(crate) use managed::{RolloverMonitor, by_deadline};
-#[cfg(feature = "onion")]
 pub(crate) use managed::retain as retain_checkpoint;
 #[cfg(feature = "onion")]
-pub use managed::{CheckpointOwner, ExternalRolloverRoute, MountedRollover, PinMount, RolloverPhase, RolloverStatus};
+pub use managed::{
+    CheckpointOwner, ExternalRolloverRoute, MountedRollover, PinMount, RolloverPhase,
+    RolloverStatus,
+};
+#[cfg(feature = "onion")]
+pub(crate) use managed::{RolloverMonitor, by_deadline};
 
 const AUTHORITY_KEY_BYTES: usize = 2592;
 
@@ -199,7 +202,12 @@ impl RolloverEnrollment {
         minimum_observed: LocatorGeneration,
     ) -> Result<Self> {
         Self::from_trusted_profile_at(
-            scope, profile, recipient, authority, LocatorGeneration::FIRST, minimum_observed,
+            scope,
+            profile,
+            recipient,
+            authority,
+            LocatorGeneration::FIRST,
+            minimum_observed,
         )
     }
 
@@ -219,7 +227,13 @@ impl RolloverEnrollment {
         minimum_observed: LocatorGeneration,
     ) -> Result<Self> {
         Self::from_trusted_profile_at_floor(
-            scope,profile,recipient,authority,genesis_generation,genesis_generation,minimum_observed,
+            scope,
+            profile,
+            recipient,
+            authority,
+            genesis_generation,
+            genesis_generation,
+            minimum_observed,
         )
     }
 
@@ -238,11 +252,14 @@ impl RolloverEnrollment {
         minimum_observed: LocatorGeneration,
     ) -> Result<Self> {
         scope.commitment()?;
-        if genesis_high_water < genesis_generation || minimum_observed < genesis_generation
+        if genesis_high_water < genesis_generation
+            || minimum_observed < genesis_generation
             || genesis_generation != LocatorGeneration::FIRST
                 && (scope.plane != harw_protocol::onion_rollover::RolloverPlane::Client
                     || scope.service != harw_protocol::channel::CLIENT_ONION_SERVICE)
-        { return Err(RolloverError::Scope); }
+        {
+            return Err(RolloverError::Scope);
+        }
         let root = RouteVersion {
             generation: genesis_generation.get(),
             locator: profile
@@ -260,7 +277,8 @@ impl RolloverEnrollment {
         {
             return Err(RolloverError::Scope);
         }
-        let root_digest = root.anchor_at_floor(&scope, authority.fingerprint, genesis_high_water.get())?;
+        let root_digest =
+            root.anchor_at_floor(&scope, authority.fingerprint, genesis_high_water.get())?;
         Ok(Self {
             scope,
             peer: profile.node_id().clone(),
@@ -299,7 +317,11 @@ impl RolloverEnrollment {
             .verify(&offer.transcript()?, &signed.signature)
     }
 
-    pub(crate) fn verify_decision(&self, offer: &SignedOffer, signed: &SignedDecision) -> Result<()> {
+    pub(crate) fn verify_decision(
+        &self,
+        offer: &SignedOffer,
+        signed: &SignedDecision,
+    ) -> Result<()> {
         let offer = &offer.offer;
         let decision = &signed.decision;
         if decision.offer_digest != offer.commitment()?

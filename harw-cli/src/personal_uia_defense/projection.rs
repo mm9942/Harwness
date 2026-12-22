@@ -57,7 +57,11 @@ impl AssignedSource {
             || row.assignment_revision != assignment.revision.get()
             || row.grant_revision != grant.revision.get()
             || row.expires_unix <= now()
-            || row.expires_unix > reader.until.min(grant.expires_unix).min(assignment.expires_unix)
+            || row.expires_unix
+                > reader
+                    .until
+                    .min(grant.expires_unix)
+                    .min(assignment.expires_unix)
             || (!grant.orient && row.advice != dod::AssignmentAdvice::MonitorOnly)
         {
             return Err(HostError::Revoked);

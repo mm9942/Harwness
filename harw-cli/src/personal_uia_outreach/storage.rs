@@ -11,8 +11,7 @@ use std::{
 
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, ensure_owned_directory,
-    ensure_private_regular, entry_type_at, open_beneath, same_file_at,
-    write_atomic_at_checked,
+    ensure_private_regular, entry_type_at, open_beneath, same_file_at, write_atomic_at_checked,
 };
 use harw_protocol::uia::AssistantInstanceKey;
 use harw_session_host::HostError;
@@ -61,7 +60,11 @@ impl<'a, T: Journal> Transaction<'a, T> {
 
     /// Check the clock again at rename, after key access, encryption and
     /// writing the temporary file. The caller still holds authority locks.
-    pub fn save_between(&self, earliest: jiff::Timestamp, deadline: jiff::Timestamp) -> Result<(), HostError> {
+    pub fn save_between(
+        &self,
+        earliest: jiff::Timestamp,
+        deadline: jiff::Timestamp,
+    ) -> Result<(), HostError> {
         self.save_guarded(earliest, deadline, || true)
     }
 

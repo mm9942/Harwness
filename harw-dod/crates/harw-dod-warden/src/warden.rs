@@ -615,17 +615,25 @@ impl Warden {
         query: &FreezeReceiptQuery,
         clock: impl FnOnce() -> Timestamp,
     ) -> Result<TimedFreezeStatus, Denial> {
-        let original = query.expected()
+        let original = query
+            .expected()
             .filter(|_| query.wants_timed_status())
             .ok_or(Denial::Malformed)?;
-        let _guard = self.enforcement.try_lock().map_err(|_| Denial::Unavailable)?;
+        let _guard = self
+            .enforcement
+            .try_lock()
+            .map_err(|_| Denial::Unavailable)?;
         let now = clock();
         if now < original.issued_at {
             return Err(Denial::Unavailable);
         }
         let actions = self.state.actions();
         if actions.freeze_receipt(original)? != FreezeReceipt::Executed
-            || self.state.holds().pending_replacement().map_err(|_| Denial::Unavailable)?
+            || self
+                .state
+                .holds()
+                .pending_replacement()
+                .map_err(|_| Denial::Unavailable)?
                 .is_some_and(|pending| pending.target.path == original.target.path)
         {
             return Ok(TimedFreezeStatus::Unknown);
@@ -633,23 +641,33 @@ impl Warden {
         let target = &original.target;
         let finding = &original.finding_id;
         let nonce = hex::encode(&original.nonce);
-        match actions.exact_freeze_release(target, finding, &nonce).map_err(|_| Denial::Unavailable)? {
+        match actions
+            .exact_freeze_release(target, finding, &nonce)
+            .map_err(|_| Denial::Unavailable)?
+        {
             HoldReleaseEvidence::Released => return Ok(TimedFreezeStatus::Released),
             HoldReleaseEvidence::Ambiguous => return Ok(TimedFreezeStatus::Unknown),
             HoldReleaseEvidence::Unrecorded => {}
         }
-        if actions.exact_hold_displacement(target, finding, &nonce)
-            .map_err(|_| Denial::Unavailable)?.is_some()
+        if actions
+            .exact_hold_displacement(target, finding, &nonce)
+            .map_err(|_| Denial::Unavailable)?
+            .is_some()
         {
             return Ok(TimedFreezeStatus::Settled);
         }
-        if actions.exact_hold_dropped(target, finding, &nonce).map_err(|_| Denial::Unavailable)?
+        if actions
+            .exact_hold_dropped(target, finding, &nonce)
+            .map_err(|_| Denial::Unavailable)?
             && self.original_target_discarded(target)
         {
             return Ok(TimedFreezeStatus::Dropped);
         }
-        Ok(self.active_freeze_hold(target, finding, &nonce, now)
-            .map_or(TimedFreezeStatus::Unknown, |thaw_at| TimedFreezeStatus::Active { thaw_at }))
+        Ok(self
+            .active_freeze_hold(target, finding, &nonce, now)
+            .map_or(TimedFreezeStatus::Unknown, |thaw_at| {
+                TimedFreezeStatus::Active { thaw_at }
+            }))
     }
 
     fn original_target_discarded(&self, target: &CgroupTarget) -> bool {
@@ -675,8 +693,10 @@ impl Warden {
         let Some((requester, original_nonce)) = thaw_binding::scope(id) else {
             return false;
         };
-        if now < verified.issued_at() || now >= verified.expires_at()
-            || verified.hold_secs().is_some() || verified.irreversible_ack()
+        if now < verified.issued_at()
+            || now >= verified.expires_at()
+            || verified.hold_secs().is_some()
+            || verified.irreversible_ack()
         {
             return false;
         }
@@ -710,12 +730,19 @@ impl Warden {
         now: Timestamp,
     ) -> Option<Timestamp> {
         let hold = self.state.holds().durable_hold(&target.path).ok()??;
-        if hold.target != *target || hold.finding_id != *finding || hold.nonce != freeze_nonce
-            || hold.attempts != 0 || now >= hold.thaw_at
+        if hold.target != *target
+            || hold.finding_id != *finding
+            || hold.nonce != freeze_nonce
+            || hold.attempts != 0
+            || now >= hold.thaw_at
         {
             return None;
         }
-        let ownership = self.state.containment().durable_entry(target.kernel_id).ok()??;
+        let ownership = self
+            .state
+            .containment()
+            .durable_entry(target.kernel_id)
+            .ok()??;
         if ownership.target != *target
             || !ownership.is_active()
             || !ownership.owns_freeze_bit()
@@ -2568,7 +2595,9 @@ mod tests {
         let warden = escalator_warden(&fixture)?;
         let now = at(1)?;
         assert_eq!(
-            warden.timed_freeze_status(&status, || now).map_err(ctx("timed freeze status"))?,
+            warden
+                .timed_freeze_status(&status, || now)
+                .map_err(ctx("timed freeze status"))?,
             TimedFreezeStatus::Active { thaw_at: at(30)? }
         );
         let wrong = signed_early_thaw(&"2b".repeat(16), 61)?;
@@ -2607,9 +2636,16 @@ mod tests {
         let receipt = FreezeReceiptQuery::new(release.clone());
         let approved = signed(KEY_OLD, "escalator", &release.action, release.clone())?;
         assert!(executed(&warden.handle(&approved, now)));
-        assert_eq!(warden.freeze_receipt(&receipt).map_err(ctx("freeze receipt"))?, FreezeReceipt::Executed);
         assert_eq!(
-            warden.timed_freeze_status(&status, || now).map_err(ctx("timed freeze status"))?,
+            warden
+                .freeze_receipt(&receipt)
+                .map_err(ctx("freeze receipt"))?,
+            FreezeReceipt::Executed
+        );
+        assert_eq!(
+            warden
+                .timed_freeze_status(&status, || now)
+                .map_err(ctx("timed freeze status"))?,
             TimedFreezeStatus::Released
         );
         assert!(
@@ -2649,7 +2685,9 @@ mod tests {
             };
             let query = FreezeReceiptQuery::timed_status(original);
             assert_eq!(
-                warden.timed_freeze_status(&query, || now).map_err(ctx("timed freeze status"))?,
+                warden
+                    .timed_freeze_status(&query, || now)
+                    .map_err(ctx("timed freeze status"))?,
                 TimedFreezeStatus::Unknown
             );
             let mut release = signed_early_thaw(&"2a".repeat(16), 61)?;
@@ -2667,7 +2705,9 @@ mod tests {
             if replaced {
                 warden.expire_holds(at(30)?);
                 assert_eq!(
-                    warden.timed_freeze_status(&query, || now).map_err(ctx("timed freeze status"))?,
+                    warden
+                        .timed_freeze_status(&query, || now)
+                        .map_err(ctx("timed freeze status"))?,
                     TimedFreezeStatus::Dropped
                 );
                 assert_eq!(
@@ -2677,7 +2717,9 @@ mod tests {
             } else {
                 warden.expire_holds(now);
                 assert_eq!(
-                    warden.timed_freeze_status(&query, || now).map_err(ctx("timed freeze status"))?,
+                    warden
+                        .timed_freeze_status(&query, || now)
+                        .map_err(ctx("timed freeze status"))?,
                     TimedFreezeStatus::Released
                 );
                 assert_eq!(
@@ -2714,7 +2756,9 @@ mod tests {
 
         let now = at(2)?;
         assert_eq!(
-            warden.timed_freeze_status(&FreezeReceiptQuery::timed_status(original), || now).map_err(ctx("timed freeze status"))?,
+            warden
+                .timed_freeze_status(&FreezeReceiptQuery::timed_status(original), || now)
+                .map_err(ctx("timed freeze status"))?,
             TimedFreezeStatus::Unknown
         );
         let release = signed_early_thaw(&"2a".repeat(16), 61)?;
@@ -2812,14 +2856,23 @@ mod tests {
             warden
                 .reconcile_containments()
                 .map_err(ctx("recover staged replacement"))?;
-            assert_eq!(warden.freeze_receipt(&next_status).map_err(ctx("freeze receipt"))?, FreezeReceipt::Unknown);
             assert_eq!(
-                warden.timed_freeze_status(&original_status, || now).map_err(ctx("timed freeze status"))?,
+                warden
+                    .freeze_receipt(&next_status)
+                    .map_err(ctx("freeze receipt"))?,
+                FreezeReceipt::Unknown
+            );
+            assert_eq!(
+                warden
+                    .timed_freeze_status(&original_status, || now)
+                    .map_err(ctx("timed freeze status"))?,
                 TimedFreezeStatus::Active { thaw_at: at(30)? }
             );
             assert_eq!(warden.expire_holds(at(30)?).thawed, 1);
             assert_eq!(
-                warden.timed_freeze_status(&original_status, || now).map_err(ctx("timed freeze status"))?,
+                warden
+                    .timed_freeze_status(&original_status, || now)
+                    .map_err(ctx("timed freeze status"))?,
                 TimedFreezeStatus::Released
             );
             let target = cgroup(JOB)?;
@@ -2872,9 +2925,16 @@ mod tests {
         warden
             .reconcile_containments()
             .map_err(ctx("recover across kernel identity replacement"))?;
-        assert_eq!(warden.freeze_receipt(&next_query).map_err(ctx("freeze receipt"))?, FreezeReceipt::Unknown);
         assert_eq!(
-            warden.timed_freeze_status(&original_status, || now).map_err(ctx("timed freeze status"))?,
+            warden
+                .freeze_receipt(&next_query)
+                .map_err(ctx("freeze receipt"))?,
+            FreezeReceipt::Unknown
+        );
+        assert_eq!(
+            warden
+                .timed_freeze_status(&original_status, || now)
+                .map_err(ctx("timed freeze status"))?,
             TimedFreezeStatus::Dropped
         );
         let holds = holds_of(&warden)?;
@@ -2927,7 +2987,12 @@ mod tests {
             });
             let warden = Warden::new(parts);
             assert_eq!(warden.handle(&next, now), WardenOutcome::Unavailable);
-            assert_eq!(warden.freeze_receipt(&next_query).map_err(ctx("freeze receipt"))?, FreezeReceipt::Executed);
+            assert_eq!(
+                warden
+                    .freeze_receipt(&next_query)
+                    .map_err(ctx("freeze receipt"))?,
+                FreezeReceipt::Executed
+            );
         }
         unblock_writes(&fixture, HOLDS_FILE)?;
         let warden = Warden::new(mixed_warden_parts(&fixture)?);
@@ -2935,11 +3000,15 @@ mod tests {
             .reconcile_containments()
             .map_err(ctx("recover durable replacement"))?;
         assert_eq!(
-            warden.timed_freeze_status(&original_status, || now).map_err(ctx("timed freeze status"))?,
+            warden
+                .timed_freeze_status(&original_status, || now)
+                .map_err(ctx("timed freeze status"))?,
             TimedFreezeStatus::Settled
         );
         assert_eq!(
-            warden.timed_freeze_status(&next_query, || now).map_err(ctx("timed freeze status"))?,
+            warden
+                .timed_freeze_status(&next_query, || now)
+                .map_err(ctx("timed freeze status"))?,
             TimedFreezeStatus::Active { thaw_at: at(46)? }
         );
         assert_eq!(warden.expire_holds(at(30)?).thawed, 0);
@@ -2996,10 +3065,17 @@ mod tests {
         warden
             .reconcile_containments()
             .map_err(ctx("recover staged post-Kill replacement"))?;
-        assert_eq!(warden.freeze_receipt(&next_status).map_err(ctx("freeze receipt"))?, FreezeReceipt::Unknown);
+        assert_eq!(
+            warden
+                .freeze_receipt(&next_status)
+                .map_err(ctx("freeze receipt"))?,
+            FreezeReceipt::Unknown
+        );
         let now = at(3)?;
         assert_eq!(
-            warden.timed_freeze_status(&old_status, || now).map_err(ctx("timed freeze status"))?,
+            warden
+                .timed_freeze_status(&old_status, || now)
+                .map_err(ctx("timed freeze status"))?,
             TimedFreezeStatus::Settled
         );
         assert!(holds_of(&warden)?.is_empty());
@@ -3156,7 +3232,9 @@ mod tests {
                 TimedFreezeStatus::Released
             };
             assert_eq!(
-                warden.timed_freeze_status(&original_status, || due).map_err(ctx("timed freeze status"))?,
+                warden
+                    .timed_freeze_status(&original_status, || due)
+                    .map_err(ctx("timed freeze status"))?,
                 expected
             );
             assert!(holds_of(&warden)?.is_empty());
@@ -3299,7 +3377,9 @@ mod tests {
             let warden = open()?;
             assert!(executed(&warden.handle(&freeze, at(0)?)));
             assert_eq!(
-                warden.timed_freeze_status(&status, || held_time).map_err(ctx("timed freeze status"))?,
+                warden
+                    .timed_freeze_status(&status, || held_time)
+                    .map_err(ctx("timed freeze status"))?,
                 TimedFreezeStatus::Active { thaw_at: at(30)? }
             );
 
@@ -3332,9 +3412,16 @@ mod tests {
             drop(warden);
 
             let warden = open()?;
-            assert_eq!(warden.freeze_receipt(&status).map_err(ctx("freeze receipt"))?, FreezeReceipt::Executed);
             assert_eq!(
-                warden.timed_freeze_status(&status, || held_time).map_err(ctx("timed freeze status"))?,
+                warden
+                    .freeze_receipt(&status)
+                    .map_err(ctx("freeze receipt"))?,
+                FreezeReceipt::Executed
+            );
+            assert_eq!(
+                warden
+                    .timed_freeze_status(&status, || held_time)
+                    .map_err(ctx("timed freeze status"))?,
                 TimedFreezeStatus::Settled
             );
             let release = signed_early_thaw(&"2a".repeat(16), 65)?;
@@ -3406,11 +3493,15 @@ mod tests {
         let now = at(3)?;
         let reopened = escalator_warden(&fixture)?;
         assert_eq!(
-            reopened.freeze_receipt(&FreezeReceiptQuery::new(thaw)).map_err(ctx("freeze receipt"))?,
+            reopened
+                .freeze_receipt(&FreezeReceiptQuery::new(thaw))
+                .map_err(ctx("freeze receipt"))?,
             FreezeReceipt::Unknown
         );
         assert_eq!(
-            reopened.timed_freeze_status(&FreezeReceiptQuery::timed_status(original), || now).map_err(ctx("timed freeze status"))?,
+            reopened
+                .timed_freeze_status(&FreezeReceiptQuery::timed_status(original), || now)
+                .map_err(ctx("timed freeze status"))?,
             TimedFreezeStatus::Unknown
         );
         Ok(())
@@ -3436,7 +3527,9 @@ mod tests {
         let now = at(30_i64.saturating_add(HOLD_RETRY_SECS))?;
         assert_eq!(reopened.expire_holds(now).thawed, 1);
         assert_eq!(
-            reopened.timed_freeze_status(&FreezeReceiptQuery::timed_status(original), || now).map_err(ctx("timed freeze status"))?,
+            reopened
+                .timed_freeze_status(&FreezeReceiptQuery::timed_status(original), || now)
+                .map_err(ctx("timed freeze status"))?,
             TimedFreezeStatus::Released
         );
         Ok(())
@@ -3458,12 +3551,19 @@ mod tests {
         let lookup = FreezeReceiptQuery::new(planned.clone());
         let queued = signed(KEY_OLD, "escalator", &action, planned)?;
 
-        let receipt_while_queued = warden.freeze_receipt(&lookup).map_err(ctx("freeze receipt"))?;
+        let receipt_while_queued = warden
+            .freeze_receipt(&lookup)
+            .map_err(ctx("freeze receipt"))?;
         assert!(ledger_events(&fixture)?.is_empty());
         clock.set(before_expiry);
         assert!(executed(&warden.handle_with_clock(&queued, || clock.get())));
         assert_eq!(receipt_while_queued, FreezeReceipt::Unknown);
-        assert_eq!(warden.freeze_receipt(&lookup).map_err(ctx("freeze receipt"))?, FreezeReceipt::Executed);
+        assert_eq!(
+            warden
+                .freeze_receipt(&lookup)
+                .map_err(ctx("freeze receipt"))?,
+            FreezeReceipt::Executed
+        );
         Ok(())
     }
 
@@ -3780,16 +3880,33 @@ mod tests {
         let authorization = request(&action, EscalationStage::Escalated, Some(60), 1)?;
         let maintenance = std::fs::File::open(fixture.dir.path()).map_err(ctx("state"))?;
         flock(&maintenance, NonBlockingLockExclusive).map_err(ctx("lock state"))?;
-        assert_eq!(denied(&warden.handle(&authorization, at(1)?)), Some(Denial::Unavailable));
+        assert_eq!(
+            denied(&warden.handle(&authorization, at(1)?)),
+            Some(Denial::Unavailable)
+        );
         assert!(fixture.calls.calls().is_empty());
         drop(maintenance);
-        assert!(matches!(warden.handle(&authorization, at(1)?), WardenOutcome::Executed(_)));
+        assert!(matches!(
+            warden.handle(&authorization, at(1)?),
+            WardenOutcome::Executed(_)
+        ));
         let maintenance = std::fs::File::open(fixture.dir.path()).map_err(ctx("pin state"))?;
         flock(&maintenance, NonBlockingLockExclusive).map_err(ctx("maintenance"))?;
         assert!(warden.reconcile_containments().is_err());
         assert!(warden.expire_holds(at(61)?).blocked);
-        assert_eq!(warden.state().holds().snapshot().map_err(ctx("holds"))?.len(), 1);
-        assert_eq!(fixture.calls.calls(), vec![RecordedCall::Freeze(cgroup(JOB)?)]);
+        assert_eq!(
+            warden
+                .state()
+                .holds()
+                .snapshot()
+                .map_err(ctx("holds"))?
+                .len(),
+            1
+        );
+        assert_eq!(
+            fixture.calls.calls(),
+            vec![RecordedCall::Freeze(cgroup(JOB)?)]
+        );
         drop(maintenance);
         assert_eq!(warden.expire_holds(at(62)?).thawed, 1);
         assert_eq!(warden.expire_holds(at(63)?).thawed, 0);

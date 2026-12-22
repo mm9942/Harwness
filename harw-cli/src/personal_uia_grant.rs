@@ -136,7 +136,9 @@ impl GrantPermissions {
         }
         if self.configure {
             if !self.read_conversation || !self.send_messages {
-                return Err("--configure erfordert --read-conversation und --send-messages.".into());
+                return Err(
+                    "--configure erfordert --read-conversation und --send-messages.".into(),
+                );
             }
             capabilities.push(AssistantCapability::Configure);
         }
@@ -158,17 +160,25 @@ impl GrantPermissions {
             }
             return Ok(DELEGATE_TASKS);
         }
-        Ok(match (self.read_conversation, self.send_messages, self.observe_activity) {
-            (true, true, false) => SEND_MESSAGES,
-            (true, false, false) => READ_CONVERSATION,
-            (false, false, false) => DISCOVER,
-            (true, true, true) => &[Discover, ReadConversation, SendMessage, ObserveActivity],
-            (true, false, true) => &[Discover, ReadConversation, ObserveActivity],
-            (false, false, true) => &[Discover, ObserveActivity],
-            (false, true, _) => {
-                return Err("Für Senden muss auch der Gesprächsverlauf freigegeben sein.".into());
-            }
-        })
+        Ok(
+            match (
+                self.read_conversation,
+                self.send_messages,
+                self.observe_activity,
+            ) {
+                (true, true, false) => SEND_MESSAGES,
+                (true, false, false) => READ_CONVERSATION,
+                (false, false, false) => DISCOVER,
+                (true, true, true) => &[Discover, ReadConversation, SendMessage, ObserveActivity],
+                (true, false, true) => &[Discover, ReadConversation, ObserveActivity],
+                (false, false, true) => &[Discover, ObserveActivity],
+                (false, true, _) => {
+                    return Err(
+                        "Für Senden muss auch der Gesprächsverlauf freigegeben sein.".into(),
+                    );
+                }
+            },
+        )
     }
 }
 
@@ -391,9 +401,12 @@ impl Target {
             return Err("Diese Personal UIA ist an diesem Gateway nicht mehr aktiv.".into());
         }
         if let Some(minimum) = target.record.lifecycle.minimum_epoch {
-            let records = harw_session_host::record::RecordStore::new(&target.remote_dir.join("host"));
+            let records =
+                harw_session_host::record::RecordStore::new(&target.remote_dir.join("host"));
             if records.durable_epoch().map_err(|error| error.to_string())? < minimum {
-                return Err("Die gespeicherte Host-Epoche liegt vor der Übernahme dieser UIA.".into());
+                return Err(
+                    "Die gespeicherte Host-Epoche liegt vor der Übernahme dieser UIA.".into(),
+                );
             }
         }
         // A team operation can also read a migrated second instance.
@@ -557,15 +570,24 @@ impl Target {
     /// membership, coordinator epoch and catalog in their normal order.
     pub(crate) fn with_current_work_directory_at_live_epoch<T>(
         &self,
-        operation: impl FnOnce(&File, &PersonalUiaCatalog, &PersonalUiaRecord, NonZeroU64)
-            -> Result<T, HostError>,
+        operation: impl FnOnce(
+            &File,
+            &PersonalUiaCatalog,
+            &PersonalUiaRecord,
+            NonZeroU64,
+        ) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
         self.with_current_catalog(|catalog, record| {
-            let records = harw_session_host::record::RecordStore::new(&self.remote_dir.join("host"));
+            let records =
+                harw_session_host::record::RecordStore::new(&self.remote_dir.join("host"));
             let epoch = records.durable_epoch()?;
-            records.with_stable_epoch(epoch.get(), || {
-                catalog.with_exact_records(&[record], || operation(&self.instance_state, catalog, record, epoch))
-            }).ok_or(HostError::Revoked)?
+            records
+                .with_stable_epoch(epoch.get(), || {
+                    catalog.with_exact_records(&[record], || {
+                        operation(&self.instance_state, catalog, record, epoch)
+                    })
+                })
+                .ok_or(HostError::Revoked)?
         })
     }
 
@@ -798,13 +820,18 @@ impl Target {
 
     // Called with the remote device policy locked for both preview and commit.
     fn check_owner_policy(&self, action: Action<'_>) -> Result<(), HostError> {
-        let lifecycle_only = action.capabilities() == [
-            AssistantCapability::Discover, AssistantCapability::ManageLifecycle,
-        ];
+        let lifecycle_only = action.capabilities()
+            == [
+                AssistantCapability::Discover,
+                AssistantCapability::ManageLifecycle,
+            ];
         if !matches!(action, Action::Revoke) && !lifecycle_only {
             self.record.require_active()?;
         }
-        if action.capabilities().contains(&AssistantCapability::ManageLifecycle) {
+        if action
+            .capabilities()
+            .contains(&AssistantCapability::ManageLifecycle)
+        {
             if !self.explicit_instance || !matches!(action, Action::Grant { .. }) {
                 return Err(HostError::Revoked);
             }
@@ -825,7 +852,10 @@ impl Target {
             }
             require_delegate_owner(&self.remote_dir, &self.member)?;
         }
-        if action.capabilities().contains(&AssistantCapability::Configure) {
+        if action
+            .capabilities()
+            .contains(&AssistantCapability::Configure)
+        {
             if !self.explicit_instance || !self.record.is_active() {
                 return Err(HostError::Revoked);
             }
@@ -870,12 +900,15 @@ impl Target {
     // A long-lived maintenance target may outlive local receiver custody.
     // Always check the configured host again before an authorized effect.
     fn require_current_custody(&self) -> Result<(), HostError> {
-        let Some(home) = &self.custody_home else { return Ok(()) };
+        let Some(home) = &self.custody_home else {
+            return Ok(());
+        };
         if !crate::personal_uia_lifecycle::hosted_here(home, &self.record) {
             return Err(HostError::Revoked);
         }
         if let Some(floor) = self.record.lifecycle.minimum_epoch {
-            let records = harw_session_host::record::RecordStore::new(&self.remote_dir.join("host"));
+            let records =
+                harw_session_host::record::RecordStore::new(&self.remote_dir.join("host"));
             if records.durable_epoch()? < floor {
                 return Err(HostError::Revoked);
             }
@@ -936,7 +969,8 @@ impl Target {
                 self.check_owner_policy(action)?;
                 if !action.requires_catalog_review() {
                     return catalog.with_exact_records(&[&self.record], || {
-                        self.store.grant(&self.member, expected, expires_at, capabilities)
+                        self.store
+                            .grant(&self.member, expected, expires_at, capabilities)
                     });
                 }
                 crate::personal_uia_cycle::require_local_writer(self)?;
@@ -949,12 +983,20 @@ impl Target {
                         catalog.with_exact_records(&[&self.record], || {
                             if capabilities.contains(&AssistantCapability::ManageLifecycle) {
                                 return store.try_publish_lifecycle_grant(
-                                    &self.member, expected, expires_at, capabilities, &self.record,
+                                    &self.member,
+                                    expected,
+                                    expires_at,
+                                    capabilities,
+                                    &self.record,
                                 );
                             }
                             if capabilities.contains(&AssistantCapability::Configure) {
                                 return store.try_publish_settings_grant(
-                                    &self.member, expected, expires_at, capabilities, &self.record,
+                                    &self.member,
+                                    expected,
+                                    expires_at,
+                                    capabilities,
+                                    &self.record,
                                 );
                             }
                             store.try_publish_coordinator_grant(
@@ -1029,9 +1071,18 @@ fn review_token(
         return Ok(review);
     }
     let bound = if let Some(scope) = action.delegation_scope() {
-        serde_json::to_vec(&("harw.personal-uia.delegate-cycle-review/v1", review, catalog, scope))
+        serde_json::to_vec(&(
+            "harw.personal-uia.delegate-cycle-review/v1",
+            review,
+            catalog,
+            scope,
+        ))
     } else {
-        serde_json::to_vec(&("harw.personal-uia.coordinator-grant-review/v1", review, catalog))
+        serde_json::to_vec(&(
+            "harw.personal-uia.coordinator-grant-review/v1",
+            review,
+            catalog,
+        ))
     }
     .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
     Ok(ContentDigest::of(&bound))
@@ -1128,8 +1179,14 @@ pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String 
         (SendMessage, "Nachrichtenversand"),
         (ObserveActivity, "Lesen des Auftragsstatus"),
         (AssistantCapability::DelegateTasks, DELEGATION_SCOPE),
-        (AssistantCapability::ManageLifecycle, "Diese Instanz pausieren und fortsetzen"),
-        (AssistantCapability::Configure, "Explizit bestätigte Modelle und Denkstufen anzeigen und wählen"),
+        (
+            AssistantCapability::ManageLifecycle,
+            "Diese Instanz pausieren und fortsetzen",
+        ),
+        (
+            AssistantCapability::Configure,
+            "Explizit bestätigte Modelle und Denkstufen anzeigen und wählen",
+        ),
         (
             AssistantCapability::ReadPersonaRevision,
             "Abruf des Anzeigenamens und der Persona-Revisionsnummer",
@@ -1158,30 +1215,40 @@ impl Report<'_> {
             },
             |token| format!("Bestätigung für --confirm: {token}"),
         );
-        let previous = self.previous_capabilities.map_or_else(String::new, |capabilities| {
-            let revoked = if self.previous_grant_revoked == Some(true) {
-                " (widerrufen)"
-            } else {
-                ""
-            };
-            let replacement = if self.action == "grant" {
-                "\nDie neue Gerätefreigabe ersetzt die bisherige vollständig."
-            } else {
-                ""
-            };
-            format!("\nBisher gespeichert: {}{revoked}{replacement}", capability_labels(capabilities))
-        });
+        let previous = self
+            .previous_capabilities
+            .map_or_else(String::new, |capabilities| {
+                let revoked = if self.previous_grant_revoked == Some(true) {
+                    " (widerrufen)"
+                } else {
+                    ""
+                };
+                let replacement = if self.action == "grant" {
+                    "\nDie neue Gerätefreigabe ersetzt die bisherige vollständig."
+                } else {
+                    ""
+                };
+                format!(
+                    "\nBisher gespeichert: {}{revoked}{replacement}",
+                    capability_labels(capabilities)
+                )
+            });
         let catalog = self.reviewed_catalog.map_or_else(String::new, |record| {
             let model = record.model_route.as_ref().map_or_else(
                 || "keine konfiguriert".to_owned(),
-                |route| format!(
-                    "{} / {}",
-                    route.provider.as_str().escape_default(),
-                    route.model.as_str().escape_default(),
-                ),
+                |route| {
+                    format!(
+                        "{} / {}",
+                        route.provider.as_str().escape_default(),
+                        route.model.as_str().escape_default(),
+                    )
+                },
             );
             let menu = if self.capabilities.contains(&AssistantCapability::Configure) {
-                format!("\nModellauswahl für dieses Gerät: {}", crate::personal_uia_model::device_choices_text(record.profile_policy.as_ref()))
+                format!(
+                    "\nModellauswahl für dieses Gerät: {}",
+                    crate::personal_uia_model::device_choices_text(record.profile_policy.as_ref())
+                )
             } else {
                 String::new()
             };
@@ -1218,36 +1285,43 @@ mod tests {
     fn text_preview_lists_activity_for_read_only_and_combined_grants() {
         use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
 
-        let preview = |capabilities: &[AssistantCapability]| Report {
-            version: 1,
-            state: "preview",
-            action: "grant",
-            profile: "profile",
-            node: "coordinator",
-            instance_id: "assistant",
-            device: "phone",
-            membership_revision: 1,
-            expected_grant_revision: None,
-            previous_grant_revoked: None,
-            grant_revision: None,
-            term: GrantTerm::new(None),
-            capabilities,
-            delegation_scope: capabilities
-                .contains(&AssistantCapability::DelegateTasks)
-                .then_some(DELEGATION_SCOPE),
-            confirmation: Some("review-token"),
-            previous_capabilities: None,
-            reviewed_catalog: None,
-        }.text();
+        let preview = |capabilities: &[AssistantCapability]| {
+            Report {
+                version: 1,
+                state: "preview",
+                action: "grant",
+                profile: "profile",
+                node: "coordinator",
+                instance_id: "assistant",
+                device: "phone",
+                membership_revision: 1,
+                expected_grant_revision: None,
+                previous_grant_revoked: None,
+                grant_revision: None,
+                term: GrantTerm::new(None),
+                capabilities,
+                delegation_scope: capabilities
+                    .contains(&AssistantCapability::DelegateTasks)
+                    .then_some(DELEGATION_SCOPE),
+                confirmation: Some("review-token"),
+                previous_capabilities: None,
+                reviewed_catalog: None,
+            }
+            .text()
+        };
 
         let activity_only = preview(&[Discover, ObserveActivity]);
         assert!(activity_only.contains("Lesen des Auftragsstatus"));
         assert!(!activity_only.contains("Gesprächsverlauf"));
         assert!(!activity_only.contains("Nachrichtenversand"));
-        assert!(preview(&[Discover, ReadConversation, ObserveActivity])
-            .contains("Lesen des Auftragsstatus"));
-        assert!(preview(&[Discover, ReadConversation, SendMessage, ObserveActivity])
-            .contains("Lesen des Auftragsstatus"));
+        assert!(
+            preview(&[Discover, ReadConversation, ObserveActivity])
+                .contains("Lesen des Auftragsstatus")
+        );
+        assert!(
+            preview(&[Discover, ReadConversation, SendMessage, ObserveActivity])
+                .contains("Lesen des Auftragsstatus")
+        );
         assert!(!preview(SEND_MESSAGES).contains("Auftragsstatus"));
         let revision = preview(&[Discover, AssistantCapability::ReadPersonaRevision]);
         assert!(revision.contains("Abruf des Anzeigenamens und der Persona-Revisionsnummer"));
@@ -1310,22 +1384,32 @@ mod tests {
                 observe_activity: false,
                 ..GrantPermissions::default()
             };
-            assert_eq!(permissions.capabilities().map_err(ctx("without observe"))?, expected);
+            assert_eq!(
+                permissions.capabilities().map_err(ctx("without observe"))?,
+                expected
+            );
             let observed = GrantPermissions {
                 observe_activity: true,
                 ..permissions
             };
             let mut expected = expected.to_vec();
             expected.push(ObserveActivity);
-            assert_eq!(observed.capabilities().map_err(ctx("with observe"))?, expected.as_slice());
+            assert_eq!(
+                observed.capabilities().map_err(ctx("with observe"))?,
+                expected.as_slice()
+            );
         }
         for observe_activity in [false, true] {
-            assert!(GrantPermissions {
-                read_conversation: false,
-                send_messages: true,
-                observe_activity,
-                ..GrantPermissions::default()
-            }.capabilities().is_err());
+            assert!(
+                GrantPermissions {
+                    read_conversation: false,
+                    send_messages: true,
+                    observe_activity,
+                    ..GrantPermissions::default()
+                }
+                .capabilities()
+                .is_err()
+            );
         }
         assert_eq!(SEND_MESSAGES, &[Discover, ReadConversation, SendMessage]);
         Ok(())
@@ -1393,7 +1477,13 @@ mod tests {
             let granted = delegated.capabilities().map_err(ctx("delegate grant"))?;
             assert_eq!(
                 granted.as_slice(),
-                &[Discover, ReadConversation, SendMessage, ObserveActivity, DelegateTasks],
+                &[
+                    Discover,
+                    ReadConversation,
+                    SendMessage,
+                    ObserveActivity,
+                    DelegateTasks
+                ],
             );
             assert!(exact_delegate_capabilities(&granted));
             let mut extra = granted;
@@ -1447,7 +1537,9 @@ mod tests {
                     .set_tier(&member.device, PermissionTier::Owner)
                     .map_err(ctx("restore device tier"))?;
                 check().map_err(ctx("restored owner"))?;
-                registry.mark_revoked(&member.device).map_err(ctx("revoke device"))?;
+                registry
+                    .mark_revoked(&member.device)
+                    .map_err(ctx("revoke device"))?;
                 assert!(check().is_err());
                 registry.enroll(&record).map_err(ctx("ambiguous device"))?;
                 assert!(check().is_err());
@@ -1465,8 +1557,8 @@ mod tests {
         revised.config_revision = catalog.config_revision.saturating_add(1);
         let mut changed_model = catalog.clone();
         if let Some(route) = &mut changed_model.model_route {
-            route.model = harw_types::ModelId::try_from_str("revised-model")
-                .map_err(ctx("revised model"))?;
+            route.model =
+                harw_types::ModelId::try_from_str("revised-model").map_err(ctx("revised model"))?;
         }
         let mut changed_definition = catalog.clone();
         changed_definition.definition.digest = ContentDigest::of(b"revised definition");
@@ -1476,7 +1568,8 @@ mod tests {
             capabilities: &[Discover, ObserveActivity],
             expires_at: Timestamp::UNIX_EPOCH,
         };
-        let advanced_token = review_token(payload, advanced, &catalog).map_err(ctx("reviewed token"))?;
+        let advanced_token =
+            review_token(payload, advanced, &catalog).map_err(ctx("reviewed token"))?;
         let legacy = serde_json::to_vec(&(
             "harw.personal-uia.coordinator-grant-review/v1",
             ContentDigest::of(payload),
@@ -1543,13 +1636,18 @@ mod tests {
             review.lines().next(),
             Some("Personal UIA · Ansicht, Lesen des Auftragsstatus freigeben"),
         );
-        assert!(review.contains("Bisher gespeichert: Ansicht, Gesprächsverlauf, Nachrichtenversand"));
+        assert!(
+            review.contains("Bisher gespeichert: Ansicht, Gesprächsverlauf, Nachrichtenversand")
+        );
         assert!(review.contains("Die neue Gerätefreigabe ersetzt die bisherige vollständig."));
         assert!(review.contains("Konfigurationsrevision: 1"));
         assert!(review.contains("Aktuelle Modellroute: fixture-provider / fixture-model"));
 
         let json = serde_json::to_value(&report).map_err(ctx("review report"))?;
-        assert_eq!(json["capabilities"], serde_json::json!(["discover", "observe_activity"]));
+        assert_eq!(
+            json["capabilities"],
+            serde_json::json!(["discover", "observe_activity"])
+        );
         assert!(json.get("previous_capabilities").is_none());
         assert!(json.get("reviewed_catalog").is_none());
         assert!(json.get("delegation_scope").is_none());
@@ -1563,9 +1661,16 @@ mod tests {
         assert!(report.text().contains(DELEGATION_SCOPE));
         let json = serde_json::to_value(&report).map_err(ctx("delegate review report"))?;
         assert_eq!(json["delegation_scope"], DELEGATION_SCOPE);
-        assert_eq!(json["capabilities"], serde_json::json!([
-            "discover", "read_conversation", "send_message", "observe_activity", "delegate_tasks"
-        ]));
+        assert_eq!(
+            json["capabilities"],
+            serde_json::json!([
+                "discover",
+                "read_conversation",
+                "send_message",
+                "observe_activity",
+                "delegate_tasks"
+            ])
+        );
         report.delegation_scope = None;
         report.state = "applied";
         report.action = "revoke";

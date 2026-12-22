@@ -19,7 +19,8 @@ use serde::Deserialize;
 
 use super::{
     CLEANUP_RETRY, Cgroups, Leases, Process, Slot, bind_listener, launch_plan, other,
-    prepare_launcher_account, socket_cancelled_before_release, spawn_traced, workspace_config_valid,
+    prepare_launcher_account, socket_cancelled_before_release, spawn_traced,
+    workspace_config_valid,
 };
 use crate::operator_command::local as command;
 use crate::{ExecutionScope, local, state};
@@ -52,15 +53,26 @@ impl Config {
             ));
         }
         let config: Self = serde_json::from_slice(&bytes)?;
-        if !config.execution_scope.permits_uid_pair(config.gateway_uid, config.uid)
+        if !config
+            .execution_scope
+            .permits_uid_pair(config.gateway_uid, config.uid)
             || config.uid != rustix::process::getuid().as_raw()
             || config.uid != rustix::process::geteuid().as_raw()
             || !config.profile.is_valid()
-            || is_owner_host_profile(&config.profile.id) != (config.execution_scope == ExecutionScope::OwnerHost)
-            || config.workspace.as_ref().is_some_and(|work| !work.is_absolute())
+            || is_owner_host_profile(&config.profile.id)
+                != (config.execution_scope == ExecutionScope::OwnerHost)
+            || config
+                .workspace
+                .as_ref()
+                .is_some_and(|work| !work.is_absolute())
             || !config.state_dir.is_absolute()
             || !config.socket.is_absolute()
-            || !workspace_config_valid(config.execution_scope, config.workspace.as_deref(), &config.state_dir, &config.socket)
+            || !workspace_config_valid(
+                config.execution_scope,
+                config.workspace.as_deref(),
+                &config.state_dir,
+                &config.socket,
+            )
             || ["/usr", "/bin", "/lib", "/lib64"]
                 .iter()
                 .any(|root| config.state_dir.starts_with(root) || config.socket.starts_with(root))
@@ -131,7 +143,11 @@ pub fn serve(config: &Path) -> io::Result<()> {
         let custody = serde_json::to_string(&launcher.custody)?;
         eprintln!("operator command launcher custody {custody}");
     }
-    let listener = bind_listener(&launcher.config.socket, launcher.config.uid, launcher.config.execution_scope)?;
+    let listener = bind_listener(
+        &launcher.config.socket,
+        launcher.config.uid,
+        launcher.config.execution_scope,
+    )?;
     let weak = Arc::downgrade(&launcher);
     std::thread::Builder::new()
         .name("harw-command-cleanup".into())
@@ -194,9 +210,7 @@ impl Launcher {
             .wait_timeout(Duration::from_secs(1))
             .map_err(other)?;
         if outcome != Some(ExitOutcome::Exited(0)) {
-            return Err(io::Error::other(
-                "operator command startup probe failed",
-            ));
+            return Err(io::Error::other("operator command startup probe failed"));
         }
         process.group.terminate()?;
         process.group.seed_cleanup_probe()?;
@@ -275,8 +289,13 @@ impl Launcher {
             fcntl_setfl(read, fcntl_getfl(read)? | OFlags::NONBLOCK)?;
         }
         let (plan, cwd) = launch_plan(
-            self.config.execution_scope, OwnerHostStdio::Pipes,
-            &self.cgroups, &group, self.config.uid, program, args,
+            self.config.execution_scope,
+            OwnerHostStdio::Pipes,
+            &self.cgroups,
+            &group,
+            self.config.uid,
+            program,
+            args,
         )?;
         let (process, trace) = spawn_traced(
             group,

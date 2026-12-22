@@ -35,13 +35,23 @@ automatic_fields = ["interests"]
 "#;
 
 #[test]
-fn standalone_toml_and_json_roundtrip_have_canonical_dates_and_no_defaults_for_identity() -> TestResult {
+fn standalone_toml_and_json_roundtrip_have_canonical_dates_and_no_defaults_for_identity()
+-> TestResult {
     let persona: PersonaDefinition = toml::from_str(EXAMPLE)?;
     let sections = persona.sections();
-    let identity = sections.identity.as_ref().ok_or(TestError::Missing("identity"))?;
+    let identity = sections
+        .identity
+        .as_ref()
+        .ok_or(TestError::Missing("identity"))?;
     assert_eq!(identity.gender.as_deref(), Some("neutral"));
-    let interaction = sections.interaction.as_ref().ok_or(TestError::Missing("interaction"))?;
-    assert_eq!(interaction.user_form_of_address.as_deref(), Some("Dr. Rivera"));
+    let interaction = sections
+        .interaction
+        .as_ref()
+        .ok_or(TestError::Missing("interaction"))?;
+    assert_eq!(
+        interaction.user_form_of_address.as_deref(),
+        Some("Dr. Rivera")
+    );
     assert_eq!(identity.form_of_address.as_deref(), Some("friend"));
 
     let json = serde_json::to_string(&persona)?;
@@ -73,7 +83,10 @@ fn schema_rejects_bad_dates_text_and_semantic_policy_conflicts() {
         "[evolution]\nmode = \"allowlisted-automatic\"\nautomatic_fields = [\"grant-tools\"]",
         "[personality]\ntraits = [\"thoughtful\", \"thoughtful\"]",
     ] {
-        assert!(toml::from_str::<PersonaDefinition>(invalid).is_err(), "{invalid}");
+        assert!(
+            toml::from_str::<PersonaDefinition>(invalid).is_err(),
+            "{invalid}"
+        );
     }
     let sections = PersonaSections {
         personality: Some(PersonaPersonality {

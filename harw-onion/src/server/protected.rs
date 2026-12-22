@@ -15,7 +15,8 @@ use crate::{
     AcceptedOnionStream, BootstrapProgress, OnionError, OnionLocator, OnionPlane, OnionPublication,
     OnionServiceId, OnionStream, RelaySocketProtector,
     client::vpn::{ArtiProtectedClient, dial_protected_role_peer},
-    rotation::LocatorGeneration, scope_onion_stream,
+    rotation::LocatorGeneration,
+    scope_onion_stream,
 };
 
 pub(super) const WITHDRAWAL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -255,7 +256,8 @@ impl ProtectedOnionRoleClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_control(target, timeout, b"fleet/role-control/v1").await
+        self.dial_control(target, timeout, b"fleet/role-control/v1")
+            .await
     }
 
     /// Dedicated circuit purpose for the independent Owner identity retained
@@ -266,11 +268,15 @@ impl ProtectedOnionRoleClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_control(target, timeout, b"fleet/owner-control/v1").await
+        self.dial_control(target, timeout, b"fleet/owner-control/v1")
+            .await
     }
 
     async fn dial_control(
-        &self, target: &OnionLocator, timeout: Duration, purpose: &[u8],
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
+        purpose: &[u8],
     ) -> Result<OnionStream, OnionError> {
         let scope = crate::IsolationScope::from_label(purpose)?;
         let mounted = self.mounted()?;

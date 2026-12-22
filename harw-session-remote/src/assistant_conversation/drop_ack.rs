@@ -627,7 +627,11 @@ async fn exercise() -> TestResult {
     assert!(!String::from_utf8_lossy(&checkpoint).contains(MESSAGE));
     assert!(
         conversation
-            .encode_submit_checkpoint(&initial, revision.checked_add(1).ok_or("revision")?, &intent)
+            .encode_submit_checkpoint(
+                &initial,
+                revision.checked_add(1).ok_or("revision")?,
+                &intent
+            )
             .is_err()
     );
     assert!(matches!(

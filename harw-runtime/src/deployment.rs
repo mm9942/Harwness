@@ -20,7 +20,10 @@ use std::fmt;
 use crate::{RuntimeError, RuntimeResult};
 pub use harw_agent_artifact::{TransportManifest, TransportProfile};
 
-#[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-agent-outbound")))]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "eop-client", feature = "eop-agent-outbound")
+))]
 pub mod network;
 
 #[cfg(feature = "cloud-workload-placement")]
@@ -32,9 +35,9 @@ pub mod worker_ipc;
 #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
 pub mod worker_mount;
 #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-pub mod worker_provider;
-#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
 pub mod worker_project;
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+pub mod worker_provider;
 
 /// Ein montierbarer Dienst, grob nach Autoritätsklasse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -346,14 +349,18 @@ pub fn admit_embedded_agent_transport(
 ) -> RuntimeResult<()> {
     let selected = selected_transport(agent.and_then(crate::EmbeddedAgent::transport), configured)?;
     #[cfg(all(target_os = "linux", feature = "eop-client-gateway"))]
-    if matches!(selected, Some(TransportProfile::ClientGateway | TransportProfile::DualPlane))
-        && agent.is_some_and(crate::EmbeddedAgent::has_gateway_mount)
+    if matches!(
+        selected,
+        Some(TransportProfile::ClientGateway | TransportProfile::DualPlane)
+    ) && agent.is_some_and(crate::EmbeddedAgent::has_gateway_mount)
     {
         return Ok(());
     }
     #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
-    if matches!(selected, Some(TransportProfile::AgentOutbound | TransportProfile::AgentPeer))
-        && agent.is_some_and(crate::EmbeddedAgent::has_network_mount)
+    if matches!(
+        selected,
+        Some(TransportProfile::AgentOutbound | TransportProfile::AgentPeer)
+    ) && agent.is_some_and(crate::EmbeddedAgent::has_network_mount)
     {
         return Ok(());
     }

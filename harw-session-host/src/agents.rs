@@ -119,11 +119,17 @@ impl Agents {
     fn bump_revision(&mut self, id: &str) -> Result<(), HostError> {
         let mut affected = self.descendants(id);
         affected.push(id.to_owned());
-        if affected.iter().any(|id| self.by_id.get(id).is_some_and(|entry| entry.revision == u64::MAX)) {
+        if affected.iter().any(|id| {
+            self.by_id
+                .get(id)
+                .is_some_and(|entry| entry.revision == u64::MAX)
+        }) {
             return Err(HostError::Storage("agent grant revision exhausted".into()));
         }
         for id in affected {
-            if let Some(entry) = self.by_id.get_mut(&id) { entry.revision += 1; }
+            if let Some(entry) = self.by_id.get_mut(&id) {
+                entry.revision += 1;
+            }
         }
         Ok(())
     }

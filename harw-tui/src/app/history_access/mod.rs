@@ -51,12 +51,19 @@ impl ChatApp {
         self.scroll.on_new_content();
     }
 
-    pub(crate) fn push_background_result(&mut self, result: &harw_types::background_result::BackgroundResult) {
+    pub(crate) fn push_background_result(
+        &mut self,
+        result: &harw_types::background_result::BackgroundResult,
+    ) {
         if result.is_valid() {
             self.close_tool_group();
             let text = crate::sanitize::sanitize_display(result.body());
             self.export_entries.push(ExportEntry::Notice(text.clone()));
-            self.push_lines(text.lines().map(|line| Line::from(line.to_owned())).collect());
+            self.push_lines(
+                text.lines()
+                    .map(|line| Line::from(line.to_owned()))
+                    .collect(),
+            );
         }
     }
 

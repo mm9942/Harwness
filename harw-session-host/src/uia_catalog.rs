@@ -25,9 +25,9 @@ use crate::HostError;
 mod inbox;
 pub(crate) use inbox::ReadPosition;
 mod avatar;
-pub use avatar::{PersonalAvatar, MAX_AVATAR_INPUT_BYTES};
+pub use avatar::{MAX_AVATAR_INPUT_BYTES, PersonalAvatar};
 mod lifecycle;
-pub use lifecycle::{PersonalUiaLifecycle, PersonalUiaState, LifecycleChange};
+pub use lifecycle::{LifecycleChange, PersonalUiaLifecycle, PersonalUiaState};
 
 mod settings;
 pub use settings::PersonalUiaDeviceChoices;
@@ -78,7 +78,9 @@ pub struct PersonalUiaProfilePolicy {
 
 impl PersonalUiaProfilePolicy {
     fn validates(&self, route: &PersonalUiaModelRoute) -> bool {
-        self.device_choices.as_ref().is_none_or(|menu| menu.validates(self, route))
+        self.device_choices
+            .as_ref()
+            .is_none_or(|menu| menu.validates(self, route))
             && self.membership_revision != 0
             && (1..=8).contains(&self.destinations.len())
             && self.destinations.contains_key(route.provider.as_str())
@@ -106,12 +108,17 @@ impl PersonalUiaModelRoute {
     /// Validate stored route identifiers without querying providers.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        [self.provider.as_str(), self.model.as_str()].into_iter().all(|id| {
-            !id.is_empty()
-                && id.len() <= 256
-                && id.trim() == id
-                && !id.chars().any(|ch| ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-        })
+        [self.provider.as_str(), self.model.as_str()]
+            .into_iter()
+            .all(|id| {
+                !id.is_empty()
+                    && id.len() <= 256
+                    && id.trim() == id
+                    && !id.chars().any(|ch| {
+                        ch.is_control()
+                            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    })
+            })
     }
 }
 
@@ -220,7 +227,9 @@ impl PersonalUiaCatalog {
         &self,
         guard: impl Fn(&PersonalUiaRecord) -> bool + Send + Sync + 'static,
     ) -> Result<(), HostError> {
-        self.custody_guard.set(Box::new(guard)).map_err(|_| HostError::Revoked)
+        self.custody_guard
+            .set(Box::new(guard))
+            .map_err(|_| HostError::Revoked)
     }
 
     /// Read one exact instance in its authenticated owner scope.
@@ -275,9 +284,7 @@ impl PersonalUiaCatalog {
         expected: &[&PersonalUiaRecord],
         action: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
-        if expected.is_empty()
-            || expected.len() > harw_protocol::uia::MAX_PROFILE_ASSISTANTS
-        {
+        if expected.is_empty() || expected.len() > harw_protocol::uia::MAX_PROFILE_ASSISTANTS {
             return Err(HostError::Revoked);
         }
         let _lock = self.try_read_lock()?;
@@ -305,9 +312,7 @@ impl PersonalUiaCatalog {
         let lock = open_beneath(fd, name, OpenMode::read_only())?;
         ensure_private_regular(&lock)?;
         lock.try_lock_shared().map_err(|_| HostError::Revoked)?;
-        if lock.metadata()?.nlink() != 1
-            || !same_file_at(fd, name, &lock)?
-        {
+        if lock.metadata()?.nlink() != 1 || !same_file_at(fd, name, &lock)? {
             return Err(HostError::Revoked);
         }
         Ok(lock)
@@ -338,7 +343,9 @@ impl PersonalUiaCatalog {
         operation: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
         let _lock = self.try_read_lock()?;
-        let current = self.read_for_coordinator(instance)?.ok_or(HostError::NotFound)?;
+        let current = self
+            .read_for_coordinator(instance)?
+            .ok_or(HostError::NotFound)?;
         if current.config_revision != expected
             || &current.canonical_session != session
             || &current.definition != definition
@@ -411,8 +418,10 @@ impl PersonalUiaCatalog {
         // a paused assistant or change the custody of a released instance.
         if !record.is_active()
             || !self.mounted_custody_current(record)
-            || current.as_ref().map(|old| &old.lifecycle)
-                .map_or_else(|| !record.lifecycle.is_legacy(), |old| old != &record.lifecycle)
+            || current.as_ref().map(|old| &old.lifecycle).map_or_else(
+                || !record.lifecycle.is_legacy(),
+                |old| old != &record.lifecycle,
+            )
         {
             return Err(HostError::Revoked);
         }
@@ -514,12 +523,19 @@ impl PersonalUiaCatalog {
         coordinator.validate().map_err(|_| ())?;
         record.definition.validate().map_err(|_| ())?;
         record.lifecycle.validate()?;
-        if record.profile_policy.as_ref().and_then(|p| p.device_choices.as_ref())
+        if record
+            .profile_policy
+            .as_ref()
+            .and_then(|p| p.device_choices.as_ref())
             .is_some_and(|menu| menu.approved_revision > record.config_revision)
         {
             return Err(());
         }
-        if record.model_route.as_ref().is_some_and(|route| !route.is_valid()) {
+        if record
+            .model_route
+            .as_ref()
+            .is_some_and(|route| !route.is_valid())
+        {
             return Err(());
         }
         if let Some(policy) = &record.profile_policy
@@ -601,7 +617,9 @@ impl PersonalUiaCatalog {
         ensure_private_regular(&lock)?;
         if nonblocking {
             lock.try_lock().map_err(|error| match error {
-                std::fs::TryLockError::WouldBlock => HostError::Busy("personal UIA catalog in use".into()),
+                std::fs::TryLockError::WouldBlock => {
+                    HostError::Busy("personal UIA catalog in use".into())
+                }
                 std::fs::TryLockError::Error(error) => HostError::from(error),
             })?;
         } else {
@@ -713,7 +731,11 @@ mod tests {
         drop(reader);
         let mut altered = next.clone();
         altered.profile_policy = None;
-        assert!(catalog.try_replace_profile_route(&opted_in, &altered).is_err());
+        assert!(
+            catalog
+                .try_replace_profile_route(&opted_in, &altered)
+                .is_err()
+        );
         let mut stale = opted_in.clone();
         stale.model_route.as_mut().ok_or("missing route")?.model = ModelId::try_from_str("stale")?;
         assert!(catalog.try_replace_profile_route(&stale, &next).is_err());

@@ -11,8 +11,8 @@ use std::{
 
 use clap::{Args, Subcommand};
 use harw_fsutil::{
-    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
-    atomic::write_atomic_at_checked, ensure_private_regular, open_beneath, open_nofollow,
+    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, atomic::write_atomic_at_checked,
+    ensure_owned_directory, ensure_private_regular, open_beneath, open_nofollow,
 };
 use harw_plan::{FilePlanStore, Plan, PlanId, PlanNodeKind, PlanNodeStatus, RevisionId, TaskId};
 use harw_plan_bridge::team_contribution::{
@@ -222,7 +222,11 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
     Printer::new(global.output()).value(&text, output)
 }
 
-fn open_team_plan(home: &Path, profile: &str, required_project: &str) -> Result<FilePlanStore, String> {
+fn open_team_plan(
+    home: &Path,
+    profile: &str,
+    required_project: &str,
+) -> Result<FilePlanStore, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let project =
         harw_home::project::discover_project(&cwd, &[]).map_err(|error| error.to_string())?;

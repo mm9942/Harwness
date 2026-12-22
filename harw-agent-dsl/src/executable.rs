@@ -38,9 +38,9 @@
 use crate::authority::AuthorityCeiling;
 use crate::error::DslError;
 use crate::ids::DefinitionId;
+use crate::persona::PersonaDefinition;
 use crate::resolved::{ResolutionTrace, ResolvedAgentDefinition};
 use crate::roles::AgentRoleId;
-use crate::persona::PersonaDefinition;
 
 /// Content-addressable identifier for a frozen [`ExecutableAgentIr`] snapshot.
 ///

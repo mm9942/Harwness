@@ -333,8 +333,13 @@ impl ProvisionPlan {
         let private_transcript = TranscriptStore::new(&self.remote_dir.join("sessions"));
         let profile_transcript = TranscriptStore::new(&self.profile_sessions);
         let instance_root = self.slot.relative_root(&self.record.instance)?;
-        let personal_transcript =
-            TranscriptStore::new(&self.remote_dir.join(STORE).join(instance_root).join("transcripts"));
+        let personal_transcript = TranscriptStore::new(
+            &self
+                .remote_dir
+                .join(STORE)
+                .join(instance_root)
+                .join("transcripts"),
+        );
         // Inspect only the exact proposed session, including a partial record.
         // Never adopt an existing session into the new assistant.
         for path in [
@@ -681,14 +686,18 @@ mod tests {
                 .is_none(),
         );
         let mut published = some_or(
-            catalog.read(&first.record.instance).map_err(ctx("read committed fixture"))?,
+            catalog
+                .read(&first.record.instance)
+                .map_err(ctx("read committed fixture"))?,
             "committed fixture",
         )?;
         let created = some_or(published.created_at.take(), "publication time")?;
         assert!(published == first.record);
         first.publish().map_err(ctx("retry preserved timestamp"))?;
         assert_eq!(
-            catalog.read(&first.record.instance).map_err(ctx("read retried fixture"))?
+            catalog
+                .read(&first.record.instance)
+                .map_err(ctx("read retried fixture"))?
                 .and_then(|row| row.created_at),
             Some(created),
         );

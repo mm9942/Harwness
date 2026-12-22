@@ -11,7 +11,7 @@ use harw_types::ItemId;
 
 use super::{
     AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRole, AssistantSubmitHorizon,
-    HostConnection, HostError, WriterMount, MAX_TRANSCRIPT_BYTES, history_unavailable,
+    HostConnection, HostError, MAX_TRANSCRIPT_BYTES, WriterMount, history_unavailable,
     reader_permit, scan_horizon, unavailable, visible_slice,
 };
 

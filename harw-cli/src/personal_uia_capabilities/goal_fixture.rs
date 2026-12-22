@@ -77,8 +77,7 @@ pub(crate) fn admit(
             chat_work_driver::personal_activity_route(jobs, &spec.cwd, id)
                 .and_then(|bytes| serde_json::from_slice::<DetachedOrigin>(&bytes).ok())
                 .is_some_and(|candidate| {
-                    candidate.endpoint == endpoint
-                        && candidate.current_link(&spec, &target, id)
+                    candidate.endpoint == endpoint && candidate.current_link(&spec, &target, id)
                 })
         })
     };

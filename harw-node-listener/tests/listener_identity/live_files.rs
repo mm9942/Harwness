@@ -465,10 +465,19 @@ async fn live_onion_cloud_files() -> TestResult {
     assert_eq!(port_b.authenticated_node(), Some(&b.node.id));
     for connection in [&port_a, &port_b] {
         assert_eq!(connection.hello_ack().granted, ClientCaps::NONE);
-        assert!(connection.hello_ack().features.iter().any(|f| f == features::CLOUD_FILES_V1));
+        assert!(
+            connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::CLOUD_FILES_V1)
+        );
     }
     drop(connector);
-    assert!(runtime.upgrade().is_some(), "open websocket must own the Arti runtime");
+    assert!(
+        runtime.upgrade().is_some(),
+        "open websocket must own the Arti runtime"
+    );
     let session = RemotePort::new(session);
     session.list().await?;
     let (port_a, port_b) = (RemotePort::new(port_a), RemotePort::new(port_b));

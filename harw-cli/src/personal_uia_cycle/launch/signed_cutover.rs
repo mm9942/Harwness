@@ -177,7 +177,9 @@ impl<'a> Cutover<'a> {
                 );
                 predecessor.create(CreateParams::default()).await?;
                 let opening = Deadline::now();
-                let activity = client.connect_assistant_activity(deadline, &cancel).await
+                let activity = client
+                    .connect_assistant_activity(deadline, &cancel)
+                    .await
                     .map_err(|error| format!("initial activity on the predecessor: {error}"))?;
                 routes
                     .stage(&client, &cancel, opening, deadline)
@@ -267,7 +269,9 @@ impl<'a> Cutover<'a> {
                 let activity = routes
                     .commit_and_open_activity(&self.client, &self.cancel, deadline)
                     .await
-                    .map_err(|error| format!("confirm signed Client and open successor: {error}"))?;
+                    .map_err(|error| {
+                        format!("confirm signed Client and open successor: {error}")
+                    })?;
 
                 let refused = self.predecessor.create(CreateParams::default()).await;
                 // A failed dial or unrelated disconnect is not a drain verdict.

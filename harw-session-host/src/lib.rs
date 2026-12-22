@@ -39,58 +39,62 @@
 pub mod agents;
 mod application_audit;
 pub use application_audit::ApplicationAudit;
-pub mod remote_agents;
 pub mod approvals;
 pub mod arbiter;
-#[allow(dead_code, reason = "archive admission and transport are not exposed in this isolated foundation")]
+#[allow(
+    dead_code,
+    reason = "archive admission and transport are not exposed in this isolated foundation"
+)]
 pub(crate) mod archived_fork;
+pub mod cloud_assistant;
 mod cloud_library;
+pub mod dod_read;
 pub mod driver;
 pub mod durable_approvals;
-pub mod cloud_assistant;
-pub mod membership;
 pub mod durable_replay;
-pub mod dod_read;
 pub mod error;
 pub mod fanout;
 pub mod host;
 pub mod identity;
 pub mod index;
-pub mod live_ring;
 pub mod listeners;
+pub mod live_ring;
+pub mod membership;
 pub mod ops;
 pub mod overview;
 pub mod owner_creation;
 pub mod owner_readiness_contract;
 pub mod record;
+pub mod remote_agents;
 pub mod replay;
 pub mod stepup;
+pub mod tool_host;
 #[cfg(unix)]
 pub mod uia_catalog;
 pub mod uia_grants;
-pub mod tool_host;
 
 pub use agents::{AgentCredential, AgentRegistry, Delegation, ResolvedAgent};
 pub use durable_approvals::DurableApprovals;
 pub use durable_replay::DurableTranscripts;
 pub use error::HostError;
 pub use host::{
-    AssistantInteractionCheck, AssistantInteractionHorizon, AssistantInteractionReceipt,
-    CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
-    AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard,
-    AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
-    AssistantWorkbenchProjection, AssistantWorkbenchProvider,
-    AssistantLearningProvider, AssistantMemoryProvider, AssistantPlanningProvider, AssistantOutreachProvider, AssistantSchedulingProvider,
-    AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
-    AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
-    AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
+    AssistantAdmission, AssistantDeliveryGuard, AssistantDeliveryScope, AssistantDeviceGrant,
+    AssistantGrantAuthority, AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
     AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
-    AssistantHistoryRole, AssistantSubmitHorizon, AssistantSubmitStatus,
-    MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
-    ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, HostConfig, HostConnection,
-    ManagedOwnerStatusPublication, OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin, SessionHost,
-    FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner,
+    AssistantHistoryRole, AssistantInboxDeliveryGuard, AssistantInteractionCheck,
+    AssistantInteractionHorizon, AssistantInteractionReceipt, AssistantJobStatusProvider,
+    AssistantLearningProvider, AssistantMemoryProvider, AssistantNotebookDeliveryGuard,
+    AssistantNotebookWitness, AssistantOutreachProvider, AssistantPlanningProvider,
+    AssistantPresentationProvider, AssistantSchedulingProvider, AssistantSendGate,
+    AssistantSetupProjection, AssistantSetupProvider, AssistantSubmitHorizon,
+    AssistantSubmitStatus, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
+    AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider, AssistantWorkbenchProjection,
+    AssistantWorkbenchProvider, ClaimedOwnerObservation, CompletedPersonalUiaReceipt,
+    CurrentOwnerPlacement, DirectOwnerPlacementAuthority, FleetTurnAdmission, FleetTurnAuthority,
+    FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner, HostConfig, HostConnection,
+    MAX_ASSISTANT_HISTORY_MESSAGES, ManagedOwnerStatusPublication, OwnerObservationScope,
+    OwnerObservationStatus, OwnerProcessPin, PersonalUiaReceiptRequest, SessionHost,
+    canonical_persistent_uia_user_message_id, read_persistent_uia_completed_receipt,
 };
 pub use identity::{
     AgentPrincipal, ClientIdentity, ConnectionId, ToolGrant, ToolGrantError, caps_for_tier,
@@ -99,9 +103,9 @@ pub use identity::{
 pub use index::{ProfileIndex, ProfileRow, ProfileShare, ShareMode, ShareSettings};
 pub use ops::{OpsCaller, OpsPort, OpsRun, OpsSession, SessionAction, tier_for_caps};
 pub use record::CreateOutcome;
+#[cfg(feature = "read-only-workspace-tools")]
+pub use tool_host::ReadOnlyWorkspaceToolScope;
 pub use tool_host::{
     GatewaySandbox, NoGatewaySandbox, SessionScope, ToolApprovalIssuer, ToolHost, ToolHostBuilder,
     ToolRegistration, WorkspaceGatewaySandbox, WorkspaceSandboxConfig,
 };
-#[cfg(feature = "read-only-workspace-tools")]
-pub use tool_host::ReadOnlyWorkspaceToolScope;

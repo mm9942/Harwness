@@ -7,26 +7,32 @@ pub use work_driver_activity::{AssistantWorkDriverOrigin, AssistantWorkDriverSta
 mod delivery;
 mod history;
 mod interaction;
-pub use interaction::{AssistantInteractionCheck, AssistantInteractionHorizon, AssistantInteractionReceipt};
+pub use interaction::{
+    AssistantInteractionCheck, AssistantInteractionHorizon, AssistantInteractionReceipt,
+};
 mod receipt;
+pub use activity::AssistantJobStatusProvider;
+pub use delivery::{AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard};
+pub use delivery::{
+    AssistantLearningProvider, AssistantMemoryProvider, AssistantOutreachProvider,
+    AssistantPlanningProvider, AssistantSchedulingProvider,
+};
+pub use delivery::{
+    AssistantNotebookDeliveryGuard, AssistantNotebookWitness, AssistantSetupProjection,
+    AssistantSetupProvider,
+};
+pub use delivery::{AssistantWorkbenchProjection, AssistantWorkbenchProvider};
 pub use receipt::{AssistantSubmitStatus, canonical_persistent_uia_user_message_id};
 pub use receipt::{
     CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
 };
-pub use delivery::{AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard};
-pub use delivery::{
-    AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
-};
-pub use activity::AssistantJobStatusProvider;
-pub use delivery::{AssistantWorkbenchProjection, AssistantWorkbenchProvider};
-pub use delivery::{AssistantLearningProvider, AssistantMemoryProvider, AssistantPlanningProvider, AssistantOutreachProvider, AssistantSchedulingProvider};
 mod submit_horizon;
-pub use submit_horizon::AssistantSubmitHorizon;
 pub use history::{
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
     AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
     AssistantHistoryRole, MAX_ASSISTANT_HISTORY_MESSAGES,
 };
+pub use submit_horizon::AssistantSubmitHorizon;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -49,7 +55,9 @@ use harw_session_store::{
 use harw_types::{ItemId, SessionId, ThreadRef};
 use jiff::Timestamp;
 
-use super::{AssistantAdmission, HostConnection, MountedAssistantAuthority, SessionHost, unavailable};
+use super::{
+    AssistantAdmission, HostConnection, MountedAssistantAuthority, SessionHost, unavailable,
+};
 use crate::{
     HostError,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute},
@@ -100,10 +108,16 @@ impl MountedAssistantAuthority {
 
 impl WriterMount {
     pub(super) fn unread_count(
-        &self, instance: &AssistantInstanceRef, config_revision: NonZeroU64, definition: &DefinitionRef,
+        &self,
+        instance: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        definition: &DefinitionRef,
     ) -> Result<u32, HostError> {
         let _slot = history::reader_permit()?;
-        let binding = self.catalog.read_for_coordinator(instance)?.ok_or(HostError::NotFound)?;
+        let binding = self
+            .catalog
+            .read_for_coordinator(instance)?
+            .ok_or(HostError::NotFound)?;
         if binding.config_revision != config_revision || &binding.definition != definition {
             return Err(HostError::Revoked);
         }
@@ -300,7 +314,9 @@ impl HostConnection {
                 }
                 WriterHorizon::VerifiedSnapshot(snapshot) => {
                     let current = match snapshot {
-                        Some(snapshot) => mount.transcripts.snapshot_is_current(session, snapshot)?,
+                        Some(snapshot) => {
+                            mount.transcripts.snapshot_is_current(session, snapshot)?
+                        }
                         None => harw_session_store::head(&mount.transcripts, session)?.len == 0,
                     };
                     if !current {
@@ -544,7 +560,9 @@ impl AssistantTurnWriter {
                     continue;
                 }
                 if record.kind != RecordKind::Item {
-                    return Err(HostError::Storage("invalid personal UIA history kind".into()));
+                    return Err(HostError::Storage(
+                        "invalid personal UIA history kind".into(),
+                    ));
                 }
                 let item: TurnItem = serde_json::from_value(record.payload)
                     .map_err(|_| HostError::Storage("invalid personal UIA history item".into()))?;

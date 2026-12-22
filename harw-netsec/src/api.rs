@@ -166,7 +166,9 @@ pub(crate) enum OwnerAuthorityResponse<'a> {
         epoch: NonZeroU64,
         authority_instance: [u8; 32],
     },
-    Unavailable { node: &'a str },
+    Unavailable {
+        node: &'a str,
+    },
 }
 
 /// Optional body of `POST /v1/nodes/{id}:{action}`. An empty body is the

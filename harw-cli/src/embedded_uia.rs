@@ -30,23 +30,42 @@ use harw_agent_artifact::{Artifact, TransportProfile};
 use harw_agent_dsl::ir_v2::AgentIr;
 use harw_agent_dsl::roles::AgentRoleId;
 
-#[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "eop-client",
+        feature = "eop-client-gateway",
+        feature = "eop-dual-plane"
+    )
+))]
 pub(crate) mod profiled;
 
 /// Existing unprofiled processes have no additional deployment fence.
 #[cfg(all(unix, feature = "onion"))]
 pub(crate) fn gateway_mounted() -> bool {
-    #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+    ))]
     return profiled::gateway_mounted();
-    #[cfg(not(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane"))))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+    )))]
     true
 }
 
 #[cfg(all(unix, feature = "onion"))]
 pub(crate) fn gateway_selected() -> bool {
-    #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+    ))]
     return profiled::gateway_profile().is_some();
-    #[cfg(not(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane"))))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+    )))]
     false
 }
 
@@ -121,10 +140,29 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
             return ExitCode::from(2);
         }
     };
-    if let Some(profile @ (TransportProfile::Client | TransportProfile::ClientGateway | TransportProfile::DualPlane)) = selected {
-        #[cfg(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane")))]
+    if let Some(
+        profile @ (TransportProfile::Client
+        | TransportProfile::ClientGateway
+        | TransportProfile::DualPlane),
+    ) = selected
+    {
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                feature = "eop-client",
+                feature = "eop-client-gateway",
+                feature = "eop-dual-plane"
+            )
+        ))]
         let result = profiled::run(embedded, home, profile);
-        #[cfg(not(all(target_os = "linux", any(feature = "eop-client", feature = "eop-client-gateway", feature = "eop-dual-plane"))))]
+        #[cfg(not(all(
+            target_os = "linux",
+            any(
+                feature = "eop-client",
+                feature = "eop-client-gateway",
+                feature = "eop-dual-plane"
+            )
+        )))]
         let result: Result<(), String> = Err(format!("native {profile} deployment unavailable"));
         return match result {
             Ok(()) => ExitCode::SUCCESS,

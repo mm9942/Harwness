@@ -33,20 +33,24 @@ use crate::{
     personal_uia_recall::ProcessorRoutePolicy,
 };
 
+pub(crate) use correction::matches_source;
 #[cfg(test)]
-pub(crate) use storage::open_fact_store;
+pub(crate) use correction::{
+    run_json as run_correction_json, seed_fixture as seed_correction_fixture,
+};
 pub(crate) use persona::installed_profile_base;
-pub(crate) use persona::{PersonaArgs, installed_base as installed_persona_base, run as run_persona};
 #[cfg(test)]
 pub(crate) use persona::run_json as run_persona_json;
-pub(crate) use storage::{MemoryRecord, RecallDirectory};
-pub(crate) use correction::matches_source;
-pub(crate) use spaces::{with_outreach_fact, SpaceSelection};
-pub(crate) use spaces::install_memory;
+pub(crate) use persona::{
+    PersonaArgs, installed_base as installed_persona_base, run as run_persona,
+};
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) use spaces::MemorySource;
+pub(crate) use spaces::install_memory;
+pub(crate) use spaces::{SpaceSelection, with_outreach_fact};
 #[cfg(test)]
-pub(crate) use correction::{run_json as run_correction_json, seed_fixture as seed_correction_fixture};
+pub(crate) use storage::open_fact_store;
+pub(crate) use storage::{MemoryRecord, RecallDirectory};
 
 // A private selector in its own digest domain. It is not a valid fact name.
 pub(crate) const PERSONA_DISCLOSURE_SLOT: &str = "persona/definition";
@@ -173,7 +177,10 @@ enum ResultSource {
         #[serde(skip_serializing_if = "Option::is_none")]
         reflection_epoch: Option<NonZeroU64>,
     },
-    WorkDriver { work: WorkId, coordinator_epoch: NonZeroU64 },
+    WorkDriver {
+        work: WorkId,
+        coordinator_epoch: NonZeroU64,
+    },
 }
 
 impl ResultSource {
@@ -191,7 +198,10 @@ impl ResultSource {
                 trigger.as_str().escape_default(),
                 work.as_str().escape_default(),
             ),
-            Self::WorkDriver { work, coordinator_epoch } => format!(
+            Self::WorkDriver {
+                work,
+                coordinator_epoch,
+            } => format!(
                 "\nWorkDriver-Auftrag {} · Koordinator-Epoche {coordinator_epoch}",
                 work.as_str().escape_default(),
             ),
@@ -294,7 +304,9 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
     };
     let json = serde_json::to_value(&report).map_err(|_| STORAGE_ERROR)?;
     let text = match report {
-        CommandReport::Spaces(report) => serde_json::to_string_pretty(&report).map_err(|_| STORAGE_ERROR)?,
+        CommandReport::Spaces(report) => {
+            serde_json::to_string_pretty(&report).map_err(|_| STORAGE_ERROR)?
+        }
         CommandReport::Change(report) => report.text(),
         CommandReport::Inspection(report) => report.text(),
         CommandReport::Reflection(report) => report.text(),
@@ -341,12 +353,19 @@ fn run_report(
 ) -> Result<Option<CommandReport>, String> {
     let (fact_name, confirmation) = match &args.action {
         MemoryAction::Spaces(spaces) => {
-            return spaces::run(global, &args.device, args.instance.as_deref(), spaces, read_grant)
-                .map(|report| Some(CommandReport::Spaces(report)));
+            return spaces::run(
+                global,
+                &args.device,
+                args.instance.as_deref(),
+                spaces,
+                read_grant,
+            )
+            .map(|report| Some(CommandReport::Spaces(report)));
         }
         MemoryAction::Inspect { fact } => (fact.as_str(), None),
         MemoryAction::ReflectResult(review) => (&review.fact[..], review.confirm.as_deref()),
-        MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. }
+        MemoryAction::Grant(grant)
+        | MemoryAction::GrantResult { grant, .. }
         | MemoryAction::GrantWorkResult { grant, .. } => {
             (grant.fact.as_str(), grant.confirm.as_deref())
         }
@@ -378,7 +397,9 @@ fn run_report(
             input.allow_corrections = grant.allow_corrections;
             (Some(input), None)
         }
-        MemoryAction::ReflectResult(review) if review.candidate_stdin => (None, Some(read_grant()?)),
+        MemoryAction::ReflectResult(review) if review.candidate_stdin => {
+            (None, Some(read_grant()?))
+        }
         _ => (None, None),
     };
     let home = crate::home::resolve_home(global.home.clone())?;
@@ -390,7 +411,15 @@ fn run_report(
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
     let target = runtime.block_on(Target::open(&home, &device, args.instance.as_deref()))?;
     let apply = |directory: &File, catalog: &PersonalUiaRecord, grant: Option<&GrantInput>| {
-        review(&target, directory, catalog, &home, fact_name, grant, confirmation)
+        review(
+            &target,
+            directory,
+            catalog,
+            &home,
+            fact_name,
+            grant,
+            confirmation,
+        )
     };
     let report = match &args.action {
         MemoryAction::Inspect { fact } => {
@@ -406,17 +435,30 @@ fn run_report(
                 let body = crate::personal_uia_capabilities::activity::fact_body(
                     &home, &cwd, &target, directory, catalog, &work, epoch,
                 )?;
-                let source = ResultSource::WorkDriver { work, coordinator_epoch: epoch };
+                let source = ResultSource::WorkDriver {
+                    work,
+                    coordinator_epoch: epoch,
+                };
                 let input = GrantInput::new(checked_result_body(body)?, expires_at, Some(source))?;
                 apply(directory, catalog, Some(&input))
             })
         }
-        MemoryAction::GrantResult { trigger, work, grant, allow_reflection } => {
-            let trigger = WorkId::try_from_str(trigger.as_str()).map_err(|_| "Ungültige Trigger-ID.")?;
+        MemoryAction::GrantResult {
+            trigger,
+            work,
+            grant,
+            allow_reflection,
+        } => {
+            let trigger =
+                WorkId::try_from_str(trigger.as_str()).map_err(|_| "Ungültige Trigger-ID.")?;
             let (work, expires_at) = reviewed_result(grant, work)?;
             let submit = |directory: &File, catalog: &PersonalUiaRecord, reflection_epoch| {
                 let body = crate::personal_uia_result::fact_body(&home, &target, &trigger, &work)?;
-                let source = ResultSource::Cycle { trigger, work, reflection_epoch };
+                let source = ResultSource::Cycle {
+                    trigger,
+                    work,
+                    reflection_epoch,
+                };
                 let input = GrantInput::new(checked_result_body(body)?, expires_at, Some(source))?;
                 apply(directory, catalog, Some(&input))
             };
@@ -425,22 +467,34 @@ fn run_report(
                     submit(directory, catalog, Some(epoch))
                 })
             } else {
-                target.with_current_work_directory(|directory, catalog| submit(directory, catalog, None))
+                target.with_current_work_directory(|directory, catalog| {
+                    submit(directory, catalog, None)
+                })
             }
         }
         MemoryAction::ReflectResult(review) => {
-            let report = reflection::review(&home, &target, review, candidate.as_ref().map(|value| value.as_str()))
-                .map_err(|error| error.to_string())?;
+            let report = reflection::review(
+                &home,
+                &target,
+                review,
+                candidate.as_ref().map(|value| value.as_str()),
+            )
+            .map_err(|error| error.to_string())?;
             return Ok(Some(CommandReport::Reflection(Box::new(report))));
         }
         MemoryAction::Forget { .. } => target.with_current_work_directory(|directory, catalog| {
             review_forget(&target, directory, catalog, fact_name, confirmation)
         }),
-        MemoryAction::Grant(_) | MemoryAction::Revoke { .. } => target.with_current_work_directory(
-            |directory, catalog| apply(directory, catalog, stdin_grant.as_ref()),
-        ),
-        MemoryAction::Correct(_) | MemoryAction::Feedback(_) | MemoryAction::Spaces(_) => return Err(INVALID_CONFIRMATION.into()),
-    }.map_err(|error| error.to_string())?;
+        MemoryAction::Grant(_) | MemoryAction::Revoke { .. } => {
+            target.with_current_work_directory(|directory, catalog| {
+                apply(directory, catalog, stdin_grant.as_ref())
+            })
+        }
+        MemoryAction::Correct(_) | MemoryAction::Feedback(_) | MemoryAction::Spaces(_) => {
+            return Err(INVALID_CONFIRMATION.into());
+        }
+    }
+    .map_err(|error| error.to_string())?;
     Ok(Some(CommandReport::Change(Box::new(report))))
 }
 
@@ -496,12 +550,27 @@ fn review(
             .revoke(revision);
         (next, None)
     };
-    if let Some(ResultSource::Cycle { trigger, work, reflection_epoch: Some(_) }) = result_source {
+    if let Some(ResultSource::Cycle {
+        trigger,
+        work,
+        reflection_epoch: Some(_),
+    }) = result_source
+    {
         let source = reflection::source(&next, trigger, work)?;
         next.enable_reflection(source)?;
     }
-    let effect = result_source.map_or(ConfirmationEffect::Disclosure, ConfirmationEffect::GrantResult);
-    let token = confirmation_token(target, catalog, current.as_ref(), &next, effect, allow_corrections)?;
+    let effect = result_source.map_or(
+        ConfirmationEffect::Disclosure,
+        ConfirmationEffect::GrantResult,
+    );
+    let token = confirmation_token(
+        target,
+        catalog,
+        current.as_ref(),
+        &next,
+        effect,
+        allow_corrections,
+    )?;
     let mut correction_code = None;
     let preview = match confirmation {
         None => true,
@@ -581,27 +650,35 @@ fn review_forget(
     confirmation: Option<&str>,
 ) -> Result<Report, HostError> {
     let member = target.member();
-    let mounted =
-        RecallDirectory::new(target.instance_dir(), std::sync::Arc::new(directory.try_clone()?));
-    let (current, clean) = mounted.with_locked_disclosure(&member.device, fact_name, |root, row| {
-        if !row.belongs_to_fact_namespace(catalog, member) {
-            return Err(HostError::NotFound);
-        }
-        let clean = row.revoked && matches!(storage::has_fact_artifacts(root, &row), Ok(false));
-        Ok((row, clean))
-    })?;
+    let mounted = RecallDirectory::new(
+        target.instance_dir(),
+        std::sync::Arc::new(directory.try_clone()?),
+    );
+    let (current, clean) =
+        mounted.with_locked_disclosure(&member.device, fact_name, |root, row| {
+            if !row.belongs_to_fact_namespace(catalog, member) {
+                return Err(HostError::NotFound);
+            }
+            let clean = row.revoked && matches!(storage::has_fact_artifacts(root, &row), Ok(false));
+            Ok((row, clean))
+        })?;
     // A lost completion acknowledgment may prompt another review. Only an
     // already revoked, empty slot can reuse the existing tombstone.
-    let next = if clean {
-        current.clone()
-    } else {
-        current.revoke(
-            current.revision.checked_add(1)
-                .ok_or_else(|| HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into()))?,
-        )
-    };
+    let next =
+        if clean {
+            current.clone()
+        } else {
+            current.revoke(current.revision.checked_add(1).ok_or_else(|| {
+                HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into())
+            })?)
+        };
     let token = confirmation_token(
-        target, catalog, Some(&current), &next, ConfirmationEffect::Forget, false,
+        target,
+        catalog,
+        Some(&current),
+        &next,
+        ConfirmationEffect::Forget,
+        false,
     )?;
     if let Some(confirmation) = confirmation {
         if token != confirmation {
@@ -611,7 +688,11 @@ fn review_forget(
     }
     Ok(Report {
         version: 1,
-        state: if confirmation.is_none() { "preview" } else { "applied" },
+        state: if confirmation.is_none() {
+            "preview"
+        } else {
+            "applied"
+        },
         action: "forget",
         instance: catalog.instance.instance_id.as_str().to_owned(),
         canonical_session: catalog.canonical_session.to_string(),
@@ -734,15 +815,26 @@ fn followed_processor(
     .map_err(|_| HostError::Revoked)
 }
 
-fn current_processor(home: &std::path::Path, target: &Target, catalog: &PersonalUiaRecord) -> Result<String, HostError> {
+fn current_processor(
+    home: &std::path::Path,
+    target: &Target,
+    catalog: &PersonalUiaRecord,
+) -> Result<String, HostError> {
     let route = catalog.model_route.as_ref().ok_or_else(|| {
         HostError::Denied("Die Personal-UIA-Modellroute ist noch nicht bestätigt.".into())
     })?;
     let profile = harw_home::profile_dir(home, target.profile_name())
         .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
     let config = ProcessorRoutePolicy::new(home, &profile)?.load()?;
-    processor_route_for_config(&config, &route.provider, &route.model, catalog.config_revision)
-        .map_err(|_| HostError::Denied("Die bestätigte Personal-UIA-Modellroute ist nicht verfügbar.".into()))
+    processor_route_for_config(
+        &config,
+        &route.provider,
+        &route.model,
+        catalog.config_revision,
+    )
+    .map_err(|_| {
+        HostError::Denied("Die bestätigte Personal-UIA-Modellroute ist nicht verfügbar.".into())
+    })
 }
 
 fn check_expiry(
@@ -933,15 +1025,26 @@ mod tests {
     #[test]
     fn forget_is_a_separate_explicit_memory_action() -> TestResult {
         let parsed = MemoryCommand::try_parse_from([
-            "memory", "--device", "device-a", "--instance", "alice", "forget", "--fact", "named-fact",
-            "--confirm", "fixture-confirmation",
-        ]).map_err(ctx("parse exact forget"))?;
+            "memory",
+            "--device",
+            "device-a",
+            "--instance",
+            "alice",
+            "forget",
+            "--fact",
+            "named-fact",
+            "--confirm",
+            "fixture-confirmation",
+        ])
+        .map_err(ctx("parse exact forget"))?;
         assert!(matches!(
             parsed.args.action,
             MemoryAction::Forget { fact, confirm: Some(confirm) }
                 if fact == "named-fact" && confirm == "fixture-confirmation",
         ));
-        assert!(MemoryCommand::try_parse_from(["memory", "--device", "device-a", "forget"]).is_err());
+        assert!(
+            MemoryCommand::try_parse_from(["memory", "--device", "device-a", "forget"]).is_err()
+        );
         assert!(!valid_fact_name(PERSONA_DISCLOSURE_SLOT));
         Ok(())
     }
@@ -1030,13 +1133,23 @@ mod tests {
     #[test]
     fn work_result_requires_a_distinct_review_and_preserves_existing_cycle_wire() -> TestResult {
         let args = [
-            "memory", "--device", "device-a", "grant-work-result", "--work", "work-a",
-            "--fact", "completed-work", "--expires-at", "2026-12-13T23:59:00Z",
+            "memory",
+            "--device",
+            "device-a",
+            "grant-work-result",
+            "--work",
+            "work-a",
+            "--fact",
+            "completed-work",
+            "--expires-at",
+            "2026-12-13T23:59:00Z",
             "--allow-canonical-readership",
         ];
         let command = MemoryCommand::try_parse_from(args).map_err(ctx("work receipt grant"))?;
         let MemoryAction::GrantWorkResult { work, mut grant } = command.args.action else {
-            return Err(crate::test_support::TestError::Unexpected("wrong result grant".into()));
+            return Err(crate::test_support::TestError::Unexpected(
+                "wrong result grant".into(),
+            ));
         };
         let (id, _) = reviewed_result(&grant, &work).map_err(ctx("work receipt scope"))?;
         let cycle = ResultSource::Cycle {
@@ -1044,11 +1157,18 @@ mod tests {
             work: id.clone(),
             reflection_epoch: None,
         };
-        let receipt = ResultSource::WorkDriver { work: id, coordinator_epoch: NonZeroU64::MIN };
-        assert_eq!(serde_json::to_string(&cycle).map_err(ctx("cycle wire"))?,
-            r#"{"trigger":"trigger-a","work":"work-a"}"#);
-        assert_eq!(serde_json::to_string(&receipt).map_err(ctx("work wire"))?,
-            r#"{"work":"work-a","coordinator_epoch":1}"#);
+        let receipt = ResultSource::WorkDriver {
+            work: id,
+            coordinator_epoch: NonZeroU64::MIN,
+        };
+        assert_eq!(
+            serde_json::to_string(&cycle).map_err(ctx("cycle wire"))?,
+            r#"{"trigger":"trigger-a","work":"work-a"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&receipt).map_err(ctx("work wire"))?,
+            r#"{"work":"work-a","coordinator_epoch":1}"#
+        );
         assert_ne!(cycle.action(), receipt.action());
         assert!(receipt.reference().contains("work-a"));
         assert!(!receipt.reference().contains("trigger-a"));
@@ -1057,8 +1177,10 @@ mod tests {
         grant.allow_corrections = false;
         grant.allow_canonical_readership = false;
         assert!(reviewed_result(&grant, &work).is_err());
-        assert!(MemoryCommand::try_parse_from(args.into_iter().chain(["--trigger","x"])).is_err());
-        assert!(MemoryCommand::try_parse_from(args.into_iter().filter(|x| *x != "work-a")).is_err());
+        assert!(MemoryCommand::try_parse_from(args.into_iter().chain(["--trigger", "x"])).is_err());
+        assert!(
+            MemoryCommand::try_parse_from(args.into_iter().filter(|x| *x != "work-a")).is_err()
+        );
         Ok(())
     }
 

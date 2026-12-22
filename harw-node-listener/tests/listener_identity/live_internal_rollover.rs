@@ -26,12 +26,14 @@ use harw_protocol::{
     session_wire::{AttachParams, CreateParams, HostedState, SubmitParams, SubmitResult},
 };
 use harw_session_host::driver::DriverEvent;
-use harw_session_store::{ClaimRequest, CompleteRequest, JobEventSink, JobLifecycleEvent, JobStore};
-use harw_types::WorkId;
 use harw_session_remote::{
     ConnectOptions, RemotePort,
     internal_probe::{InternalProbeDialer, InternalProbeTarget, probe_internal},
 };
+use harw_session_store::{
+    ClaimRequest, CompleteRequest, JobEventSink, JobLifecycleEvent, JobStore,
+};
+use harw_types::WorkId;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Limited};
 
@@ -191,7 +193,10 @@ async fn expect_job(
 ) -> TestResult {
     tokio::time::timeout(WIRE_STEP, async {
         loop {
-            let frame = frames.next().await?.ok_or("Client Chat attachment closed")?;
+            let frame = frames
+                .next()
+                .await?
+                .ok_or("Client Chat attachment closed")?;
             assert_eq!(&frame.session_id, session);
             match frame.frame {
                 SessionFrame::Holder { .. } => continue,
@@ -210,7 +215,11 @@ async fn expect_job(
                     assert_eq!(state, expected);
                     return Ok(());
                 }
-                other => return Err(format!("expected job {expected}, received {}", other.kind()).into()),
+                other => {
+                    return Err(
+                        format!("expected job {expected}, received {}", other.kind()).into(),
+                    );
+                }
             }
         }
     })
@@ -347,7 +356,11 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     // Keep the live Client pins separate from the deterministic local tests.
     let gateway = node_from_seed("gateway", &fresh_bytes()?)?;
     let enrolled = node_from_seed("node-a", &fresh_bytes()?)?;
-    DeviceRegistry::new(root.path()).enroll(&record("node-a", "dev-1", PermissionTier::Operator))?;
+    DeviceRegistry::new(root.path()).enroll(&record(
+        "node-a",
+        "dev-1",
+        PermissionTier::Operator,
+    ))?;
     let mut server_pins = PinnedPeers::new();
     server_pins.pin_identity(&enrolled.identity)?;
     let mut client_verifier = PinnedPeers::new();
@@ -365,7 +378,11 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         Arc::new(MemoryApprovals::new()),
     )?);
     let listener = NodeListener::new(
-        NodeTransportServer::new(gateway.local.clone(), Arc::new(server_pins), ServerOptions::default())?,
+        NodeTransportServer::new(
+            gateway.local.clone(),
+            Arc::new(server_pins),
+            ServerOptions::default(),
+        )?,
         host.clone(),
         Arc::new(RegistryIdentityMapper::new(root.path())),
         WsLimits::default(),
@@ -986,7 +1003,9 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     assert!(completed.lease.is_none());
     assert!(completed.cancellation.is_none());
     assert_eq!(worker.starts.load(Ordering::SeqCst), 1);
-    let terminal = completed.completion.ok_or("missing durable worker result")?;
+    let terminal = completed
+        .completion
+        .ok_or("missing durable worker result")?;
     assert_eq!(
         serde_json::to_value(terminal.outcome)?,
         serde_json::json!({"kind": "succeeded", "detail": {"result": ack.commitment()?}})

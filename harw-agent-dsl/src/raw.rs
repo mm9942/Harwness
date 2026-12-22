@@ -19,8 +19,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DiagLocation, DslError};
-use crate::persona::PersonaDefinition;
 use crate::ids::{DefinitionId, DefinitionRef, Version};
+use crate::persona::PersonaDefinition;
 use crate::roles::AgentRoleId;
 
 /// Direktes TOML-Abbild einer Agentendefinitions-Datei (§8).

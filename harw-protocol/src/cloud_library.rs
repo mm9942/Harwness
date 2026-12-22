@@ -17,15 +17,33 @@ pub enum CloudLibraryCommandV1 {
     /// List names and optional descriptions. Never returns media.
     List,
     /// Read one exact Library-owned image, not a session/tool/media reference.
-    Preview { expected_revision: u64, asset_id: SessionId },
+    Preview {
+        expected_revision: u64,
+        asset_id: SessionId,
+    },
     /// Explicit upload of exactly one JPEG.
-    Import { expected_revision: u64, name: String, data_b64: String },
+    Import {
+        expected_revision: u64,
+        name: String,
+        data_b64: String,
+    },
     /// Update only the name of an exact current asset.
-    Rename { expected_revision: u64, asset_id: SessionId, name: String },
+    Rename {
+        expected_revision: u64,
+        asset_id: SessionId,
+        name: String,
+    },
     /// Update only the description of an exact current asset (null clears it).
-    Describe { expected_revision: u64, asset_id: SessionId, description: Option<String> },
+    Describe {
+        expected_revision: u64,
+        asset_id: SessionId,
+        description: Option<String>,
+    },
     /// Remove one exact current asset from this owner's catalogue.
-    Remove { expected_revision: u64, asset_id: SessionId },
+    Remove {
+        expected_revision: u64,
+        asset_id: SessionId,
+    },
 }
 
 impl CloudLibraryCommandV1 {
@@ -53,9 +71,15 @@ pub struct CloudLibraryAssetV1 {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CloudLibraryReplyV1 {
     /// Catalogue at an exact revision, no image bytes.
-    Snapshot { revision: u64, assets: Vec<CloudLibraryAssetV1> },
+    Snapshot {
+        revision: u64,
+        assets: Vec<CloudLibraryAssetV1>,
+    },
     /// Scoped bytes from the verified revision.
-    Preview { asset_id: SessionId, data_b64: String },
+    Preview {
+        asset_id: SessionId,
+        data_b64: String,
+    },
     /// Committed update at a new exact revision.
     Updated { revision: u64 },
 }

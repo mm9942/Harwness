@@ -28,7 +28,10 @@ use std::time::Duration;
 
 use harw_operations::PermissionTier;
 use harw_tool_shell::{OPERATOR_DEFAULT_TIMEOUT_SECS, OperatorOutcome};
-use harw_types::{ItemId, SessionId, cancel::{CancelReason, CancelToken}};
+use harw_types::{
+    ItemId, SessionId,
+    cancel::{CancelReason, CancelToken},
+};
 use ratatui::text::Line;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -193,7 +196,10 @@ fn operator_timeout(app: &ChatApp) -> Duration {
 /// Muss in einer Tokio-Runtime laufen (`tokio::spawn`).
 pub(super) fn start(app: &mut ChatApp, command: String) {
     let Ok(sandbox) = app.sandbox() else {
-        app.push_line(super::Role::System, "Local shell is unavailable on a hosted attachment.");
+        app.push_line(
+            super::Role::System,
+            "Local shell is unavailable on a hosted attachment.",
+        );
         return;
     };
     let language = app.language;
@@ -359,7 +365,10 @@ mod tests {
         wait_until(&mut app, poll_idle).await?;
         assert!(super::super::background_agents::take_auto_turn(&mut app));
         let notices = super::super::background_agents::pending_notices(&app);
-        let message = notices.first().ok_or(TestError::Missing("shell result"))?.body();
+        let message = notices
+            .first()
+            .ok_or(TestError::Missing("shell result"))?
+            .body();
         assert!(message.contains("ran on the host"), "{message}");
         assert!(message.contains("Exit 0"), "{message}");
         assert!(message.contains("hallo-host"), "{message}");
@@ -403,7 +412,10 @@ mod tests {
             "kein Auto-Turn während des Turns"
         );
         let notices = super::super::background_agents::pending_notices(&app);
-        let next = notices.first().ok_or(TestError::Missing("shell result"))?.body();
+        let next = notices
+            .first()
+            .ok_or(TestError::Missing("shell result"))?
+            .body();
         assert!(next.contains("ran on the host"), "{next}");
         assert!(next.contains("busy-fertig"), "{next}");
         assert!(!next.contains("weiter"), "no user text in the result");
@@ -435,7 +447,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(app.operator_shell.running(), 0);
         let notices = super::super::background_agents::pending_notices(&app);
-        let next = notices.first().ok_or(TestError::Missing("shell result"))?.body();
+        let next = notices
+            .first()
+            .ok_or(TestError::Missing("shell result"))?
+            .body();
         assert!(next.contains("abgebrochen"), "{next}");
         Ok(())
     }

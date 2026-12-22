@@ -382,9 +382,8 @@ impl CgroupKids {
             .and_then(|actor| actor.cgroup.as_ref())
             .and_then(|path| self.kid_of(path.as_str()))
             == Some(kid)
-            && serde_json::to_vec(event).is_ok_and(|bytes| {
-                self.probe_events.get(&ContentDigest::of(&bytes)) == Some(&kid)
-            })
+            && serde_json::to_vec(event)
+                .is_ok_and(|bytes| self.probe_events.get(&ContentDigest::of(&bytes)) == Some(&kid))
     }
 
     /// The kernel id `path` was resolved from in this batch.

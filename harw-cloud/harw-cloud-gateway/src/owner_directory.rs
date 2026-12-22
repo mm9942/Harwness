@@ -142,7 +142,9 @@ impl OwnerDirectory {
                 version: VERSION,
                 owners: Vec::new(),
             })?;
-            parent.sync_all().map_err(DirectoryError::DurabilityUncertain)?;
+            parent
+                .sync_all()
+                .map_err(DirectoryError::DurabilityUncertain)?;
         }
         Ok(store)
     }
@@ -346,7 +348,9 @@ impl OwnerDirectory {
         }
         // A visible rename can have followed a reported durability failure.
         // Establish the current directory entry before routing or changing it.
-        self.dir.sync_all().map_err(DirectoryError::DurabilityUncertain)?;
+        self.dir
+            .sync_all()
+            .map_err(DirectoryError::DurabilityUncertain)?;
         Ok(doc)
     }
 
@@ -381,15 +385,18 @@ fn check_file(file: &File) -> Result<()> {
 }
 
 pub(crate) fn valid_id(value: &str) -> bool {
-    !value.trim().is_empty()
-        && value.len() <= MAX_ID_BYTES
-        && !value.chars().any(char::is_control)
+    !value.trim().is_empty() && value.len() <= MAX_ID_BYTES && !value.chars().any(char::is_control)
 }
 
 fn valid_fence(fence: &OwnerFence) -> bool {
-    [&fence.tenant, &fence.session_id, &fence.node_id, &fence.host_instance]
-        .into_iter()
-        .all(|id| valid_id(id))
+    [
+        &fence.tenant,
+        &fence.session_id,
+        &fence.node_id,
+        &fence.host_instance,
+    ]
+    .into_iter()
+    .all(|id| valid_id(id))
 }
 
 fn same_scope(a: &OwnerFence, b: &OwnerFence) -> bool {

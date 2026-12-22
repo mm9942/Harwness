@@ -39,7 +39,9 @@ pub(crate) fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
 }
 
 pub(crate) fn check_owner_socket_path(path: &Path) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| io::Error::other("missing owner launcher socket parent"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing owner launcher socket parent"))?;
     state::root_private_dir(parent)?;
     Ok(())
 }
@@ -55,7 +57,8 @@ pub(crate) fn connect(path: &Path, uid: u32, scope: ExecutionScope) -> io::Resul
     if scope == ExecutionScope::OwnerHost {
         check_owner_socket_path(path)?;
         let metadata = path.symlink_metadata()?;
-        if !metadata.file_type().is_socket() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+        if !metadata.file_type().is_socket() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0
+        {
             return Err(io::Error::other("owner launcher socket must be private"));
         }
     }
@@ -188,7 +191,10 @@ impl PreparedLease {
 
     pub(crate) fn staged(self) -> io::Result<StagedLease> {
         let master = receive_pty(&self.socket)?;
-        Ok(StagedLease { master, socket: self.socket })
+        Ok(StagedLease {
+            master,
+            socket: self.socket,
+        })
     }
 }
 
@@ -217,7 +223,11 @@ impl StagedLease {
 }
 
 fn send_decision(socket: &UnixStream, decision: u8) -> io::Result<()> {
-    let count = rustix::net::send(socket, &[decision], SendFlags::DONTWAIT | SendFlags::NOSIGNAL)?;
+    let count = rustix::net::send(
+        socket,
+        &[decision],
+        SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+    )?;
     if count == 1 {
         Ok(())
     } else {
@@ -252,13 +262,17 @@ impl Lease {
         let (socket, launcher) = UnixStream::pair()?;
         socket.set_nonblocking(true)?;
         let fd: OwnedFd = master.into();
-        Ok((Self {
-            master: fd.into(),
-            socket,
-            exit: [0; 6],
-            exit_read: 0,
-            closing: false,
-        }, shell, launcher))
+        Ok((
+            Self {
+                master: fd.into(),
+                socket,
+                exit: [0; 6],
+                exit_read: 0,
+                closing: false,
+            },
+            shell,
+            launcher,
+        ))
     }
 
     pub(crate) fn close(&mut self) -> io::Result<()> {

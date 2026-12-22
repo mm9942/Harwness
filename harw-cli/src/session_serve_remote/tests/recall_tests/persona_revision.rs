@@ -176,15 +176,27 @@ impl Fixture<'_> {
             )?;
             let a = cycle_admission::phone_client(self.root, &profile, self.phone, "first")?;
             let b = cycle_admission::phone_client(self.root, &profile, self.peer, "second")?;
-            if matches!(scenario,FixtureScenario::LearningClients) {
-                phase="owner learning";
-                return Box::pin(learning_clients::exercise(&self,&a,&b,phone_grant,peer_grant)).await;
+            if matches!(scenario, FixtureScenario::LearningClients) {
+                phase = "owner learning";
+                return Box::pin(learning_clients::exercise(
+                    &self,
+                    &a,
+                    &b,
+                    phone_grant,
+                    peer_grant,
+                ))
+                .await;
             }
-            if matches!(scenario,FixtureScenario::MemoryClients) {
+            if matches!(scenario, FixtureScenario::MemoryClients) {
                 phase = "device memory";
                 return Box::pin(memory_clients::exercise(
-                    &self, &a, &b, phone_grant, peer_grant,
-                )).await;
+                    &self,
+                    &a,
+                    &b,
+                    phone_grant,
+                    peer_grant,
+                ))
+                .await;
             }
             phase = "Discover only";
             let discover_only = self.select(&b, PERSONA_NAME).await?;

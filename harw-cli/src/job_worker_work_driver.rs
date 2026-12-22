@@ -135,11 +135,11 @@ use harw_core::{ModelProvider, StateStore, TurnInput, TurnOutcome, run_turn};
 use harw_job_runtime::{JobClaim, JobKind, JobOutcome, LeaseToken, WorkId};
 use harw_ops::kanban::{RoleAccess, role_access};
 use harw_ops::work_driver::{
-    DEFAULT_WORK_DRIVER_WALL as DEFAULT_RUN_WALL,
-    WORK_DRIVER_INPUT_SCHEMA_VERSION, WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverJobInput,
-    WorkDriverPlanJobInput, WorkDriverRunInput, WorkDriverState, WorkDriverUsage, WorkerReportSlot,
-    WorkerReportToolProvider,
-    has_admitted_launch, prepared_goal_is_current, read_claimed_state_sidecar, write_state_sidecar,
+    DEFAULT_WORK_DRIVER_WALL as DEFAULT_RUN_WALL, WORK_DRIVER_INPUT_SCHEMA_VERSION,
+    WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverJobInput, WorkDriverPlanJobInput,
+    WorkDriverRunInput, WorkDriverState, WorkDriverUsage, WorkerReportSlot,
+    WorkerReportToolProvider, has_admitted_launch, prepared_goal_is_current,
+    read_claimed_state_sidecar, write_state_sidecar,
 };
 use harw_plan::admission::{MutationContract, PathRule, RepoRevision, UnifiedDiff, validate_patch};
 use harw_plan::goal::evaluate_goal_with_evidence as goal_report;
@@ -171,10 +171,9 @@ use jiff::{SignedDuration, Timestamp};
 use super::{
     BudgetedModelProvider, FileFingerprint, JobRuntimeRoot, JobWorkerContext, MISSING_RUNTIME_ROOT,
     PauseDisposition, PlanNodeServices, PromptTokenLedger, TurnSetup, WorkDriverModelRoute,
-    WorkerExecutionControl,
-    assemble_job_turn, assemble_job_turn_with, check_claim_fence, check_input_declared_scope,
-    diff_snapshots, job_state_store, last_assistant_text, paused_turn_outcome, sanitize_failure,
-    snapshot_workspace,
+    WorkerExecutionControl, assemble_job_turn, assemble_job_turn_with, check_claim_fence,
+    check_input_declared_scope, diff_snapshots, job_state_store, last_assistant_text,
+    paused_turn_outcome, sanitize_failure, snapshot_workspace,
 };
 use crate::runtime_jobs::{JobAssemblyInputs, JobEntry, job_assembly, job_principal, job_sandbox};
 
@@ -189,7 +188,8 @@ const DRIVER_ACTOR: &str = "runtime:work-driver";
 pub(super) const BLOCK_REASON_PREFIX: &str = "work_driver:";
 
 /// Höchstlänge eines `Blocked`/`Failed`-Grunds in Zeichen.
-const MAX_OUTCOME_REASON_CHARS: usize = harw_session_store::job_store::WorkDriverPause::SUMMARY_CHARS;
+const MAX_OUTCOME_REASON_CHARS: usize =
+    harw_session_store::job_store::WorkDriverPause::SUMMARY_CHARS;
 
 /// Höchstlänge einer Worker-Antwort in der Zusammenfassung.
 const WORKER_TEXT_CLIP_CHARS: usize = 2_000;
@@ -572,7 +572,9 @@ impl RunMemory {
     /// still increase the width one worker at a time.
     fn restore_parallel(&mut self, checkpoint: &WorkDriverState) {
         if let Some(previous) = checkpoint.effective_parallel {
-            self.current = self.current.min(usize::try_from(previous).unwrap_or(1).max(1));
+            self.current = self
+                .current
+                .min(usize::try_from(previous).unwrap_or(1).max(1));
         }
     }
 
@@ -1007,7 +1009,16 @@ pub(super) async fn run_claim_rounds(
     max_rounds: Option<u32>,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> RoundsEnd {
-    run_target_rounds(job_store, token, ClaimTarget::Goal(input), ports, memory, max_rounds, cancelled).await
+    run_target_rounds(
+        job_store,
+        token,
+        ClaimTarget::Goal(input),
+        ports,
+        memory,
+        max_rounds,
+        cancelled,
+    )
+    .await
 }
 
 #[derive(Clone, Copy)]
@@ -1122,7 +1133,9 @@ async fn run_target_rounds(
             return RoundsEnd::Yielded;
         }
         let mut end = match target {
-            ClaimTarget::Goal(input) => drive_round(input, &mut state, memory, ports, Timestamp::now()).await,
+            ClaimTarget::Goal(input) => {
+                drive_round(input, &mut state, memory, ports, Timestamp::now()).await
+            }
             ClaimTarget::Plan(input) => {
                 plan_only::drive_round(input, &mut state, memory, ports, Timestamp::now()).await
             }
@@ -2587,10 +2600,16 @@ pub(super) async fn execute_work_driver_claim(
     };
     let driver_input = match WorkDriverRunInput::from_job(&record) {
         Ok(input) => input,
-        Err(_) => return JobOutcome::Failed { reason: "work-driver input is malformed".into() },
+        Err(_) => {
+            return JobOutcome::Failed {
+                reason: "work-driver input is malformed".into(),
+            };
+        }
     };
     let Some(runtime_root) = context.runtime_root.as_ref() else {
-        return JobOutcome::Blocked { reason: MISSING_RUNTIME_ROOT.to_owned() };
+        return JobOutcome::Blocked {
+            reason: MISSING_RUNTIME_ROOT.to_owned(),
+        };
     };
     let (target, goals, tenant) = match &driver_input {
         WorkDriverRunInput::Goal(input) => {
@@ -2603,15 +2622,24 @@ pub(super) async fn execute_work_driver_claim(
                 Err(reason) => {
                     tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver goal store unavailable");
                     return JobOutcome::Blocked {
-                        reason: clip(&format!("{BLOCK_REASON_PREFIX}{reason}"), MAX_OUTCOME_REASON_CHARS),
+                        reason: clip(
+                            &format!("{BLOCK_REASON_PREFIX}{reason}"),
+                            MAX_OUTCOME_REASON_CHARS,
+                        ),
                     };
                 }
             };
-            (ClaimTarget::Goal(input), GoalStoreSource::Bound(goals), input.tenant.clone())
+            (
+                ClaimTarget::Goal(input),
+                GoalStoreSource::Bound(goals),
+                input.tenant.clone(),
+            )
         }
         WorkDriverRunInput::Plan(input) => {
             let goals = match project_goals_directory(&runtime_root.cwd) {
-                Ok(directory) => GoalStoreSource::PlanOnly(directory.join(crate::DEFAULT_GOAL_SPACE)),
+                Ok(directory) => {
+                    GoalStoreSource::PlanOnly(directory.join(crate::DEFAULT_GOAL_SPACE))
+                }
                 Err(reason) => return blocked_before_round(&reason),
             };
             (ClaimTarget::Plan(input), goals, input.tenant.clone())
@@ -2697,7 +2725,8 @@ pub(super) async fn execute_work_driver_claim(
             .ok_or_else(|| "bound plan store unavailable".to_owned())
             .and_then(|services| {
                 let scoped = ScopedPlanStore::new(services.plan(), input.tenant.clone());
-                let plan = harw_plan::PlanStore::current(&scoped).map_err(|error| error.to_string())?;
+                let plan =
+                    harw_plan::PlanStore::current(&scoped).map_err(|error| error.to_string())?;
                 collection_coding_required(input, Some(&plan))
             }),
         ClaimTarget::Goal(_) => Ok(false),
@@ -2705,18 +2734,27 @@ pub(super) async fn execute_work_driver_claim(
     let collection_ceiling = match collection_mode {
         Ok(true) => match plan_services.as_ref() {
             Some(services) => Some(services.sandbox().clone()),
-            None => return blocked_before_round("the admitted target requires an inherited plan sandbox"),
+            None => {
+                return blocked_before_round(
+                    "the admitted target requires an inherited plan sandbox",
+                );
+            }
         },
         Ok(false) => None,
         Err(reason) => return blocked_before_round(&reason),
     };
-    let goal_access = StoreGoalAccess { goals, plan: plan_services, tenant, parent: None }
-        .with_parent_claim(
-            Arc::clone(&job_store),
-            claim.token.clone(),
-            claim.scope.clone(),
-            Arc::clone(&control),
-        );
+    let goal_access = StoreGoalAccess {
+        goals,
+        plan: plan_services,
+        tenant,
+        parent: None,
+    }
+    .with_parent_claim(
+        Arc::clone(&job_store),
+        claim.token.clone(),
+        claim.scope.clone(),
+        Arc::clone(&control),
+    );
     let goal_access = Arc::new(goal_access);
     let gate = revision::Gate::new(
         Arc::clone(&goal_access),
@@ -3161,13 +3199,16 @@ impl GoalAccess for StoreGoalAccess {
         };
         // FileGoalStore::current reads a process-local cache. Reopen it at
         // every gate to observe a goal binding written by another process.
-        let store = FileGoalStore::new(root)
-            .map_err(|error| format!("work-driver: could not read the plan's goal store: {error}"))?;
+        let store = FileGoalStore::new(root).map_err(|error| {
+            format!("work-driver: could not read the plan's goal store: {error}")
+        })?;
         let scoped = ScopedGoalStore::new(&store, self.tenant.clone());
         match scoped.current() {
             Ok(goal) => require_no_active_plan_goal(&goal, plan),
             Err(harw_plan::PlanError::GoalNotFound) => Ok(()),
-            Err(error) => Err(format!("work-driver: could not read the plan's goal store: {error}")),
+            Err(error) => Err(format!(
+                "work-driver: could not read the plan's goal store: {error}"
+            )),
         }
     }
 
@@ -3339,9 +3380,12 @@ impl GoalAccess for StoreGoalAccess {
         let scoped = ScopedGoalStore::new(goals, self.tenant.clone());
         for item in evidence {
             let current = self.goal(goal_id)?;
-            let held = self.parent.as_ref()
+            let held = self
+                .parent
+                .as_ref()
                 .map(|parent| parent.jobs.hold_live_lease(&parent.token))
-                .transpose().map_err(|_| "WorkDriver lease lost before evidence publication.")?;
+                .transpose()
+                .map_err(|_| "WorkDriver lease lost before evidence publication.")?;
             let event = scoped
                 .apply_guarded(
                     GoalAction::AttachEvidence {
@@ -3349,10 +3393,17 @@ impl GoalAccess for StoreGoalAccess {
                     },
                     DRIVER_ACTOR,
                     &|goal| {
-                        if !goal.is_some_and(|goal| goal.id == current.id
-                            && goal.revision == current.revision && goal.tenant == current.tenant)
-                            || held.as_ref().is_some_and(|lease| lease.still_live().is_err())
-                            || self.parent.as_ref().is_some_and(|parent| *parent.control.cancellation().borrow())
+                        if !goal.is_some_and(|goal| {
+                            goal.id == current.id
+                                && goal.revision == current.revision
+                                && goal.tenant == current.tenant
+                        }) || held
+                            .as_ref()
+                            .is_some_and(|lease| lease.still_live().is_err())
+                            || self
+                                .parent
+                                .as_ref()
+                                .is_some_and(|parent| *parent.control.cancellation().borrow())
                         {
                             return Err(harw_plan::PlanError::StoreContended);
                         }
@@ -3361,8 +3412,10 @@ impl GoalAccess for StoreGoalAccess {
                 )
                 .map_err(|error| format!("evidence not attached: {error}"))?;
             if let Some(parent) = self.parent.as_ref() {
-                *parent.goal_revision.lock().map_err(|_| "Goal revision lock unavailable.")? =
-                    Some(event.revision);
+                *parent
+                    .goal_revision
+                    .lock()
+                    .map_err(|_| "Goal revision lock unavailable.")? = Some(event.revision);
             }
         }
         Ok(())
@@ -4146,7 +4199,9 @@ struct CancellablePacer {
 impl Pacer for CancellablePacer {
     fn pause<'a>(&'a self, wait: Duration) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let remaining = self.deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = self
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now());
             tokio::select! {
                 () = tokio::time::sleep(wait.min(remaining)) => {}
                 () = cancellation_requested(self.control.cancellation()) => {}
@@ -5623,7 +5678,10 @@ mod tests {
                 plan_revision: plan.revision.value(),
             },
             admitted_plan: AdmittedPlanBaseline::capture(&plan).map_err(ctx("plan baseline"))?,
-            frozen_scope: FrozenPlanScope { plan_revision: 1, scope_summary: "src/approved.rs".into() },
+            frozen_scope: FrozenPlanScope {
+                plan_revision: 1,
+                scope_summary: "src/approved.rs".into(),
+            },
             orchestrator_role: "orchestrator".into(),
             requested_by: "operator".into(),
             spec: spec(rounds),
@@ -5638,20 +5696,34 @@ mod tests {
     async fn plan_only_worker_stages_exact_scope_and_waits_for_review() -> TestResult {
         let now = Timestamp::now();
         let (input, mut fakes) = plan_candidate_fixture(now, 1)?;
-        fakes.spawner = FakeSpawner::with_replies(vec![WorkerReply::Paused("Candidate staged for review".into())]);
+        fakes.spawner = FakeSpawner::with_replies(vec![WorkerReply::Paused(
+            "Candidate staged for review".into(),
+        )]);
         let mut state = new_state(&work_id(), now);
         state.plan_progress = Some(Default::default());
         let mut memory = RunMemory::new(&input.spec, None, now);
-        let end = plan_only::drive_round(&input, &mut state, &mut memory, &fakes.ports(), now).await;
-        assert!(matches!(end, RoundEnd::Finish(JobOutcome::Blocked { reason }) if reason.contains("Candidate staged")));
+        let end =
+            plan_only::drive_round(&input, &mut state, &mut memory, &fakes.ports(), now).await;
+        assert!(
+            matches!(end, RoundEnd::Finish(JobOutcome::Blocked { reason }) if reason.contains("Candidate staged"))
+        );
         let calls = fakes.spawner.calls()?;
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].owned_paths, vec![String::from("src/approved.rs")]);
         assert!(!calls[0].continuation);
         assert_eq!(fakes.verifier.calls(), 0);
-        assert!(state.plan_progress.as_ref().is_some_and(|progress| progress.verified_nodes.is_empty()));
-        let resumed = plan_only::drive_round(&input, &mut state, &mut memory, &fakes.ports(), now).await;
-        assert!(matches!(resumed, RoundEnd::Finish(JobOutcome::Blocked { .. })));
+        assert!(
+            state
+                .plan_progress
+                .as_ref()
+                .is_some_and(|progress| progress.verified_nodes.is_empty())
+        );
+        let resumed =
+            plan_only::drive_round(&input, &mut state, &mut memory, &fakes.ports(), now).await;
+        assert!(matches!(
+            resumed,
+            RoundEnd::Finish(JobOutcome::Blocked { .. })
+        ));
         assert_eq!(fakes.spawner.calls()?.len(), 1);
         Ok(())
     }
@@ -6450,7 +6522,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn personal_pause_keeps_the_complete_question_behind_the_short_completion() -> TestResult {
+    async fn personal_pause_keeps_the_complete_question_behind_the_short_completion() -> TestResult
+    {
         let question = format!("{}\nWhich version…", "長".repeat(900));
         for personal in [false, true] {
             let harness = harness()?;
@@ -6769,14 +6842,20 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), pacer.pause(long))
             .await
             .map_err(ctx("job deadline"))?;
-        assert!(matches!(pacer.interrupted(), Some(JobOutcome::Failed { .. })));
+        assert!(matches!(
+            pacer.interrupted(),
+            Some(JobOutcome::Failed { .. })
+        ));
         pacer.deadline = tokio::time::Instant::now() + long;
         assert!(pacer.interrupted().is_none());
         control.cancelled.send_replace(true);
         tokio::time::timeout(Duration::from_secs(2), pacer.pause(long))
             .await
             .map_err(ctx("cancelled cooldown"))?;
-        assert!(matches!(pacer.interrupted(), Some(JobOutcome::Cancelled { .. })));
+        assert!(matches!(
+            pacer.interrupted(),
+            Some(JobOutcome::Cancelled { .. })
+        ));
         Ok(())
     }
 
@@ -7226,14 +7305,25 @@ mod tests {
             tenant,
             parent: None,
         };
-        access.require_plan_unbound(&plan).map_err(ctx("empty goals"))?;
+        access
+            .require_plan_unbound(&plan)
+            .map_err(ctx("empty goals"))?;
         let writer = FileGoalStore::new(&root).map_err(ctx("separate goal writer"))?;
-        writer.apply(GoalAction::Set { goal: active }, "human:alice").map_err(ctx("create goal"))?;
-        access.require_plan_unbound(&plan).map_err(ctx("unbound goal"))?;
-        writer.apply(
-            GoalAction::BindPlan { plan_id: plan.id.clone(), revision: plan.revision },
-            "human:alice",
-        ).map_err(ctx("bind existing plan"))?;
+        writer
+            .apply(GoalAction::Set { goal: active }, "human:alice")
+            .map_err(ctx("create goal"))?;
+        access
+            .require_plan_unbound(&plan)
+            .map_err(ctx("unbound goal"))?;
+        writer
+            .apply(
+                GoalAction::BindPlan {
+                    plan_id: plan.id.clone(),
+                    revision: plan.revision,
+                },
+                "human:alice",
+            )
+            .map_err(ctx("bind existing plan"))?;
         assert!(plan.goal_id.is_none());
         assert!(access.require_plan_unbound(&plan).is_err());
 
@@ -7245,7 +7335,9 @@ mod tests {
             tenant: foreign_plan.tenant.clone(),
             parent: None,
         };
-        foreign.require_plan_unbound(&foreign_plan).map_err(ctx("foreign goal"))?;
+        foreign
+            .require_plan_unbound(&foreign_plan)
+            .map_err(ctx("foreign goal"))?;
         Ok(())
     }
 

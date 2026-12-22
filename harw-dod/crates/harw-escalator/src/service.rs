@@ -14,8 +14,9 @@ use harw_dod_signals::{Hardness, Severity};
 use harw_dod_warden::trust::{FileSecrecy, TrustRules, read_trusted_file};
 use harw_dod_warden_proto::{
     AuthorizationBody, CgroupKernelId, CgroupTarget, Denial, FreezeReceipt, FreezeReceiptQuery,
-    KeyId, ProofKey, ReceiptResponse, SignedAuthorization, TimedFreezeStatus, WARDEN_PROTOCOL_VERSION, WardenAction,
-    WardenReply, WardenRequest, WardenResponse, thaw_binding,
+    KeyId, ProofKey, ReceiptResponse, SignedAuthorization, TimedFreezeStatus,
+    WARDEN_PROTOCOL_VERSION, WardenAction, WardenReply, WardenRequest, WardenResponse,
+    thaw_binding,
 };
 use harw_fsutil::{OpenMode, open_beneath, open_dir_at, open_dir_nofollow, same_file_at};
 use harw_types::{ApprovalActor, CgroupId, ContentDigest};
@@ -31,8 +32,8 @@ use crate::wire::{
     self, Action, Confirmation, OriginalFreeze, Outcome, Proposal, Review, ReviewResponse,
 };
 
-mod polkit;
 mod maintenance;
+mod polkit;
 
 const POLICY: &str = "/etc/harw-dod/escalator.toml";
 const ENABLED: &str = "/etc/harw-dod/escalator.enable";
@@ -165,7 +166,9 @@ pub fn run() -> Result<()> {
         Mode::RUSR | Mode::WUSR,
     )?);
     let lock = lease.metadata()?;
-    if !lock.is_file() || lock.uid() != effective || lock.nlink() != 1
+    if !lock.is_file()
+        || lock.uid() != effective
+        || lock.nlink() != 1
         || lock.mode() & 0o7777 != 0o600
     {
         return Err(denied().into());
@@ -208,8 +211,16 @@ pub fn run() -> Result<()> {
         }
         let stream = match socket.accept() {
             Ok((stream, _)) => stream,
-            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock
-                | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error.into()),
         };
         stream.set_nonblocking(false)?;
@@ -221,7 +232,9 @@ pub fn run() -> Result<()> {
                 eprintln!("harw-escalator: outcome unresolved in its private ledger");
                 schedule.expedite(Instant::now());
             }
-            Ok(Outcome::ObservedFrozen | Outcome::RecordedExecution) => schedule.expedite(Instant::now()),
+            Ok(Outcome::ObservedFrozen | Outcome::RecordedExecution) => {
+                schedule.expedite(Instant::now())
+            }
             _ => {}
         }
         journal.publish_audit(&mut audit);
@@ -1032,7 +1045,10 @@ fn reconcile(journal: &Journal, key: JournalKey, entry: &Entry, policy: &Policy)
     let lookup = || -> Result<FreezeReceipt> {
         let peer = connect_warden(policy.file.warden_uid)?;
         let lookup = FreezeReceiptQuery::new(entry.authorization.clone());
-        match FreezeReceipt::decode_reply(&warden_exchange_bytes(&peer, &serde_json::to_vec(&lookup)?)?)? {
+        match FreezeReceipt::decode_reply(&warden_exchange_bytes(
+            &peer,
+            &serde_json::to_vec(&lookup)?,
+        )?)? {
             ReceiptResponse::Report(receipt) => Ok(receipt),
             ReceiptResponse::Unavailable(_) => Err(denied().into()),
         }
@@ -1061,7 +1077,10 @@ fn record_outcome(journal: &Journal, key: JournalKey, outcome: Outcome) -> Outco
 fn timed_freeze_status(entry: &Entry, policy: &Policy) -> Result<TimedFreezeStatus> {
     let peer = connect_warden(policy.file.warden_uid)?;
     let lookup = FreezeReceiptQuery::timed_status(entry.authorization.clone());
-    match TimedFreezeStatus::decode_reply(&warden_exchange_bytes(&peer, &serde_json::to_vec(&lookup)?)?)? {
+    match TimedFreezeStatus::decode_reply(&warden_exchange_bytes(
+        &peer,
+        &serde_json::to_vec(&lookup)?,
+    )?)? {
         ReceiptResponse::Report(status) => Ok(status),
         ReceiptResponse::Unavailable(_) => Err(denied().into()),
     }

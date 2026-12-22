@@ -38,7 +38,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use harw_core::cancel::{CancelReason, CancelToken};
 use harw_core::dod_taint::pending_ask_reason;
 use harw_core::mode::InteractionMode;
-use harw_core::turn_loop::{TurnControl, resume_after_resolved_approval, resume_after_resolved_question};
+use harw_core::turn_loop::{
+    TurnControl, resume_after_resolved_approval, resume_after_resolved_question,
+};
 use harw_core::{
     AgentEvent, AgentEventKind, AgentSession, ApprovalResolution, ModelProvider, StateStore,
     TurnInput as CoreTurnInput, TurnOutcome as CoreOutcome, run_turn_durable,
@@ -197,7 +199,11 @@ pub trait CoreRuntime: Send + Sync + 'static {
         _result: serde_json::Value,
         _events: CoreEvents,
     ) -> CoreFuture<'a, CoreOutcome> {
-        Box::pin(async { Err(DriverBridgeError::Runtime("runtime does not support structured questions".into())) })
+        Box::pin(async {
+            Err(DriverBridgeError::Runtime(
+                "runtime does not support structured questions".into(),
+            ))
+        })
     }
 
     /// The approval the session is parked on, if any.
@@ -566,7 +572,9 @@ impl CoreTurnDriver {
         match self.approvals.pending(session, request) {
             Ok(record) => {
                 if record.call_id != *call_id || record.actor != parked.actor {
-                    return Err(DriverBridgeError::Approval("stored approval does not match the parked call".into()));
+                    return Err(DriverBridgeError::Approval(
+                        "stored approval does not match the parked call".into(),
+                    ));
                 }
                 if let Some(saved) = self.stored_wire(session, request)? {
                     require_same_wire_request(&saved, &wire)?;
@@ -576,20 +584,24 @@ impl CoreTurnDriver {
             }
             Err(SessionStoreError::ApprovalNotFound { .. }) => {
                 self.approvals.issue(&ApprovalRecord {
-                        request: request.clone(),
-                        session: session.clone(),
-                        call_id: call_id.clone(),
-                        actor: parked.actor,
-                        issued_at: wire.requested_at,
-                        tenant: None,
-                    })
+                    request: request.clone(),
+                    session: session.clone(),
+                    call_id: call_id.clone(),
+                    actor: parked.actor,
+                    issued_at: wire.requested_at,
+                    tenant: None,
+                })
             }
             Err(error) => Err(error),
         }
         .map_err(|error| DriverBridgeError::Store(error.to_string()))?;
         let payload = wire_value(&wire)?;
-        self.approvals.mark_hosted_turn(session, request)
-            .and_then(|()| self.approvals.bind_pending_payload(session, request, &payload))
+        self.approvals
+            .mark_hosted_turn(session, request)
+            .and_then(|()| {
+                self.approvals
+                    .bind_pending_payload(session, request, &payload)
+            })
             .map_err(|error| DriverBridgeError::Store(error.to_string()))?;
         self.remember_parked(session, request)?;
         sink.emit(DriverEvent::ApprovalRequested(wire));
@@ -628,8 +640,13 @@ impl CoreTurnDriver {
             })
     }
 
-    fn stored_wire(&self, session: &SessionId, request: &ItemId) -> Result<Option<ApprovalRequest>, DriverBridgeError> {
-        self.approvals.payload(session, request)
+    fn stored_wire(
+        &self,
+        session: &SessionId,
+        request: &ItemId,
+    ) -> Result<Option<ApprovalRequest>, DriverBridgeError> {
+        self.approvals
+            .payload(session, request)
             .map_err(|error| DriverBridgeError::Store(error.to_string()))?
             .map(serde_json::from_value)
             .transpose()
@@ -641,15 +658,23 @@ fn wire_value(value: &ApprovalRequest) -> Result<serde_json::Value, DriverBridge
     serde_json::to_value(value).map_err(|error| DriverBridgeError::Store(error.to_string()))
 }
 
-fn require_same_wire_request(saved: &ApprovalRequest, parked: &ApprovalRequest) -> Result<(), DriverBridgeError> {
+fn require_same_wire_request(
+    saved: &ApprovalRequest,
+    parked: &ApprovalRequest,
+) -> Result<(), DriverBridgeError> {
     let kind = |request: &ApprovalRequest| {
-        serde_json::to_value(&request.kind).map_err(|error| DriverBridgeError::Store(error.to_string()))
+        serde_json::to_value(&request.kind)
+            .map_err(|error| DriverBridgeError::Store(error.to_string()))
     };
-    if saved.id != parked.id || kind(saved)? != kind(parked)?
-        || saved.requested_at != parked.requested_at || saved.timeout_at != parked.timeout_at
+    if saved.id != parked.id
+        || kind(saved)? != kind(parked)?
+        || saved.requested_at != parked.requested_at
+        || saved.timeout_at != parked.timeout_at
         || saved.decisions != parked.decisions
     {
-        return Err(DriverBridgeError::Approval("saved approval does not match the parked request".into()));
+        return Err(DriverBridgeError::Approval(
+            "saved approval does not match the parked request".into(),
+        ));
     }
     Ok(())
 }
@@ -894,7 +919,9 @@ impl TurnDriver for CoreTurnDriver {
                     rewrite_sink.emit(DriverEvent::HistoryReplaced);
                 }))
                 .with_rewind_media_check(Arc::new(move |reference| {
-                    media.as_ref().is_some_and(|store| store.contains(reference))
+                    media
+                        .as_ref()
+                        .is_some_and(|store| store.contains(reference))
                 }));
             let token = control.cancel_token().clone();
             self.remember_control(&input.session_id, control.clone())?;
@@ -935,26 +962,39 @@ impl TurnDriver for CoreTurnDriver {
             // resolver (`record.actor`) stays in the durable record as audit.
             // Who may resolve is decided by the host (caps), not here.
             let parked = self.runtime.parked_approval(&session_id).await?;
-            if record.session != session_id
-            {
+            if record.session != session_id {
                 return Err(DriverBridgeError::Approval(
                     "approval decision belongs to another parked request".into(),
-                ).into());
+                )
+                .into());
             }
             let answer = if let Some(parked) = &parked
                 && resolution == ApprovalResolution::Approve
                 && matches!(&parked.request.kind, ApprovalKind::DynamicTool { tool_name, .. } if tool_name == "ask_user")
             {
-                let request = self.stored_wire(&session_id, &record.request)?
-                    .ok_or_else(|| DriverBridgeError::Approval("resolved question has no saved payload".into()))?;
+                let request = self
+                    .stored_wire(&session_id, &record.request)?
+                    .ok_or_else(|| {
+                        DriverBridgeError::Approval("resolved question has no saved payload".into())
+                    })?;
                 require_same_wire_request(&request, &parked.request)?;
                 if request.id.as_str() != record.request.as_str() {
                     return Err(DriverBridgeError::Approval(
                         "question decision belongs to another request".into(),
-                    ).into());
+                    )
+                    .into());
                 }
-                Some(harw_session_host::approvals::question_result(&request, record.comment.as_deref())?
-                    .ok_or_else(|| DriverBridgeError::Approval("saved approval is not a structured question".into()))?)
+                Some(
+                    harw_session_host::approvals::question_result(
+                        &request,
+                        record.comment.as_deref(),
+                    )?
+                    .ok_or_else(|| {
+                        DriverBridgeError::Approval(
+                            "saved approval is not a structured question".into(),
+                        )
+                    })?,
+                )
             } else {
                 None
             };
@@ -962,9 +1002,11 @@ impl TurnDriver for CoreTurnDriver {
             let (tx, rx) = mpsc::unbounded_channel();
             self.runtime.bind_live_sink(&session_id, Arc::clone(&sink));
             let leg = if let Some(result) = answer {
-                self.runtime.resume_after_question(&session_id, bound, &record, result, tx)
+                self.runtime
+                    .resume_after_question(&session_id, bound, &record, result, tx)
             } else {
-                self.runtime.resume_after_approval(&session_id, bound, resolution, tx)
+                self.runtime
+                    .resume_after_approval(&session_id, bound, resolution, tx)
             };
             let result = Self::pump(leg, rx, &mut cancel, &token, &sink).await;
             self.settle(&session_id, &sink, result)
@@ -1111,7 +1153,11 @@ impl HarwCoreRuntime {
         }
     }
 
-    fn note_spawner(&self, session: &SessionId, spawner: Option<Arc<harw_core::ManagedAgentSpawner>>) {
+    fn note_spawner(
+        &self,
+        session: &SessionId,
+        spawner: Option<Arc<harw_core::ManagedAgentSpawner>>,
+    ) {
         if let Ok(mut spawners) = self.spawners.lock() {
             match spawner {
                 Some(spawner) => {
@@ -1149,7 +1195,10 @@ impl HarwCoreRuntime {
         parent: &SessionId,
         text: &str,
     ) -> Option<harw_core::child_comms::AttemptQuestion> {
-        self.spawners.lock().ok()?.get(session)?
+        self.spawners
+            .lock()
+            .ok()?
+            .get(session)?
             .begin_attempt_question(session, child, parent, text)
     }
 
@@ -1160,7 +1209,10 @@ impl HarwCoreRuntime {
         parent: &SessionId,
         info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
     ) -> Option<harw_types::ContentDigest> {
-        self.spawners.lock().ok()?.get(session)?
+        self.spawners
+            .lock()
+            .ok()?
+            .get(session)?
             .sealed_child_info_digest(session, child, parent, info)
     }
 
@@ -1175,11 +1227,9 @@ impl HarwCoreRuntime {
         expected_digest: harw_types::ContentDigest,
     ) -> bool {
         self.spawners.lock().is_ok_and(|spawners| {
-            spawners
-                .get(session)
-                .is_some_and(|spawner| spawner.post_sealed_child_info(
-                    session, child, parent, info, expected_digest,
-                ))
+            spawners.get(session).is_some_and(|spawner| {
+                spawner.post_sealed_child_info(session, child, parent, info, expected_digest)
+            })
         })
     }
 
@@ -1588,10 +1638,21 @@ impl CoreRuntime for HarwCoreRuntime {
         Box::pin(async move {
             let slot = self.existing_slot(session_id).await?;
             let mut guard = slot.lock().await;
-            let Slot { core, session_events, turn_events, .. } = &mut *guard;
+            let Slot {
+                core,
+                session_events,
+                turn_events,
+                ..
+            } = &mut *guard;
             let leg = resume_after_resolved_question(
-                &mut core.session, core.model.as_ref(), core.store.as_ref(), &self.approvals,
-                actor, &decision.request, &decision.call_id, result,
+                &mut core.session,
+                core.model.as_ref(),
+                core.store.as_ref(),
+                &self.approvals,
+                actor,
+                &decision.request,
+                &decision.call_id,
+                result,
             );
             drive(leg, session_events, turn_events, &events)
                 .await
@@ -1683,9 +1744,11 @@ impl CoreRuntime for HarwCoreRuntime {
             for record in spawner.list_descendants_for(session) {
                 let state = match record.status {
                     harw_core::child_controller::ChildStatus::Running => "running",
-                    harw_core::child_controller::ChildStatus::Admitted | harw_core::child_controller::ChildStatus::Paused => "waiting",
+                    harw_core::child_controller::ChildStatus::Admitted
+                    | harw_core::child_controller::ChildStatus::Paused => "waiting",
                     harw_core::child_controller::ChildStatus::Completed => "done",
-                    harw_core::child_controller::ChildStatus::Failed | harw_core::child_controller::ChildStatus::Cancelled => "failed",
+                    harw_core::child_controller::ChildStatus::Failed
+                    | harw_core::child_controller::ChildStatus::Cancelled => "failed",
                 };
                 out.push(LiveAgent {
                     agent_id: record.child.as_str().to_owned(),

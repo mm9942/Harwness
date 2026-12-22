@@ -222,11 +222,17 @@ async fn discovery_walks_the_full_profile_with_distinct_ids_and_duplicate_names(
     let mut pages = Vec::new();
     for index in 0..MAX_PROFILE_ASSISTANTS {
         let id = format!("assistant-{index}");
-        pages.push(page(&id, (index + 1 < MAX_PROFILE_ASSISTANTS).then_some(id.as_str()))?);
+        pages.push(page(
+            &id,
+            (index + 1 < MAX_PROFILE_ASSISTANTS).then_some(id.as_str()),
+        )?);
     }
     let rows = replay(pages.clone()).await?;
     assert_eq!(rows.len(), MAX_PROFILE_ASSISTANTS);
-    assert_eq!(rows.last().ok_or("last instance")?.instance_id, "assistant-63");
+    assert_eq!(
+        rows.last().ok_or("last instance")?.instance_id,
+        "assistant-63"
+    );
     *pages.last_mut().ok_or("last page")? = page("assistant-0", None)?;
     assert!(matches!(replay(pages).await, Err(error) if error == INVALID));
     Ok(())

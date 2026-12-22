@@ -154,10 +154,13 @@ impl DurableApprovals {
         let Some(payload) = self.store.payload(session, id).map_err(storage)? else {
             return Ok(None);
         };
-        let request = ApprovalRequest::deserialize(&payload)
-            .map_err(|error| HostError::Storage(format!("approval {id} payload corrupt: {error}")))?;
+        let request = ApprovalRequest::deserialize(&payload).map_err(|error| {
+            HostError::Storage(format!("approval {id} payload corrupt: {error}"))
+        })?;
         if request.id.as_str() != id.as_str() {
-            return Err(HostError::Storage(format!("approval {id} payload is keyed to another id")));
+            return Err(HostError::Storage(format!(
+                "approval {id} payload is keyed to another id"
+            )));
         }
         Ok(Some((request, payload)))
     }
@@ -176,7 +179,9 @@ impl DurableApprovals {
                 if resolution.is_timeout() {
                     ResolveOutcome::Expired
                 } else {
-                    ResolveOutcome::AlreadyResolved { by: actor_label(&resolution.actor) }
+                    ResolveOutcome::AlreadyResolved {
+                        by: actor_label(&resolution.actor),
+                    }
                 }
             }))
     }
@@ -273,7 +278,9 @@ impl DurableApprovals {
                         replay.incomplete = true;
                     }
                 }
-                Ok(None) => return Err(HostError::Storage(format!("approval {id} has no payload"))),
+                Ok(None) => {
+                    return Err(HostError::Storage(format!("approval {id} has no payload")));
+                }
                 Err(HostError::Storage(_)) if allow_incomplete => {
                     replay.incomplete = true;
                 }
@@ -318,7 +325,12 @@ impl ApprovalBackend for DurableApprovals {
         request: &ApprovalId,
     ) -> Result<bool, HostError> {
         let id = item_id(request)?;
-        if self.store.resolution(session, &id).map_err(storage)?.is_some() {
+        if self
+            .store
+            .resolution(session, &id)
+            .map_err(storage)?
+            .is_some()
+        {
             return Ok(false);
         }
         if self.store.is_hosted_turn(session, &id).map_err(storage)? {
@@ -371,10 +383,14 @@ impl ApprovalBackend for DurableApprovals {
         let id = item_id(&request.id)?;
         let payload = serde_json::to_value(request)
             .map_err(|error| HostError::Storage(format!("approval payload: {error}")))?;
-        match self.store.record_host_timeout(session, &id, &payload, &At(now)) {
+        match self
+            .store
+            .record_host_timeout(session, &id, &payload, &At(now))
+        {
             Ok(_) => Ok(true),
-            Err(SessionStoreError::ApprovalAlreadyResolved { .. }) =>
-                Ok(self.already_resolved(session, &id)? == Some(ResolveOutcome::Expired)),
+            Err(SessionStoreError::ApprovalAlreadyResolved { .. }) => {
+                Ok(self.already_resolved(session, &id)? == Some(ResolveOutcome::Expired))
+            }
             Err(SessionStoreError::ApprovalNotFound { .. }) => Ok(false),
             Err(error) => Err(storage(error)),
         }

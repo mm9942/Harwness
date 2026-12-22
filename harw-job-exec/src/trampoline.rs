@@ -95,8 +95,15 @@ where
 {
     let args = TrampolineArgs::parse(args)?;
     let plan = load_plan(&args.plan)?;
-    let supervisor_pid = plan.terminal.as_ref().map(|setup| setup.supervisor_pid)
-        .or_else(|| plan.operator_command.as_ref().map(|setup| setup.0.supervisor_pid))
+    let supervisor_pid = plan
+        .terminal
+        .as_ref()
+        .map(|setup| setup.supervisor_pid)
+        .or_else(|| {
+            plan.operator_command
+                .as_ref()
+                .map(|setup| setup.0.supervisor_pid)
+        })
         .or_else(|| plan.owner_host.as_ref().map(|setup| setup.supervisor_pid));
     if let Some(pid) = supervisor_pid {
         crate::terminal_trace::trace_me(pid)?;
@@ -106,7 +113,10 @@ where
         Some(path) => Some((create_report_file(path)?, path.as_path())),
         None => None,
     };
-    let Controls { mut report, refusal } = apply_controls(&plan)?;
+    let Controls {
+        mut report,
+        refusal,
+    } = apply_controls(&plan)?;
     if supervisor_pid.is_some() {
         if let Some(refusal) = refusal {
             return Err(refusal);
@@ -127,7 +137,9 @@ where
         if let Some((file, path)) = report_file {
             write_report(file, path, &report)?;
         } else {
-            return Err(ExecError::InvalidPlan { reason: "contained launch setup needs a report".into() });
+            return Err(ExecError::InvalidPlan {
+                reason: "contained launch setup needs a report".into(),
+            });
         }
         crate::terminal_trace::stop_before_exec()?;
         return Err(exec_job(&plan));
@@ -283,7 +295,9 @@ fn apply_controls_with(
             if let Some(owner_host) = &plan.owner_host {
                 owner_host.cgroup.attach_owner_host(join)?;
             } else {
-                let pinned = plan.terminal.as_ref()
+                let pinned = plan
+                    .terminal
+                    .as_ref()
                     .or_else(|| plan.operator_command.as_ref().map(|setup| &setup.0));
                 join_cgroup(join, pinned)?;
             }
@@ -402,7 +416,10 @@ fn verify_cgroup(verify: &CgroupVerify) -> Result<(), ExecError> {
     }
 }
 
-fn join_cgroup(join: &CgroupJoin, terminal: Option<&crate::TerminalSetup>) -> Result<(), ExecError> {
+fn join_cgroup(
+    join: &CgroupJoin,
+    terminal: Option<&crate::TerminalSetup>,
+) -> Result<(), ExecError> {
     if let Some(terminal) = terminal {
         return terminal.cgroup.attach_self(join);
     }

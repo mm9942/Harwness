@@ -114,11 +114,14 @@ impl ProfileWatch {
         if instances.is_empty() {
             return None;
         }
-        let fixed_destinations = instances.iter()
+        let fixed_destinations = instances
+            .iter()
             .filter(|entry| entry.record.profile_policy.is_none())
             .filter_map(|entry| entry.record.model_route.as_ref())
             .filter_map(|route| {
-                let approved = crate::personal_uia_model::profile_destination(config, route.provider.as_str()).ok()?;
+                let approved =
+                    crate::personal_uia_model::profile_destination(config, route.provider.as_str())
+                        .ok()?;
                 Some((route.provider.clone(), approved))
             })
             .collect();
@@ -292,16 +295,26 @@ impl ProfileWatch {
         }
         let config = harw_config::discover_config(&[self.home.clone(), self.profile.clone()])
             .map_err(|_| HostError::Revoked)?;
-        let actual = crate::personal_uia_model::profile_destination(&config, route.provider.as_str())
-            .map_err(|_| HostError::Revoked)?;
+        let actual =
+            crate::personal_uia_model::profile_destination(&config, route.provider.as_str())
+                .map_err(|_| HostError::Revoked)?;
         if self.fixed_destinations.get(&route.provider) != Some(&actual) {
             return Err(HostError::Revoked);
         }
         let submission = Submission::open(
-            &self.home, &self.profile, &config, Arc::clone(&self.catalog), &mounted.instance,
-            current, mounted.recall_directory(), None,
-        ).map_err(|_| HostError::Revoked)?.ok_or(HostError::Revoked)?;
-        let _policy = lock_current_remote(&self.remote_path, &self.remote).map_err(HostError::Storage)?;
+            &self.home,
+            &self.profile,
+            &config,
+            Arc::clone(&self.catalog),
+            &mounted.instance,
+            current,
+            mounted.recall_directory(),
+            None,
+        )
+        .map_err(|_| HostError::Revoked)?
+        .ok_or(HostError::Revoked)?;
+        let _policy =
+            lock_current_remote(&self.remote_path, &self.remote).map_err(HostError::Storage)?;
         self.verify_mount(mounted)?;
         host.with_live_catalog_epoch(mounted.instance.coordinator.epoch, || {
             self.catalog.with_exact_records(&[current], || {
@@ -310,7 +323,8 @@ impl ProfileWatch {
                 }
                 Ok(())
             })
-        }).ok_or(HostError::Revoked)??;
+        })
+        .ok_or(HostError::Revoked)??;
         self.routes.replace(&mounted.instance, Some(submission))
     }
 

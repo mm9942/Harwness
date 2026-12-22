@@ -57,24 +57,36 @@ pub trait IdentityMapper: Send + Sync {
 
     /// Check the current enrollment and pinned key for an authenticated human terminal peer.
     /// This does not issue terminal grants.
-    fn terminal_identity_current(&self, _identity: &ClientIdentity) -> bool { false }
+    fn terminal_identity_current(&self, _identity: &ClientIdentity) -> bool {
+        false
+    }
 
     /// Recheck current human enrollment and pin policy for the command route.
-    fn operator_command_identity_current(&self, _identity: &ClientIdentity) -> bool { false }
+    fn operator_command_identity_current(&self, _identity: &ClientIdentity) -> bool {
+        false
+    }
 
     /// Recheck a previously authenticated file recipient against the current
     /// enrollment and pin policy before releasing catalog metadata or bytes.
-    fn files_current(&self, _identity: &ClientIdentity) -> bool { false }
+    fn files_current(&self, _identity: &ClientIdentity) -> bool {
+        false
+    }
 
     /// Verify a current Owner role as well as the enrolled file recipient.
-    fn files_owner_current(&self, _identity: &ClientIdentity) -> bool { false }
+    fn files_owner_current(&self, _identity: &ClientIdentity) -> bool {
+        false
+    }
 
     /// Revalidate current pinned Owner identity, not a DoD or file grant.
-    fn dod_owner_current(&self, _identity: &ClientIdentity) -> bool { false }
+    fn dod_owner_current(&self, _identity: &ClientIdentity) -> bool {
+        false
+    }
 
     /// Exact enrolled human and transport key for a dedicated client visit.
     /// Domain roles and per-operation grants remain independently required.
-    fn client_domain_identity_current(&self, _identity: &ClientIdentity) -> bool { false }
+    fn client_domain_identity_current(&self, _identity: &ClientIdentity) -> bool {
+        false
+    }
 
     /// Confirm the exact human enrollment and peer pin for an Assistant write.
     fn personal_uia_submit_identity_current(&self, _identity: &ClientIdentity) -> bool {
@@ -382,7 +394,9 @@ impl DeviceRegistry {
         #[cfg(target_os = "linux")]
         let _policy = match self.lock_policy_for_write() {
             Ok(guard) => guard,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(TierChangeError::UnknownDevice),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(TierChangeError::UnknownDevice);
+            }
             Err(error) => return Err(TierChangeError::Io(error.to_string())),
         };
         let text = match fs::read_to_string(&self.path) {
@@ -555,24 +569,39 @@ impl RegistryIdentityMapper {
 
     /// Reread bounded enrollment policy for an exact mapped device and tenant.
     pub fn enrolled_for_files(&self, identity: &ClientIdentity) -> bool {
-        let Some(node) = identity.authenticated_node.as_ref() else { return false };
-        self.resolve(node, identity.connection).is_ok_and(|current|
-            current.device == identity.device && current.tenant == identity.tenant &&
-            current.principal.id() == identity.principal.id())
+        let Some(node) = identity.authenticated_node.as_ref() else {
+            return false;
+        };
+        self.resolve(node, identity.connection)
+            .is_ok_and(|current| {
+                current.device == identity.device
+                    && current.tenant == identity.tenant
+                    && current.principal.id() == identity.principal.id()
+            })
     }
 
     pub fn enrolled_owner_for_files(&self, identity: &ClientIdentity) -> bool {
-        let Some(node) = identity.authenticated_node.as_ref() else { return false };
-        self.resolve(node, identity.connection).is_ok_and(|current|
-            current.device == identity.device && current.tenant == identity.tenant &&
-            current.principal.id() == identity.principal.id() &&
-            current.principal.tier() == PermissionTier::Owner)
+        let Some(node) = identity.authenticated_node.as_ref() else {
+            return false;
+        };
+        self.resolve(node, identity.connection)
+            .is_ok_and(|current| {
+                current.device == identity.device
+                    && current.tenant == identity.tenant
+                    && current.principal.id() == identity.principal.id()
+                    && current.principal.tier() == PermissionTier::Owner
+            })
     }
 
     #[cfg(target_os = "linux")]
     pub fn try_lock_human_policy(&self) -> Result<fs::File, harw_protocol::PortError> {
-        let directory = self.registry.policy_directory().map_err(|_| harw_protocol::PortError::Revoked)?;
-        directory.try_lock_shared().map_err(|_| harw_protocol::PortError::Revoked)?;
+        let directory = self
+            .registry
+            .policy_directory()
+            .map_err(|_| harw_protocol::PortError::Revoked)?;
+        directory
+            .try_lock_shared()
+            .map_err(|_| harw_protocol::PortError::Revoked)?;
         Ok(directory)
     }
 
@@ -583,14 +612,18 @@ impl RegistryIdentityMapper {
 
     /// Check the exact current enrolled identity without granting a route capability.
     pub fn enrolled_human_identity(&self, identity: &ClientIdentity) -> bool {
-        let Some(node) = identity.authenticated_node.as_ref() else { return false };
-        self.resolve(node, identity.connection).is_ok_and(|current|
-            current.device == identity.device && current.tenant == identity.tenant
+        let Some(node) = identity.authenticated_node.as_ref() else {
+            return false;
+        };
+        self.resolve(node, identity.connection)
+            .is_ok_and(|current| {
+                current.device == identity.device && current.tenant == identity.tenant
                 && current.principal.id() == identity.principal.id()
                 && current.principal.tier() == identity.principal.tier()
                 // An Owner can lose the per-device approval opt-in without
                 // changing tiers. Do not wait for the background revoker.
-                && current.caps == identity.caps)
+                && current.caps == identity.caps
+            })
     }
 
     fn resolve(

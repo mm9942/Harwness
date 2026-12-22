@@ -4,16 +4,19 @@ use std::sync::Arc;
 
 use harw_authority::PermissionRequest;
 use harw_operations::adapter::command::CommandAdapter;
-use harw_operations::operation::{RemoteCap, RemoteEffect, RemoteGrant, RemoteInvocation, RemoteSlice};
+use harw_operations::operation::{
+    RemoteCap, RemoteEffect, RemoteGrant, RemoteInvocation, RemoteSlice,
+};
 use harw_operations::registry::OperationRegistry;
 use harw_operations::{OpContext, ServiceMap};
-use harw_ops::command_meta::{HintView, RemoteResolved, command_list_rev, remote_command_list, resolve_remote};
+use harw_ops::command_meta::{
+    HintView, RemoteResolved, command_list_rev, remote_command_list, resolve_remote,
+};
 use harw_protocol::session_wire::{
     CatalogGetParams, CatalogResult, CommandEffect, CommandEntry, CommandHint, CommandOrigin,
     CommandRunParams, CommandRunResult, CommandsListParams, CommandsListResult, ConfigGetParams,
     ConfigGetResult, ConfigResetParams, ConfigSetParams, MAX_CLIENT_MSG_ID_BYTES, SecretPutParams,
-    SecretPutResult,
-    StepUpCancelParams, StepUpConfirmParams, refusal_codes,
+    SecretPutResult, StepUpCancelParams, StepUpConfirmParams, refusal_codes,
 };
 use harw_runtime::RuntimeSpec;
 use harw_session_host::driver::DriverFuture;
@@ -61,7 +64,11 @@ impl PhoneReadOps {
         }
     }
 
-    fn admit(&self, caller: &OpsCaller, session: Option<OpsSession>) -> Result<OpsSession, HostError> {
+    fn admit(
+        &self,
+        caller: &OpsCaller,
+        session: Option<OpsSession>,
+    ) -> Result<OpsSession, HostError> {
         let identity = &caller.identity;
         if !caller.granted.observe
             || identity.zone != TrustZone::Local
@@ -74,7 +81,9 @@ impl PhoneReadOps {
         {
             return Err(unavailable());
         }
-        session.filter(|session| session.hosted).ok_or(HostError::NotFound)
+        session
+            .filter(|session| session.hosted)
+            .ok_or(HostError::NotFound)
     }
 
     fn resolve_read(&self, line: &str) -> Option<RemoteResolved<'_>> {
@@ -86,7 +95,11 @@ impl PhoneReadOps {
             || verb.effect != RemoteEffect::Applied
             || !FORMS.iter().any(|(route, args)| {
                 *route == resolved.adapter.path()
-                    && resolved.args.iter().map(String::as_str).eq(args.iter().copied())
+                    && resolved
+                        .args
+                        .iter()
+                        .map(String::as_str)
+                        .eq(args.iter().copied())
             })
         {
             return None;
@@ -162,11 +175,17 @@ impl OpsPort for PhoneReadOps {
                 view.subcommands = forms
                     .into_iter()
                     .map(|(name, _)| {
-                        let summary = view.subcommands.iter()
+                        let summary = view
+                            .subcommands
+                            .iter()
                             .find(|hint| hint.name == name && hint.args.is_empty())
                             .map(|hint| hint.summary.clone())
                             .unwrap_or_default();
-                        HintView { name, args: String::new(), summary }
+                        HintView {
+                            name,
+                            args: String::new(),
+                            summary,
+                        }
                     })
                     .collect();
                 view.permission = PermissionTier::Observer;
@@ -211,17 +230,25 @@ impl OpsPort for PhoneReadOps {
     ) -> DriverFuture<'_, OpsRun> {
         Box::pin(async move {
             let session = self.admit(&caller, session)?;
-            if params.client_msg_id.is_empty() || params.client_msg_id.len() > MAX_CLIENT_MSG_ID_BYTES
+            if params.client_msg_id.is_empty()
+                || params.client_msg_id.len() > MAX_CLIENT_MSG_ID_BYTES
                 || params.client_msg_id.chars().any(char::is_control)
             {
                 return Err(HostError::Protocol("Invalid command request ID".to_owned()));
             }
             let Some(resolved) = self.resolve_read(&params.line) else {
-                return Ok(refused(refusal_codes::NOT_AVAILABLE, "Not a supported device read command"));
+                return Ok(refused(
+                    refusal_codes::NOT_AVAILABLE,
+                    "Not a supported device read command",
+                ));
             };
             let verb = resolved.verb;
             let mut spec = self.spec.clone();
-            if let Some(cwd) = self.session_cwd.as_ref().and_then(|cwd| cwd(&session.session_id)) {
+            if let Some(cwd) = self
+                .session_cwd
+                .as_ref()
+                .and_then(|cwd| cwd(&session.session_id))
+            {
                 spec.cwd = cwd;
             }
             let (config, _) = harw_runtime::load_config(&spec).map_err(|_| {
@@ -232,7 +259,10 @@ impl OpsPort for PhoneReadOps {
                 .restrict(&PermissionRequest::empty());
             let mut services = ServiceMap::new();
             services.insert(Arc::new(config));
-            services.insert(RemoteInvocation { grant: observe_grant(), verb });
+            services.insert(RemoteInvocation {
+                grant: observe_grant(),
+                verb,
+            });
             // No agent controller, writer, secret port, network or executor is injected.
             // The fresh operation identity never enters chat history or a model request.
             let ctx = OpContext::new(session.session_id, TurnId::new(), sandbox, services);
@@ -245,13 +275,21 @@ impl OpsPort for PhoneReadOps {
                     reason_code: None,
                     stepup: None,
                 }),
-                Err(_) => refused(refusal_codes::OP_FAILED, "Could not read the session configuration"),
+                Err(_) => refused(
+                    refusal_codes::OP_FAILED,
+                    "Could not read the session configuration",
+                ),
             };
             Ok(result)
         })
     }
 
-    fn catalog_get(&self, _: OpsCaller, _: Option<OpsSession>, _: CatalogGetParams) -> DriverFuture<'_, CatalogResult> {
+    fn catalog_get(
+        &self,
+        _: OpsCaller,
+        _: Option<OpsSession>,
+        _: CatalogGetParams,
+    ) -> DriverFuture<'_, CatalogResult> {
         deny()
     }
 
@@ -263,7 +301,11 @@ impl OpsPort for PhoneReadOps {
         deny()
     }
 
-    fn config_reset(&self, _: OpsCaller, _: ConfigResetParams) -> DriverFuture<'_, CommandRunResult> {
+    fn config_reset(
+        &self,
+        _: OpsCaller,
+        _: ConfigResetParams,
+    ) -> DriverFuture<'_, CommandRunResult> {
         deny()
     }
 
@@ -271,7 +313,11 @@ impl OpsPort for PhoneReadOps {
         deny()
     }
 
-    fn stepup_confirm(&self, _: OpsCaller, _: StepUpConfirmParams) -> DriverFuture<'_, CommandRunResult> {
+    fn stepup_confirm(
+        &self,
+        _: OpsCaller,
+        _: StepUpConfirmParams,
+    ) -> DriverFuture<'_, CommandRunResult> {
         deny()
     }
 

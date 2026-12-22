@@ -74,17 +74,23 @@ fn render_jinja(source: &str, input: &RenderInput<'_>) -> Result<String, minijin
     env.set_trim_blocks(true);
     env.set_lstrip_blocks(true);
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-    env.add_function("raise_exception", |message: String| -> Result<String, Error> {
-        Err(Error::new(ErrorKind::InvalidOperation, message))
-    });
+    env.add_function(
+        "raise_exception",
+        |message: String| -> Result<String, Error> {
+            Err(Error::new(ErrorKind::InvalidOperation, message))
+        },
+    );
     env.add_function("strftime_now", |format: String| -> String {
         jiff::Zoned::now().strftime(&format).to_string()
     });
     // HF templates pass extra keywords (`ensure_ascii`, `indent`); accept and ignore them.
-    env.add_filter("tojson", |value: JValue, _kwargs: Kwargs| -> Result<String, Error> {
-        serde_json::to_string(&value)
-            .map_err(|e| Error::new(ErrorKind::InvalidOperation, e.to_string()))
-    });
+    env.add_filter(
+        "tojson",
+        |value: JValue, _kwargs: Kwargs| -> Result<String, Error> {
+            serde_json::to_string(&value)
+                .map_err(|e| Error::new(ErrorKind::InvalidOperation, e.to_string()))
+        },
+    );
     env.add_template_owned("chat", source.to_owned())?;
     let messages: Vec<Value> = input.messages.iter().map(message_json).collect();
     let context = json!({
@@ -95,7 +101,8 @@ fn render_jinja(source: &str, input: &RenderInput<'_>) -> Result<String, minijin
         "bos_token": input.bos_token,
         "eos_token": input.eos_token,
     });
-    env.get_template("chat")?.render(JValue::from_serialize(&context))
+    env.get_template("chat")?
+        .render(JValue::from_serialize(&context))
 }
 
 /// Renders the prompt, preferring the GGUF template.
@@ -122,7 +129,8 @@ pub(crate) fn render_private_prompt(
     match template.filter(|text| !text.trim().is_empty()) {
         None => Ok(chatml_prompt(input)),
         Some(source) => render_jinja(source, input)
-            .ok().filter(|prompt| !prompt.trim().is_empty())
+            .ok()
+            .filter(|prompt| !prompt.trim().is_empty())
             .ok_or_else(|| LlamaError::Generate("private chat template failed".into())),
     }
 }

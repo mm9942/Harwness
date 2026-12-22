@@ -9,14 +9,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use harw_job_exec::{OWNER_HOST_CWD, TERMINAL_CGROUP_LIMITS, TerminalCgroup, TerminalDirectoryIdentity as Identity};
+use harw_job_exec::{
+    OWNER_HOST_CWD, TERMINAL_CGROUP_LIMITS, TerminalCgroup, TerminalDirectoryIdentity as Identity,
+};
 use harw_job_linux::{LinuxProcess, SignalKind, cgroup::CgroupV2Root};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use serde::{Deserialize, Serialize};
 
 use super::workspace;
-use crate::{ExecutionScope, local::LauncherIdentity};
 use crate::state::{self, State};
+use crate::{ExecutionScope, local::LauncherIdentity};
 
 pub(super) struct Cgroups {
     scope: ExecutionScope,
@@ -82,10 +84,12 @@ impl Cgroups {
                 Ok(dir) => (Some(dir), None, None),
                 Err(error) => (None, None, Some(error)),
             },
-            (ExecutionScope::OwnerHost, None) => match state::root_private_dir(Path::new(OWNER_HOST_CWD)) {
-                Ok(dir) => (None, Some(dir), None),
-                Err(error) => (None, None, Some(error)),
-            },
+            (ExecutionScope::OwnerHost, None) => {
+                match state::root_private_dir(Path::new(OWNER_HOST_CWD)) {
+                    Ok(dir) => (None, Some(dir), None),
+                    Err(error) => (None, None, Some(error)),
+                }
+            }
             _ => return Err(io::Error::other("workspace does not match execution scope")),
         };
         let this = Self {
@@ -133,9 +137,15 @@ impl Cgroups {
     pub(super) fn authority(&self) -> io::Result<LauncherIdentity> {
         let root = Identity::from_fd(&self.root)?;
         let (work, domain) = if self.scope == ExecutionScope::OwnerHost {
-            (self.owner_cwd_identity()?, "harw owner host launcher custody v1")
+            (
+                self.owner_cwd_identity()?,
+                "harw owner host launcher custody v1",
+            )
         } else {
-            (Identity::from_fd(self.workspace_root()?)?, "harw terminal launcher custody v2")
+            (
+                Identity::from_fd(self.workspace_root()?)?,
+                "harw terminal launcher custody v2",
+            )
         };
         let (state_device, state_inode) = self.state.directory_ids();
         let mut identity = blake3::Hasher::new_derive_key(domain);
@@ -153,7 +163,10 @@ impl Cgroups {
     }
 
     pub(super) fn owner_cwd_identity(&self) -> io::Result<Identity> {
-        let cwd = self.owner_cwd.as_ref().ok_or_else(|| io::Error::other("owner host cwd unavailable"))?;
+        let cwd = self
+            .owner_cwd
+            .as_ref()
+            .ok_or_else(|| io::Error::other("owner host cwd unavailable"))?;
         let expected = Identity::from_fd(cwd)?;
         let named = state::root_private_dir(Path::new(OWNER_HOST_CWD))?;
         if expected != Identity::from_fd(&named)? {
@@ -172,9 +185,16 @@ impl Cgroups {
 
     pub(super) fn activity_file(&self, id: &str) -> io::Result<OwnedFd> {
         self.check_state_path()?;
-        let record = self.state.get::<OwnedRecord>(id)?
-            .filter(|record| record.boot == self.boot && record.scope == self.scope
-                && record.leaf.is_some() && !record.complete && !record.leaf_empty)
+        let record = self
+            .state
+            .get::<OwnedRecord>(id)?
+            .filter(|record| {
+                record.boot == self.boot
+                    && record.scope == self.scope
+                    && record.leaf.is_some()
+                    && !record.complete
+                    && !record.leaf_empty
+            })
             .ok_or_else(|| io::Error::other("terminal cgroup unavailable"))?;
         let group = verify_cgroup(&self.root, &group_name(id), &record, true)?
             .ok_or_else(|| io::Error::other("terminal cgroup unavailable"))?;
@@ -274,12 +294,16 @@ impl Cgroups {
     fn terminate_record(&self, id: &str, record: &mut OwnedRecord) -> io::Result<Option<OwnedFd>> {
         let same_boot = record.boot == self.boot;
         let name = group_name(id);
-        if record.scope != self.scope || self.scope == ExecutionScope::OwnerHost
-            && (record.workspace_root.is_some() || record.workspace.is_some())
+        if record.scope != self.scope
+            || self.scope == ExecutionScope::OwnerHost
+                && (record.workspace_root.is_some() || record.workspace.is_some())
         {
-            return Err(io::Error::other("terminal recovery execution scope changed"));
+            return Err(io::Error::other(
+                "terminal recovery execution scope changed",
+            ));
         }
-        if self.scope == ExecutionScope::OwnerHost && record.complete
+        if self.scope == ExecutionScope::OwnerHost
+            && record.complete
             && record.root != Identity::from_fd(&self.root)?
         {
             // A completed, already-empty leaf belongs to the old root.
@@ -295,9 +319,7 @@ impl Cgroups {
                     if self.scope == ExecutionScope::Isolated {
                         kill(group)?;
                     }
-                    return Err(io::Error::other(
-                        "retired terminal cgroup was repopulated",
-                    ));
+                    return Err(io::Error::other("retired terminal cgroup was repopulated"));
                 }
             } else {
                 kill(group)?;
@@ -367,7 +389,11 @@ impl Cgroups {
             leaf: None,
             leaf_empty: false,
             reap_pending: false,
-            workspace_root: self.workspace_root.as_ref().map(Identity::from_fd).transpose()?,
+            workspace_root: self
+                .workspace_root
+                .as_ref()
+                .map(Identity::from_fd)
+                .transpose()?,
             workspace: None,
             _legacy_workspace_cleanup: false,
             complete: false,
@@ -429,16 +455,20 @@ impl Cgroups {
     fn names_absent(&self, id: &str) -> bool {
         let name = group_name(id);
         named_absent(&self.root, &name)
-            && (self.scope == ExecutionScope::OwnerHost || self
-                .workspace_root()
-                .is_ok_and(|root| named_absent(root, &name)))
+            && (self.scope == ExecutionScope::OwnerHost
+                || self
+                    .workspace_root()
+                    .is_ok_and(|root| named_absent(root, &name)))
     }
 
     fn verify_tombstone(&self, id: &str, record: &OwnedRecord) -> io::Result<()> {
-        if record.scope != self.scope || self.scope == ExecutionScope::OwnerHost
-            && (record.workspace_root.is_some() || record.workspace.is_some())
+        if record.scope != self.scope
+            || self.scope == ExecutionScope::OwnerHost
+                && (record.workspace_root.is_some() || record.workspace.is_some())
         {
-            return Err(io::Error::other("terminal tombstone execution scope changed"));
+            return Err(io::Error::other(
+                "terminal tombstone execution scope changed",
+            ));
         }
         let name = group_name(id);
         let same_boot = record.boot == self.boot;
@@ -476,7 +506,9 @@ pub(super) struct OwnedCgroup<'a> {
 
 impl OwnedCgroup<'_> {
     fn work(&self) -> io::Result<&OwnedFd> {
-        self.work.as_ref().ok_or_else(|| io::Error::other("isolated workspace unavailable"))
+        self.work
+            .as_ref()
+            .ok_or_else(|| io::Error::other("isolated workspace unavailable"))
     }
 
     pub(super) fn workspace(&self) -> io::Result<PathBuf> {

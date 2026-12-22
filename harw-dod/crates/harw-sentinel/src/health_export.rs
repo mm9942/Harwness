@@ -1476,9 +1476,14 @@ mod tests {
         ));
         let document = read_document(&path)?;
         assert_eq!(document.schema_version, HEALTH_SCHEMA_VERSION);
-        assert_eq!(document.expected_sensors, Some(vec![
-            "audit-auth-ipc".to_owned(), "cpu-0".to_owned(), "listener-0".to_owned()
-        ]));
+        assert_eq!(
+            document.expected_sensors,
+            Some(vec![
+                "audit-auth-ipc".to_owned(),
+                "cpu-0".to_owned(),
+                "listener-0".to_owned()
+            ])
+        );
         assert_eq!(document.sensors.len(), 1);
         let row = &document.sensors[0];
         assert_eq!(row.id, "audit-auth-ipc");

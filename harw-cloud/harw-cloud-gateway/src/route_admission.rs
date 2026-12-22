@@ -48,9 +48,14 @@ pub struct OwnerFence {
 
 impl OwnerFence {
     fn complete(&self) -> bool {
-        [&self.tenant, &self.session_id, &self.node_id, &self.host_instance]
-            .into_iter()
-            .all(|field| !field.trim().is_empty())
+        [
+            &self.tenant,
+            &self.session_id,
+            &self.node_id,
+            &self.host_instance,
+        ]
+        .into_iter()
+        .all(|field| !field.trim().is_empty())
     }
 }
 
@@ -114,7 +119,10 @@ impl RouteAdmission {
         &self.fence.host_instance
     }
 
-    #[cfg(all(unix, any(feature = "hub-owner-local-host", feature = "hub-owner-process-proof")))]
+    #[cfg(all(
+        unix,
+        any(feature = "hub-owner-local-host", feature = "hub-owner-process-proof")
+    ))]
     pub(crate) fn observation_context(&self) -> Option<(&OwnerFence, &CallerGrant)> {
         (self.kind == AttachKind::Observe).then_some((&self.fence, &self.grant))
     }
@@ -249,7 +257,13 @@ mod tests {
         }
         grant.tenant = "tenant-b".into();
         assert_eq!(
-            admit_route("session-a", AttachKind::Observe, Some(&grant), Some(&fence), Some(&observed)),
+            admit_route(
+                "session-a",
+                AttachKind::Observe,
+                Some(&grant),
+                Some(&fence),
+                Some(&observed)
+            ),
             Err(RouteRefusal::Forbidden)
         );
     }
@@ -258,18 +272,36 @@ mod tests {
     fn cache_does_not_fill_missing_fence_or_override_current_owner() {
         let (grant, fence, mut observed) = fixture();
         assert_eq!(
-            admit_route("session-a", AttachKind::Observe, Some(&grant), None, Some(&observed)),
+            admit_route(
+                "session-a",
+                AttachKind::Observe,
+                Some(&grant),
+                None,
+                Some(&observed)
+            ),
             Err(RouteRefusal::OwnerUnavailable)
         );
         observed.reported_fence.host_instance = "new-instance".into();
         assert_eq!(
-            admit_route("session-a", AttachKind::Observe, Some(&grant), Some(&fence), Some(&observed)),
+            admit_route(
+                "session-a",
+                AttachKind::Observe,
+                Some(&grant),
+                Some(&fence),
+                Some(&observed)
+            ),
             Err(RouteRefusal::FenceMismatch)
         );
         observed.reported_fence = fence.clone();
         observed.eligible = false;
         assert_eq!(
-            admit_route("session-a", AttachKind::Observe, Some(&grant), Some(&fence), Some(&observed)),
+            admit_route(
+                "session-a",
+                AttachKind::Observe,
+                Some(&grant),
+                Some(&fence),
+                Some(&observed)
+            ),
             Err(RouteRefusal::OwnerUnavailable)
         );
     }
@@ -278,7 +310,11 @@ mod tests {
     fn destination_rechecks_identity_policy_and_fence_after_routing() -> Result<(), RouteRefusal> {
         let (mut grant, mut fence, observed) = fixture();
         let decision = admit_route(
-            "session-a", AttachKind::Observe, Some(&grant), Some(&fence), Some(&observed),
+            "session-a",
+            AttachKind::Observe,
+            Some(&grant),
+            Some(&fence),
+            Some(&observed),
         )?;
         assert_eq!(decision.destination_node(), "node-a");
         assert_eq!(decision.session_id(), "session-a");

@@ -337,11 +337,17 @@ async fn test_exact_activation_epoch_commits_with_the_transition() -> TestResult
     assert_eq!(status, 201);
 
     let state_path = daemon.state_dir.join("state.json");
-    let persisted = || -> TestResult<Value> {
-        Ok(serde_json::from_slice(&std::fs::read(&state_path)?)?)
-    };
+    let persisted =
+        || -> TestResult<Value> { Ok(serde_json::from_slice(&std::fs::read(&state_path)?)?) };
     let endpoints = [
-        ("activate", Some(r#"{"activation_epoch":0}"#), 400, Some("invalid_json"), "pending", 0),
+        (
+            "activate",
+            Some(r#"{"activation_epoch":0}"#),
+            400,
+            Some("invalid_json"),
+            "pending",
+            0,
+        ),
         (
             "activate",
             Some(r#"{"activation_epoch":18446744073709551615}"#),
@@ -350,8 +356,22 @@ async fn test_exact_activation_epoch_commits_with_the_transition() -> TestResult
             "pending",
             0,
         ),
-        ("activate", Some(r#"{"activation_epoch":41}"#), 200, None, "active", 41),
-        ("drain", Some(r#"{"activation_epoch":42}"#), 400, Some("invalid_request"), "active", 41),
+        (
+            "activate",
+            Some(r#"{"activation_epoch":41}"#),
+            200,
+            None,
+            "active",
+            41,
+        ),
+        (
+            "drain",
+            Some(r#"{"activation_epoch":42}"#),
+            400,
+            Some("invalid_request"),
+            "active",
+            41,
+        ),
         ("drain", None, 200, None, "draining", 41),
         (
             "undrain",
@@ -369,7 +389,14 @@ async fn test_exact_activation_epoch_commits_with_the_transition() -> TestResult
             "draining",
             41,
         ),
-        ("undrain", Some(r#"{"activation_epoch":50}"#), 200, None, "active", 50),
+        (
+            "undrain",
+            Some(r#"{"activation_epoch":50}"#),
+            200,
+            None,
+            "active",
+            50,
+        ),
         ("drain", None, 200, None, "draining", 50),
         ("undrain", None, 200, None, "active", 51),
     ];
@@ -392,11 +419,15 @@ async fn test_exact_activation_epoch_commits_with_the_transition() -> TestResult
         );
         if epoch > 0 {
             assert_eq!(
-                saved.pointer("/activation_epochs/0/node").and_then(Value::as_str),
+                saved
+                    .pointer("/activation_epochs/0/node")
+                    .and_then(Value::as_str),
                 Some("node-1")
             );
             assert_eq!(
-                saved.pointer("/activation_epochs/0/epoch").and_then(Value::as_u64),
+                saved
+                    .pointer("/activation_epochs/0/epoch")
+                    .and_then(Value::as_u64),
                 Some(epoch)
             );
         }

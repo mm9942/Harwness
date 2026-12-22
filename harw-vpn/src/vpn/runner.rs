@@ -275,21 +275,35 @@ mod tests {
                 destination: ([1, 1, 1, 1], 443).into(),
             };
             let task = tokio::spawn(run_tunnel(
-                FakeTun { incoming, outgoing, write_started: Some(write_started) },
+                FakeTun {
+                    incoming,
+                    outgoing,
+                    write_started: Some(write_started),
+                },
                 TunnelEngine::new(
-                    Policy::new(Scope::DeviceWide(RouteMode::InternetAndOnion), Default::default()),
+                    Policy::new(
+                        Scope::DeviceWide(RouteMode::InternetAndOnion),
+                        Default::default(),
+                    ),
                     Instant::now(),
                     7,
                 ),
                 |_| Some(7),
                 |_, _| std::future::pending::<io::Result<OnionStream>>(),
-                async { let _ = stopped.await; },
+                async {
+                    let _ = stopped.await;
+                },
             ));
-            input.send(segment(flow, 100, 0, 2, b"").freeze()).await.unwrap();
+            input
+                .send(segment(flow, 100, 0, 2, b"").freeze())
+                .await
+                .unwrap();
             writing.await.unwrap();
             stop.send(()).unwrap();
             task.await.unwrap().unwrap();
-        }).await.expect("stopping must release a blocked TUN writer");
+        })
+        .await
+        .expect("stopping must release a blocked TUN writer");
     }
 
     #[tokio::test]

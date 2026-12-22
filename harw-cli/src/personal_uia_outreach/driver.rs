@@ -42,7 +42,9 @@ pub(crate) fn tick(
     instances: &[AssistantInstanceRef],
 ) -> Result<(), String> {
     let unavailable = || "Personal-UIA-Kontakt konnte nicht geprüft werden.".to_owned();
-    if instances.len() > harw_protocol::uia::MAX_PROFILE_ASSISTANTS || !host.persistent_uia_history_available() {
+    if instances.len() > harw_protocol::uia::MAX_PROFILE_ASSISTANTS
+        || !host.persistent_uia_history_available()
+    {
         return Err(unavailable());
     }
     let remote = open_private(remote_dir).map_err(|_| unavailable())?;

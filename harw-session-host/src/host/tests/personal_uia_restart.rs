@@ -184,9 +184,7 @@ async fn write_pair(
 
 fn create_record(root: &Path) -> TestResult<PersonalUiaRecord> {
     for name in ["catalog", "grants", "transcript"] {
-        DirBuilder::new()
-            .mode(0o700)
-            .create(root.join(name))?;
+        DirBuilder::new().mode(0o700).create(root.join(name))?;
     }
     Ok(PersonalUiaRecord {
         created_at: None,

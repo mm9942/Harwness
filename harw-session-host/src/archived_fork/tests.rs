@@ -404,7 +404,10 @@ fn discovered_pre_edit_is_original_visible_version_not_rewritten_prefix() -> Tes
         &store,
         &sid,
         &proof,
-        &ArchivedRowV1 { sequence: 221, id: id("reply-221") },
+        &ArchivedRowV1 {
+            sequence: 221,
+            id: id("reply-221"),
+        },
     )
     .expect("exact old inclusive branch");
     assert_eq!(seed.rows.len(), 222);
@@ -414,7 +417,10 @@ fn discovered_pre_edit_is_original_visible_version_not_rewritten_prefix() -> Tes
             &store,
             &sid,
             &proof,
-            &ArchivedRowV1 { sequence: 223, id: id("first") },
+            &ArchivedRowV1 {
+                sequence: 223,
+                id: id("first")
+            },
         ),
         Err(ArchivedForkError::ClickNotVisible),
         "same item ID in rewritten prefix is not the selected occurrence"
@@ -464,8 +470,13 @@ fn displayed_retained_prefix_checks_text_and_media_and_drops_unseen_rows() -> Te
         file_context: String::new(),
         id: id("shown-user"),
         content: vec![
-            ContentPart::Text { text: "same text".into() },
-            ContentPart::Media { media: photo.clone(), detail: None },
+            ContentPart::Text {
+                text: "same text".into(),
+            },
+            ContentPart::Media {
+                media: photo.clone(),
+                detail: None,
+            },
         ],
     });
     store.append_group(&[
@@ -477,17 +488,22 @@ fn displayed_retained_prefix_checks_text_and_media_and_drops_unseen_rows() -> Te
         item(&sid, 5, assistant("shown-answer", "new branch")),
         mark(&sid, 6, END, 1),
     ])?;
-    let (boundary, checkpoint) = capture_previous_rewrite_v1(&store, &sid, checkpoint_next(7), None)
-        .expect("closed successor rewrite")
-        .expect("retained predecessor");
+    let (boundary, checkpoint) =
+        capture_previous_rewrite_v1(&store, &sid, checkpoint_next(7), None)
+            .expect("closed successor rewrite")
+            .expect("retained predecessor");
     assert_eq!(boundary.before_sequence.get(), 4);
     assert!(checkpoint.is_retained_predecessor());
-    let clicked = ArchivedRowV1 { sequence: 2, id: id("shown-answer") };
+    let clicked = ArchivedRowV1 {
+        sequence: 2,
+        id: id("shown-answer"),
+    };
     let (mut prefix, _fence) = export_inclusive_guarded_v1(&store, &sid, &checkpoint, &clicked)
         .expect("verified inclusive prefix");
 
     let user = |media: MediaRef| -> TestResult<DisplayedForkRowV1> {
-        let body = harw_protocol::session_wire::displayed_fork_body_v1("same text\n[image]", &[media])?;
+        let body =
+            harw_protocol::session_wire::displayed_fork_body_v1("same text\n[image]", &[media])?;
         Ok(DisplayedForkRowV1 {
             item_id: "shown-user".into(),
             role: DisplayedForkRoleV1::User,
@@ -510,14 +526,30 @@ fn displayed_retained_prefix_checks_text_and_media_and_drops_unseen_rows() -> Te
     };
     let wrong_photo = proof(&[user(fixture_media("different"))?, assistant("retained")?])?;
     let wrong_reply = proof(&[user(photo.clone())?, assistant("new branch")?])?;
-    assert_eq!(prefix.restrict_to_displayed(&wrong_photo), Err(ArchivedForkError::Changed));
-    assert_eq!(prefix.restrict_to_displayed(&wrong_reply), Err(ArchivedForkError::Changed));
+    assert_eq!(
+        prefix.restrict_to_displayed(&wrong_photo),
+        Err(ArchivedForkError::Changed)
+    );
+    assert_eq!(
+        prefix.restrict_to_displayed(&wrong_reply),
+        Err(ArchivedForkError::Changed)
+    );
     assert_eq!(prefix.rows.len(), 3, "mismatch must not change prefix");
-    prefix.restrict_to_displayed(&proof(&[user(photo.clone())?, assistant("retained")?])?)
+    prefix
+        .restrict_to_displayed(&proof(&[user(photo.clone())?, assistant("retained")?])?)
         .expect("exact visible suffix");
-    assert_eq!(prefix.rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
-        ["shown-user", "shown-answer"]);
+    assert_eq!(
+        prefix
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["shown-user", "shown-answer"]
+    );
     assert_eq!(prefix.media_refs().collect::<Vec<_>>(), [&photo]);
-    assert_eq!(prefix.into_seed().map(|(when, _)| when).collect::<Vec<_>>(), [time(1), time(2)]);
+    assert_eq!(
+        prefix.into_seed().map(|(when, _)| when).collect::<Vec<_>>(),
+        [time(1), time(2)]
+    );
     Ok(())
 }

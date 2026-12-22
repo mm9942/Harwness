@@ -34,10 +34,9 @@ pub mod operator_command;
 mod state;
 
 pub use broker::{
-    OwnerExecutionGate,
-    TerminalAccess, TerminalAttachment, TerminalGrant, TerminalGrantTable, TerminalIdentity,
-    TerminalOutput, TerminalOutputWatch, TerminalProfile, TerminalResizeOutcome, TerminalService,
-    TerminalServiceConfig, TerminalSocketPermit,
+    OwnerExecutionGate, TerminalAccess, TerminalAttachment, TerminalGrant, TerminalGrantTable,
+    TerminalIdentity, TerminalOutput, TerminalOutputWatch, TerminalProfile, TerminalResizeOutcome,
+    TerminalService, TerminalServiceConfig, TerminalSocketPermit,
 };
 
 pub use harw_job_exec::TerminalDirectoryIdentity;

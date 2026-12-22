@@ -7,7 +7,10 @@ use super::*;
 const UNAVAILABLE: &str = "Assistant persona revision unavailable";
 
 pub(super) fn offered(params: &HelloParams) -> bool {
-    params.features.iter().any(|name| name == ASSISTANT_PERSONA_REVISION_FEATURE)
+    params
+        .features
+        .iter()
+        .any(|name| name == ASSISTANT_PERSONA_REVISION_FEATURE)
 }
 
 pub(super) fn unavailable(id: String) -> ResponseEnvelope {
@@ -64,11 +67,14 @@ pub(super) async fn read(carrier: &AssistantCarrier, id: String, params: Value) 
     }
 
     // Do not echo provider details or disclose an answer for another binding.
-    let PrivateResponse { value, guard } = match carrier.reader.persona_revision(request.clone()).await {
-        Ok(reply) if reply.value.validate_for(&request).is_ok() => reply,
-        Ok(_) => return Dispatched::Response(port_error(id, &PortError::NotFound)),
-        Err(error) => return Dispatched::Response(error_response(id, error.code(), UNAVAILABLE)),
-    };
+    let PrivateResponse { value, guard } =
+        match carrier.reader.persona_revision(request.clone()).await {
+            Ok(reply) if reply.value.validate_for(&request).is_ok() => reply,
+            Ok(_) => return Dispatched::Response(port_error(id, &PortError::NotFound)),
+            Err(error) => {
+                return Dispatched::Response(error_response(id, error.code(), UNAVAILABLE));
+            }
+        };
     if !carrier.reader.persona_revision_available() {
         return Dispatched::Response(unavailable(id));
     }
@@ -79,6 +85,10 @@ pub(super) async fn read(carrier: &AssistantCarrier, id: String, params: Value) 
     {
         Dispatched::GuardedResponse { response, guard }
     } else {
-        Dispatched::Response(error_response(response.id, error_codes::INTERNAL, UNAVAILABLE))
+        Dispatched::Response(error_response(
+            response.id,
+            error_codes::INTERNAL,
+            UNAVAILABLE,
+        ))
     }
 }

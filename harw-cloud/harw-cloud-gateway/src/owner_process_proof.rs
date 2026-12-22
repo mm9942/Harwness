@@ -7,12 +7,14 @@
 
 // The algorithm and key/signature encoding are identical to the canonical
 // provider used by harw-node-transport, but the key use and domain are not.
-use std::{collections::BTreeMap, fmt, num::NonZeroU64, sync::Arc, time::Instant};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{collections::BTreeMap, fmt, num::NonZeroU64, sync::Arc, time::Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
-use harw_node_transport::{ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, node_key_fingerprint};
+use harw_node_transport::{
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, node_key_fingerprint,
+};
 #[cfg(feature = "hub-owner-onion")]
 use harw_protocol::onion_rollover::hub_observer::HubObserverScope;
 
@@ -85,10 +87,12 @@ impl DestinationProcessKeyPin {
         process_key: &[u8],
         trusted_node_key: &[u8],
     ) -> Result<Self, ProcessProofError> {
-        let process_key: [u8; ML_DSA_65_PUBLIC_KEY_LEN] =
-            process_key.try_into().map_err(|_| ProcessProofError::InvalidPin)?;
-        let enrolled_node_key: [u8; ML_DSA_65_PUBLIC_KEY_LEN] =
-            trusted_node_key.try_into().map_err(|_| ProcessProofError::InvalidPin)?;
+        let process_key: [u8; ML_DSA_65_PUBLIC_KEY_LEN] = process_key
+            .try_into()
+            .map_err(|_| ProcessProofError::InvalidPin)?;
+        let enrolled_node_key: [u8; ML_DSA_65_PUBLIC_KEY_LEN] = trusted_node_key
+            .try_into()
+            .map_err(|_| ProcessProofError::InvalidPin)?;
         if !valid_id(node)
             || !valid_id(instance)
             || process_key == enrolled_node_key
@@ -152,7 +156,10 @@ impl OwnerProcessTrustSet {
             pin.ensure_live()?;
             let coordinates = (pin.node.clone(), pin.instance.clone(), pin.owner_epoch);
             if selected.pins.contains_key(&coordinates)
-                || selected.pins.values().any(|existing| existing.process_key == pin.process_key)
+                || selected
+                    .pins
+                    .values()
+                    .any(|existing| existing.process_key == pin.process_key)
             {
                 return Err(ProcessProofError::InvalidPin);
             }
@@ -167,14 +174,18 @@ impl OwnerProcessTrustSet {
         if !valid_id(node) || !valid_id(instance) {
             return false;
         }
-        self.pins.get(&(node.to_owned(), instance.to_owned(), epoch))
+        self.pins
+            .get(&(node.to_owned(), instance.to_owned(), epoch))
             .is_some_and(|pin| {
                 pin.withdraw();
                 true
             })
     }
 
-    pub(crate) fn select(&self, fence: &OwnerFence) -> Result<&DestinationProcessKeyPin, ProcessProofError> {
+    pub(crate) fn select(
+        &self,
+        fence: &OwnerFence,
+    ) -> Result<&DestinationProcessKeyPin, ProcessProofError> {
         let epoch = NonZeroU64::new(fence.owner_epoch).ok_or(ProcessProofError::Scope)?;
         self.select_incarnation(&fence.node_id, &fence.host_instance, epoch)
     }
@@ -244,7 +255,15 @@ impl ProcessChallenge {
         channel_binding: [u8; 32],
         expires_at: Instant,
     ) -> Result<Self, ProcessProofError> {
-        Self::issue_bound(pin, fence, grant, active_epoch, channel_binding, expires_at, None)
+        Self::issue_bound(
+            pin,
+            fence,
+            grant,
+            active_epoch,
+            channel_binding,
+            expires_at,
+            None,
+        )
     }
 
     pub(crate) fn issue_bound(
@@ -272,12 +291,26 @@ impl ProcessChallenge {
         }
 
         let mut nonce = [0; NONCE_BYTES];
-        SystemRandom::new().fill(&mut nonce).map_err(|_| ProcessProofError::Unavailable)?;
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| ProcessProofError::Unavailable)?;
         if nonce == [0; NONCE_BYTES] {
             return Err(ProcessProofError::Unavailable);
         }
-        let transcript = observation_transcript(&nonce, channel_binding, fence, grant, active_epoch, reservation)?;
-        Ok(Self { transcript, pin: Arc::clone(&pin.identity), channel_binding, expires_at })
+        let transcript = observation_transcript(
+            &nonce,
+            channel_binding,
+            fence,
+            grant,
+            active_epoch,
+            reservation,
+        )?;
+        Ok(Self {
+            transcript,
+            pin: Arc::clone(&pin.identity),
+            channel_binding,
+            expires_at,
+        })
     }
 
     pub(crate) fn transcript(&self) -> &[u8] {
@@ -315,7 +348,6 @@ impl ProcessChallenge {
     }
 }
 
-
 fn observation_transcript(
     nonce: &[u8; NONCE_BYTES],
     channel_binding: [u8; 32],
@@ -325,11 +357,17 @@ fn observation_transcript(
     reservation: Option<[u8; 32]>,
 ) -> Result<Vec<u8>, ProcessProofError> {
     let mut transcript = Vec::with_capacity(512);
-    transcript.extend_from_slice(if reservation.is_some() { RESERVED_DOMAIN } else { DOMAIN });
+    transcript.extend_from_slice(if reservation.is_some() {
+        RESERVED_DOMAIN
+    } else {
+        DOMAIN
+    });
     transcript.extend_from_slice(nonce);
     transcript.extend_from_slice(&channel_binding);
     if let Some(reservation) = reservation {
-        if reservation == [0; 32] { return Err(ProcessProofError::Scope); }
+        if reservation == [0; 32] {
+            return Err(ProcessProofError::Scope);
+        }
         transcript.extend_from_slice(&reservation);
     }
     for field in [
@@ -347,7 +385,12 @@ fn observation_transcript(
         transcript.extend_from_slice(&len.to_be_bytes());
         transcript.extend_from_slice(field.as_bytes());
     }
-    for value in [fence.generation.get(), fence.owner_epoch, active_epoch.get(), grant.policy_revision] {
+    for value in [
+        fence.generation.get(),
+        fence.owner_epoch,
+        active_epoch.get(),
+        grant.policy_revision,
+    ] {
         transcript.extend_from_slice(&value.to_be_bytes());
     }
     Ok(transcript)
@@ -371,7 +414,8 @@ mod successor_trust_tests {
             client_scope: [1; 32],
             client_authority_key: [2; 32],
             owner_node: "owner".into(),
-            owner_transport_key: node_key_fingerprint(&transport).ok_or(ProcessProofError::Scope)?,
+            owner_transport_key: node_key_fingerprint(&transport)
+                .ok_or(ProcessProofError::Scope)?,
             owner_process_key: node_key_fingerprint(&process).ok_or(ProcessProofError::Scope)?,
             hub_node: "hub".into(),
             hub_transport_key: [5; 32],
@@ -384,21 +428,41 @@ mod successor_trust_tests {
         let selected = trust.select_observer_successor(&scope, "instance", epoch)?;
         let same_pin = ingress_trust.select_observer_successor(&scope, "instance", epoch)?;
         assert!(std::ptr::eq(selected, same_pin));
-        assert!(trust.select_observer_successor(&scope, "another-instance", epoch).is_err());
+        assert!(
+            trust
+                .select_observer_successor(&scope, "another-instance", epoch)
+                .is_err()
+        );
         let next_epoch = NonZeroU64::new(2).ok_or(ProcessProofError::Scope)?;
-        assert!(trust.select_observer_successor(&scope, "instance", next_epoch).is_err());
+        assert!(
+            trust
+                .select_observer_successor(&scope, "instance", next_epoch)
+                .is_err()
+        );
 
         let process_pin = scope.owner_process_key;
         scope.owner_process_key = [7; 32];
-        assert!(trust.select_observer_successor(&scope, "instance", epoch).is_err());
+        assert!(
+            trust
+                .select_observer_successor(&scope, "instance", epoch)
+                .is_err()
+        );
         scope.owner_process_key = process_pin;
         let transport_pin = scope.owner_transport_key;
         scope.owner_transport_key = [8; 32];
-        assert!(trust.select_observer_successor(&scope, "instance", epoch).is_err());
+        assert!(
+            trust
+                .select_observer_successor(&scope, "instance", epoch)
+                .is_err()
+        );
         scope.owner_transport_key = transport_pin;
         assert!(ingress_trust.withdraw("owner", "instance", epoch));
         assert!(selected.ensure_live().is_err());
-        assert!(trust.select_observer_successor(&scope, "instance", epoch).is_err());
+        assert!(
+            trust
+                .select_observer_successor(&scope, "instance", epoch)
+                .is_err()
+        );
         Ok(())
     }
 }

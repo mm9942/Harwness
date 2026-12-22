@@ -9,9 +9,7 @@ use harw_protocol::session_wire::{ArchivePositionV1, ArchiveRewriteCauseV1};
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::archived_fork::{
-    capture_previous_rewrite_v1, page_checkpoint_v1, verify_checkpoint_v1,
-};
+use crate::archived_fork::{capture_previous_rewrite_v1, page_checkpoint_v1, verify_checkpoint_v1};
 
 const MAX_RECEIPTS: usize = 512;
 const MAX_RECEIPT_BYTES: u64 = 16 * 1024;
@@ -137,14 +135,22 @@ impl HostConnection {
             .ok_or_else(|| HostError::Busy("archive has no writer-verified horizon".into()))?;
         let before = params
             .before_sequence
-            .map(|value| NonZeroU64::new(value).filter(|value| *value <= published)
-                 .ok_or_else(|| HostError::Protocol("invalid archive continuation".into())))
+            .map(|value| {
+                NonZeroU64::new(value)
+                    .filter(|value| *value <= published)
+                    .ok_or_else(|| HostError::Protocol("invalid archive continuation".into()))
+            })
             .transpose()?;
         let source = params.session_id;
         let scan_source = source.clone();
         let root = scope.root.clone();
         let retained = tokio::task::spawn_blocking(move || {
-            capture_previous_rewrite_v1(&TranscriptStore::new(&root), &scan_source, published, before)
+            capture_previous_rewrite_v1(
+                &TranscriptStore::new(&root),
+                &scan_source,
+                published,
+                before,
+            )
         })
         .await
         .map_err(|_| HostError::Storage("retained archive reader stopped".into()))?
@@ -159,7 +165,10 @@ impl HostConnection {
             return Ok(None);
         };
         if proof.thread() != &scope.thread
-            || self.host.driver.archive_published_head(&source)?
+            || self
+                .host
+                .driver
+                .archive_published_head(&source)?
                 .is_none_or(|head| head < boundary.committed_next)
         {
             return Err(HostError::Busy("archive journal moved; reload".into()));
@@ -275,11 +284,10 @@ impl HostConnection {
         let stored = tokio::task::spawn_blocking(move || {
             let stored = match load_receipt(&root.join(STORE_DIR), &checkpoint_id)? {
                 Some(stored) => stored,
-                None if allow_retained => load_receipt(
-                    &root.join(RETAINED_STORE_DIR),
-                    &checkpoint_id,
-                )?
-                .ok_or(HostError::NotFound)?,
+                None if allow_retained => {
+                    load_receipt(&root.join(RETAINED_STORE_DIR), &checkpoint_id)?
+                        .ok_or(HostError::NotFound)?
+                }
                 None => return Err(HostError::NotFound),
             };
             if stored.info.session_id != source

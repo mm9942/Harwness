@@ -23,14 +23,10 @@ impl Publisher {
         let torrc = root.path().join("torrc");
         std::fs::write(&torrc, b"")?;
         let mut tor = Command::new("tor");
-        tor.arg("-f").arg(torrc).args([
-            "--SocksPort",
-            "0",
-            "--RunAsDaemon",
-            "0",
-            "--DataDirectory",
-        ])
-        .arg(root.path().join("tor-data"));
+        tor.arg("-f")
+            .arg(torrc)
+            .args(["--SocksPort", "0", "--RunAsDaemon", "0", "--DataDirectory"])
+            .arg(root.path().join("tor-data"));
         for (index, address) in addresses.into_iter().enumerate() {
             tor.arg("--HiddenServiceDir")
                 .arg(root.path().join(format!("service-{index}")))

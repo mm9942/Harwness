@@ -170,15 +170,29 @@ impl DodAssignmentPolicy {
             || row.finding_id != incident.finding
             || row.host != scope.source.export_host
             || row.rule_id != scope.rule
-            || row.record_digest.as_deref().and_then(|digest| digest.parse::<ContentDigest>().ok())
+            || row
+                .record_digest
+                .as_deref()
+                .and_then(|digest| digest.parse::<ContentDigest>().ok())
                 != Some(incident.record_digest)
         {
             return Err(FindingUnavailable);
         }
-        let target_digest = match (row.scope_boot.as_deref(), row.scope.as_deref(), row.cgroup_kid) {
-            (Some(boot), Some(scope), Some(kid)) if kid > 0 && !row.scope_obfuscated
-                && row.dispatch.is_some() && row.first_seen.is_some_and(|at| at <= row.observed_at) =>
-                Some(harw_types::dod_audit::NetworkReadback::target(boot, scope, kid)),
+        let target_digest = match (
+            row.scope_boot.as_deref(),
+            row.scope.as_deref(),
+            row.cgroup_kid,
+        ) {
+            (Some(boot), Some(scope), Some(kid))
+                if kid > 0
+                    && !row.scope_obfuscated
+                    && row.dispatch.is_some()
+                    && row.first_seen.is_some_and(|at| at <= row.observed_at) =>
+            {
+                Some(harw_types::dod_audit::NetworkReadback::target(
+                    boot, scope, kid,
+                ))
+            }
             _ => None,
         };
         use harw_dod_client::findings::FindingHardness;
@@ -205,9 +219,9 @@ impl DodAssignmentPolicy {
 pub fn valid_rule(rule: &str) -> bool {
     !rule.is_empty()
         && rule.len() <= MAX_RULE_ID_BYTES
-        && rule.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
-        })
+        && rule
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
 #[cfg(test)]

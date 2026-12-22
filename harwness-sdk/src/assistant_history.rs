@@ -11,7 +11,8 @@ use crate::{AssistantPresentationSnapshot, RemoteCallErrorKind, SdkError};
 
 pub use harw_protocol::uia::MAX_ASSISTANT_HISTORY_PAGE_MESSAGES;
 pub use harw_session_remote::{
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryObservation, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryObservation,
+    AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
     AssistantHistoryPartCursor, AssistantHistoryRole,
 };
 
@@ -29,7 +30,11 @@ impl<'selection> AssistantHistoryReader<'selection> {
         selection: &'selection AssistantPresentationSnapshot,
         cancellation: ConnectCancellation,
     ) -> Self {
-        Self { channel, selection, cancellation }
+        Self {
+            channel,
+            selection,
+            cancellation,
+        }
     }
 
     /// Fetch the newest page or an older page issued on this read visit.
@@ -39,13 +44,16 @@ impl<'selection> AssistantHistoryReader<'selection> {
         before: Option<&AssistantHistoryCursor>,
         limit: NonZeroU16,
     ) -> crate::Result<AssistantHistoryPage> {
-        self.channel.history(
-            &self.selection.instance,
-            self.selection.config_revision,
-            before,
-            limit,
-            &self.cancellation,
-        ).await.map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+        self.channel
+            .history(
+                &self.selection.instance,
+                self.selection.config_revision,
+                before,
+                limit,
+                &self.cancellation,
+            )
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
     /// Read a page with optional per-message continuation cursors.

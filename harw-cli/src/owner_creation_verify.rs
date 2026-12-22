@@ -39,7 +39,9 @@ struct PinConfig {
 enum ObservePin {
     /// This exact isolated writer must never have had an Observe key.
     Disabled,
-    Pinned { public_key_hex: String },
+    Pinned {
+        public_key_hex: String,
+    },
 }
 
 fn invalid_pin() -> String {
@@ -51,14 +53,20 @@ fn bounded_bytes(reader: impl io::Read, max: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.take((max + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.is_empty() || bytes.len() > max {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid input length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid input length",
+        ));
     }
     Ok(bytes)
 }
 
 fn check_ancestor(dir: &File, effective_uid: u32) -> Result<(), String> {
     let meta = dir.metadata().map_err(|_| invalid_pin())?;
-    if !meta.is_dir() || (meta.uid() != 0 && meta.uid() != effective_uid) || meta.mode() & 0o022 != 0 {
+    if !meta.is_dir()
+        || (meta.uid() != 0 && meta.uid() != effective_uid)
+        || meta.mode() & 0o022 != 0
+    {
         return Err(invalid_pin());
     }
     Ok(())
@@ -76,7 +84,9 @@ fn private_parent(pin_path: &Path) -> Result<File, String> {
     let mut dir = File::from(open_dir_nofollow(Path::new("/")).map_err(|_| invalid_pin())?);
     check_ancestor(&dir, uid)?;
     for component in parent.components().skip(1) {
-        let Component::Normal(name) = component else { return Err(invalid_pin()); };
+        let Component::Normal(name) = component else {
+            return Err(invalid_pin());
+        };
         dir = open_dir_at(dir.as_fd(), Path::new(name)).map_err(|_| invalid_pin())?;
         check_ancestor(&dir, uid)?;
     }
@@ -104,8 +114,11 @@ fn decode_fixed<const N: usize>(raw: &str) -> Result<[u8; N], String> {
     if raw.len() != N * 2 {
         return Err(invalid_pin());
     }
-    data_encoding::HEXLOWER.decode(raw.as_bytes()).map_err(|_| invalid_pin())?
-        .try_into().map_err(|_| invalid_pin())
+    data_encoding::HEXLOWER
+        .decode(raw.as_bytes())
+        .map_err(|_| invalid_pin())?
+        .try_into()
+        .map_err(|_| invalid_pin())
 }
 
 /// Trust configuration is never inferred from stdin. Stdout contains a
@@ -122,7 +135,8 @@ pub(crate) fn run(pin_path: &Path, tenant: &str, session: &str) -> Result<(), St
     let dir = private_parent(pin_path)?;
     let dir_metadata = dir.metadata().map_err(|_| invalid_pin())?;
     let basename = Path::new(pin_path.file_name().ok_or_else(invalid_pin)?);
-    let file = open_beneath(dir.as_fd(), basename, OpenMode::read_only()).map_err(|_| invalid_pin())?;
+    let file =
+        open_beneath(dir.as_fd(), basename, OpenMode::read_only()).map_err(|_| invalid_pin())?;
     ensure_private_regular(&file).map_err(|_| invalid_pin())?;
     let source = file.metadata().map_err(|_| invalid_pin())?;
     if source.nlink() != 1 || source.len() > PIN_MAX_BYTES as u64 {
@@ -138,7 +152,9 @@ pub(crate) fn run(pin_path: &Path, tenant: &str, session: &str) -> Result<(), St
     let node_key = decode_fixed::<ML_DSA_65_PUBLIC_KEY_LEN>(&config.node_public_key_hex)?;
     let observe_key = match &config.observe {
         ObservePin::Disabled => None,
-        ObservePin::Pinned { public_key_hex } => Some(decode_fixed::<ML_DSA_65_PUBLIC_KEY_LEN>(public_key_hex)?),
+        ObservePin::Pinned { public_key_hex } => {
+            Some(decode_fixed::<ML_DSA_65_PUBLIC_KEY_LEN>(public_key_hex)?)
+        }
     };
     let pin = OwnerCreationKeyPin::new(
         OwnerCreationPinScope {
@@ -153,8 +169,11 @@ pub(crate) fn run(pin_path: &Path, tenant: &str, session: &str) -> Result<(), St
             None => OwnerCreationObserveKey::Disabled,
             Some(key) => OwnerCreationObserveKey::Pinned(key),
         },
-    ).map_err(|error| error.to_string())?;
-    let _verified = pin.verify_json(tenant, session, &receipt).map_err(|error| error.to_string())?;
+    )
+    .map_err(|error| error.to_string())?;
+    let _verified = pin
+        .verify_json(tenant, session, &receipt)
+        .map_err(|error| error.to_string())?;
 
     // Do not report success if the trusted config was replaced or edited
     // during this invocation. Trusted operators still control later rotations.
@@ -171,5 +190,6 @@ pub(crate) fn run(pin_path: &Path, tenant: &str, session: &str) -> Result<(), St
     writeln!(
         io::stdout().lock(),
         "Verified historical session creation only. No ownership or liveness verified.",
-    ).map_err(|_| "Owner creation: could not write verification result".to_owned())
+    )
+    .map_err(|_| "Owner creation: could not write verification result".to_owned())
 }

@@ -6,23 +6,27 @@
 //! is [`PortError::Transport`].
 
 use harw_protocol::methods::{
-    METHOD_APPROVAL_RESP, METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST,
-    METHOD_CONFIG_GET, METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_DIRECT_OWNER_STATUS,
-    METHOD_MEDIA_GET, METHOD_SECRET_PUT,
-    METHOD_SESSION_ADOPT, METHOD_SESSION_ARCHIVE, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
-    METHOD_SESSION_CREATE, METHOD_SESSION_CREATE_IN, METHOD_SESSION_DETACH, METHOD_SESSION_HISTORY,
-    METHOD_SESSION_LIST, METHOD_SESSION_PAGE, METHOD_SESSION_PROJECTS, METHOD_SESSION_RENAME,
-    METHOD_SESSION_RESUME, METHOD_SESSION_SET_EFFORT, METHOD_SESSION_SET_MODE,
-    METHOD_SESSION_SET_MODEL, METHOD_SESSION_SET_PROJECT, METHOD_STEPUP_CANCEL,
-    METHOD_STEPUP_CONFIRM, METHOD_TURN_INTERRUPT, METHOD_TURN_SUBMIT,
-};
-use harw_protocol::methods::{
     METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
     METHOD_JOBS_RETRY,
 };
+use harw_protocol::methods::{
+    METHOD_APPROVAL_RESP, METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST,
+    METHOD_CONFIG_GET, METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_DIRECT_OWNER_STATUS,
+    METHOD_MEDIA_GET, METHOD_SECRET_PUT, METHOD_SESSION_ADOPT, METHOD_SESSION_ARCHIVE,
+    METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE, METHOD_SESSION_CREATE_IN,
+    METHOD_SESSION_DETACH, METHOD_SESSION_HISTORY, METHOD_SESSION_LIST, METHOD_SESSION_PAGE,
+    METHOD_SESSION_PROJECTS, METHOD_SESSION_RENAME, METHOD_SESSION_RESUME,
+    METHOD_SESSION_SET_EFFORT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
+    METHOD_SESSION_SET_PROJECT, METHOD_STEPUP_CANCEL, METHOD_STEPUP_CONFIRM, METHOD_TURN_INTERRUPT,
+    METHOD_TURN_SUBMIT,
+};
+use harw_protocol::methods::{
+    METHOD_ARCHIVE_CHECKPOINT_DESCRIBE, METHOD_ARCHIVE_CHECKPOINT_ISSUE,
+    METHOD_ARCHIVE_CHECKPOINT_PAGE, METHOD_ARCHIVE_CHECKPOINT_PREVIOUS, METHOD_FORK_INCLUSIVE,
+};
 use harw_protocol::session_wire::{
-    AgentStopParams, AgentsListParams, AgentsListResult, JobDetail, JobTargetParams, JobsListParams,
-    JobsListResult,
+    AgentStopParams, AgentsListParams, AgentsListResult, JobDetail, JobTargetParams,
+    JobsListParams, JobsListResult,
 };
 use harw_protocol::session_wire::{
     ApprovalRespondParams, ArchiveParams, AttachAck, AttachParams, CatalogGetParams, CatalogResult,
@@ -30,22 +34,17 @@ use harw_protocol::session_wire::{
     ConfigGetResult, ConfigResetParams, ConfigSetParams, CreateInParams, CreateParams,
     FrameEnvelope, HelloAck, HelloParams, HistoryParams, HistoryResult, InterruptParams,
     ListResult, MediaGetParams, MediaGetResult, OwnerObservationStatus, PageParams, PageResult,
-    ProjectsParams, ProjectsResult, RenameParams,
-    RespondResult, SecretPutParams, SecretPutResult, SessionRef, SessionRow, SessionSummary,
-    SetEffortParams, SetModeParams, SetModelParams, SetProjectParams, StepUpCancelParams,
-    StepUpConfirmParams, SubmitParams, SubmitResult,
-};
-use harw_protocol::{FrameSource, PortFuture, SessionPort};
-use harw_types::SessionId;
-use harw_protocol::methods::{
-    METHOD_ARCHIVE_CHECKPOINT_DESCRIBE, METHOD_ARCHIVE_CHECKPOINT_ISSUE,
-    METHOD_ARCHIVE_CHECKPOINT_PAGE, METHOD_ARCHIVE_CHECKPOINT_PREVIOUS, METHOD_FORK_INCLUSIVE,
+    ProjectsParams, ProjectsResult, RenameParams, RespondResult, SecretPutParams, SecretPutResult,
+    SessionRef, SessionRow, SessionSummary, SetEffortParams, SetModeParams, SetModelParams,
+    SetProjectParams, StepUpCancelParams, StepUpConfirmParams, SubmitParams, SubmitResult,
 };
 use harw_protocol::session_wire::{
     ArchiveCheckpointDescribeV1, ArchiveCheckpointInfoV1, ArchiveCheckpointIssueV1,
     ArchiveCheckpointPageV1, ArchiveCheckpointPreviousV1, ArchiveCheckpointRowsV1,
     ArchiveRetainedRevisionV1, ForkInclusiveV1, features,
 };
+use harw_protocol::{FrameSource, PortFuture, SessionPort};
+use harw_types::SessionId;
 
 use std::sync::Arc;
 
@@ -66,7 +65,9 @@ pub struct RemotePort {
 
 impl std::fmt::Debug for RemotePort {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.debug_struct("RemotePort").field("connection", &self.connection).finish()
+        out.debug_struct("RemotePort")
+            .field("connection", &self.connection)
+            .finish()
     }
 }
 
@@ -94,9 +95,15 @@ impl RemotePort {
     /// any of its attached sessions lives.
     #[cfg(feature = "onion")]
     pub fn from_rollover(
-        connection: Arc<RemoteConnection>, owner: Arc<crate::rollover::MountedRollover>,
+        connection: Arc<RemoteConnection>,
+        owner: Arc<crate::rollover::MountedRollover>,
     ) -> Self {
-        Self { connection, observed: Arc::default(), rollover: Some(owner), rollover_monitor: None }
+        Self {
+            connection,
+            observed: Arc::default(),
+            rollover: Some(owner),
+            rollover_monitor: None,
+        }
     }
 
     /// Keep the mounted owner and handover watcher alive for this session-wire connection.
@@ -106,7 +113,12 @@ impl RemotePort {
         owner: Arc<crate::rollover::MountedRollover>,
     ) -> Self {
         let monitor = owner.monitor_session();
-        Self { connection, observed: Arc::default(), rollover: Some(owner), rollover_monitor: Some(monitor) }
+        Self {
+            connection,
+            observed: Arc::default(),
+            rollover: Some(owner),
+            rollover_monitor: Some(monitor),
+        }
     }
 
     /// The underlying connection (hello acknowledgement, etc.).
@@ -116,10 +128,18 @@ impl RemotePort {
     }
 
     fn require_archive_checkpoints(&self) -> Result<(), harw_protocol::PortError> {
-        if self.connection.hello_ack().features.iter().any(|feature| feature == features::ARCHIVE_CHECKPOINT_V1) {
+        if self
+            .connection
+            .hello_ack()
+            .features
+            .iter()
+            .any(|feature| feature == features::ARCHIVE_CHECKPOINT_V1)
+        {
             Ok(())
         } else {
-            Err(harw_protocol::PortError::Denied("archive checkpoint feature was not granted".into()))
+            Err(harw_protocol::PortError::Denied(
+                "archive checkpoint feature was not granted".into(),
+            ))
         }
     }
 
@@ -166,98 +186,219 @@ impl SessionPort for RemotePort {
     fn direct_owner_status(&self, session: SessionId) -> PortFuture<'_, OwnerObservationStatus> {
         Box::pin(async move {
             self.connection.require_direct_owner_status()?;
-            let status = self.connection
-                .call(METHOD_DIRECT_OWNER_STATUS, &session_ref(session), Effect::None)
+            let status = self
+                .connection
+                .call(
+                    METHOD_DIRECT_OWNER_STATUS,
+                    &session_ref(session),
+                    Effect::None,
+                )
                 .await?;
             self.connection.require_direct_owner_status()?;
             Ok(status)
         })
     }
 
-    fn cloud_assistant_status(&self) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_status(
+        &self,
+    ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::CLOUD_ASSISTANT_V1) {
-                return Err(harw_protocol::PortError::Denied("Cloud Assistant not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::CLOUD_ASSISTANT_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "Cloud Assistant not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_CLOUD_ASSISTANT_STATUS, &serde_json::json!({}), Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_STATUS,
+                    &serde_json::json!({}),
+                    Effect::None,
+                )
+                .await
         })
     }
 
-    fn cloud_assistant_provision(&self) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_provision(
+        &self,
+    ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::CLOUD_ASSISTANT_V1) {
-                return Err(harw_protocol::PortError::Denied("Cloud Assistant not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::CLOUD_ASSISTANT_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "Cloud Assistant not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_CLOUD_ASSISTANT_PROVISION, &serde_json::json!({}), Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_PROVISION,
+                    &serde_json::json!({}),
+                    Effect::None,
+                )
+                .await
         })
     }
 
-    fn cloud_assistant_submit(&self, params: harw_protocol::session_wire::CloudAssistantSubmit) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_submit(
+        &self,
+        params: harw_protocol::session_wire::CloudAssistantSubmit,
+    ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::CLOUD_ASSISTANT_V1) {
-                return Err(harw_protocol::PortError::Denied("Cloud Assistant not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::CLOUD_ASSISTANT_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "Cloud Assistant not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT, &params, Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT,
+                    &params,
+                    Effect::None,
+                )
+                .await
         })
     }
 
     fn cloud_assistant_submit_with_recall(
-        &self, params: harw_protocol::session_wire::CloudAssistantRecallSubmit,
+        &self,
+        params: harw_protocol::session_wire::CloudAssistantRecallSubmit,
     ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
             let features = &self.connection.hello_ack().features;
             if !features.iter().any(|f| f == features::CLOUD_ASSISTANT_V1)
-                || !features.iter().any(|f| f == features::CLOUD_ASSISTANT_RECALL_V1)
+                || !features
+                    .iter()
+                    .any(|f| f == features::CLOUD_ASSISTANT_RECALL_V1)
             {
-                return Err(harw_protocol::PortError::Denied("Cloud Assistant recall not negotiated".into()));
+                return Err(harw_protocol::PortError::Denied(
+                    "Cloud Assistant recall not negotiated".into(),
+                ));
             }
-            self.connection.call(
-                harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_WITH_RECALL, &params, Effect::None,
-            ).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_WITH_RECALL,
+                    &params,
+                    Effect::None,
+                )
+                .await
         })
     }
 
     fn cloud_assistant_models(&self) -> PortFuture<'_, Vec<String>> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::CLOUD_ASSISTANT_MODELS_V1) {
-                return Err(harw_protocol::PortError::Denied("Cloud Assistant model selection not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::CLOUD_ASSISTANT_MODELS_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "Cloud Assistant model selection not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_CLOUD_ASSISTANT_MODELS, &serde_json::json!({}), Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_MODELS,
+                    &serde_json::json!({}),
+                    Effect::None,
+                )
+                .await
         })
     }
 
     fn cloud_assistant_submit_model(
-        &self, params: harw_protocol::session_wire::CloudAssistantModelSubmitV1,
+        &self,
+        params: harw_protocol::session_wire::CloudAssistantModelSubmitV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
             let granted = &self.connection.hello_ack().features;
-            if !granted.iter().any(|f| f == features::CLOUD_ASSISTANT_MODELS_V1)
+            if !granted
+                .iter()
+                .any(|f| f == features::CLOUD_ASSISTANT_MODELS_V1)
                 || (!params.recall_message_ids.is_empty()
-                    && !granted.iter().any(|f| f == features::CLOUD_ASSISTANT_RECALL_V1))
+                    && !granted
+                        .iter()
+                        .any(|f| f == features::CLOUD_ASSISTANT_RECALL_V1))
             {
-                return Err(harw_protocol::PortError::Denied("Cloud Assistant model or recall selection not negotiated".into()));
+                return Err(harw_protocol::PortError::Denied(
+                    "Cloud Assistant model or recall selection not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_MODEL, &params, Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_MODEL,
+                    &params,
+                    Effect::None,
+                )
+                .await
         })
     }
 
-    fn cloud_assistant_revoke(&self) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
+    fn cloud_assistant_revoke(
+        &self,
+    ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::CLOUD_ASSISTANT_V1) {
-                return Err(harw_protocol::PortError::Denied("Cloud Assistant not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::CLOUD_ASSISTANT_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "Cloud Assistant not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_CLOUD_ASSISTANT_REVOKE, &serde_json::json!({}), Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_REVOKE,
+                    &serde_json::json!({}),
+                    Effect::None,
+                )
+                .await
         })
     }
 
     fn cloud_assistant_shared(
-        &self, input: harw_protocol::session_wire::CloudAssistantSharedCommandV1,
+        &self,
+        input: harw_protocol::session_wire::CloudAssistantSharedCommandV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSharedSnapshotV1> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::CLOUD_ASSISTANT_SHARED_V1) {
-                return Err(harw_protocol::PortError::Denied("Shared Cloud Assistant not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::CLOUD_ASSISTANT_SHARED_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "Shared Cloud Assistant not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SHARED, &input, Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SHARED,
+                    &input,
+                    Effect::None,
+                )
+                .await
         })
     }
 
@@ -307,9 +448,7 @@ impl SessionPort for RemotePort {
 
     fn history(&self, params: HistoryParams) -> PortFuture<'_, Vec<FrameEnvelope>> {
         Box::pin(async move {
-            let result: HistoryResult = self
-                .query(METHOD_SESSION_HISTORY, &params)
-                .await?;
+            let result: HistoryResult = self.query(METHOD_SESSION_HISTORY, &params).await?;
             Ok(result.frames)
         })
     }
@@ -320,7 +459,9 @@ impl SessionPort for RemotePort {
     ) -> PortFuture<'_, ArchiveCheckpointInfoV1> {
         Box::pin(async move {
             self.require_archive_checkpoints()?;
-            self.connection.call(METHOD_ARCHIVE_CHECKPOINT_ISSUE, &params, Effect::None).await
+            self.connection
+                .call(METHOD_ARCHIVE_CHECKPOINT_ISSUE, &params, Effect::None)
+                .await
         })
     }
 
@@ -330,12 +471,14 @@ impl SessionPort for RemotePort {
     ) -> PortFuture<'_, ArchiveCheckpointInfoV1> {
         Box::pin(async move {
             self.require_archive_checkpoints()?;
-            self.query(METHOD_ARCHIVE_CHECKPOINT_DESCRIBE, &params).await
+            self.query(METHOD_ARCHIVE_CHECKPOINT_DESCRIBE, &params)
+                .await
         })
     }
 
     fn archive_checkpoint_page(
-        &self, params: ArchiveCheckpointPageV1,
+        &self,
+        params: ArchiveCheckpointPageV1,
     ) -> PortFuture<'_, ArchiveCheckpointRowsV1> {
         Box::pin(async move {
             self.require_archive_checkpoints()?;
@@ -349,31 +492,53 @@ impl SessionPort for RemotePort {
     ) -> PortFuture<'_, Option<ArchiveRetainedRevisionV1>> {
         Box::pin(async move {
             self.require_archive_checkpoints()?;
-            if !self.connection.hello_ack().features.iter().any(|feature| {
-                feature == features::ARCHIVE_RETAINED_REWRITE_V1
-            }) {
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|feature| feature == features::ARCHIVE_RETAINED_REWRITE_V1)
+            {
                 return Err(harw_protocol::PortError::Denied(
                     "archive retained rewrite feature was not granted".into(),
                 ));
             }
-            self.query(METHOD_ARCHIVE_CHECKPOINT_PREVIOUS, &params).await
+            self.query(METHOD_ARCHIVE_CHECKPOINT_PREVIOUS, &params)
+                .await
         })
     }
 
     fn manual_cloud_work(
-        &self, command: harw_protocol::session_wire::ManualCloudWorkCommandV1,
+        &self,
+        command: harw_protocol::session_wire::ManualCloudWorkCommandV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::ManualCloudWorkReplyV1> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|feature| feature == features::MANUAL_CLOUD_WORK_V1) {
-                return Err(harw_protocol::PortError::Denied("manual Cloud work was not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|feature| feature == features::MANUAL_CLOUD_WORK_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "manual Cloud work was not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_MANUAL_CLOUD_WORK, &command, Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_MANUAL_CLOUD_WORK,
+                    &command,
+                    Effect::None,
+                )
+                .await
         })
     }
 
     #[cfg(feature = "onion-files")]
-    fn dod_wake(&self, request: harw_protocol::dod::WakeRequest)
-        -> PortFuture<'_, harw_protocol::dod::WakeReply> {
+    fn dod_wake(
+        &self,
+        request: harw_protocol::dod::WakeRequest,
+    ) -> PortFuture<'_, harw_protocol::dod::WakeReply> {
         use crate::conn::wake::redact;
         use harw_protocol::{channel::ClientChannel, methods::METHOD_DOD_WAKE};
         let guarded = crate::GuardedWakeRequest::new(request);
@@ -384,99 +549,226 @@ impl SessionPort for RemotePort {
             // visit on cancellation. It never redials or retries a write.
             let reply: harw_protocol::dod::WakeReply = self
                 .domain_call(ClientChannel::Dod, METHOD_DOD_WAKE, request)
-                .await.map_err(redact)?;
+                .await
+                .map_err(redact)?;
             visit.accept(request, &reply).map_err(redact)?;
             self.connection.require_live().map_err(redact)?;
             Ok(reply)
         })
     }
 
-    fn dod_overview(&self, request: harw_protocol::dod::OverviewRequest)
-        -> PortFuture<'_, harw_protocol::dod::OverviewReply> {
+    fn dod_overview(
+        &self,
+        request: harw_protocol::dod::OverviewRequest,
+    ) -> PortFuture<'_, harw_protocol::dod::OverviewReply> {
         Box::pin(async move {
             let hello = self.connection.hello_ack();
             let has = |name: &str| hello.features.iter().any(|f| f == name);
             if self.connection.authenticated_node().is_none()
-                || self.connection.isolated_domain != Some(harw_protocol::channel::ClientChannel::Dod)
-                || !has(features::DOD_READ_V1) || !has(features::DOD_OVERVIEW_V1)
-                || matches!(&request, harw_protocol::dod::OverviewRequest::Read { assignments_only: true, .. })
-                    && (!has(features::DOD_ASSIGNED_V1) || !has(features::DOD_INBOX_V1))
+                || self.connection.isolated_domain
+                    != Some(harw_protocol::channel::ClientChannel::Dod)
+                || !has(features::DOD_READ_V1)
+                || !has(features::DOD_OVERVIEW_V1)
+                || matches!(
+                    &request,
+                    harw_protocol::dod::OverviewRequest::Read {
+                        assignments_only: true,
+                        ..
+                    }
+                ) && (!has(features::DOD_ASSIGNED_V1) || !has(features::DOD_INBOX_V1))
             {
-                return Err(harw_protocol::PortError::Denied("DoD overview not negotiated".into()));
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD overview not negotiated".into(),
+                ));
             }
             request.validate()?;
-            let reply: harw_protocol::dod::OverviewReply = self.connection.call(
-                harw_protocol::methods::METHOD_DOD_OVERVIEW, &request, Effect::None).await?;
+            let reply: harw_protocol::dod::OverviewReply = self
+                .connection
+                .call(
+                    harw_protocol::methods::METHOD_DOD_OVERVIEW,
+                    &request,
+                    Effect::None,
+                )
+                .await?;
             reply.validate_for(&request)?;
-            if reply.summary.as_ref().is_some_and(|summary| !summary.negotiated(
-                has(features::DOD_INBOX_V1), has(features::DOD_ASSIGNED_V1))) {
-                return Err(harw_protocol::PortError::Protocol("unsolicited DoD overview data".into()));
+            if reply.summary.as_ref().is_some_and(|summary| {
+                !summary.negotiated(has(features::DOD_INBOX_V1), has(features::DOD_ASSIGNED_V1))
+            }) {
+                return Err(harw_protocol::PortError::Protocol(
+                    "unsolicited DoD overview data".into(),
+                ));
             }
             self.connection.require_live()?;
             Ok(reply)
         })
     }
 
-    fn dod_snapshot(&self, request: harw_protocol::dod::SnapshotRequest)
-        -> PortFuture<'_, harw_protocol::dod::Snapshot> {
+    fn dod_snapshot(
+        &self,
+        request: harw_protocol::dod::SnapshotRequest,
+    ) -> PortFuture<'_, harw_protocol::dod::Snapshot> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_READ_V1) {
-                return Err(harw_protocol::PortError::Denied("DoD read not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::DOD_READ_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD read not negotiated".into(),
+                ));
             }
             request.validate()?;
-            if request.assignments_only && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ASSIGNED_V1) {
-                return Err(harw_protocol::PortError::Denied("DoD assignments not negotiated".into()));
+            if request.assignments_only
+                && !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|f| f == features::DOD_ASSIGNED_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD assignments not negotiated".into(),
+                ));
             }
-            if request.include_inbox && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_INBOX_V1) {
-                return Err(harw_protocol::PortError::Denied("DoD inbox not negotiated".into()));
+            if request.include_inbox
+                && !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|f| f == features::DOD_INBOX_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD inbox not negotiated".into(),
+                ));
             }
-            if request.feed.is_some() && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_FEED_V1) {
-                return Err(harw_protocol::PortError::Denied("DoD feed not negotiated".into()));
+            if request.feed.is_some()
+                && !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|f| f == features::DOD_FEED_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD feed not negotiated".into(),
+                ));
             }
-            if request.include_verdicts && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_VERDICTS_V1) {
-                return Err(harw_protocol::PortError::Denied("DoD verdicts not negotiated".into()));
+            if request.include_verdicts
+                && !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|f| f == features::DOD_VERDICTS_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD verdicts not negotiated".into(),
+                ));
             }
             if (request.question_after.is_some() || request.receipt_request_id.is_some())
-                && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_INBOX_PAGES_V1) {
-                return Err(harw_protocol::PortError::Denied("DoD inbox paging not negotiated".into()));
+                && !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|f| f == features::DOD_INBOX_PAGES_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD inbox paging not negotiated".into(),
+                ));
             }
             if request.receipt_request_id.is_some()
-                && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ANSWER_V1) {
-                return Err(harw_protocol::PortError::Denied("DoD receipt read unavailable".into()));
-            }
-            let snapshot: harw_protocol::dod::Snapshot = self.connection.call(
-                harw_protocol::methods::METHOD_DOD_SNAPSHOT, &request, Effect::None).await?;
-            if !snapshot.assignments.is_empty() && (!request.include_inbox
-                || !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ASSIGNED_V1))
+                && !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|f| f == features::DOD_ANSWER_V1)
             {
-                return Err(harw_protocol::PortError::Protocol("unsolicited DoD assignment".into()));
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD receipt read unavailable".into(),
+                ));
+            }
+            let snapshot: harw_protocol::dod::Snapshot = self
+                .connection
+                .call(
+                    harw_protocol::methods::METHOD_DOD_SNAPSHOT,
+                    &request,
+                    Effect::None,
+                )
+                .await?;
+            if !snapshot.assignments.is_empty()
+                && (!request.include_inbox
+                    || !self
+                        .connection
+                        .hello_ack()
+                        .features
+                        .iter()
+                        .any(|f| f == features::DOD_ASSIGNED_V1))
+            {
+                return Err(harw_protocol::PortError::Protocol(
+                    "unsolicited DoD assignment".into(),
+                ));
             }
             snapshot.validate()?;
             if request.assignments_only && snapshot.clone().into_assignment_view()? != snapshot {
-                return Err(harw_protocol::PortError::Protocol("unrequested DoD assignment data".into()));
+                return Err(harw_protocol::PortError::Protocol(
+                    "unrequested DoD assignment data".into(),
+                ));
             }
             snapshot.validate_replay(request.feed.as_ref())?;
             snapshot.validate_verdict_page(request.verdict_before.as_ref())?;
-            if snapshot.inbox.as_ref().and_then(|inbox| inbox.receipt.as_ref())
-                .is_some_and(|receipt| request.receipt_request_id.as_deref() != Some(receipt.request.request_id.as_str()))
+            if snapshot
+                .inbox
+                .as_ref()
+                .and_then(|inbox| inbox.receipt.as_ref())
+                .is_some_and(|receipt| {
+                    request.receipt_request_id.as_deref()
+                        != Some(receipt.request.request_id.as_str())
+                })
             {
-                return Err(harw_protocol::PortError::Protocol("DoD receipt query mismatch".into()));
+                return Err(harw_protocol::PortError::Protocol(
+                    "DoD receipt query mismatch".into(),
+                ));
             }
             Ok(snapshot)
         })
     }
 
-    fn dod_answer(&self, request: harw_protocol::dod::AnswerRequest)
-        -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
+    fn dod_answer(
+        &self,
+        request: harw_protocol::dod::AnswerRequest,
+    ) -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ANSWER_V1) {
-                return Err(harw_protocol::PortError::Denied("DoD answer not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::DOD_ANSWER_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD answer not negotiated".into(),
+                ));
             }
             request.validate()?;
-            let receipt: harw_protocol::dod::AnswerReceipt = self.connection.call(
-                harw_protocol::methods::METHOD_DOD_ASK_ANSWER, &request, Effect::None).await?;
+            let receipt: harw_protocol::dod::AnswerReceipt = self
+                .connection
+                .call(
+                    harw_protocol::methods::METHOD_DOD_ASK_ANSWER,
+                    &request,
+                    Effect::None,
+                )
+                .await?;
             receipt.validate()?;
-            if receipt.request != request { return Err(harw_protocol::PortError::Protocol("DoD receipt mismatch".into())); }
+            if receipt.request != request {
+                return Err(harw_protocol::PortError::Protocol(
+                    "DoD receipt mismatch".into(),
+                ));
+            }
             Ok(receipt)
         })
     }
@@ -486,17 +778,32 @@ impl SessionPort for RemotePort {
         request: harw_protocol::dod::AnswerRequest,
     ) -> PortFuture<'_, Option<harw_protocol::dod::AnswerReceipt>> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ANSWER_RECEIPT_V1) {
-                return Err(harw_protocol::PortError::Denied("DoD receipt lookup not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::DOD_ANSWER_RECEIPT_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD receipt lookup not negotiated".into(),
+                ));
             }
             request.validate()?;
-            let receipt: Option<harw_protocol::dod::AnswerReceipt> = self.connection.call(
-                harw_protocol::methods::METHOD_DOD_ASK_RECEIPT, &request, Effect::None,
-            ).await?;
+            let receipt: Option<harw_protocol::dod::AnswerReceipt> = self
+                .connection
+                .call(
+                    harw_protocol::methods::METHOD_DOD_ASK_RECEIPT,
+                    &request,
+                    Effect::None,
+                )
+                .await?;
             if let Some(receipt) = &receipt {
                 receipt.validate()?;
                 if receipt.request != request {
-                    return Err(harw_protocol::PortError::Protocol("DoD receipt mismatch".into()));
+                    return Err(harw_protocol::PortError::Protocol(
+                        "DoD receipt mismatch".into(),
+                    ));
                 }
             }
             Ok(receipt)
@@ -508,69 +815,129 @@ impl SessionPort for RemotePort {
         params: harw_protocol::fleet_turn::FleetTurnRequest,
     ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
         Box::pin(async move {
-            if self.connection.authenticated_node().map(|node| node.as_str()) != Some(params.route.worker.node.as_str())
-                || !self.connection.hello_ack().features.iter().any(|name| name == harw_protocol::fleet_turn::FEATURE)
+            if self
+                .connection
+                .authenticated_node()
+                .map(|node| node.as_str())
+                != Some(params.route.worker.node.as_str())
+                || !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|name| name == harw_protocol::fleet_turn::FEATURE)
             {
-                return Err(harw_protocol::PortError::Denied("fleet hosted turns unavailable on this route".into()));
+                return Err(harw_protocol::PortError::Denied(
+                    "fleet hosted turns unavailable on this route".into(),
+                ));
             }
-            self.connection.call(harw_protocol::fleet_turn::METHOD, &params, Effect::None).await
+            self.connection
+                .call(harw_protocol::fleet_turn::METHOD, &params, Effect::None)
+                .await
         })
     }
 
     fn fleet_turn_receipt(
-        &self, prior: harw_protocol::fleet_turn::FleetTurnReceiptRef,
+        &self,
+        prior: harw_protocol::fleet_turn::FleetTurnReceiptRef,
     ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
         Box::pin(async move {
-            if self.connection.authenticated_node().map(|node| node.as_str()) != Some(prior.worker.node.as_str())
-                || !self.connection.hello_ack().features.iter().any(|name| name == harw_protocol::fleet_turn::FEATURE)
+            if self
+                .connection
+                .authenticated_node()
+                .map(|node| node.as_str())
+                != Some(prior.worker.node.as_str())
+                || !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|name| name == harw_protocol::fleet_turn::FEATURE)
             {
-                return Err(harw_protocol::PortError::Denied("fleet receipt unavailable on this route".into()));
+                return Err(harw_protocol::PortError::Denied(
+                    "fleet receipt unavailable on this route".into(),
+                ));
             }
-            self.connection.call(harw_protocol::fleet_turn::RECEIPT_METHOD, &prior, Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::fleet_turn::RECEIPT_METHOD,
+                    &prior,
+                    Effect::None,
+                )
+                .await
         })
     }
 
-
     fn cloud_files(
-        &self, command: harw_protocol::cloud_files::FilesCommand,
+        &self,
+        command: harw_protocol::cloud_files::FilesCommand,
     ) -> PortFuture<'_, harw_protocol::cloud_files::FilesReply> {
         Box::pin(async move {
             self.connection.require_cloud_files()?;
-            self.connection.call(harw_protocol::methods::METHOD_CLOUD_FILES, &command, Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_CLOUD_FILES,
+                    &command,
+                    Effect::None,
+                )
+                .await
         })
     }
 
     fn cloud_file_chunk(
-        &self, request: harw_protocol::cloud_files::ChunkRequest,
+        &self,
+        request: harw_protocol::cloud_files::ChunkRequest,
     ) -> PortFuture<'_, harw_protocol::cloud_files::FileChunk> {
         Box::pin(self.connection.file_chunk(request))
     }
 
     fn cloud_library(
-        &self, command: harw_protocol::cloud_library::CloudLibraryCommandV1,
+        &self,
+        command: harw_protocol::cloud_library::CloudLibraryCommandV1,
     ) -> PortFuture<'_, harw_protocol::cloud_library::CloudLibraryReplyV1> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter()
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
                 .any(|feature| feature == features::CLOUD_LIBRARY_V1)
             {
-                return Err(harw_protocol::PortError::Denied("cloud library is not negotiated".into()));
+                return Err(harw_protocol::PortError::Denied(
+                    "cloud library is not negotiated".into(),
+                ));
             }
-            self.domain_call(harw_protocol::channel::ClientChannel::Library,
-                harw_protocol::methods::METHOD_CLOUD_LIBRARY, &command).await
+            self.domain_call(
+                harw_protocol::channel::ClientChannel::Library,
+                harw_protocol::methods::METHOD_CLOUD_LIBRARY,
+                &command,
+            )
+            .await
         })
     }
 
     fn fork_inclusive(&self, params: ForkInclusiveV1) -> PortFuture<'_, SessionSummary> {
         Box::pin(async move {
             self.require_archive_checkpoints()?;
-            self.connection.call(METHOD_FORK_INCLUSIVE, &params, Effect::None).await
+            self.connection
+                .call(METHOD_FORK_INCLUSIVE, &params, Effect::None)
+                .await
         })
     }
 
     fn submit(&self, params: SubmitParams) -> PortFuture<'_, SubmitResult> {
         Box::pin(async move {
-            if !params.files.is_empty() && !self.connection.hello_ack().features.iter().any(|f| f == features::SESSION_FILES_V1) {
-                return Err(harw_protocol::PortError::Protocol("session files unsupported".into()));
+            if !params.files.is_empty()
+                && !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|f| f == features::SESSION_FILES_V1)
+            {
+                return Err(harw_protocol::PortError::Protocol(
+                    "session files unsupported".into(),
+                ));
             }
             self.connection
                 .call(METHOD_TURN_SUBMIT, &params, Effect::None)
@@ -634,53 +1001,106 @@ impl SessionPort for RemotePort {
         })
     }
     fn projects(&self, params: ProjectsParams) -> PortFuture<'_, ProjectsResult> {
+        Box::pin(async move { self.query(METHOD_SESSION_PROJECTS, &params).await })
+    }
+
+    fn file_begin(
+        &self,
+        params: harw_protocol::session_wire::FileBeginParams,
+    ) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
         Box::pin(async move {
-            self.query(METHOD_SESSION_PROJECTS, &params)
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::SESSION_FILES_V1)
+            {
+                return Err(harw_protocol::PortError::Protocol(
+                    "session files unsupported".into(),
+                ));
+            }
+            self.attachment(harw_protocol::methods::METHOD_FILE_BEGIN, &params)
                 .await
         })
     }
 
-    fn file_begin(&self, params: harw_protocol::session_wire::FileBeginParams) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
+    fn file_chunk(
+        &self,
+        params: harw_protocol::session_wire::FileChunkParams,
+    ) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::SESSION_FILES_V1) {
-                return Err(harw_protocol::PortError::Protocol("session files unsupported".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::SESSION_FILES_V1)
+            {
+                return Err(harw_protocol::PortError::Protocol(
+                    "session files unsupported".into(),
+                ));
             }
-            self.attachment(harw_protocol::methods::METHOD_FILE_BEGIN, &params).await
+            self.attachment(harw_protocol::methods::METHOD_FILE_CHUNK, &params)
+                .await
         })
     }
 
-    fn file_chunk(&self, params: harw_protocol::session_wire::FileChunkParams) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
+    fn file_finish(
+        &self,
+        params: harw_protocol::session_wire::FileFinishParams,
+    ) -> PortFuture<'_, harw_protocol::session_wire::SessionFileRef> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::SESSION_FILES_V1) {
-                return Err(harw_protocol::PortError::Protocol("session files unsupported".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::SESSION_FILES_V1)
+            {
+                return Err(harw_protocol::PortError::Protocol(
+                    "session files unsupported".into(),
+                ));
             }
-            self.attachment(harw_protocol::methods::METHOD_FILE_CHUNK, &params).await
+            self.attachment(harw_protocol::methods::METHOD_FILE_FINISH, &params)
+                .await
         })
     }
 
-    fn file_finish(&self, params: harw_protocol::session_wire::FileFinishParams) -> PortFuture<'_, harw_protocol::session_wire::SessionFileRef> {
+    fn file_read(
+        &self,
+        params: harw_protocol::session_wire::FileReadParams,
+    ) -> PortFuture<'_, harw_protocol::session_wire::FileReadResult> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::SESSION_FILES_V1) {
-                return Err(harw_protocol::PortError::Protocol("session files unsupported".into()));
-            }
-            self.attachment(harw_protocol::methods::METHOD_FILE_FINISH, &params).await
-        })
-    }
-
-    fn file_read(&self, params: harw_protocol::session_wire::FileReadParams) -> PortFuture<'_, harw_protocol::session_wire::FileReadResult> {
-        Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|f| f == features::SESSION_FILES_V1) {
-                return Err(harw_protocol::PortError::Protocol("session files unsupported".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::SESSION_FILES_V1)
+            {
+                return Err(harw_protocol::PortError::Protocol(
+                    "session files unsupported".into(),
+                ));
             }
             if self.separate_domains() {
                 self.pinned_attachment(params).await
             } else {
-                self.connection.call(harw_protocol::methods::METHOD_FILE_READ, &params, Effect::None).await
+                self.connection
+                    .call(
+                        harw_protocol::methods::METHOD_FILE_READ,
+                        &params,
+                        Effect::None,
+                    )
+                    .await
             }
         })
     }
 
-    fn attachment_read(&self, params: harw_protocol::channel::AttachmentRead) -> PortFuture<'_, harw_protocol::channel::AttachmentChunk> {
+    fn attachment_read(
+        &self,
+        params: harw_protocol::channel::AttachmentRead,
+    ) -> PortFuture<'_, harw_protocol::channel::AttachmentChunk> {
         Box::pin(async move { self.checked_attachment(params).await })
     }
 
@@ -689,27 +1109,29 @@ impl SessionPort for RemotePort {
         params: harw_protocol::session_wire::SessionMediaPreviewV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::SessionMediaPreviewReplyV1> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter()
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
                 .any(|feature| feature == features::SESSION_MEDIA_PREVIEW_V1)
             {
                 return Ok(harw_protocol::session_wire::SessionMediaPreviewReplyV1::Unsupported);
             }
-            self.attachment(harw_protocol::methods::METHOD_SESSION_MEDIA_PREVIEW, &params).await
+            self.attachment(
+                harw_protocol::methods::METHOD_SESSION_MEDIA_PREVIEW,
+                &params,
+            )
+            .await
         })
     }
 
     fn media_get(&self, params: MediaGetParams) -> PortFuture<'_, MediaGetResult> {
-        Box::pin(async move {
-            self.attachment(METHOD_MEDIA_GET, &params)
-                .await
-        })
+        Box::pin(async move { self.attachment(METHOD_MEDIA_GET, &params).await })
     }
 
     fn page(&self, params: PageParams) -> PortFuture<'_, PageResult> {
-        Box::pin(async move {
-            self.query(METHOD_SESSION_PAGE, &params)
-                .await
-        })
+        Box::pin(async move { self.query(METHOD_SESSION_PAGE, &params).await })
     }
 
     fn adopt(&self, session: SessionId) -> PortFuture<'_, SessionSummary> {
@@ -738,45 +1160,102 @@ impl SessionPort for RemotePort {
 
     fn set_existing_project(&self, params: SetProjectParams) -> PortFuture<'_, ()> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter()
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
                 .any(|feature| feature == features::EXISTING_PROJECT_ASSIGNMENT_V1)
             {
-                return Err(harw_protocol::PortError::Denied("Existing project assignment not negotiated".into()));
+                return Err(harw_protocol::PortError::Denied(
+                    "Existing project assignment not negotiated".into(),
+                ));
             }
             self.connection
-                .call(harw_protocol::methods::METHOD_SESSION_SET_EXISTING_PROJECT, &params, Effect::None)
+                .call(
+                    harw_protocol::methods::METHOD_SESSION_SET_EXISTING_PROJECT,
+                    &params,
+                    Effect::None,
+                )
                 .await
         })
     }
 
-    fn auto_title_probe(&self, scope: harw_protocol::session_wire::AutoTitleSession) -> PortFuture<'_, bool> {
+    fn auto_title_probe(
+        &self,
+        scope: harw_protocol::session_wire::AutoTitleSession,
+    ) -> PortFuture<'_, bool> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|name| name == features::AUTO_TITLE_CAS_V1) {
-                return Err(harw_protocol::PortError::Denied("Automatic titles not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|name| name == features::AUTO_TITLE_CAS_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "Automatic titles not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_AUTO_TITLE_PROBE, &scope, Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_AUTO_TITLE_PROBE,
+                    &scope,
+                    Effect::None,
+                )
+                .await
         })
     }
 
-    fn auto_title_seed(&self, scope: harw_protocol::session_wire::AutoTitleSession)
-        -> PortFuture<'_, Option<harw_protocol::session_wire::AutoTitleSeed>>
-    {
+    fn auto_title_seed(
+        &self,
+        scope: harw_protocol::session_wire::AutoTitleSession,
+    ) -> PortFuture<'_, Option<harw_protocol::session_wire::AutoTitleSeed>> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|name| name == features::AUTO_TITLE_SEED_V1) {
-                return Err(harw_protocol::PortError::Denied("Automatic title seed not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|name| name == features::AUTO_TITLE_SEED_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "Automatic title seed not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_AUTO_TITLE_SEED, &scope, Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_AUTO_TITLE_SEED,
+                    &scope,
+                    Effect::None,
+                )
+                .await
         })
     }
 
-    fn auto_title_publish(&self, params: harw_protocol::session_wire::AutoTitlePublish)
-        -> PortFuture<'_, harw_protocol::session_wire::AutoTitlePublication>
-    {
+    fn auto_title_publish(
+        &self,
+        params: harw_protocol::session_wire::AutoTitlePublish,
+    ) -> PortFuture<'_, harw_protocol::session_wire::AutoTitlePublication> {
         Box::pin(async move {
-            if !self.connection.hello_ack().features.iter().any(|name| name == features::AUTO_TITLE_CAS_V1) {
-                return Err(harw_protocol::PortError::Denied("Automatic titles not negotiated".into()));
+            if !self
+                .connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|name| name == features::AUTO_TITLE_CAS_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "Automatic titles not negotiated".into(),
+                ));
             }
-            self.connection.call(harw_protocol::methods::METHOD_AUTO_TITLE_PUBLISH, &params, Effect::None).await
+            self.connection
+                .call(
+                    harw_protocol::methods::METHOD_AUTO_TITLE_PUBLISH,
+                    &params,
+                    Effect::None,
+                )
+                .await
         })
     }
 
@@ -894,7 +1373,9 @@ impl SessionPort for RemotePort {
     fn jobs_cancel(&self, params: JobTargetParams) -> PortFuture<'_, CommandRunResult> {
         Box::pin(async move {
             if self.separate_domains() {
-                return Err(harw_protocol::PortError::Denied("confirm the displayed job first".into()));
+                return Err(harw_protocol::PortError::Denied(
+                    "confirm the displayed job first".into(),
+                ));
             }
             self.connection
                 .call(METHOD_JOBS_CANCEL, &params, Effect::None)
@@ -905,7 +1386,9 @@ impl SessionPort for RemotePort {
     fn jobs_retry(&self, params: JobTargetParams) -> PortFuture<'_, CommandRunResult> {
         Box::pin(async move {
             if self.separate_domains() {
-                return Err(harw_protocol::PortError::Denied("confirm the displayed job first".into()));
+                return Err(harw_protocol::PortError::Denied(
+                    "confirm the displayed job first".into(),
+                ));
             }
             self.connection
                 .call(METHOD_JOBS_RETRY, &params, Effect::None)
@@ -913,15 +1396,24 @@ impl SessionPort for RemotePort {
         })
     }
 
-    fn job_table(&self, params: JobsListParams) -> PortFuture<'_, harw_protocol::channel::JobTable> {
+    fn job_table(
+        &self,
+        params: JobsListParams,
+    ) -> PortFuture<'_, harw_protocol::channel::JobTable> {
         Box::pin(async move { self.checked_table(params).await })
     }
 
-    fn job_events(&self, params: harw_protocol::channel::JobEvents) -> PortFuture<'_, harw_protocol::channel::JobObservation> {
+    fn job_events(
+        &self,
+        params: harw_protocol::channel::JobEvents,
+    ) -> PortFuture<'_, harw_protocol::channel::JobObservation> {
         Box::pin(async move { self.checked_events(params).await })
     }
 
-    fn job_control(&self, params: harw_protocol::channel::JobControl) -> PortFuture<'_, CommandRunResult> {
+    fn job_control(
+        &self,
+        params: harw_protocol::channel::JobControl,
+    ) -> PortFuture<'_, CommandRunResult> {
         Box::pin(async move { self.checked_control(params).await })
     }
 

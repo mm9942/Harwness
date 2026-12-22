@@ -19,8 +19,8 @@ use jiff::Timestamp;
 use super::{DetachedOrigin, open_target, origin, owner_fingerprint};
 use crate::{cli::GlobalArgs, output::Printer};
 
-pub(crate) mod workbench;
 pub(crate) mod control;
+pub(crate) mod workbench;
 
 const ATTEMPT_EPOCH: u64 = 1;
 const RETIRED_FIRST_ATTEMPT_FENCE: u64 = ATTEMPT_EPOCH + 1;
@@ -640,7 +640,13 @@ mod tests {
         let jobs = JobStore::new(&harw_home::profile_dir(home, target.profile_name())?);
         let state = File::open(target.instance_dir())?;
         let (origin, id, _, _) = admit_fixture(
-            home, workspace, &state, target.record(), target.member(), &jobs, false,
+            home,
+            workspace,
+            &state,
+            target.record(),
+            target.member(),
+            &jobs,
+            false,
         )?;
         Ok((id, origin.endpoint))
     }
@@ -695,8 +701,10 @@ mod tests {
         let sandbox = harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui, workspace)?;
         let local = crate::runtime_entry::local_principal(IngressSurface::Tui);
         let (mut input, result) = fixture_payload(&work_id, local.id(), plan_only);
-        input["admitted_launch_digest"] = serde_json::json!(jobs.work_driver_launch_digest(&work_id)?
-            .ok_or("fixture launch absent")?);
+        input["admitted_launch_digest"] = serde_json::json!(
+            jobs.work_driver_launch_digest(&work_id)?
+                .ok_or("fixture launch absent")?
+        );
         jobs.admit(&StoredJob {
             job,
             scope: JobScope::new(
@@ -950,16 +958,20 @@ mod tests {
                 }
                 // A stale worker cannot turn this retry into a reported
                 // expiry of the approved attempt by reusing the reserved text.
-                assert!(store.complete(
-                    &work_id,
-                    &CompleteRequest {
-                        token: claim.token.clone(),
-                        completed_at: start.now,
-                        outcome: JobOutcome::Failed {
-                            reason: LEASE_EXPIRED_EXHAUSTED_REASON.into(),
-                        },
-                    },
-                ).is_err());
+                assert!(
+                    store
+                        .complete(
+                            &work_id,
+                            &CompleteRequest {
+                                token: claim.token.clone(),
+                                completed_at: start.now,
+                                outcome: JobOutcome::Failed {
+                                    reason: LEASE_EXPIRED_EXHAUSTED_REASON.into(),
+                                },
+                            },
+                        )
+                        .is_err()
+                );
                 assert_eq!(JobStore::new(&profile).get(&work_id)?, retried);
                 assert!(observed_attempt(&store, &retried).is_none());
                 assert!(recover().is_err());

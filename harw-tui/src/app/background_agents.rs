@@ -390,11 +390,20 @@ pub(crate) fn enqueue_background_notice(
     remember_notice(app, record, auto_turn, true)
 }
 
-pub(crate) fn observe_background_notice(app: &mut ChatApp, record: BackgroundResult, auto_turn: bool) -> bool {
+pub(crate) fn observe_background_notice(
+    app: &mut ChatApp,
+    record: BackgroundResult,
+    auto_turn: bool,
+) -> bool {
     remember_notice(app, record, auto_turn, false)
 }
 
-fn remember_notice(app: &mut ChatApp, record: BackgroundResult, auto_turn: bool, local_delivery: bool) -> bool {
+fn remember_notice(
+    app: &mut ChatApp,
+    record: BackgroundResult,
+    auto_turn: bool,
+    local_delivery: bool,
+) -> bool {
     if !record.valid_for(app.session_id()) {
         return false;
     }
@@ -411,7 +420,11 @@ fn remember_notice(app: &mut ChatApp, record: BackgroundResult, auto_turn: bool,
         }
         return false;
     }
-    app.background.queued.push_back(QueuedNotice { record, auto_turn, local_delivery });
+    app.background.queued.push_back(QueuedNotice {
+        record,
+        auto_turn,
+        local_delivery,
+    });
     true
 }
 
@@ -426,14 +439,21 @@ pub(crate) fn collect_finished(app: &mut ChatApp) -> bool {
     };
     let mut any = false;
     for notice in spawner.background_children().peek_notices(app.session_id()) {
-        let Some(record) = notice.record() else { continue; };
+        let Some(record) = notice.record() else {
+            continue;
+        };
         if !observe_background_notice(app, record, true) {
             continue;
         }
         any = true;
         app.push_line(
             Role::System,
-            format!("Hintergrund-Agent {} ({}) {}.", notice.role, notice.child, notice.status.label_de()),
+            format!(
+                "Hintergrund-Agent {} ({}) {}.",
+                notice.role,
+                notice.child,
+                notice.status.label_de()
+            ),
         );
         super::export_capture::export_agent_event(
             app,
@@ -453,8 +473,15 @@ pub(crate) fn collect_finished(app: &mut ChatApp) -> bool {
 /// admission or write cannot cause this record to start another auto-turn.
 pub(crate) fn take_auto_turn(app: &mut ChatApp) -> bool {
     let session = app.session_id().clone();
-    app.background.queued.retain(|entry| entry.record.recipient() == &session);
-    let Some(trigger) = app.background.queued.iter_mut().find(|notice| notice.auto_turn) else {
+    app.background
+        .queued
+        .retain(|entry| entry.record.recipient() == &session);
+    let Some(trigger) = app
+        .background
+        .queued
+        .iter_mut()
+        .find(|notice| notice.auto_turn)
+    else {
         return false;
     };
     trigger.auto_turn = false;
@@ -462,7 +489,9 @@ pub(crate) fn take_auto_turn(app: &mut ChatApp) -> bool {
 }
 
 pub(crate) fn pending_notices(app: &ChatApp) -> Vec<BackgroundResult> {
-    app.background.queued.iter()
+    app.background
+        .queued
+        .iter()
         .filter(|entry| entry.local_delivery && entry.record.recipient() == app.session_id())
         .map(|entry| entry.record.clone())
         .collect()
@@ -471,11 +500,12 @@ pub(crate) fn pending_notices(app: &ChatApp) -> Vec<BackgroundResult> {
 pub(crate) fn acknowledge_persisted(app: &mut ChatApp, history: &harw_core::ConversationHistory) {
     let session = app.session_id().clone();
     app.background.queued.retain(|entry| {
-        entry.record.recipient() == &session
-            && !history.items().iter().any(|item| matches!(
+        entry.record.recipient() == &session && !history.items().iter().any(|item| {
+            matches!(
                 item, TurnItem::BackgroundResult(saved) if saved.result.id() == entry.record.id()
                     && (!entry.local_delivery || saved.result == entry.record)
-            ))
+            )
+        })
     });
 }
 

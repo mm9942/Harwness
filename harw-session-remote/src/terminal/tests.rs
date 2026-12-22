@@ -35,7 +35,9 @@ async fn pair() -> TestResult<(TerminalConnection<DuplexStream>, Peer)> {
     pair_with_version(TerminalVersion::V1).await
 }
 
-async fn pair_with_version(version: TerminalVersion) -> TestResult<(TerminalConnection<DuplexStream>, Peer)> {
+async fn pair_with_version(
+    version: TerminalVersion,
+) -> TestResult<(TerminalConnection<DuplexStream>, Peer)> {
     let (a, b) = tokio::io::duplex(8192);
     let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
     let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
@@ -95,23 +97,29 @@ async fn saved_open_lookup_sends_only_list_and_requires_exact_receipt() -> TestR
     let mut wrong_profile = snapshot();
     wrong_profile.profile = "other".into();
     let expected = snapshot();
-    let (observed, reply) = tokio::join!(
-        client.lookup_saved_open(REQUEST, &profile),
-        async {
-            assert_eq!(request(&mut peer).await?, Client::List);
-            text(&mut peer, Server::Listed { sessions: vec![expected.clone()] }).await
-        },
-    );
+    let (observed, reply) = tokio::join!(client.lookup_saved_open(REQUEST, &profile), async {
+        assert_eq!(request(&mut peer).await?, Client::List);
+        text(
+            &mut peer,
+            Server::Listed {
+                sessions: vec![expected.clone()],
+            },
+        )
+        .await
+    },);
     reply?;
     assert_eq!(observed?, Some(expected));
 
-    let (observed, reply) = tokio::join!(
-        client.lookup_saved_open(REQUEST, &profile),
-        async {
-            assert_eq!(request(&mut peer).await?, Client::List);
-            text(&mut peer, Server::Listed { sessions: vec![wrong_profile] }).await
-        },
-    );
+    let (observed, reply) = tokio::join!(client.lookup_saved_open(REQUEST, &profile), async {
+        assert_eq!(request(&mut peer).await?, Client::List);
+        text(
+            &mut peer,
+            Server::Listed {
+                sessions: vec![wrong_profile],
+            },
+        )
+        .await
+    },);
     reply?;
     assert!(observed?.is_none());
     Ok(())
@@ -164,7 +172,9 @@ async fn revoked_socket_keeps_the_terminal_denial_reason() -> TestResult {
     Ok(())
 }
 
-async fn attached_pair(version: TerminalVersion) -> TestResult<(TerminalConnection<DuplexStream>, Peer)> {
+async fn attached_pair(
+    version: TerminalVersion,
+) -> TestResult<(TerminalConnection<DuplexStream>, Peer)> {
     let (mut client, mut peer) = pair_with_version(version).await?;
     let mut attached = snapshot();
     client.begin_attach(&attached.handle, 4).await?;
@@ -172,7 +182,10 @@ async fn attached_pair(version: TerminalVersion) -> TestResult<(TerminalConnecti
     attached.handle.epoch += 1;
     attached.state = TerminalState::Attached;
     text(&mut peer, Server::Attached { session: attached }).await?;
-    assert!(matches!(client.next_event().await?, TerminalEvent::Attached(_)));
+    assert!(matches!(
+        client.next_event().await?,
+        TerminalEvent::Attached(_)
+    ));
     Ok((client, peer))
 }
 
@@ -189,25 +202,62 @@ async fn v2_can_send_a_resize_between_keystrokes_without_waiting_for_receipts() 
     let Some(Message::Binary(first)) = peer.next().await.transpose()? else {
         return Err(std::io::Error::other("expected first input").into());
     };
-    assert_eq!(TerminalBlock::decode(&first)?, TerminalBlock { offset: 10, bytes: b"ab".to_vec() });
-    assert_eq!(request(&mut peer).await?, Client::Resize { size: requested });
+    assert_eq!(
+        TerminalBlock::decode(&first)?,
+        TerminalBlock {
+            offset: 10,
+            bytes: b"ab".to_vec()
+        }
+    );
+    assert_eq!(
+        request(&mut peer).await?,
+        Client::Resize { size: requested }
+    );
     let Some(Message::Binary(last)) = peer.next().await.transpose()? else {
         return Err(std::io::Error::other("expected input behind resize").into());
     };
-    assert_eq!(TerminalBlock::decode(&last)?, TerminalBlock { offset: 12, bytes: b"c".to_vec() });
+    assert_eq!(
+        TerminalBlock::decode(&last)?,
+        TerminalBlock {
+            offset: 12,
+            bytes: b"c".to_vec()
+        }
+    );
 
     text(&mut peer, Server::InputConsumed { offset: 12 }).await?;
-    text(&mut peer, Server::ResizeRefused { requested, unchanged: SIZE }).await?;
+    text(
+        &mut peer,
+        Server::ResizeRefused {
+            requested,
+            unchanged: SIZE,
+        },
+    )
+    .await?;
     text(&mut peer, Server::InputConsumed { offset: 13 }).await?;
-    assert!(matches!(client.next_event().await?, TerminalEvent::InputConsumed { offset: 12, bytes: 2 }));
-    assert!(matches!(client.next_event().await?, TerminalEvent::ResizeRefused(size) if size == requested));
-    assert!(matches!(client.next_event().await?, TerminalEvent::InputConsumed { offset: 13, bytes: 1 }));
+    assert!(matches!(
+        client.next_event().await?,
+        TerminalEvent::InputConsumed {
+            offset: 12,
+            bytes: 2
+        }
+    ));
+    assert!(
+        matches!(client.next_event().await?, TerminalEvent::ResizeRefused(size) if size == requested)
+    );
+    assert!(matches!(
+        client.next_event().await?,
+        TerminalEvent::InputConsumed {
+            offset: 13,
+            bytes: 1
+        }
+    ));
     assert!(!client.has_pending());
     Ok(())
 }
 
 #[tokio::test]
-async fn resize_can_finish_after_a_partial_input_when_nothing_used_its_predicted_offset() -> TestResult {
+async fn resize_can_finish_after_a_partial_input_when_nothing_used_its_predicted_offset()
+-> TestResult {
     let (mut client, mut peer) = attached_pair(TerminalVersion::V2).await?;
     let requested = TerminalSize { rows: 26, cols: 86 };
     client.send_immediate_input(b"ab").await?;
@@ -221,16 +271,36 @@ async fn resize_can_finish_after_a_partial_input_when_nothing_used_its_predicted
         Client::Resize { size: requested }
     );
     text(&mut peer, Server::InputConsumed { offset: 11 }).await?;
-    assert!(matches!(client.next_event().await?, TerminalEvent::InputConsumed { offset: 11, bytes: 1 }));
+    assert!(matches!(
+        client.next_event().await?,
+        TerminalEvent::InputConsumed {
+            offset: 11,
+            bytes: 1
+        }
+    ));
     client.send_immediate_input(b"c").await?;
     let Some(Message::Binary(input)) = peer.next().await.transpose()? else {
         return Err(std::io::Error::other("expected input after the partial receipt").into());
     };
-    assert_eq!(TerminalBlock::decode(&input)?, TerminalBlock { offset: 11, bytes: b"c".to_vec() });
+    assert_eq!(
+        TerminalBlock::decode(&input)?,
+        TerminalBlock {
+            offset: 11,
+            bytes: b"c".to_vec()
+        }
+    );
     text(&mut peer, Server::Resized { size: requested }).await?;
     text(&mut peer, Server::InputConsumed { offset: 12 }).await?;
-    assert!(matches!(client.next_event().await?, TerminalEvent::Resized(size) if size == requested));
-    assert!(matches!(client.next_event().await?, TerminalEvent::InputConsumed { offset: 12, bytes: 1 }));
+    assert!(
+        matches!(client.next_event().await?, TerminalEvent::Resized(size) if size == requested)
+    );
+    assert!(matches!(
+        client.next_event().await?,
+        TerminalEvent::InputConsumed {
+            offset: 12,
+            bytes: 1
+        }
+    ));
     Ok(())
 }
 
@@ -263,19 +333,46 @@ async fn v2_typing_pipelines_behind_resize_and_survives_its_definite_refusal() -
     let (mut client, mut peer) = attached_pair(TerminalVersion::V2).await?;
     let requested = TerminalSize { rows: 26, cols: 86 };
     client.begin_resize(requested).await?;
-    assert_eq!(request(&mut peer).await?, Client::Resize { size: requested });
+    assert_eq!(
+        request(&mut peer).await?,
+        Client::Resize { size: requested }
+    );
     client.send_immediate_input(b"k").await?;
     let Some(Message::Binary(input)) = peer.next().await.transpose()? else {
         return Err(std::io::Error::other("expected new input").into());
     };
-    assert_eq!(TerminalBlock::decode(&input)?, TerminalBlock { offset: 10, bytes: b"k".to_vec() });
-    text(&mut peer, Server::ResizeRefused { requested, unchanged: SIZE }).await?;
+    assert_eq!(
+        TerminalBlock::decode(&input)?,
+        TerminalBlock {
+            offset: 10,
+            bytes: b"k".to_vec()
+        }
+    );
+    text(
+        &mut peer,
+        Server::ResizeRefused {
+            requested,
+            unchanged: SIZE,
+        },
+    )
+    .await?;
     text(&mut peer, Server::InputConsumed { offset: 11 }).await?;
-    assert!(matches!(client.next_event().await?, TerminalEvent::ResizeRefused(size) if size == requested));
+    assert!(
+        matches!(client.next_event().await?, TerminalEvent::ResizeRefused(size) if size == requested)
+    );
     assert_eq!(client.attachment()?.size, SIZE);
-    assert!(matches!(client.next_event().await?, TerminalEvent::InputConsumed { offset: 11, bytes: 1 }));
+    assert!(matches!(
+        client.next_event().await?,
+        TerminalEvent::InputConsumed {
+            offset: 11,
+            bytes: 1
+        }
+    ));
 
-    let next = TerminalSize { rows: 32, cols: 120 };
+    let next = TerminalSize {
+        rows: 32,
+        cols: 120,
+    };
     client.begin_resize(next).await?;
     assert_eq!(request(&mut peer).await?, Client::Resize { size: next });
     text(&mut peer, Server::Resized { size: next }).await?;
@@ -293,16 +390,31 @@ async fn v1_keeps_the_resize_receipt_barrier_for_typing() -> TestResult {
         peer.next().await.transpose()?,
         Some(Message::Binary(_))
     ));
-    assert_eq!(client.send_immediate_input(b"b").await, Err(TerminalError::Pending));
+    assert_eq!(
+        client.send_immediate_input(b"b").await,
+        Err(TerminalError::Pending)
+    );
     assert_eq!(
         client.send_immediate_resize(requested).await,
         Err(TerminalError::Pending)
     );
     text(&mut peer, Server::InputConsumed { offset: 11 }).await?;
-    assert!(matches!(client.next_event().await?, TerminalEvent::InputConsumed { offset: 11, bytes: 1 }));
+    assert!(matches!(
+        client.next_event().await?,
+        TerminalEvent::InputConsumed {
+            offset: 11,
+            bytes: 1
+        }
+    ));
     client.begin_resize(requested).await?;
-    assert_eq!(request(&mut peer).await?, Client::Resize { size: requested });
-    assert_eq!(client.send_immediate_input(b"k").await, Err(TerminalError::Pending));
+    assert_eq!(
+        request(&mut peer).await?,
+        Client::Resize { size: requested }
+    );
+    assert_eq!(
+        client.send_immediate_input(b"k").await,
+        Err(TerminalError::Pending)
+    );
     text(&mut peer, Server::Resized { size: requested }).await?;
     assert!(
         matches!(client.next_event().await?, TerminalEvent::Resized(size) if size == requested)
@@ -314,25 +426,71 @@ async fn v1_keeps_the_resize_receipt_barrier_for_typing() -> TestResult {
 #[tokio::test]
 async fn uncorrelated_resize_errors_end_the_attachment() -> TestResult {
     let requested = TerminalSize { rows: 26, cols: 86 };
-    let typed = Server::ResizeRefused { requested, unchanged: SIZE };
+    let typed = Server::ResizeRefused {
+        requested,
+        unchanged: SIZE,
+    };
     for (version, reply, reason) in [
         (TerminalVersion::V1, typed, Disconnect::Protocol),
-        (TerminalVersion::V2, Server::ResizeRefused { requested: SIZE, unchanged: SIZE }, Disconnect::Protocol),
-        (TerminalVersion::V2, Server::ResizeRefused { requested, unchanged: requested }, Disconnect::Protocol),
-        (TerminalVersion::V1, Server::Error { code: Refusal::Unavailable }, Disconnect::Unavailable),
-        (TerminalVersion::V2, Server::Error { code: Refusal::Unavailable }, Disconnect::Unavailable),
-        (TerminalVersion::V2, Server::Error { code: Refusal::Denied }, Disconnect::Denied),
+        (
+            TerminalVersion::V2,
+            Server::ResizeRefused {
+                requested: SIZE,
+                unchanged: SIZE,
+            },
+            Disconnect::Protocol,
+        ),
+        (
+            TerminalVersion::V2,
+            Server::ResizeRefused {
+                requested,
+                unchanged: requested,
+            },
+            Disconnect::Protocol,
+        ),
+        (
+            TerminalVersion::V1,
+            Server::Error {
+                code: Refusal::Unavailable,
+            },
+            Disconnect::Unavailable,
+        ),
+        (
+            TerminalVersion::V2,
+            Server::Error {
+                code: Refusal::Unavailable,
+            },
+            Disconnect::Unavailable,
+        ),
+        (
+            TerminalVersion::V2,
+            Server::Error {
+                code: Refusal::Denied,
+            },
+            Disconnect::Denied,
+        ),
     ] {
         let (mut client, mut peer) = attached_pair(version).await?;
         client.begin_resize(requested).await?;
-        assert_eq!(request(&mut peer).await?, Client::Resize { size: requested });
+        assert_eq!(
+            request(&mut peer).await?,
+            Client::Resize { size: requested }
+        );
         if version == TerminalVersion::V2 {
             client.send_immediate_input(b"k").await?;
-            assert!(matches!(peer.next().await.transpose()?, Some(Message::Binary(_))));
+            assert!(matches!(
+                peer.next().await.transpose()?,
+                Some(Message::Binary(_))
+            ));
         }
         text(&mut peer, reply).await?;
-        assert!(matches!(client.next_event().await, Err(TerminalError::OutcomeUnknown(actual)) if actual == reason));
-        assert!(matches!(client.send_input(b"z").await, Err(TerminalError::Disconnected(_))));
+        assert!(
+            matches!(client.next_event().await, Err(TerminalError::OutcomeUnknown(actual)) if actual == reason)
+        );
+        assert!(matches!(
+            client.send_input(b"z").await,
+            Err(TerminalError::Disconnected(_))
+        ));
     }
     Ok(())
 }
@@ -571,7 +729,11 @@ async fn hello_denial_does_not_create_a_terminal_connection() -> TestResult {
     let socket = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
     let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
     let (client, verdict) = tokio::join!(
-        TerminalConnection::negotiate(socket, NodeId::try_from_str("terminal-node")?, TerminalVersion::V1),
+        TerminalConnection::negotiate(
+            socket,
+            NodeId::try_from_str("terminal-node")?,
+            TerminalVersion::V1
+        ),
         async {
             if !matches!(request(&mut peer).await?, Client::Hello { .. }) {
                 return Err(std::io::Error::other("expected terminal hello").into());
@@ -682,11 +844,12 @@ async fn keyboard_burst_stops_after_an_incomplete_write() -> TestResult {
         let (mut client, mut peer) = keyboard_pair().await?;
         client.send_immediate_input(b"ab").await?;
         client.send_immediate_input(b"cd").await?;
-        let expected = matches!(&reply, Server::InputConsumed { .. }).then_some(PartialInputReceipt {
-            offset: 11,
-            consumed_bytes: 1,
-            requested_bytes: 2,
-        });
+        let expected =
+            matches!(&reply, Server::InputConsumed { .. }).then_some(PartialInputReceipt {
+                offset: 11,
+                consumed_bytes: 1,
+                requested_bytes: 2,
+            });
         text(&mut peer, reply).await?;
         assert!(matches!(
             client.next_event().await,

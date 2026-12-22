@@ -111,7 +111,10 @@ impl LatestHistory {
 
 impl AssistantConversationConnection {
     pub(crate) fn new(history: AssistantHistoryConnection) -> Self {
-        Self { history, proof: None }
+        Self {
+            history,
+            proof: None,
+        }
     }
 
     /// Authority epoch reported by the pinned coordinator during negotiation.
@@ -137,7 +140,9 @@ impl AssistantConversationConnection {
             return Err(PortError::Denied("Assistant conversation changed".into()));
         }
         let source = self.history.channel().receipt_recovery_scope()?;
-        intent.receipt.encode_recovery_checkpoint(expected, revision, source.binding_digest())
+        intent
+            .receipt
+            .encode_recovery_checkpoint(expected, revision, source.binding_digest())
     }
 
     /// Whether this live carrier has an unconsumed newest-page proof.
@@ -191,12 +196,18 @@ impl AssistantConversationConnection {
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantConversationObservation, PortError> {
         let started = Instant::now();
-        if before.is_none() || self.proof.as_ref().is_some_and(|proof| !proof.matches(expected, config_revision)) {
+        if before.is_none()
+            || self
+                .proof
+                .as_ref()
+                .is_some_and(|proof| !proof.matches(expected, config_revision))
+        {
             self.proof = None;
         }
-        let result = self.history.history_with_submit_proof(
-            expected, config_revision, before, limit, cancellation,
-        ).await;
+        let result = self
+            .history
+            .history_with_submit_proof(expected, config_revision, before, limit, cancellation)
+            .await;
         let (history, proof) = match result {
             Ok(page) => page,
             Err(error) => {
@@ -247,9 +258,11 @@ impl AssistantConversationConnection {
         if channel.require_target(expected).is_err() {
             return Err(AssistantSubmissionError::Unavailable);
         }
-        let Some(proof) = self.proof.as_ref().filter(|proof| {
-            proof.matches(expected, config_revision) && proof.live()
-        }) else {
+        let Some(proof) = self
+            .proof
+            .as_ref()
+            .filter(|proof| proof.matches(expected, config_revision) && proof.live())
+        else {
             return Err(AssistantSubmissionError::HistoryRequired);
         };
         let request = AssistantSubmitRequest {
@@ -259,7 +272,9 @@ impl AssistantConversationConnection {
             request_id: SessionId::new().as_str().to_owned(),
             text: text.to_owned(),
         };
-        request.validate().map_err(|_| AssistantSubmissionError::InvalidMessage)?;
+        request
+            .validate()
+            .map_err(|_| AssistantSubmissionError::InvalidMessage)?;
         let receipt = AssistantSubmitReceiptHandle::new(
             channel.receipt_source().clone(),
             expected.clone(),
@@ -298,7 +313,10 @@ impl AssistantConversationConnection {
         }
         self.proof = None;
 
-        let mut attempt = SubmissionAttempt { channel, valid_reply: false };
+        let mut attempt = SubmissionAttempt {
+            channel,
+            valid_reply: false,
+        };
         let result: Result<AssistantSubmitReply, PortError> = tokio::select! {
             biased;
             () = intent.receipt.retired() => return Ok(AssistantSubmitOutcome::RefreshRequired),
@@ -309,7 +327,10 @@ impl AssistantConversationConnection {
         let reply = match result {
             Ok(reply) => reply,
             Err(error) => {
-                if matches!(error, PortError::Denied(_) | PortError::Revoked | PortError::NotFound) {
+                if matches!(
+                    error,
+                    PortError::Denied(_) | PortError::Revoked | PortError::NotFound
+                ) {
                     intent.receipt.purge();
                 }
                 return Ok(AssistantSubmitOutcome::RefreshRequired);
@@ -411,8 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn submit_consumes_one_exact_proof_and_retires_on_uncorrelated_reply()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         exercise_conversation(true).await
     }
 
@@ -433,11 +453,17 @@ mod tests {
         let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let peer = tokio::spawn(async move {
             let limits = WsLimits::default();
-            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
-            let Inbound::Request(hello) = decode(hello, &limits).map_err(|_| "decode hello")? else {
+            let hello = server
+                .next()
+                .await
+                .ok_or("missing hello")?
+                .map_err(|_| "read hello")?;
+            let Inbound::Request(hello) = decode(hello, &limits).map_err(|_| "decode hello")?
+            else {
                 return Err("expected hello");
             };
-            let params: HelloParams = serde_json::from_value(hello.params).map_err(|_| "hello params")?;
+            let params: HelloParams =
+                serde_json::from_value(hello.params).map_err(|_| "hello params")?;
             assert_eq!(hello.method, METHOD_SESSION_HELLO);
             assert_eq!(
                 params.features.as_slice(),
@@ -455,7 +481,10 @@ mod tests {
                 host_epoch: 1,
                 granted: ClientCaps::OBSERVE,
             };
-            assert!(!crate::assistant_presentation::negotiated(&ack, &connect_options()));
+            assert!(!crate::assistant_presentation::negotiated(
+                &ack,
+                &connect_options()
+            ));
             ack.features.push(ASSISTANT_SUBMIT_FEATURE.into());
             ack.granted = SUBMIT_CAPS;
             // The original pair is sufficient, but history alone is not.
@@ -471,17 +500,25 @@ mod tests {
                 ));
             }
             let reply = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "ack")?);
-            server.send(encode_response(&reply).map_err(|_| "encode hello ack")?)
-                .await.map_err(|_| "send hello ack")?;
+            server
+                .send(encode_response(&reply).map_err(|_| "encode hello ack")?)
+                .await
+                .map_err(|_| "send hello ack")?;
 
             for attempt in 0..3 {
-                let raw = server.next().await.ok_or("no history request")?.map_err(|_| "read request")?;
-                let Inbound::Request(request) = decode(raw, &limits).map_err(|_| "decode request")? else {
+                let raw = server
+                    .next()
+                    .await
+                    .ok_or("no history request")?
+                    .map_err(|_| "read request")?;
+                let Inbound::Request(request) =
+                    decode(raw, &limits).map_err(|_| "decode request")?
+                else {
                     return Err("expected history request");
                 };
                 assert_eq!(request.method, METHOD_ASSISTANT_HISTORY);
-                let query: AssistantHistoryRequest = serde_json::from_value(request.params)
-                    .map_err(|_| "history params")?;
+                let query: AssistantHistoryRequest =
+                    serde_json::from_value(request.params).map_err(|_| "history params")?;
                 assert!(query.before.is_none());
                 assert_eq!(query.config_revision, revision);
                 let proof = AssistantSubmitProof::from_opaque_digest(ContentDigest::of(&[attempt]));
@@ -497,9 +534,12 @@ mod tests {
                     next: None,
                     submit_proof: Some(proof),
                 };
-                let reply = ok_response(request.id, serde_json::to_value(page).map_err(|_| "page")?);
-                server.send(encode_response(&reply).map_err(|_| "response")?)
-                    .await.map_err(|_| "send history page")?;
+                let reply =
+                    ok_response(request.id, serde_json::to_value(page).map_err(|_| "page")?);
+                server
+                    .send(encode_response(&reply).map_err(|_| "response")?)
+                    .await
+                    .map_err(|_| "send history page")?;
 
                 // A legacy peer must see submit immediately after the truncated page.
                 if acknowledge_parts && attempt == 0 {
@@ -538,13 +578,19 @@ mod tests {
                         .map_err(|_| "send part")?;
                 }
 
-                let raw = server.next().await.ok_or("no submit request")?.map_err(|_| "read request")?;
-                let Inbound::Request(request) = decode(raw, &limits).map_err(|_| "decode request")? else {
+                let raw = server
+                    .next()
+                    .await
+                    .ok_or("no submit request")?
+                    .map_err(|_| "read request")?;
+                let Inbound::Request(request) =
+                    decode(raw, &limits).map_err(|_| "decode request")?
+                else {
                     return Err("expected submit request");
                 };
                 assert_eq!(request.method, METHOD_ASSISTANT_SUBMIT);
-                let submit: AssistantSubmitRequest = serde_json::from_value(request.params)
-                    .map_err(|_| "submit params")?;
+                let submit: AssistantSubmitRequest =
+                    serde_json::from_value(request.params).map_err(|_| "submit params")?;
                 assert!(submit.proof == proof);
                 assert_eq!(submit.config_revision, revision);
                 assert_eq!(submit.instance_id.as_str(), "assistant-1");
@@ -558,12 +604,21 @@ mod tests {
                     }
                 };
                 let reply = AssistantSubmitReply {
-                    request_id: if attempt == 2 { "another-request".to_owned() } else { submit.request_id },
+                    request_id: if attempt == 2 {
+                        "another-request".to_owned()
+                    } else {
+                        submit.request_id
+                    },
                     outcome,
                 };
-                let reply = ok_response(request.id, serde_json::to_value(reply).map_err(|_| "reply")?);
-                server.send(encode_response(&reply).map_err(|_| "response")?)
-                    .await.map_err(|_| "send submit reply")?;
+                let reply = ok_response(
+                    request.id,
+                    serde_json::to_value(reply).map_err(|_| "reply")?,
+                );
+                server
+                    .send(encode_response(&reply).map_err(|_| "response")?)
+                    .await
+                    .map_err(|_| "send submit reply")?;
             }
             held.await.map_err(|_| "client fixture ended")?;
             Ok::<_, &'static str>(())
@@ -577,7 +632,10 @@ mod tests {
             &remote, &options
         ));
         let channel = crate::AssistantPresentationConnection::new(
-            remote, node, [2; 32], crate::assistant_submit_receipt::AssistantReceiptSource::fixture(),
+            remote,
+            node,
+            [2; 32],
+            crate::assistant_submit_receipt::AssistantReceiptSource::fixture(),
         );
         assert!(channel.has_feature(ASSISTANT_HISTORY_FEATURE));
         assert!(channel.has_feature(ASSISTANT_SUBMIT_FEATURE));
@@ -585,10 +643,13 @@ mod tests {
             channel.has_feature(ASSISTANT_HISTORY_PART_FEATURE),
             acknowledge_parts
         );
-        let mut conversation = AssistantConversationConnection::new(AssistantHistoryConnection::new(channel));
+        let mut conversation =
+            AssistantConversationConnection::new(AssistantHistoryConnection::new(channel));
         let cancellation = ConnectCancellation::new();
         assert!(matches!(
-            conversation.submit(&expected, revision, "Hello", &cancellation).await,
+            conversation
+                .submit(&expected, revision, "Hello", &cancellation)
+                .await,
             Err(AssistantSubmissionError::HistoryRequired)
         ));
         let page: crate::AssistantConversationPageWithParts = conversation
@@ -607,7 +668,9 @@ mod tests {
         );
         assert!(message.text.bytes().all(|byte| byte == b'a'));
         assert!(matches!(
-            conversation.submit(&expected, revision, "", &cancellation).await,
+            conversation
+                .submit(&expected, revision, "", &cancellation)
+                .await,
             Err(AssistantSubmissionError::InvalidMessage)
         ));
         assert!(conversation.can_submit());
@@ -650,7 +713,9 @@ mod tests {
         assert!(receipt.export_owner_work_reference().is_err());
         assert!(!conversation.can_submit());
         assert!(matches!(
-            conversation.submit(&expected, revision, "Hello", &cancellation).await,
+            conversation
+                .submit(&expected, revision, "Hello", &cancellation)
+                .await,
             Err(AssistantSubmissionError::HistoryRequired)
         ));
         let AssistantConversationPage {
@@ -670,10 +735,14 @@ mod tests {
         assert!(!receipt.has_owner_work_reference());
         assert!(!conversation.can_submit());
         assert!(matches!(
-            conversation.submit(&expected, revision, "Hello", &cancellation).await,
+            conversation
+                .submit(&expected, revision, "Hello", &cancellation)
+                .await,
             Err(AssistantSubmissionError::HistoryRequired)
         ));
-        let page = conversation.history(&expected, revision, None, NonZeroU16::MIN, &cancellation).await?;
+        let page = conversation
+            .history(&expected, revision, None, NonZeroU16::MIN, &cancellation)
+            .await?;
         assert!(page.can_submit);
         let intent = conversation.prepare_submit(&expected, revision, "Hello")?;
         let receipt = intent.receipt_handle();
@@ -683,7 +752,12 @@ mod tests {
         ));
         assert!(receipt.export_owner_work_reference().is_err());
         assert!(!conversation.can_submit());
-        assert!(conversation.history(&expected, revision, None, NonZeroU16::MIN, &cancellation).await.is_err());
+        assert!(
+            conversation
+                .history(&expected, revision, None, NonZeroU16::MIN, &cancellation)
+                .await
+                .is_err()
+        );
         finish.send(()).map_err(|_| "server fixture ended")?;
         peer.await??;
         Ok(())
