@@ -60,7 +60,17 @@ internal class DodPushRegistration(
 
     init {
         jobs.launch {
+            var selected: SavedSessionProfile? = null
             states.map { it.profileCatalog.active to DodWakeVisit.of(it) }.distinctUntilChanged().collect { (row, visit) ->
+                // Removing the final profile offline does not pass through
+                // disconnect(). Fence old reads even when both visits are null.
+                if (selected != null && selected != row) {
+                    ++epoch
+                    expiry?.cancel()
+                    cancelDodWake(context)
+                    mutable.value = DodWakeStatus()
+                }
+                selected = row
                 if (row == null) return@collect
                 reconcile(visit, inspect = false)
             }
@@ -80,6 +90,7 @@ internal class DodPushRegistration(
         expiry = jobs.launch {
             delay((grant.expires - dodWakeNow()).coerceAtLeast(0L) * 1000L)
             if (mutable.value.grant == grant) {
+                dodWakeSuppressed = true
                 cancelDodWake(context)
                 mutable.value = mutable.value.copy(grant = null, offer = null, error = R.string.dod_wake_expired)
             }
@@ -123,7 +134,8 @@ internal class DodPushRegistration(
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
                     if (current(visit, ticket)) {
-                        if (error is MobileException.Denied || error is MobileException.Revoked) {
+                        if (mutable.value.grant != null &&
+                            (error is MobileException.Denied || error is MobileException.Revoked)) {
                             retire()
                         }
                         mutable.value = mutable.value.copy(offer = null, error = R.string.dod_wake_unavailable)
@@ -174,7 +186,8 @@ internal class DodPushRegistration(
             else row != null && row.grant == previous && row.rotate && previous.matches(key, offer, dodWakeNow())
         }
 
-        if (!disk { admitted() }) return
+        check(disk { admitted() })
+        val tokenEpoch = dodWakeTokenEpoch.get()
         val result = withContext(Dispatchers.IO) {
             // Before any provider access, recheck the grant shown to the user.
             check(bound() && native.dodWakeInspect(visit.scope.link) == offer && bound())
@@ -182,24 +195,30 @@ internal class DodPushRegistration(
             check(validDodWakeToken(token) && disk { admitted() } && bound())
             native.dodWakeRegister(visit.scope.link, offer.revision, offer.authority, token)
         }
-        var accepted = false
+        var accepted: DodWakeConsent? = null
         try {
             val grant = checkNotNull(DodWakeGrant.accepted(key, offer, result, dodWakeNow(), previous))
             accepted = disk {
-                if (!admitted()) return@disk false
-                val next = if (previous == null) DodWakeConsent(grant)
-                else checkNotNull(readDodWake()).copy(grant = grant, rotate = false, notice = null)
+                if (!admitted()) return@disk null
+                val rotate = dodWakeTokenEpoch.get() != tokenEpoch
+                val next = if (previous == null) DodWakeConsent(grant, rotate = rotate)
+                else checkNotNull(readDodWake()).copy(grant = grant, rotate = rotate, notice = null)
                 writeDodWake(next)
-                true
+                if (!bound()) {
+                    clearDodWake()
+                    return@disk null
+                }
+                next
             }
-            if (accepted && current(visit, ticket)) {
+            if (accepted != null && current(visit, ticket)) {
                 dodWakeSuppressed = false
-                mutable.value = DodWakeStatus(visit, grant, result)
+                mutable.value = DodWakeStatus(visit, grant, result, rotating = accepted.rotate)
                 scheduleExpiry(grant)
+                if (accepted.rotate) reconcile(visit, inspect = false)
             }
         } finally {
             // A late response cannot resurrect a disabled or replaced enrollment.
-            if (!accepted && result.authority == offer.authority && result.revision > offer.revision) {
+            if (accepted == null && result.authority == offer.authority && result.revision > offer.revision) {
                 withdraw(native, visit.scope.link, result.revision, result.authority)
             }
         }
@@ -233,7 +252,9 @@ internal class DodPushRegistration(
                     if (issue == null) issue = R.string.dod_wake_unconfirmed
                 }
             }
-            if (ticket == epoch) mutable.value = DodWakeStatus(error = issue)
+            if (ticket == epoch) mutable.value = DodWakeStatus(
+                grant = previous.takeIf { issue == R.string.dod_alert_save_failed }, error = issue,
+            )
         }
     }
 
@@ -246,7 +267,11 @@ internal class DodPushRegistration(
         }
 
     /** Only the private, unlocked activity can consume a locally minted nonce. */
-    suspend fun open(link: String?, visit: DodWakeVisit): DodWakeGrant? {
+    suspend fun open(link: String?, visit: DodWakeVisit): DodWakeGrant? = changes.withLock {
+        openCurrent(link, visit)
+    }
+
+    private suspend fun openCurrent(link: String?, visit: DodWakeVisit): DodWakeGrant? {
         val native = core() ?: return null
         val ticket = epoch
         if (!current(visit, ticket) || dodWakeSuppressed) return null
@@ -257,12 +282,16 @@ internal class DodPushRegistration(
                 writeDodWake(next)
                 next.grant
             } ?: return null
+            if (!current(visit, ticket) || core() !== native) return null
             val remote = withContext(Dispatchers.IO) { native.dodWakeInspect(visit.scope.link) }
-            grant.takeIf {
-                current(visit, ticket) && core() === native && grant.matches(visit.key.key(), remote, dodWakeNow())
+            if (!current(visit, ticket) || core() !== native) return null
+            if (grant.matches(visit.key.key(), remote, dodWakeNow())) grant else {
+                retire()
+                null
             }
         } catch (error: Exception) {
             if (error is CancellationException) throw error
+            if (current(visit, ticket) && (error is MobileException.Denied || error is MobileException.Revoked)) retire()
             null
         }
     }

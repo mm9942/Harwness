@@ -134,6 +134,35 @@ async fn link_retirement_suppresses_dispatch_and_late_replies() {
 }
 
 #[tokio::test]
+async fn token_rotation_cannot_extend_the_approved_expiry() {
+    let expires = jiff::Timestamp::now().as_second() + 600;
+    for changed in [false, true] {
+        let result = exchange(
+            registration(),
+            || Ok(()),
+            |request| {
+                let inspecting = matches!(request, WakeRequest::Inspect);
+                let end = if !inspecting && changed {
+                    expires + 60
+                } else {
+                    expires
+                };
+                ready(Ok(WakeReply {
+                    expires_unix: Some(end),
+                    ..slot(if inspecting { 3 } else { 4 })
+                }))
+            },
+        )
+        .await;
+        if changed {
+            assert!(matches!(result, Err(MobileError::Ambiguous { .. })));
+        } else {
+            assert!(matches!(result, Ok(reply) if reply.expires_unix == Some(expires)));
+        }
+    }
+}
+
+#[tokio::test]
 async fn unconfirmed_writes_are_never_replayed_or_echoed() {
     let calls = Cell::new(0);
     let result = exchange(

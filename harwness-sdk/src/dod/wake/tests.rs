@@ -107,6 +107,7 @@ async fn bearer_is_sent_once_only_after_exact_same_visit_inspection() -> TestRes
     let expiry = jiff::Timestamp::now().as_second() + 60;
     let reply = exchange(
         register(),
+        Some(&slot(5)),
         || Ok(()),
         |request| {
             calls += 1;
@@ -150,6 +151,10 @@ async fn concurrent_rotation_or_grant_change_keeps_token_local() {
     for current in [
         slot(6),
         WakeReply {
+            expires_unix: Some(jiff::Timestamp::now().as_second() + 600),
+            ..slot(5)
+        },
+        WakeReply {
             authority: "cd".repeat(32),
             ..slot(5)
         },
@@ -157,6 +162,7 @@ async fn concurrent_rotation_or_grant_change_keeps_token_local() {
         let mut calls = 0;
         let result = exchange(
             register(),
+            Some(&slot(5)),
             || Ok(()),
             |request| {
                 calls += 1;
@@ -175,6 +181,7 @@ async fn connection_loss_after_a_write_requires_fresh_inspection() {
     let calls = Cell::new(0);
     let result = exchange(
         register(),
+        Some(&slot(5)),
         || {
             if calls.get() == 2 {
                 Err(DodError::Retired)

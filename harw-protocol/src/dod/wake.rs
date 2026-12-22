@@ -115,7 +115,11 @@ impl WakeReply {
     /// Validate a mutation against the inspection on this same visit, after
     /// the request bearer has been consumed. An active lease can rotate its
     /// token only within the originally approved lifetime.
-    pub fn validate_change_after(&self, inspected: &Self, registering: bool) -> Result<(), PortError> {
+    pub fn validate_change_after(
+        &self,
+        inspected: &Self,
+        registering: bool,
+    ) -> Result<(), PortError> {
         let now = jiff::Timestamp::now().as_second();
         inspected.validate_at(&WakeRequest::Inspect, now)?;
         self.validate_at(&WakeRequest::Inspect, now)?;

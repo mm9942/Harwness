@@ -8,7 +8,11 @@ use harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN;
 use harw_session_host::{
     HostConfig, approvals::MemoryApprovals, record::RecordStore, replay::MemoryTranscripts,
 };
-use std::{ffi::OsString, fs, os::unix::{ffi::OsStringExt as _, fs::symlink}};
+use std::{
+    ffi::OsString,
+    fs,
+    os::unix::{ffi::OsStringExt as _, fs::symlink},
+};
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MEMBERS: &str = "user-device-membership-v1.json";
@@ -20,9 +24,13 @@ fn grant() -> String {
     format!("tenant phone endpoint {}", ContentDigest::of(&PHONE))
 }
 
+fn read_grant() -> Test<DodReadGrant> {
+    DodReadGrant::parse(&grant()).ok_or_else(|| "grant".into())
+}
+
 fn settings(directory: &Path) -> Test<Settings> {
     Ok(Settings {
-        grant: DodReadGrant::parse(&grant()).ok_or("grant")?,
+        grant: read_grant()?,
         directory: directory.to_owned(),
         revision: ContentDigest::of(b"operator revision"),
     })
@@ -45,7 +53,7 @@ fn opt_in_requires_the_complete_tuple_and_exact_read_grant() -> Test {
             0 | 8 => assert!(parsed?.is_none()),
             15 => {
                 let enabled = parsed?.ok_or("opt-in")?;
-                assert!(enabled.grant.same_scope(&settings(Path::new("/"))?.grant));
+                assert!(enabled.grant.same_scope(&read_grant()?));
                 assert_eq!(enabled.directory, Path::new("/var/lib/wake"));
                 assert_eq!(enabled.revision.to_string(), "ab".repeat(32));
             }
@@ -58,18 +66,30 @@ fn opt_in_requires_the_complete_tuple_and_exact_read_grant() -> Test {
         (READ, grant().replace("tenant", "foreign").into()),
         (READ, grant().replace("phone", "other").into()),
         (READ, grant().replace("endpoint", "peer").into()),
-        (READ, format!("tenant phone endpoint {}", "bb".repeat(32)).into()),
+        (
+            READ,
+            format!("tenant phone endpoint {}", "bb".repeat(32)).into(),
+        ),
         (REVISION, "00".repeat(32).into()),
         (REVISION, "AB".repeat(32).into()),
         (REVISION, "ab".repeat(31).into()),
         (DIRECTORY, "relative".into()),
     ];
     for (field, invalid) in bad {
-        assert!(Settings::parse(|name| {
-            vars.iter().find(|(key, _)| *key == name).map(|(_, original)| {
-                if field == name { invalid.clone() } else { original.clone() }
+        assert!(
+            Settings::parse(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, original)| {
+                        if field == name {
+                            invalid.clone()
+                        } else {
+                            original.clone()
+                        }
+                    })
             })
-        }).is_err());
+            .is_err()
+        );
     }
     Ok(())
 }
@@ -78,18 +98,31 @@ fn opt_in_requires_the_complete_tuple_and_exact_read_grant() -> Test {
 fn custody_must_be_disjoint_from_profiles_state_and_workspace() -> Test {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    let config = RemoteServeConfig::new(&root.join("state"), &root.join("home"), &root.join("work"));
+    let config =
+        RemoteServeConfig::new(&root.join("state"), &root.join("home"), &root.join("work"));
     let separate = root.join("custody");
     private_dir(&separate)?;
-    for base in [&config.home, &config.state_dir, &config.cwd] {
-        let child = base.join("custody");
-        private_dir(&child)?;
-        assert!(settings(base)?.check_location(&config).is_err());
-        assert!(settings(&child)?.check_location(&config).is_err());
+    let excluded = [&config.home, &config.state_dir, &config.cwd];
+    for base in excluded {
+        private_dir(&base.join("custody"))?;
     }
     settings(&separate)?.check_location(&config)?;
+    for base in excluded {
+        assert!(settings(base)?.check_location(&config).is_err());
+        assert!(
+            settings(&base.join("custody"))?
+                .check_location(&config)
+                .is_err()
+        );
+    }
     symlink(&separate, root.join("alias"))?;
-    for path in [PathBuf::from("/"), root.clone(), root.join("missing"), root.join("alias"), root.join("home/../custody")] {
+    for path in [
+        PathBuf::from("/"),
+        root.clone(),
+        root.join("missing"),
+        root.join("alias"),
+        root.join("home/../custody"),
+    ] {
         assert!(settings(&path)?.check_location(&config).is_err());
     }
     Ok(())
@@ -103,14 +136,20 @@ struct Fixture {
 
 impl Fixture {
     fn new(root: &Path) -> Test<Self> {
+        let root = root.canonicalize()?;
         let home = root.join("home");
         let remote = remote_state_dir(&home)?;
         private_dir(&remote)?;
-        let mut config = RemoteServeConfig::new(remote.parent().ok_or("state")?, &home, root);
+        let cwd = root.join("work");
+        private_dir(&cwd)?;
+        let mut config = RemoteServeConfig::new(remote.parent().ok_or("state")?, &home, &cwd);
         let pins = format!("endpoint|{}\n", data_encoding::HEXLOWER.encode(&PHONE));
         fixture_key(&remote.join(PEERS_FILE), pins.as_bytes())?;
         config.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
-        fixture_key(&remote.join(REGISTRY_FILE), b"endpoint|phone|tenant|owner|active|Test\n")?;
+        fixture_key(
+            &remote.join(REGISTRY_FILE),
+            b"endpoint|phone|tenant|owner|active|Test\n",
+        )?;
         fixture_key(&remote.join(LOCK), b"")?;
         let members = serde_json::json!({
             "version": 1, "revision": 1, "bindings": [{
@@ -123,14 +162,22 @@ impl Fixture {
         fixture_key(&remote.join(MEMBERS), &serde_json::to_vec(&members)?)?;
         // Keep the host epoch independent when replacing just the enrollment directory.
         let host = SessionHost::open(
-            HostConfig::new(root.join("host")), Arc::new(NoopDriver),
-            Arc::new(MemoryTranscripts::new()), Arc::new(MemoryApprovals::new()),
+            HostConfig::new(root.join("host")),
+            Arc::new(NoopDriver),
+            Arc::new(MemoryTranscripts::new()),
+            Arc::new(MemoryApprovals::new()),
         )?;
         host.install_user_memberships(Arc::new(Registry::open(remote)?))?;
-        let directory = root.join("custody");
-        host.install_dod_read(settings(&directory)?.grant, Arc::new(|_, _| Err(PortError::Revoked)))?;
-        host.install_dod_wake(settings(&directory)?.grant, Arc::new(|_, _, _| Err(PortError::Revoked)))?;
-        Ok(Self { config, settings: settings(&directory)?, host })
+        let settings = settings(&root.join("custody"))?;
+        private_dir(&settings.directory)?;
+        settings.check_location(&config)?;
+        host.install_dod_read(read_grant()?, Arc::new(|_, _| Err(PortError::Revoked)))?;
+        host.install_dod_wake(read_grant()?, Arc::new(|_, _, _| Err(PortError::Revoked)))?;
+        Ok(Self {
+            config,
+            settings,
+            host,
+        })
     }
 
     fn open(&self) -> Test<Policy> {
@@ -139,7 +186,7 @@ impl Fixture {
     }
 
     fn assert_effect(&self, policy: &Policy, allowed: bool) {
-        let mut calls = 0;
+        let mut calls = 0usize;
         let result = policy.with_owner(&self.host, &mut || {
             calls += 1;
             Ok(())
@@ -149,8 +196,8 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
-async fn binding_tracks_service_identity_epoch_and_operator_revision() -> Test {
+#[test]
+fn binding_tracks_service_identity_epoch_and_operator_revision() -> Test {
     let temp = tempfile::tempdir()?;
     let fx = Fixture::new(temp.path())?;
     let policy = fx.open()?;
@@ -176,13 +223,14 @@ async fn binding_tracks_service_identity_epoch_and_operator_revision() -> Test {
     Ok(())
 }
 
-#[tokio::test]
-async fn identical_replacements_and_a_directory_swap_retire_consent() -> Test {
+#[test]
+fn identical_replacements_and_a_directory_swap_retire_consent() -> Test {
     let temp = tempfile::tempdir()?;
     let fx = Fixture::new(temp.path())?;
     let remote = fx.config.remote_dir();
     let node = NodeId::try_from_str("gateway")?;
-    let bind = |policy: &Policy| policy.binding(fx.settings.revision, &node, &GATEWAY, fx.host.epoch());
+    let bind =
+        |policy: &Policy| policy.binding(fx.settings.revision, &node, &GATEWAY, fx.host.epoch());
     for file in [REGISTRY_FILE, PEERS_FILE, MEMBERS] {
         let prior = fx.open()?;
         fx.assert_effect(&prior, true);
@@ -195,6 +243,7 @@ async fn identical_replacements_and_a_directory_swap_retire_consent() -> Test {
         assert_ne!(old, bind(&fx.open()?)?);
     }
     let prior = fx.open()?;
+    let old = bind(&prior)?;
     let moved = temp.path().join("moved");
     fs::rename(&remote, &moved)?;
     private_dir(&remote)?;
@@ -203,12 +252,34 @@ async fn identical_replacements_and_a_directory_swap_retire_consent() -> Test {
     }
     assert!(!prior.same_enrollment());
     fx.assert_effect(&prior, false);
-    assert_ne!(bind(&prior)?, bind(&fx.open()?)?);
+    assert_ne!(old, bind(&fx.open()?)?);
     Ok(())
 }
 
-#[tokio::test]
-async fn demotion_restoration_and_live_revocation_fence_the_effect() -> Test {
+#[test]
+fn membership_revocation_and_pin_mismatch_block_new_and_existing_authority() -> Test {
+    let temp = tempfile::tempdir()?;
+    let mut fx = Fixture::new(temp.path())?;
+    let original = fx.open()?;
+    fx.settings.grant = DodReadGrant::parse(&format!(
+        "tenant phone endpoint {}",
+        ContentDigest::of(&GATEWAY)
+    ))
+    .ok_or("different pin")?;
+    assert!(fx.open().is_err());
+    fx.settings.grant = read_grant()?;
+    let path = fx.config.remote_dir().join(MEMBERS);
+    let mut members: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    members["revision"] = 2.into();
+    members["bindings"][0]["revoked_revision"] = 2.into();
+    fs::write(path, serde_json::to_vec(&members)?)?;
+    fx.assert_effect(&original, false);
+    assert!(fx.open().is_err());
+    Ok(())
+}
+
+#[test]
+fn demotion_restoration_and_live_revocation_fence_the_effect() -> Test {
     let temp = tempfile::tempdir()?;
     let fx = Fixture::new(temp.path())?;
     let policy = fx.open()?;

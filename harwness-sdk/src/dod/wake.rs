@@ -106,7 +106,9 @@ impl DodClient {
         if self.stop.is_cancelled() {
             return Err(DodError::Retired);
         }
-        if expected.is_some_and(|seen| seen.visit != self.visit) {
+        if expected.is_some_and(|seen| {
+            seen.visit != self.visit || seen.reply.validate_for(&WakeRequest::Inspect).is_err()
+        }) {
             return Err(DodError::Stale);
         }
         let Carrier::Managed(owner) = &self.carrier else {
@@ -169,9 +171,12 @@ impl DodClient {
                 Ok(())
             }
         };
-        let reply = exchange(request, current, |query| {
-            self.rpc(&port, port.dod_wake(query))
-        })
+        let reply = exchange(
+            request,
+            expected.map(|seen| &seen.reply),
+            current,
+            |query| self.rpc(&port, port.dod_wake(query)),
+        )
         .await?;
         Ok(DodWakeState {
             visit: self.visit.clone(),
@@ -185,6 +190,7 @@ impl DodClient {
 // Inspect on that same socket confirms the caller's authority and revision.
 async fn exchange<F>(
     request: GuardedWakeRequest,
+    expected: Option<&WakeReply>,
     current: impl Fn() -> Result<(), DodError>,
     mut call: impl FnMut(WakeRequest) -> F,
 ) -> Result<WakeReply, DodError>
@@ -200,7 +206,7 @@ where
     if matches!(request.query(), WakeRequest::Inspect) {
         return Ok(inspected);
     }
-    if !request.query().matches_inspection(&inspected) {
+    if expected != Some(&inspected) || !request.query().matches_inspection(&inspected) {
         return Err(DodError::Stale);
     }
     current()?;
@@ -209,7 +215,9 @@ where
     let registering = matches!(request.query(), WakeRequest::Register { .. });
     let result = call(request.into_inner()).await;
     match (current(), result) {
-        (Ok(()), Ok(reply)) if reply.validate_change_after(&inspected, registering).is_ok() => Ok(reply),
+        (Ok(()), Ok(reply)) if reply.validate_change_after(&inspected, registering).is_ok() => {
+            Ok(reply)
+        }
         (Ok(()), Err(error @ (DodError::Denied | DodError::Busy))) => Err(error),
         (Err(DodError::PeerRevoked), _) | (_, Err(DodError::PeerRevoked)) => {
             Err(DodError::PeerRevoked)

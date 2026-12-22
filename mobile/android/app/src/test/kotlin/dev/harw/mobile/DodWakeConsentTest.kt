@@ -7,7 +7,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.harw_mobile_ffi.ConnectionPhase
+import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobileDodWakeState
+import uniffi.harw_mobile_ffi.ServerProfile
 
 /** Local value tests only. No Firebase initialization, credentials or sends. */
 class DodWakeConsentTest {
@@ -18,6 +21,29 @@ class DodWakeConsentTest {
     private val grant = checkNotNull(DodWakeGrant.accepted(key, offer, reply, 100L))
     private val hint = "ab".repeat(32)
     private val payload = mapOf("type" to "dod_wake", "version" to "1", "hint" to hint)
+
+    @Test
+    fun onlyTheSamePinnedActiveLinkAndProfileVisitCanUseAConsentPrompt() {
+        val profile = ServerProfile(1u, "Node", "127.0.0.1:7410", "node", "abcd", onion = "test.onion")
+        val row = SavedSessionProfile("profile", "{}")
+        val active = WorkspaceState(
+            profile = profile, profileCatalog = SessionProfileCatalog(listOf(row), row.id),
+            deviceNodeId = "phone", generation = 7L, dodLinkGeneration = 35uL, setupPending = false,
+            phase = ConnectionPhase.CONNECTED, activeRoute = ConnectionRoute.ONION,
+        )
+        val visit = checkNotNull(DodWakeVisit.of(active))
+        for (invalid in listOf(
+            active.copy(generation = null), active.copy(dodLinkGeneration = null),
+            active.copy(profileCatalog = SessionProfileCatalog()), active.copy(profile = profile.copy(onion = null)),
+            active.copy(deviceNodeId = null), active.copy(activeRoute = null), active.copy(local = true),
+            active.copy(setupPending = true), active.copy(stopping = true), active.copy(forgetting = true),
+            active.copy(phase = ConnectionPhase.DISCONNECTED), active.copy(phase = ConnectionPhase.REVOKED),
+        )) assertNull(DodWakeVisit.of(invalid))
+        for (changed in listOf(
+            active.copy(generation = 8L), active.copy(dodLinkGeneration = 36uL), active.copy(sessionResetEpoch = 1L),
+            active.copy(deviceNodeId = "other"), active.copy(profile = profile.copy(serverPublicKeyHex = "efab")),
+        )) assertNotEquals(visit, DodWakeVisit.of(changed))
+    }
 
     @Test
     fun onlyADataOnlyDeviceMessageFromTheConfiguredSenderIsAdmitted() {

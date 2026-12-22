@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.app.NotificationCompat
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -16,6 +17,9 @@ private const val WakeNotification = 1106
 
 /** Close the short gap between a UI opt-out and durable local erasure. */
 @Volatile internal var dodWakeSuppressed = false
+// A callback may race both the initial SDK token request and a rotation. Count
+// changes in process without retaining a token or a fingerprint of a token.
+internal val dodWakeTokenEpoch = AtomicLong()
 
 internal fun cancelDodWake(context: Context) {
     runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(WakeNotification) }
@@ -46,10 +50,13 @@ private fun updateDodWake(context: Context, operation: DeviceStore.(DodWakeConse
         }
     }.getOrDefault(false)
 
-internal fun markDodWakeRotation(context: Context) = updateDodWake(context) { saved, _ ->
-    cancelDodWake(context)
-    writeDodWake(saved.copy(rotate = true, notice = null))
-    true
+internal fun markDodWakeRotation(context: Context): Boolean {
+    dodWakeTokenEpoch.incrementAndGet()
+    return updateDodWake(context) { saved, _ ->
+        cancelDodWake(context)
+        writeDodWake(saved.copy(rotate = true, notice = null))
+        true
+    }
 }
 
 internal fun receiveDodWake(context: Context, hint: String) {

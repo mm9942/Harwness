@@ -77,7 +77,11 @@ impl Settings {
             .directory
             .canonicalize()
             .map_err(|_| PortError::Revoked)?;
-        if path != self.directory || path.parent().is_none() {
+        if path != self.directory
+            || path.parent().is_none()
+            || path.starts_with("/var/lib/harw-dod")
+            || path.starts_with("/var/lib/harw-dod-watch")
+        {
             return Err(PortError::Revoked);
         }
         // Never put this short-lived custody in a profile, its backup set,

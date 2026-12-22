@@ -194,11 +194,13 @@ impl Store {
         let at = now();
         if slot.state.expire(at)? {
             // A write observed before expiry cannot resurrect that lease.
+            // Its unverified expectation cannot authorize any mutation.
+            // Inspection and the periodic local sweep persist the tombstone.
+            if !matches!(&query.0, WakeRequest::Inspect) {
+                return Err(changed());
+            }
             slot.publish(authorize)?;
-            return match &query.0 {
-                WakeRequest::Inspect => Ok(slot.state.inspect()),
-                _ => Err(changed()),
-            };
+            return Ok(slot.state.inspect());
         }
         let mut reply = slot.state.inspect();
         if matches!(&query.0, WakeRequest::Inspect) {
