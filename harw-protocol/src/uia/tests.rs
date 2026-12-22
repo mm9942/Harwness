@@ -42,6 +42,7 @@ fn presentation() -> TestResult<AssistantPresentationSnapshot> {
 
 #[test]
 fn inbox_and_permissions_are_exact_and_read_acknowledgements_need_a_review() -> TestResult {
+    use crate::test_support::missing;
     use harw_types::ItemId;
 
     let view = presentation()?;
@@ -124,7 +125,7 @@ fn inbox_and_permissions_are_exact_and_read_acknowledgements_need_a_review() -> 
     reply.through = Some(ItemId::from_str("older"));
     assert!(reply.validate_for(&request).is_err());
     reply.through = request.through.clone();
-    reply.grant_revision = NonZeroU64::new(2).ok_or("revision")?;
+    reply.grant_revision = NonZeroU64::new(2).ok_or_else(missing("grant revision"))?;
     assert!(reply.validate_for(&request).is_err());
     Ok(())
 }

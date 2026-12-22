@@ -5369,8 +5369,8 @@ egress_allow_cidrs = []
                 .map_err(ctx("harw-dod-client reads the health document"))?
                 .ok_or(TestError::Missing("health document"))?;
             let ipc = report.ipc.ok_or(TestError::Missing("ipc counters"))?;
-            assert_eq!(ipc.decode_errors_total, 2);
-            assert_eq!(ipc.events_total, 0, "nothing decodable arrived");
+            assert_eq!(ipc.decode_errors_total, Some(2));
+            assert_eq!(ipc.events_total, Some(0), "nothing decodable arrived");
             Ok(())
         }
 

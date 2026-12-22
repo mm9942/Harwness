@@ -1372,10 +1372,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::fs;
-    use std::fs::File;
     use std::io::Write as _;
-    use std::os::fd::AsFd as _;
-    use std::os::unix::fs::MetadataExt as _;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

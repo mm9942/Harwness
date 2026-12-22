@@ -38,6 +38,7 @@ impl Fixture {
                 sensor: None,
                 basis: None,
                 target_digest: None,
+                process_digest: None,
             },
             path: CgroupId::try_from_str("harw.slice/job-1").map_err(ctx("cgroup"))?,
             now,

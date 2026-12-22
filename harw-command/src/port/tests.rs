@@ -377,8 +377,15 @@ impl Executor for AttestingExecutor {
     ) -> Result<harw_job_runtime::coordinator::StartedAttempt<Self::Identity>, harw_job::RuntimeError>
     {
         let started = self.inner.start(spec, ctx)?;
-        self.ledger
-            .record(ctx.attempt_id.as_str(), "/harw.slice".to_owned());
+        let observation = started
+            .identity
+            .as_ref()
+            .and_then(|identity| self.inner.observed_cgroup(ctx, identity));
+        self.ledger.record(
+            ctx.attempt_id.as_str(),
+            "/harw.slice".to_owned(),
+            observation,
+        );
         Ok(started)
     }
 
@@ -416,7 +423,7 @@ impl Executor for AttestingExecutor {
 async fn start_hands_over_the_attestation_of_its_own_attempt() -> TestResult {
     let root = dir("attestation-chain")?;
     let ledger = Arc::new(AttemptCgroups::default());
-    ledger.record("other-e1", "/other.slice".to_owned());
+    ledger.record("other-e1", "/other.slice".to_owned(), None);
     let inner = harw_job::LinuxExecutor::new(harw_job::LinuxExecutorOptions {
         new_session: true,
         ..harw_job::LinuxExecutorOptions::default()

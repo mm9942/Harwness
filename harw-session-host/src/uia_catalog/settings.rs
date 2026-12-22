@@ -42,8 +42,8 @@ impl PersonalUiaDeviceChoices {
             && self.approved.iter().enumerate().all(|(index, choice)| {
                 choice.validate().is_ok()
                     && !self.approved[..index].contains(choice)
-                    && ProviderId::try_from_str(&choice.provider).is_ok()
-                    && ModelId::try_from_str(&choice.model).is_ok()
+                    && ProviderId::try_from_str(choice.provider.as_str()).is_ok()
+                    && ModelId::try_from_str(choice.model.as_str()).is_ok()
                     && policy.destinations.contains_key(&choice.provider)
             })
     }
@@ -140,9 +140,9 @@ impl PersonalUiaRecord {
                 .and_then(|index| u8::try_from(index).ok())
                 .ok_or(HostError::NotFound)?;
             next.model_route = Some(PersonalUiaModelRoute {
-                provider: ProviderId::try_from_str(&change.choice.provider)
+                provider: ProviderId::try_from_str(change.choice.provider.as_str())
                     .map_err(|_| HostError::Revoked)?,
-                model: ModelId::try_from_str(&change.choice.model)
+                model: ModelId::try_from_str(change.choice.model.as_str())
                     .map_err(|_| HostError::Revoked)?,
             });
             next.config_revision = self

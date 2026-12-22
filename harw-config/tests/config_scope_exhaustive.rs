@@ -1146,6 +1146,8 @@ fn test_dod_section_fields_are_exhaustively_classified() {
         approve,
         // Vertraute Ebenen ja; Repo-Layer: nie übernommen (mit Diagnose).
         watch,
+        // Nur Home-Ebene und aktives Profil dürfen diese Rechte vergeben.
+        dispatch,
     } = harw_config::DodSection::default();
     assert!(kill_requires_human);
     assert!(auto_freeze);
@@ -1174,11 +1176,19 @@ fn test_dod_section_fields_are_exhaustively_classified() {
     let harw_config::DodWatchSection { mode, autoconnect } = watch;
     assert_eq!(mode, harw_config::DodWatchMode::Triage);
     assert!(autoconnect);
+    let harw_config::DodDispatchSection {
+        owner,
+        local_read,
+        local_answer,
+    } = dispatch;
+    assert!(!owner);
+    assert!(!local_read);
+    assert!(!local_answer);
 }
 
 /// PL-100 B15: weder ein nicht vertrauter Repo-Layer noch ein vertrauter
-/// Projekt-Layer setzt `[dod.triage]` oder schaltet `[dod.approve] tui_tty`
-/// ein; Home und Profil schon.
+/// Projekt-Layer setzt `[dod.triage]` oder `[dod.dispatch]` oder schaltet
+/// `[dod.approve] tui_tty` ein.
 #[test]
 fn test_dod_triage_and_approve_are_home_or_profile_only() -> TestResult {
     let home = tempfile::tempdir().map_err(ctx("Home-Layer anlegen"))?;
@@ -1188,15 +1198,16 @@ fn test_dod_triage_and_approve_are_home_or_profile_only() -> TestResult {
     let repo = tempfile::tempdir().map_err(ctx("Repo-Layer anlegen"))?;
     std::fs::write(
         home.path().join("config.toml"),
-        "[dod.triage]\nmodel = \"local/qwen2.5\"\n",
+        "[dod.triage]\nmodel = \"local/qwen2.5\"\n\n[dod.dispatch]\nowner = true\n",
     )
     .map_err(ctx("Home-config schreiben"))?;
     std::fs::write(
         profile.join("config.toml"),
-        "[dod.approve]\ntui_tty = false\n",
+        "[dod.approve]\ntui_tty = false\n\n[dod.dispatch]\nlocal_read = true\n",
     )
     .map_err(ctx("Profil-config schreiben"))?;
-    let hostile = "[dod.triage]\nmodel = \"evil/exfil\"\n\n[dod.approve]\ntui_tty = true\n";
+    let hostile = "[dod.triage]\nmodel = \"evil/exfil\"\n\n[dod.approve]\ntui_tty = true\n\n\
+                   [dod.dispatch]\nowner = false\nlocal_read = false\nlocal_answer = true\n";
     std::fs::write(project.path().join("config.toml"), hostile)
         .map_err(ctx("Projekt-config schreiben"))?;
     std::fs::write(repo.path().join("config.toml"), hostile)
@@ -1211,7 +1222,10 @@ fn test_dod_triage_and_approve_are_home_or_profile_only() -> TestResult {
         .map_err(ctx("Discovery"))?;
     assert_eq!(resolved.dod.triage.model.as_deref(), Some("local/qwen2.5"));
     assert!(!resolved.dod.approve.tui_tty);
-    for field in ["dod.triage", "dod.approve"] {
+    assert!(resolved.dod.dispatch.owner);
+    assert!(resolved.dod.dispatch.local_read);
+    assert!(!resolved.dod.dispatch.local_answer);
+    for field in ["dod.triage", "dod.approve", "dod.dispatch"] {
         assert_eq!(
             resolved
                 .scope_warnings

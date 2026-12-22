@@ -15,7 +15,8 @@ export type Change =
   | { kind: "select"; read: string[]; write: string | null }
   | { kind: "create"; source: string; fact: string; text: string }
   | { kind: "correct" | "edit_goal" | "edit_task"; handle: string; text: string }
-  | { kind: "forget" | "block_goal" | "block_task"; handle: string }
+  | { kind: "forget"; handle: string }
+  | { kind: "block_goal" | "block_task"; handle: string }
   | { kind: "revoke"; handle: string; right: Right };
 
 export type ManagementCommand =

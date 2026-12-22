@@ -591,13 +591,17 @@ async fn attached_output_reads_ready_bytes_without_a_broker_sweep() -> Test {
         TerminalOutput::Block(block) if block.offset == 0 && block.bytes == b"echo"
     ));
     assert!(matches!(terminal.output(4)?, TerminalOutput::Pending));
-    assert!(!watch.buffered.has_changed()?);
+    let buffered = watch
+        .buffered
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing buffered output watcher"))?;
+    assert!(!buffered.has_changed()?);
 
     // The sweep may read the next bytes before the socket task is scheduled.
     // The ring notification must still wake the watcher.
     shell.write_all(b"!")?;
     access.broker.sweep();
-    assert!(watch.buffered.has_changed()?);
+    assert!(buffered.has_changed()?);
     tokio::time::timeout(Duration::from_secs(1), watch.ready()).await?;
     assert!(matches!(
         terminal.output(4)?,

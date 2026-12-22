@@ -6,7 +6,7 @@ const SOURCE: &str = "https://docs.rs/example/";
 const NOW: Timestamp = Timestamp::UNIX_EPOCH;
 
 fn at(seconds: i64) -> Timestamp {
-    NOW.saturating_add(SignedDuration::from_secs(seconds))
+    NOW + SignedDuration::from_secs(seconds)
 }
 
 fn binding() -> Binding {
