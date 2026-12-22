@@ -786,6 +786,10 @@ fn chat_builder(inputs: &ChatRuntimeInputs, model: ModelSource) -> RuntimeAssemb
             provider: Arc::clone(provider),
         }));
     }
+    #[cfg(all(unix, feature = "onion-files-client"))]
+    if let Some(hosts) = crate::host_files::contributor(&inputs.spec.home) {
+        builder = builder.contributor(hosts);
+    }
     builder
 }
 
@@ -1667,7 +1671,9 @@ fn run_one_shot(
     remote_workspace: Option<&Path>,
 ) -> Result<(), String> {
     inputs.local_memory.check_session(None)?;
-    let mut builder = if remote_workspace.is_some() {
+    // The tools for enrolled hosts need a second thread as well.
+    let hosts = cfg!(all(unix, feature = "onion-files-client"));
+    let mut builder = if hosts || remote_workspace.is_some() {
         let mut builder = Builder::new_multi_thread();
         builder.worker_threads(2);
         builder

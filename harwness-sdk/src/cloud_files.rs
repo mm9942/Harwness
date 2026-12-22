@@ -1,4 +1,5 @@
-//! An isolated, read-only Cloud Files browse visit over a pinned Onion route.
+//! An isolated, read-only Cloud Files browse visit over a pinned Onion route,
+//! and the sealed visit for changes, transfers and commands beside it.
 
 use std::{collections::HashSet, fmt, future::Future, sync::Arc, time::Duration};
 
@@ -14,7 +15,14 @@ use tokio::sync::Mutex;
 
 use crate::{ConnectionProfile, NodeContext, RemoteSource};
 
+#[cfg(unix)]
+mod sealed;
 mod transfer;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use sealed::SealedFilesRetire;
+#[cfg(unix)]
+pub use sealed::{SealedFilesHome, SealedFilesVisit};
 pub use transfer::CloudFileBlock;
 use transfer::Transfer;
 
@@ -26,6 +34,7 @@ const MAX_PAGE: usize = 64;
 
 type Result<T> = std::result::Result<T, CloudFilesError>;
 
+#[derive(Clone)]
 enum Carrier {
     Context(NodeContext),
     #[cfg(feature = "cloud-files-shared-carrier")]
@@ -37,13 +46,22 @@ enum Carrier {
 pub struct CloudFilesClient {
     profile: ConnectionProfile,
     carrier: Carrier,
+    /// Only sealed visits need it: they are bound to both ends.
+    #[cfg(unix)]
+    own: Option<harw_node_transport::NodeIdentity>,
+    #[cfg(unix)]
+    admitted: Option<sealed::Admission>,
 }
 
 impl CloudFilesClient {
     pub(crate) fn new(profile: ConnectionProfile, context: NodeContext) -> Self {
         Self {
             profile,
+            #[cfg(unix)]
+            own: Some(context.rollover_identity().clone()),
             carrier: Carrier::Context(context),
+            #[cfg(unix)]
+            admitted: None,
         }
     }
 
@@ -55,6 +73,10 @@ impl CloudFilesClient {
         Self {
             profile,
             carrier: Carrier::Pinned(connector),
+            #[cfg(unix)]
+            own: None,
+            #[cfg(unix)]
+            admitted: None,
         }
     }
 
@@ -70,6 +92,10 @@ impl CloudFilesClient {
         Ok(Self {
             profile,
             carrier: Carrier::Managed(owner),
+            #[cfg(unix)]
+            own: None,
+            #[cfg(unix)]
+            admitted: None,
         })
     }
 

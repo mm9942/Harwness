@@ -74,6 +74,8 @@ pub mod embedded_uia;
 mod gateway;
 mod gateway_control_cmd;
 mod home;
+#[cfg(all(unix, feature = "onion-files-client"))]
+mod host_files;
 mod job_worker;
 mod jobs_cmd;
 mod knowledge_cmd;

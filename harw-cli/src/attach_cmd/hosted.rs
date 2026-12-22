@@ -26,7 +26,12 @@ mod dod;
 #[cfg(feature = "onion-dod-client")]
 pub(crate) use dod::AssignmentVisit;
 #[cfg(all(unix, feature = "onion-files-client"))]
+#[path = "../host_files/enrolled.rs"]
+mod enrolled;
+#[cfg(all(unix, feature = "onion-files-client"))]
 mod files;
+#[cfg(all(unix, feature = "onion-files-client"))]
+pub(crate) use enrolled::{EnrolledHost, EnrolledHosts, enrolled_aliases};
 #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
 mod fleet;
 pub(super) mod in_process;

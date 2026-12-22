@@ -2067,10 +2067,28 @@ async fn start_remote_composed(
                             "Cloud Files offer reading only: file keys or store are not available"
                         );
                     }
+                    if let (true, Some(fingerprint), Some(publisher)) =
+                        (started, key, host.files_publisher())
+                    {
+                        crate::host_files::install_own_machine(
+                            &config.home,
+                            crate::host_files::OwnMachine {
+                                node: local.node_id().clone(),
+                                fingerprint,
+                                name: local.node_id().as_str().to_owned(),
+                                publisher: Arc::downgrade(&publisher),
+                                state_dir: files.clone(),
+                                owner_root: std::env::var("HARW_CLOUD_FILES_OWNER_ROOT").as_deref()
+                                    == Ok("1"),
+                            },
+                        );
+                    }
                 }
             }
         }
     }
+    #[cfg(all(unix, feature = "onion-files-client"))]
+    crate::host_files::resume_at_start(&config.home);
     // Both services remain exclusive to this authenticated node ingress.
     mount_cloud_services(config, &host, assistant_model);
     // Management ops only with a shared profile (contract K-W3c WR-7).

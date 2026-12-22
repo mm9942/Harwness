@@ -29,6 +29,8 @@ pub struct ManagedRolloverTarget {
     owner: Arc<MountedRollover>,
     source: RemoteSource,
     profile: ConnectionProfile,
+    #[cfg(all(unix, feature = "cloud-files"))]
+    own: harw_node_transport::NodeIdentity,
     #[cfg(any(feature = "terminal", feature = "operator-command"))]
     context: NodeContext,
 }
@@ -124,6 +126,8 @@ impl NodeContext {
             owner: Arc::new(mounted),
             source: RemoteSource::authenticated(profile.node_id().to_owned(), key),
             profile: profile.clone(),
+            #[cfg(all(unix, feature = "cloud-files"))]
+            own: self.rollover_identity().clone(),
             #[cfg(any(feature = "terminal", feature = "operator-command"))]
             context: self.clone(),
         })
@@ -140,8 +144,14 @@ impl ManagedRolloverTarget {
     /// Select independent Files visits on this managed route.
     #[cfg(feature = "cloud-files")]
     pub fn cloud_files(&self) -> Result<crate::CloudFilesClient> {
-        crate::CloudFilesClient::from_managed_rollover(self.profile.clone(), self.owner.clone())
-            .map_err(SdkError::from_rollover)
+        let client = crate::CloudFilesClient::from_managed_rollover(
+            self.profile.clone(),
+            self.owner.clone(),
+        )
+        .map_err(SdkError::from_rollover)?;
+        #[cfg(unix)]
+        let client = client.with_own_identity(self.own.clone());
+        Ok(client)
     }
 
     /// Open separately granted Terminal connections on the managed publication.
