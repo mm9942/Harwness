@@ -57,6 +57,12 @@ pub enum DriverEvent {
 
 /// Non-blocking sink for driver events of one session.
 pub trait EventSink: Send + Sync {
+    /// Optional observation for this precise queued input. A sink without
+    /// authenticated host provenance stays silent.
+    fn work_audit(&self, _input: &TurnInput) -> Option<harw_tools::executor::WorkAudit> {
+        None
+    }
+
     /// Record one event. Must not block and must not fail.
     fn emit(&self, event: DriverEvent);
 }

@@ -430,6 +430,30 @@ pub struct FileGoalStore {
 }
 
 impl FileGoalStore {
+    /// Inspect an existing goal under the existing shared lock, without
+    /// provisioning a directory or a lock file. The caller pins the root.
+    ///
+    /// # Errors
+    /// Rejects a missing history or a snapshot requiring recovery.
+    pub fn with_selected_snapshot<T>(
+        root: &Path,
+        id: &str,
+        inspect: impl FnOnce(&Goal) -> T,
+    ) -> PlanResult<T> {
+        if !root.is_absolute() || !Self::history_path(root).is_file() {
+            return Err(PlanError::GoalNotFound);
+        }
+        let _lock = RootLock::observe(&root.join(".goal-store.lock"))?;
+        let (goal, next, _) = Self::load(root)?;
+        let goal = goal
+            .filter(|goal| goal.id.as_str() == id)
+            .ok_or(PlanError::GoalNotFound)?;
+        if goal.revision == 0 || goal.revision.checked_add(1) != Some(next) {
+            return Err(PlanError::StoreRecoveryRequired);
+        }
+        Ok(inspect(&goal))
+    }
+
     /// Examine the durable current goal under its shared file lock. The
     /// callback must stay bounded and must not re-enter this store.
     ///
@@ -1002,6 +1026,28 @@ mod tests {
     /// Öffnet einen `FileGoalStore` auf `dir` oder gibt `Err` zurück.
     fn file_store(dir: &TempDir) -> TestResult<FileGoalStore> {
         Ok(FileGoalStore::new(dir.path())?)
+    }
+
+    #[test]
+    fn selected_goal_requires_existing_lock_and_exact_id() -> TestResult {
+        let dir = temp_dir()?;
+        let store = file_store(&dir)?;
+        apply_ok(
+            &store,
+            GoalAction::Set {
+                goal: make_goal(GoalStatus::Active),
+            },
+            "human:alice",
+        )?;
+        let read =
+            |id: &str| FileGoalStore::with_selected_snapshot(dir.path(), id, |goal| goal.revision);
+        assert_eq!(read("g-test")?, 1);
+        assert!(read("other").is_err());
+        let path = dir.path().join(".goal-store.lock");
+        std::fs::remove_file(&path)?;
+        assert!(read("g-test").is_err());
+        assert!(!path.exists());
+        Ok(())
     }
 
     /// Setzt ein aktives Ziel und liefert den Store zurück.

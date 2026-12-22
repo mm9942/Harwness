@@ -61,7 +61,9 @@ use crate::remote_error::call_error;
 use crate::session::{TurnReport, TurnStatus};
 use crate::{ConnectionProfile, NodeContext, RemoteCallErrorKind, RemoteSessionRef, RemoteSource};
 
+mod plan_status;
 mod views;
+pub use plan_status::{ObservedGoalV1, ObservedKanbanV1, ObservedPlanV1, PlanStatusSnapshotV1};
 pub use views::{
     AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, SessionRowV1, WorkspaceV1,
 };
@@ -100,6 +102,7 @@ fn session_error(error: PortError) -> SdkError {
 
 /// Baut eine [`RemoteHarwness`]; siehe [`RemoteHarwness::builder`].
 pub struct RemoteBuilder {
+    plan_status: bool,
     session_views: bool,
     target: Option<RemoteTarget>,
     transport: Option<crate::TransportProfile>,
@@ -168,6 +171,14 @@ mod transport_profile_tests {
 }
 
 impl RemoteBuilder {
+    /// Offer the separate, read-only plan status feature. This does not opt
+    /// in to workspace browsing, assistant commands or any job control.
+    #[must_use]
+    pub fn with_plan_status(mut self) -> Self {
+        self.plan_status = true;
+        self
+    }
+
     /// Opt in to workspace/session pages and agent observations on this
     /// connection. This only negotiates existing features. The host must
     /// grant observation and authorize each subsequent read independently.
@@ -268,6 +279,11 @@ impl RemoteBuilder {
     /// der Fehlerklasse bei einer authentifizierten Knotenverbindung.
     pub async fn connect(self) -> Result<RemoteHarwness> {
         let mut options = ConnectOptions::new(self.label.clone()).with_background_results();
+        if self.plan_status {
+            options
+                .features
+                .push(harw_protocol::session_wire::features::PLAN_STATUS_V1.to_owned());
+        }
         if self.session_views {
             use harw_protocol::session_wire::features;
             options
@@ -350,6 +366,7 @@ impl RemoteHarwness {
     #[must_use]
     pub fn builder() -> RemoteBuilder {
         RemoteBuilder {
+            plan_status: false,
             session_views: false,
             target: None,
             transport: None,
@@ -1065,6 +1082,35 @@ mod tests {
     }
 
     impl SessionPort for ScriptPort {
+        fn plan_status(
+            &self,
+            query: harw_protocol::plan_status::PlanStatusRequest,
+        ) -> PortFuture<'_, harw_protocol::plan_status::PlanStatusReply> {
+            use harw_protocol::plan_status::{KanbanStatusV1, PlanStatusReply};
+            Box::pin(async move {
+                let checked_at = jiff::Timestamp::now();
+                let reply = PlanStatusReply {
+                    session_id: harw_types::SessionId::from_str("s1"),
+                    head: Cursor::start(5),
+                    binding: "a".repeat(64),
+                    checked_at,
+                    expires_at: jiff::Timestamp::from_second(checked_at.as_second() + 30)
+                        .map_err(|_| PortError::Revoked)?,
+                    goal: None,
+                    plan: None,
+                    kanban: query.expected_binding.is_some().then(|| KanbanStatusV1 {
+                        id: "c".repeat(16),
+                        revision: "d".repeat(64),
+                        total: 3,
+                        completed: None,
+                        blocked: None,
+                    }),
+                };
+                reply.validate_for(&query)?;
+                Ok(reply)
+            })
+        }
+
         fn hello(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
             unsupported()
         }
@@ -1197,6 +1243,31 @@ mod tests {
             cursor,
             frame,
         }
+    }
+
+    #[tokio::test]
+    async fn plan_status_requires_an_exact_ready_head_and_preserves_unknowns() -> TestResult {
+        struct Ready;
+        impl FrameSource for Ready {
+            fn plan_status_head(&self) -> Option<Cursor> {
+                Some(Cursor::start(5))
+            }
+            fn next(&mut self) -> PortFuture<'_, Option<FrameEnvelope>> {
+                unsupported()
+            }
+        }
+        let mut session = scripted(Vec::new(), Vec::new(), Cursor::start(5));
+        assert!(session.plan_status_v1().await.is_err());
+        session.source = Some(Box::new(Ready));
+        let view = session.plan_status_v1().await?;
+        assert_eq!(view.session, session.session_ref());
+        assert!(view.goal.is_none() && view.plan.is_none());
+        let board = view.kanban.ok_or("missing selected board")?;
+        assert_eq!(board.total, 3);
+        assert!(board.completed.is_none() && board.blocked.is_none());
+        session.end_stream(RemoteCallErrorKind::AuthorityRevoked);
+        assert!(session.plan_status_v1().await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

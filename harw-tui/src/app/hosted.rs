@@ -1,6 +1,7 @@
 //! Hosted session composition of the ordinary ChatApp viewport and editor.
 
 mod plan;
+mod plan_status;
 mod question;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,7 +22,7 @@ use crate::sanitize::sanitize_inline;
 
 use super::*;
 
-const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /new [title], /status, /usage, /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /new [title], /status, /usage, /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
 
 fn source_label(source: &dyn HostedConnector) -> String {
     format!(
@@ -115,6 +116,7 @@ pub(crate) async fn run(
                         }
                     };
                     if matches!(event, TuiEvent::Draw) {
+                        view.dismiss_stale_status(&mut app);
                         draw_viewport(&mut guard, &app, &spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                         view.did_draw(&mut app);
                     } else if view.handle_input(&mut app, event, input_time, &harw_tx, &driver) {
@@ -224,12 +226,14 @@ struct View {
     selected: Option<SessionRef>,
     target: Option<AttachmentRef>,
     head: Option<Cursor>,
+    status_head: Cursor,
     state: Option<HostedState>,
     caps: ClientCaps,
     active: Option<TurnId>,
     turns: TurnEventState,
     items: HashSet<(SessionId, ItemId)>,
     plans: plan::History,
+    plan_status: std::rc::Weak<plan_status::Panel>,
     completed_tools: HashSet<harw_types::ToolCallId>,
     usages: TranscriptUsage,
     approvals: VecDeque<ApprovalRequest>,
@@ -258,12 +262,14 @@ impl View {
             selected: None,
             target: None,
             head: None,
+            status_head: Cursor::default(),
             state: None,
             caps: ClientCaps::NONE,
             active: None,
             turns: TurnEventState::default(),
             items: HashSet::new(),
             plans: plan::History::default(),
+            plan_status: std::rc::Weak::new(),
             completed_tools: HashSet::new(),
             usages: TranscriptUsage::default(),
             approvals: VecDeque::new(),
@@ -313,6 +319,7 @@ impl View {
                 }
             }
             DriverEvent::Notice(text) => Self::notice(app, &text),
+            DriverEvent::PlanStatus(ticket, snapshot) => self.receive_status(&ticket, snapshot),
             DriverEvent::Sources(sessions) if !self.switching => self.open_picker(app, sessions),
             DriverEvent::Workers(workers) if !self.switching && !auxiliary_pane_open(app) => {
                 self.open_workers(app, workers)
@@ -343,6 +350,7 @@ impl View {
                 // The driver has checked generation and replay identity. Keep
                 // plan events out of the local plan-store fallback, including
                 // malformed projections that must produce no history entry.
+                self.status_head = self.status_head.max(envelope.cursor);
                 match &envelope.frame {
                     SessionFrame::Turn(TurnEvent::PlanUpdated { .. })
                     | SessionFrame::Child {
@@ -379,6 +387,7 @@ impl View {
             }
             _ => {}
         }
+        self.dismiss_stale_status(app);
         app.session_ui.title_override = Some(self.title());
     }
 
@@ -387,6 +396,7 @@ impl View {
         self.selected = Some(attached.reference.session.clone());
         self.target = Some(attached.reference);
         self.head = attached.ready_head;
+        self.status_head = attached.status_head;
         self.state = Some(attached.summary.state);
         if !matches!(
             self.state,
@@ -858,6 +868,11 @@ impl View {
                     && matches!(key.code, KeyCode::Char('c' | 'C'));
                 let ctrl_d = key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('d' | 'D'));
+                if (ctrl_c || ctrl_d) && self.plan_status.strong_count() > 0 {
+                    app.session_ui.overlay = None;
+                    app.session_ui.pending_quit = None;
+                    return true;
+                }
                 if ctrl_c
                     && !auxiliary_pane_open(app)
                     && app.session_ui.pending_quit.is_none()
@@ -972,7 +987,7 @@ impl View {
         false
     }
 
-    fn command(&self, app: &mut ChatApp, driver: &Driver, line: &str) -> bool {
+    fn command(&mut self, app: &mut ChatApp, driver: &Driver, line: &str) -> bool {
         let line = line.trim();
         let (command, arg) = line
             .split_once(char::is_whitespace)
@@ -1082,6 +1097,17 @@ impl View {
             }
             "/status" | "/usage" => {
                 self.report_status(app, command == "/usage");
+                return false;
+            }
+            "/plan-status" => {
+                if arg.is_some() {
+                    Self::notice(
+                        app,
+                        "Use /plan-status without arguments on the selected session.",
+                    );
+                } else {
+                    self.open_status(app, driver);
+                }
                 return false;
             }
             command if command.starts_with('!') => {
@@ -1362,7 +1388,7 @@ impl View {
 
     fn tick(&mut self, app: &mut ChatApp, spinner: &mut Spinner, driver: &Driver) -> bool {
         let _ = driver;
-        let mut redraw = false;
+        let mut redraw = self.dismiss_stale_status(app);
         #[cfg(feature = "onion-dod")]
         if let Some(Overlay::HostedDod(view)) = app.session_ui.overlay.as_mut() {
             redraw |= view.poll();
@@ -1434,6 +1460,7 @@ fn attachment_for_test(reference: &AttachmentRef, reset: bool) -> Attached {
         caps: ClientCaps::OBSERVE,
         reset,
         ready_head: None,
+        status_head: Cursor::default(),
     }
 }
 

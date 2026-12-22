@@ -64,6 +64,8 @@ pub const METHOD_SESSION_MEDIA_PREVIEW: &str = "session.media.preview";
 pub const METHOD_MEDIA_GET: &str = "media.get";
 
 pub const METHOD_SESSION_PROJECTS: &str = "session.projects";
+/// Read a separately released snapshot on this exact session attachment.
+pub const METHOD_PLAN_STATUS: &str = "session.plan_status";
 pub const METHOD_SESSION_PAGE: &str = "session.page";
 pub const METHOD_SESSION_ADOPT: &str = "session.adopt";
 pub const METHOD_SESSION_CREATE_IN: &str = "session.create_in";

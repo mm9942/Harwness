@@ -29,6 +29,7 @@ use std::time::Duration;
 mod arbitration;
 mod domain;
 mod frames;
+mod plan_status;
 use arbitration::{Arbitration, Ready};
 use futures_util::SinkExt;
 use harw_protocol::methods::{METHOD_TOOL_CALL, METHOD_TOOL_CANCEL, METHOD_TOOL_LIST};
@@ -75,6 +76,7 @@ struct Outbound {
 struct Attachment {
     epoch: u64,
     pump: JoinHandle<()>,
+    plan_binding: Option<harw_protocol::plan_status::PlanStatusReply>,
 }
 
 /// A finished dispatch plus the request id it answers.
@@ -343,6 +345,8 @@ where
         && ports.agent_tools.is_none()
         && ports.assistant_presentation.is_none();
     let mut wake_active = false;
+    let mut plan_enabled = false;
+    let mut pending_plan = None;
     let mut negotiated = None;
     let mut granted = ClientCaps::NONE;
     let mut cloud_files = false;
@@ -401,7 +405,13 @@ where
                         {
                             break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
                         }
-                        if !wake::allowed(&request, wake_available, wake_active)
+                        let plan_attempt = plan_status::prepare(
+                            &request,
+                            &attachments,
+                            plan_enabled && pending_plan.is_none(),
+                        );
+                        if plan_attempt.is_err()
+                            || !wake::allowed(&request, wake_available, wake_active)
                             || !method_allowed(&request.method)
                             || domain.is_some_and(|channel| {
                                 !channel.session_method_allowed(&request.method)
@@ -526,6 +536,12 @@ where
                         if outcome.is_none() && pull_id.is_some() {
                             pending_file_pull = pull_id;
                         }
+                        if outcome.is_none()
+                            && let Ok(Some(plan)) = plan_attempt
+                        {
+                            plan.consume(&mut attachments);
+                            pending_plan = Some(plan);
+                        }
                         if let Some(response) = outcome
                             && let Err(end) = send(
                                 &mut ws,
@@ -558,6 +574,9 @@ where
                 };
                 in_flight_ids.remove(&finished.request_id);
                 pending_attachments.remove(&finished.request_id);
+                if !plan_status::finish(&mut pending_plan, &mut attachments, &finished) {
+                    break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
+                }
                 if pending_file_pull.as_ref() == Some(&finished.request_id) {
                     pending_file_pull = None;
                 }
@@ -583,6 +602,12 @@ where
                             break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
                         }
                         granted = ack.granted;
+                        plan_enabled = pending.plan_status
+                            && domain.is_none()
+                            && ports.dod_carrier.is_none()
+                            && ports.agent_tools.is_none()
+                            && ports.assistant_presentation.is_none()
+                            && harw_protocol::plan_status::negotiated(&ack);
                         cloud_files = ack.wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
                             && ack.features.iter().any(|f| {
                                 f == harw_protocol::session_wire::features::CLOUD_FILES_V1
@@ -658,6 +683,7 @@ where
                                 session_id.clone(),
                                 Attachment {
                                     epoch: next_epoch,
+                                    plan_binding: None,
                                     pump: frames.spawn(
                                         session_id,
                                         next_epoch,
@@ -764,6 +790,7 @@ where
 struct PendingHello {
     id: String,
     background_results: bool,
+    plan_status: bool,
     wake: bool,
 }
 
@@ -851,6 +878,7 @@ fn admit_request(
         *hello_pending = Some(PendingHello {
             id: id.clone(),
             background_results,
+            plan_status: plan_status::offered(&request),
             wake: wake::handles(&request),
         });
     }
@@ -859,8 +887,11 @@ fn admit_request(
     let denial_tx = denial_tx.clone();
     let admission = admission.cloned();
     let wake_request = wake::handles(&request);
+    let plan_request = request.method == harw_protocol::methods::METHOD_PLAN_STATUS;
     let budget = if wake_request {
         Some(harw_protocol::dod::MAX_WAKE_MESSAGE_BYTES.min(limits.max_message_bytes))
+    } else if plan_request {
+        Some(plan_status::MAX_MESSAGE_BYTES.min(limits.max_message_bytes))
     } else {
         admission
             .as_ref()
@@ -884,6 +915,8 @@ fn admit_request(
         let execute = async {
             let dispatched = if wake_request {
                 wake::execute(ports.session, request).await
+            } else if plan_request {
+                plan_status::execute(ports.session, request).await
             } else {
                 dispatch_ports_with_background_results(&ports, granted, background_results, request)
                     .await

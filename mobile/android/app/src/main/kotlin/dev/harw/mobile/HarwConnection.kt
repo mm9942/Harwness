@@ -188,7 +188,7 @@ internal fun WorkspaceState.currentApproval(sessionId: String, generation: Long,
         view.answerReloadPending || snapshot.sessionId != sessionId || !snapshot.online || !snapshot.canApprove ||
         snapshot.detail == ApprovalReplayIncompleteNotice
     ) return null
-    return snapshot.approvals.firstOrNull { it.id == approvalId }
+    return snapshot.approvals.singleOrNull { it.id == approvalId }
 }
 
 internal data class WorkspaceState(
@@ -1014,6 +1014,8 @@ internal class HarwConnection(private val context: Context, private val localBac
                     check(!store.hasPendingReset()) { "Phone setup removal is pending." }
                     check(store.readSessionProfiles() == expected) { "The selected session profile changed. Review it again." }
                     beforeWrite()
+                    // Fence writes waiting on this same lock before replacing the selector.
+                    if (expected.active != next.active) personalUiaRecovery.next()
                     val failure = try {
                         if (expected != next) store.saveSessionProfiles(expected, next)
                         null
@@ -3052,6 +3054,25 @@ internal class HarwConnection(private val context: Context, private val localBac
             return null
         }
         return PersonalUiaAccess(visit, ::current, historical, reopenedSlot = slot.takeUnless { activityOnly })
+    }
+
+    fun canReadSessionBoard(target: SessionBoardTarget): Boolean =
+        target.current(state.value) && gate.generation == target.generation &&
+            core?.canReadSessionBoard(target.session, target.link, target.visit, target.head) == true
+
+    suspend fun readSessionBoard(
+        target: SessionBoardTarget,
+        selected: () -> Boolean,
+    ): uniffi.harw_mobile_ffi.MobileSessionBoard? {
+        val native = core ?: return null
+        if (!selected() || !canReadSessionBoard(target)) return null
+        return try {
+            val result = native.readSessionBoard(target.session, target.link, target.visit, target.head)
+            result?.takeIf { core === native && selected() && canReadSessionBoard(target) }
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            null
+        }
     }
 
     /** Snapshot one explicit status read without changing the ordinary route or profile identity. */

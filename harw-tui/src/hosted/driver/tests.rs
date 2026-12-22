@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::hosted::HostedMutation;
 use harw_protocol::PortFuture;
+use harw_protocol::plan_status::{PlanStatusReply, PlanStatusRequest, PlanStatusV1};
 use harw_protocol::session_wire::HistoryParams;
 
 use crate::test_support::{TestError, TestResult, ctx};
@@ -24,6 +25,15 @@ struct ScriptPort {
     submits: Mutex<Vec<SubmitParams>>,
     revoke_submit: AtomicBool,
     pending: Arc<Mutex<Option<String>>>,
+    board: Board,
+}
+
+#[derive(Default)]
+struct Board {
+    local_grant: AtomicBool,
+    ack: AtomicBool,
+    revoked: AtomicBool,
+    reads: AtomicUsize,
 }
 
 fn unused<T: Send + 'static>() -> PortFuture<'static, T> {
@@ -31,18 +41,78 @@ fn unused<T: Send + 'static>() -> PortFuture<'static, T> {
 }
 
 impl SessionPort for ScriptPort {
-    fn hello(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
-        Box::pin(async {
+    fn hello(&self, request: HelloParams) -> PortFuture<'_, HelloAck> {
+        Box::pin(async move {
+            let offered = request
+                .features
+                .iter()
+                .any(|name| name == features::PLAN_STATUS_V1);
+            assert_eq!(offered, self.board.local_grant.load(Ordering::SeqCst));
             Ok(HelloAck {
                 wire_minor: SESSION_WIRE_MINOR,
                 host_epoch: 7,
                 granted: ClientCaps::OPERATE,
-                features: Vec::new(),
+                features: if self.board.ack.load(Ordering::SeqCst) {
+                    vec![features::PLAN_STATUS_V1.into()]
+                } else {
+                    Vec::new()
+                },
             })
         })
     }
     fn list(&self) -> PortFuture<'_, Vec<SessionSummary>> {
         Box::pin(async { Ok(vec![self.row.clone()]) })
+    }
+    fn plan_status(&self, request: PlanStatusRequest) -> PortFuture<'_, PlanStatusReply> {
+        Box::pin(async move {
+            request.validate()?;
+            let call = self.board.reads.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request.session_id, self.row.session_id);
+            assert_eq!(
+                request.head,
+                Cursor {
+                    live: 7,
+                    ..Cursor::start(0)
+                }
+            );
+            let binding = "a".repeat(64);
+            assert_eq!(
+                request.expected_binding.as_ref(),
+                (call == 1).then_some(&binding)
+            );
+            let now = jiff::Timestamp::now();
+            Ok(PlanStatusReply {
+                session_id: request.session_id,
+                head: request.head,
+                binding,
+                checked_at: now,
+                expires_at: now
+                    .checked_add(jiff::SignedDuration::from_secs(30))
+                    .map_err(|_| PortError::Revoked)?,
+                goal: None,
+                plan: (call == 1).then(|| PlanStatusV1 {
+                    id: "c".repeat(16),
+                    revision: 3,
+                    total: 4,
+                    completed: 2,
+                    blocked: 1,
+                }),
+                kanban: None,
+            })
+        })
+    }
+
+    fn while_plan_status_current(
+        &self,
+        request: &PlanStatusRequest,
+        reply: &PlanStatusReply,
+        write: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        reply.validate_for(request)?;
+        if self.board.revoked.load(Ordering::SeqCst) {
+            return Err(PortError::Revoked);
+        }
+        write()
     }
     fn create(&self, _: CreateParams) -> PortFuture<'_, SessionSummary> {
         self.creates.fetch_add(1, Ordering::SeqCst);
@@ -58,7 +128,14 @@ impl SessionPort for ScriptPort {
                 AttachAck {
                     session: self.row.clone(),
                     granted: ClientCaps::OPERATE,
-                    head: Cursor::start(0),
+                    head: Cursor {
+                        live: if self.board.ack.load(Ordering::SeqCst) {
+                            7
+                        } else {
+                            0
+                        },
+                        ..Cursor::start(0)
+                    },
                     replay_from: Cursor::start(0),
                     host_epoch: 7,
                 },
@@ -138,6 +215,9 @@ impl HostedConnector for ScriptSource {
     fn verify_caller(&self) -> PortFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
+    fn supports_plan_status(&self) -> bool {
+        self.0.board.local_grant.load(Ordering::SeqCst)
+    }
     fn begin_mutation(
         &self,
         id: &str,
@@ -200,6 +280,7 @@ fn source_with_id(session_id: SessionId) -> Arc<ScriptPort> {
         submits: Mutex::new(Vec::new()),
         revoke_submit: AtomicBool::new(false),
         pending: Arc::default(),
+        board: Board::default(),
     })
 }
 
@@ -216,6 +297,67 @@ async fn attached(driver: &mut Driver) -> TestResult<Attached> {
             return Ok(attachment);
         }
     }
+}
+
+#[tokio::test]
+async fn plan_status_requires_local_opt_in_ack_live_dialog_and_exact_attachment() -> TestResult {
+    for (enabled, ack) in [(false, true), (true, false), (true, true)] {
+        let port = source();
+        port.board.local_grant.store(enabled, Ordering::SeqCst);
+        port.board.ack.store(ack, Ordering::SeqCst);
+        let source: Arc<dyn HostedConnector> = Arc::new(ScriptSource(port.clone(), "local"));
+        let (updates, mut events) = mpsc::channel(8);
+        let mut ops = RemoteSessionOps::new(source.clone(), Visit::new(), updates);
+        ops.connection = Some(connect(source).await.map_err(ctx("connect"))?);
+        let session = ops.reference(port.row.session_id.clone());
+        ops.open(session.clone(), false, None)
+            .await
+            .map_err(ctx("attach"))?;
+        let Ok(DriverEvent::Attached(attached)) = events.try_recv() else {
+            return Err(TestError::Missing("plan status attachment"));
+        };
+        assert_eq!(attached.ready_head, Some(Cursor::start(0)));
+        let head = attached.status_head;
+        let current = attached.reference;
+        let stale = AttachmentRef::new(session);
+        let dialog = Arc::new(());
+        let ticket = Arc::downgrade(&dialog);
+        assert!(ops.read_plan_status(&stale, head, &ticket).await.is_err());
+        assert!(
+            ops.read_plan_status(&current, Cursor::start(9), &ticket)
+                .await
+                .is_err()
+        );
+        assert!(
+            ops.read_plan_status(&current, head, &std::sync::Weak::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(port.board.reads.load(Ordering::SeqCst), 0);
+        ops.on_action(Action::PlanStatus(current.clone(), head, ticket.clone()))
+            .await;
+        let Ok(DriverEvent::PlanStatus(returned, result)) = events.try_recv() else {
+            return Err(TestError::Missing("plan status response"));
+        };
+        assert!(ticket.ptr_eq(&returned));
+        if enabled && ack {
+            let snapshot = result.ok_or(TestError::Missing("granted plan status"))?;
+            assert!(snapshot.matches(&current.session.id, head));
+            assert_eq!(
+                snapshot.project(|reply, _| reply.plan.as_ref().map(|plan| plan.revision)),
+                Some(Some(3))
+            );
+            port.board.revoked.store(true, Ordering::SeqCst);
+            assert!(snapshot.project(|_, _| ()).is_none());
+            assert_eq!(port.board.reads.load(Ordering::SeqCst), 2);
+        } else {
+            assert!(result.is_none());
+            assert_eq!(port.board.reads.load(Ordering::SeqCst), 0);
+        }
+        assert!(port.pending.lock().map_err(ctx("receipt"))?.is_none());
+        assert!(port.submits.lock().map_err(ctx("submits"))?.is_empty());
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -237,6 +379,7 @@ async fn replay_keeps_exact_attachment_and_plan_cursor_before_submit_is_ready() 
     ops.selected = Some(Selection {
         reference: target.clone(),
         replay: Replay::new(7, head, Cursor { durable: 8, ..head }),
+        status_head: head,
         caps: ClientCaps::OBSERVE,
         state: HostedState::Idle,
         active: None,

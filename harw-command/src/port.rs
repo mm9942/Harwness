@@ -456,6 +456,16 @@ struct AttestedLedger {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl AttemptCgroups {
+    /// A foreground observation must not consume the launch attestation.
+    fn observation(&self, attempt: &harw_job::AttemptId) -> Option<harw_types::ContentDigest> {
+        self.attested
+            .try_lock()
+            .ok()?
+            .roots
+            .get(attempt.as_str())?
+            .1
+    }
+
     /// Records that `attempt_id` runs in its own cgroup below `root`.
     fn record(
         &self,
@@ -1595,6 +1605,7 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
                 .await
                 .map_err(|error| error.to_string())?;
             let job_id = handle.id().clone();
+            let expected = handle.attempt_id().clone();
             let runtime = self.runtime.clone();
             let Some(mut frames) = frames else {
                 return Err("the runtime returned no frame stream".to_owned());
@@ -1677,6 +1688,11 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
                     Err(error) => CommandOutcome::failed(error.to_string(), started),
                 }
             });
+            if attempt.as_ref() == Some(&expected)
+                && let Some(observer) = crate::work_audit::current()
+            {
+                observer(&job_id, cgroup.as_ref().and_then(|group| group.observation));
+            }
             Ok(StartedCommand {
                 stdin,
                 stdout,
@@ -1713,6 +1729,20 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
                 return CommandOutcome::failed("the runtime returned no frame stream", started);
             };
             let id = handle.id().clone();
+            let expected = handle.attempt_id().clone();
+            let mut observer = crate::work_audit::current();
+            let mut observe_start = |event: &FrameEvent| {
+                if let FrameEvent::Frame(JobFrame::AttemptStarted { attempt_id, .. }) = event
+                    && *attempt_id == expected
+                    && let Some(notify) = observer.take()
+                {
+                    let proof = self
+                        .cgroups
+                        .as_ref()
+                        .and_then(|groups| groups.observation(attempt_id));
+                    notify(&id, proof);
+                }
+            };
             let mut collector = Collector {
                 budget: request.max_output_bytes,
                 used: 0,
@@ -1732,6 +1762,7 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
                     event = frames.next(), if frames_open => match event {
                         None => frames_open = false,
                         Some(event) => {
+                            observe_start(&event);
                             if collector.event(event) {
                                 over_budget = true;
                                 if !stop_sent {
@@ -1749,6 +1780,7 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
                 }
             };
             while let Ok(Some(event)) = tokio::time::timeout(DRAIN, frames.next()).await {
+                observe_start(&event);
                 if collector.event(event) {
                     over_budget = true;
                 }

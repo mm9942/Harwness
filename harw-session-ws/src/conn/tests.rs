@@ -39,6 +39,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 mod domain_pressure;
 mod frame_pressure;
+mod plan_status;
 mod wake;
 
 struct ChannelSource(mpsc::Receiver<FrameEnvelope>);
@@ -85,6 +86,7 @@ impl SessionPort for FakePort {
                     .filter(|f| {
                         use harw_protocol::session_wire::features;
                         f == features::CLOUD_FILES_V1
+                            || (f == features::PLAN_STATUS_V1 && self.hello_caps.observe)
                             || (f == features::BACKGROUND_RESULTS_V1 && self.hello_caps.observe)
                     })
                     .collect(),
@@ -93,6 +95,26 @@ impl SessionPort for FakePort {
             })
         })
     }
+    fn plan_status(
+        &self,
+        query: harw_protocol::plan_status::PlanStatusRequest,
+    ) -> PortFuture<'_, harw_protocol::plan_status::PlanStatusReply> {
+        Box::pin(async move { plan_status::fixture(query) })
+    }
+
+    fn while_plan_status_current(
+        &self,
+        query: &harw_protocol::plan_status::PlanStatusRequest,
+        reply: &harw_protocol::plan_status::PlanStatusReply,
+        write: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        reply.validate_for(query)?;
+        if query.session_id.as_str() == "revoked" {
+            return Err(PortError::Revoked);
+        }
+        write()
+    }
+
     fn cloud_file_chunk(
         &self,
         request: harw_protocol::cloud_files::ChunkRequest,

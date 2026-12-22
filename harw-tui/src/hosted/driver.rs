@@ -1,6 +1,9 @@
 //! Source-scoped SessionPort effects. The viewport consumes one ordered queue.
 
+mod plan_status;
 mod response;
+
+pub(crate) use plan_status::PlanSnapshot;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -103,6 +106,7 @@ pub(crate) enum Action {
     Mode(AttachmentRef, String),
     Effort(AttachmentRef, String),
     Resume(AttachmentRef),
+    PlanStatus(AttachmentRef, Cursor, std::sync::Weak<()>),
     Commands(AttachmentRef),
     Command(AttachmentRef, String),
     Reconnect,
@@ -114,6 +118,7 @@ pub(crate) struct Attached {
     pub(crate) caps: ClientCaps,
     pub(crate) reset: bool,
     pub(crate) ready_head: Option<Cursor>,
+    pub(crate) status_head: Cursor,
 }
 
 pub(crate) enum DriverEvent {
@@ -128,6 +133,7 @@ pub(crate) enum DriverEvent {
     Notice(String),
     Connection(&'static str),
     Catalog(SessionRef, CatalogLive),
+    PlanStatus(std::sync::Weak<()>, Option<Box<PlanSnapshot>>),
     ApprovalDone(AttachmentRef, ApprovalId),
     ApprovalRefused(AttachmentRef, ApprovalId),
 }
@@ -185,6 +191,7 @@ impl Drop for Driver {
 struct Connected {
     port: Arc<dyn SessionPort>,
     hello: HelloAck,
+    plan_status_offered: bool,
 }
 
 type Dial = harw_protocol::PortFuture<'static, Connected>;
@@ -192,6 +199,9 @@ type Dial = harw_protocol::PortFuture<'static, Connected>;
 struct Selection {
     reference: AttachmentRef,
     replay: Replay,
+    // The full observed head includes live coordinates. It never advances
+    // the durable submit checkpoint or the reconnect position.
+    status_head: Cursor,
     caps: ClientCaps,
     state: HostedState,
     active: Option<TurnId>,
@@ -530,6 +540,7 @@ impl RemoteSessionOps {
             }
             selected.frames = Some(frames);
             selected.reference = attachment.clone();
+            selected.status_head = head;
             selected.approvals.clear();
             selected.caps = granted;
             selected.state = session.state.clone();
@@ -550,6 +561,7 @@ impl RemoteSessionOps {
             self.selected = Some(Selection {
                 reference: attachment.clone(),
                 replay: Replay::new(epoch, head, replay_from),
+                status_head: head,
                 caps: granted,
                 state: session.state.clone(),
                 active: None,
@@ -567,6 +579,7 @@ impl RemoteSessionOps {
             caps: granted,
             reset,
             ready_head,
+            status_head: head,
         }))
         .await;
         Ok(())
@@ -607,6 +620,7 @@ impl RemoteSessionOps {
                 if item.cursor.generation == selected.replay.generation() =>
             {
                 // The attach response already selected the new replay boundary.
+                selected.status_head = selected.status_head.max(item.cursor);
                 self.emit(DriverEvent::Frame(reference, item, None)).await;
                 return;
             }
@@ -677,6 +691,7 @@ impl RemoteSessionOps {
             }
         };
         selected.replay.delivered(position);
+        selected.status_head = selected.status_head.max(item.cursor);
         let ready_head = selected.replay.expect_head();
         self.emit(DriverEvent::Frame(reference, item, ready_head))
             .await;
@@ -684,6 +699,16 @@ impl RemoteSessionOps {
 
     async fn on_action(&mut self, action: Action) {
         let action = match action {
+            Action::PlanStatus(reference, head, ticket) => {
+                let result = self.read_plan_status(&reference, head, &ticket).await;
+                // A failed board grant has no bearing on the chat grant.
+                // Never send private error details into history or exports.
+                if ticket.strong_count() > 0 {
+                    self.emit(DriverEvent::PlanStatus(ticket, result.ok()))
+                        .await;
+                }
+                return;
+            }
             Action::Switch(source) => {
                 self.switch_to(source).await;
                 return;
@@ -1048,6 +1073,7 @@ impl RemoteSessionOps {
                 }
             }
             Action::Reconnect
+            | Action::PlanStatus(..)
             | Action::Workers
             | Action::Switch(_)
             | Action::Receipts
@@ -1091,10 +1117,15 @@ async fn connect(source: Arc<dyn HostedConnector>) -> Result<Connected, PortErro
     source.verify()?;
     let port = source.connect().await?;
     source.verify()?;
+    let mut features = super::chat_features();
+    let plan_status_offered = source.supports_plan_status();
+    if plan_status_offered {
+        features.push(features::PLAN_STATUS_V1.to_owned());
+    }
     let hello = call(port.hello(HelloParams {
         client_label: "harw attach".into(),
         wire_minor: SESSION_WIRE_MINOR,
-        features: super::chat_features(),
+        features,
         requested_caps: None,
     }))
     .await?;
@@ -1103,7 +1134,11 @@ async fn connect(source: Arc<dyn HostedConnector>) -> Result<Connected, PortErro
             "the source did not grant observation".into(),
         ));
     }
-    Ok(Connected { port, hello })
+    Ok(Connected {
+        port,
+        hello,
+        plan_status_offered,
+    })
 }
 
 fn require_control(selected: &Selection) -> Result<(), PortError> {

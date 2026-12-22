@@ -74,6 +74,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::RemoteError;
 
+mod plan_status;
 pub(crate) mod wake;
 
 /// Frames queued per attachment before the consumer is declared lagging.
@@ -380,6 +381,7 @@ enum Push {
 
 #[derive(Default)]
 struct SubState {
+    plan: plan_status::Observation,
     queue: VecDeque<QueuedFrame>,
     end: Option<StreamEnd>,
     consumer_gone: bool,
@@ -412,6 +414,14 @@ impl Subscription {
         let mut state = lock(&self.state);
         if state.consumer_gone || state.end.is_some() {
             return Push::Closed;
+        }
+        if matches!(
+            &envelope.frame,
+            SessionFrame::Resync { .. }
+                | SessionFrame::HistoryReplaced { .. }
+                | SessionFrame::Session(SessionEvent::SessionClosed { .. })
+        ) {
+            state.plan.retire();
         }
         let terminal = matches!(
             &envelope.frame,
@@ -549,6 +559,11 @@ impl RemoteFrames {
 }
 
 impl FrameSource for RemoteFrames {
+    fn plan_status_head(&self) -> Option<Cursor> {
+        ChannelLiveness::require(self.lifetime.as_ref()).ok()?;
+        lock(&self.sub.state).ready_plan_head()
+    }
+
     fn next(&mut self) -> PortFuture<'_, Option<FrameEnvelope>> {
         Box::pin(async move {
             ChannelLiveness::require(self.lifetime.as_ref())?;
@@ -1178,6 +1193,7 @@ where
                 error
             }
         })?;
+    plan_status::verify_negotiation(&connection, &params)?;
     if !private_wake
         && connection
             .hello

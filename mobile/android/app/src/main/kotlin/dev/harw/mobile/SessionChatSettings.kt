@@ -358,6 +358,9 @@ private fun ScopedChatSettings(
                             if (isCurrentImageEditChat()) apiImageEditOpen = true
                         },
                     ) { Text("Bild bearbeiten · Geräte-API") }
+                    SessionBoardAction(connection, state, sessionId, pickerProject) {
+                        page == ChatSettingsPage.Overview && currentPickerTarget()
+                    }
                     if (ownerStatusTarget != null) {
                         HorizontalDivider()
                         key(ownerStatusTarget) {

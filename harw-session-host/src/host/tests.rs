@@ -7,6 +7,8 @@ mod dod_wake;
 mod legacy_approvals;
 mod personal_uia_discovery;
 mod personal_uia_restart;
+mod plan_status;
+mod work_audit;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

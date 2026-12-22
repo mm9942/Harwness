@@ -106,6 +106,8 @@ pub const SESSION_WS_PATH: &str = "/v1/session-ws";
 
 /// Feature names a host may grant in [`HelloAck::features`].
 pub mod features {
+    /// Optional two-phase observation on a live, owner-authorized attachment.
+    pub const PLAN_STATUS_V1: &str = "plan_status_v1";
     /// The host honours [`super::StreamProfile::Compact`].
     pub const COMPACT: &str = "compact";
     /// The host serves `session.history` paging.

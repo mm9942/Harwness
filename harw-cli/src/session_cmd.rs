@@ -35,6 +35,25 @@ pub fn run(g: &GlobalArgs, a: SessionAction) -> Result<Option<String>, String> {
     let sessions_root = crate::runtime_entry::profile_sessions_root(&home)?;
     let printer = Printer::new(g.output());
     match a {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        SessionAction::AllowPlanStatus {
+            session,
+            device,
+            workspace,
+            goal,
+            plan,
+            seconds,
+        } => {
+            let selection = crate::plan_status::Selection {
+                goal,
+                plan,
+                board: None,
+            };
+            crate::session_serve_remote::plan_status::issue::run(
+                g, &home, session, device, workspace, selection, seconds,
+            )?;
+            Ok(None)
+        }
         SessionAction::List { all } => {
             let cwd = crate::jobs_cmd::working_dir(g)?;
             list(&printer, g.json, &sessions_root, &cwd, all)?;

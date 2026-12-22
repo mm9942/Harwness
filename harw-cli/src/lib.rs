@@ -121,6 +121,8 @@ mod personal_uia_result;
 mod personal_uia_team;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_workbench;
+#[cfg(target_os = "linux")]
+mod plan_status;
 mod pr_review;
 mod profile_index;
 mod project_trust;
@@ -809,6 +811,10 @@ fn starts_tui(cli: &Cli) -> bool {
         Some(Command::Terminal(args)) => args.action.is_interactive(),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         Some(Command::Diagnose(args)) => args.is_interactive(),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Session {
+            action: SessionAction::AllowPlanStatus { .. },
+        }) => true,
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => true,
@@ -970,6 +976,10 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
         Some(Command::Diagnose(args)) if args.is_interactive() => printer.require_text("harw diagnose"),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         Some(Command::Diagnose(_)) => Ok(()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Session {
+            action: SessionAction::AllowPlanStatus { .. },
+        }) => printer.require_text("harw session allow-plan-status"),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => printer.require_text("harw session resume"),
@@ -1598,6 +1608,10 @@ fn run_startup_migrations(
         Some(Command::Uia { action }) if action.uses_own_configuration_flow() => return Ok(()),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         Some(Command::Diagnose(_)) => return Ok(()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Session {
+            action: SessionAction::AllowPlanStatus { .. },
+        }) => return Ok(()),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         Some(Command::Agent { action: AgentAction::Tools { .. } }) => return Ok(()),
         #[cfg(all(unix, feature = "onion-terminal-client"))]

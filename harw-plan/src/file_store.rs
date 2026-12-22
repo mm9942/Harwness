@@ -524,6 +524,16 @@ pub(crate) struct RootLock {
 }
 
 impl RootLock {
+    // Status readers may neither create a missing lock nor open for writing.
+    pub(crate) fn observe(path: &Path) -> PlanResult<Self> {
+        let file = std::fs::File::open(path)?;
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => Ok(Self { file }),
+            Err(fs4::TryLockError::WouldBlock) => Err(PlanError::StoreContended),
+            Err(fs4::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
     pub(crate) fn acquire(path: &Path) -> PlanResult<Self> {
         Self::open(path, false)
     }
@@ -972,6 +982,18 @@ impl FilePlanStore {
         file_revision: RevisionId,
         snapshot_path: Option<&Path>,
     ) -> PlanResult<LoadedPlan> {
+        Self::load_plan_with(root, plan_id, file_revision, snapshot_path, || {
+            Self::read_wal(root, plan_id, 0, RevisionId::new(0))
+        })
+    }
+
+    fn load_plan_with(
+        root: &Path,
+        plan_id: &PlanId,
+        file_revision: RevisionId,
+        snapshot_path: Option<&Path>,
+        read_wal: impl FnOnce() -> PlanResult<crate::file_wal::WalRead>,
+    ) -> PlanResult<LoadedPlan> {
         let (snapshot, seal_link) = if let Some(path) = snapshot_path {
             let bytes = std::fs::read(path)?;
             let dir_sealed = Self::has_sealed_snapshot(&Self::plan_dir(root, plan_id)?)?;
@@ -984,7 +1006,7 @@ impl FilePlanStore {
         } else {
             (None, None)
         };
-        let wal = Self::read_wal(root, plan_id, 0, RevisionId::new(0))?;
+        let wal = read_wal()?;
         if let Some(plan) = &snapshot
             && !wal.events.is_empty()
             && !wal.committed_revisions.contains(&plan.revision)
@@ -1014,6 +1036,73 @@ impl FilePlanStore {
             seal: seal_link,
             wal_offset: wal.valid_len,
         })
+    }
+
+    /// Inspect only the explicitly selected active plan under the existing
+    /// shared lock. The caller must pin a trusted store directory. No catalog
+    /// fallback, other plan reads, recovery, WAL truncation or writes.
+    ///
+    /// # Errors
+    /// Rejects missing or inconsistent state, including a torn WAL tail.
+    pub fn with_selected_snapshot<T>(
+        root: &Path,
+        config: &PlanToolConfig,
+        id: &PlanId,
+        inspect: impl FnOnce(&Plan, PlanMeta) -> T,
+    ) -> PlanResult<T> {
+        config.require_enabled().map_err(PlanError::Config)?;
+        if !root.is_absolute() || !config.persist {
+            return Err(PlanError::PlanNotFound);
+        }
+        let _lock = RootLock::observe(&root.join(".plan-store.lock"))?;
+        let index = Self::read_index(root)?.ok_or(PlanError::PlanNotFound)?;
+        let meta = index.meta(id);
+        if index.version != crate::catalog::PLAN_INDEX_VERSION
+            || index.active_id().as_ref() != Some(id)
+            || meta.archived
+        {
+            return Err(PlanError::PlanNotFound);
+        }
+        let mut newest = RevisionId::new(0);
+        let mut snapshot = None;
+        for entry in std::fs::read_dir(Self::plan_dir(root, id)?)? {
+            let entry = entry?;
+            let Some(number) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("rev-"))
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(|n| n.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if !entry.file_type()?.is_file()
+                || entry.file_name() != std::ffi::OsStr::new(&format!("rev-{number}.json"))
+            {
+                return Err(PlanError::StoreRecoveryRequired);
+            }
+            if number > newest.value() {
+                newest = RevisionId::new(number);
+                snapshot = Some(entry.path());
+            }
+        }
+        let selected = Self::load_plan_with(root, id, newest, snapshot.as_deref(), || {
+            let file = std::fs::File::open(Self::history_path(root, id)?)?;
+            let wal = crate::file_wal::read(BufReader::new(file), id, RevisionId::new(0))?;
+            if wal.torn_tail || wal.events.is_empty() {
+                return Err(PlanError::StoreRecoveryRequired);
+            }
+            Ok(wal)
+        })?;
+        if &selected.plan.id != id
+            || selected.history.last().map(|event| event.revision) != Some(selected.plan.revision)
+        {
+            return Err(PlanError::StoreRecoveryRequired);
+        }
+        config
+            .validate_plan(&selected.plan)
+            .map_err(PlanError::Config)?;
+        Ok(inspect(&selected.plan, meta))
     }
 
     /// A seal staged/published before its snapshot is only an orphan. It
@@ -1934,6 +2023,35 @@ mod tests {
 
     fn make_store(dir: &TempDir) -> TestResult<FilePlanStore> {
         Ok(FilePlanStore::new(dir.path())?)
+    }
+
+    #[test]
+    fn selected_status_is_exact_and_never_repairs_a_torn_wal() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create(&store, "p-inactive", "first")?;
+        create(&store, "p-active", "second")?;
+        let config = PlanToolConfig {
+            persist: true,
+            ..PlanToolConfig::enabled_defaults()
+        };
+        let read = |id: &str| {
+            FilePlanStore::with_selected_snapshot(
+                dir.path(),
+                &config,
+                &PlanId::new(id),
+                |plan, _| plan.id.clone(),
+            )
+        };
+        assert!(read("p-inactive").is_err());
+        assert_eq!(read("p-active")?, PlanId::new("p-active"));
+        let path = dir.path().join("plans/p-active/history.jsonl");
+        let mut bytes = std::fs::read(&path)?;
+        bytes.extend_from_slice(b"incomplete");
+        std::fs::write(&path, &bytes)?;
+        assert!(read("p-active").is_err());
+        assert_eq!(std::fs::read(&path)?, bytes);
+        Ok(())
     }
 
     fn config_with_max_nodes(max_nodes: usize) -> PlanToolConfig {

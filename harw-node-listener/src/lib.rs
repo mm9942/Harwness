@@ -704,6 +704,34 @@ impl UpgradeHandler {
         let mut assistant_submit = None;
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         if let Some(ingress) = files_ingress {
+            // Only a private same-request witness from the authenticated
+            // client Onion session may carry a separate plan-status grant.
+            if channel == ClientChannel::Session
+                && exact_client_upgrade(&request, subprotocol)
+                && let Some(route) = scope.clone()
+            {
+                let policy = Arc::clone(&self.mapper);
+                let admitted = port.identity().clone();
+                let connection_closed = closed.clone();
+                let gate: harw_session_host::host::plan_status::PlanStatusGate =
+                    Arc::new(move |write| {
+                        use harw_protocol::PortError;
+                        let retired = connection_closed.borrow();
+                        if *retired {
+                            return Err(PortError::Revoked);
+                        }
+                        policy.with_human_policy(&mut || {
+                            if !policy.client_domain_identity_current(&admitted) {
+                                return Err(PortError::Revoked);
+                            }
+                            route
+                                .with_live_mutation(&mut *write)
+                                .ok_or(PortError::Revoked)?
+                        })
+                    });
+                // A missing service must leave the ordinary chat available.
+                let _ = port.bind_plan_status_carrier(gate);
+            }
             if channel == ClientChannel::Assistant
                 && (!self.host.persistent_uia_presentation_available()
                     || !port.bind_persistent_uia_client(&ingress))

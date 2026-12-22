@@ -23,8 +23,10 @@
 
 mod global;
 mod port;
+mod work_audit;
 
 pub use global::{install, install_host, install_host_default, installed, replace};
+pub use work_audit::{WorkObserver, with_work_observation};
 
 pub use harw_job::{
     BackendKind, Persistence, ResourceRequest, SandboxProfileName, SandboxRequirement,

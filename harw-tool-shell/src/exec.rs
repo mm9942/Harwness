@@ -1787,11 +1787,14 @@ impl ToolExecutor for ShellExecutor {
             //    Grenze, nicht der Permit).
 
             // 5 + 6. Build an isolated launch plan, spawn, and collect.
-            self.run_command(
-                &args,
-                context.sandbox(),
-                context.session_id().as_str(),
-                context.cancel(),
+            harw_command::with_work_observation(
+                context.work_observer(),
+                self.run_command(
+                    &args,
+                    context.sandbox(),
+                    context.session_id().as_str(),
+                    context.cancel(),
+                ),
             )
             .await
         })

@@ -127,6 +127,14 @@ fn enrollment(dir: &File) -> Result<[Generation; 3], PortError> {
     ])
 }
 
+/// Shared identity generation only. No wake or DoD authority crosses domains.
+pub(in crate::session_serve_remote) fn enrollment_revision(
+    dir: &File,
+) -> Result<ContentDigest, PortError> {
+    let bytes = serde_json::to_vec(&enrollment(dir)?).map_err(|_| PortError::Revoked)?;
+    Ok(ContentDigest::of(&bytes))
+}
+
 pub(super) struct Policy {
     home: PathBuf,
     path: PathBuf,

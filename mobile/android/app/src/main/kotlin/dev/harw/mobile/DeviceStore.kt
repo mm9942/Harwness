@@ -95,7 +95,33 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
                 personalUiaNoticesFile.deleteChecked()
             }
         }
-        profileFile.writeAtomically(next.encode(), durableDirectory = true)
+        val encoded = next.encode()
+        // The recovery owner includes the catalog row ID. A later switch back
+        // to the same row must not revive the previous visit after process death.
+        val switching = expected.active != next.active
+        val sealedRecovery = if (switching) {
+            personalUiaRecoveryFile.readIfPresent(::readBoundedStateBytes)
+        } else null
+        try {
+            profileFile.writeAtomically(encoded, durableDirectory = true) {
+                if (switching) clearPersonalUiaRecovery()
+            }
+        } catch (failure: Exception) {
+            // Recover an interrupted send only if the old selector provably
+            // survived the failed write. Keep the checkpoint encrypted throughout.
+            if (sealedRecovery != null) {
+                try {
+                    if (readSessionProfiles() == expected) {
+                        personalUiaRecoveryFile.writeAtomically(sealedRecovery, durableDirectory = true)
+                    }
+                } catch (restore: Exception) {
+                    failure.addSuppressed(restore)
+                }
+            }
+            throw failure
+        } finally {
+            sealedRecovery?.fill(0)
+        }
     }
 
     fun readFleetOrigin(): String? = fleetOriginFile.readIfPresent(::readProfileDocument)
@@ -427,11 +453,16 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             .generateKey()
     }
 
-    private fun AtomicFile.writeAtomically(bytes: ByteArray, durableDirectory: Boolean = false) {
+    private fun AtomicFile.writeAtomically(
+        bytes: ByteArray,
+        durableDirectory: Boolean = false,
+        beforeCommit: () -> Unit = {},
+    ) {
         val output = startWrite()
         try {
             output.write(bytes)
             if (durableDirectory) output.fd.sync()
+            beforeCommit()
             finishWrite(output)
         } catch (error: Exception) {
             failWrite(output)

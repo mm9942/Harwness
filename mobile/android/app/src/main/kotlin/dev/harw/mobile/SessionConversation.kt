@@ -231,13 +231,18 @@ internal fun SessionConversation(
     val snapshot = view?.snapshot
     val generation = view?.generation?.takeIf { state.online && it == state.generation }
     val active = generation != null && snapshot?.online == true
-    val approvals = snapshot?.approvals.orEmpty()
+    val approvals = snapshot?.takeIf { it.sessionId == sessionId }?.approvals.orEmpty()
     val snapshotCanApprove = snapshot?.canApprove == true
     val snapshotCanInterrupt = snapshot?.canInterrupt == true
-    var approvalId by rememberSaveable(sessionId) { mutableStateOf<String?>(null) }
-    var approvalListOpen by rememberSaveable(sessionId) { mutableStateOf(false) }
+    // Replay supplies pending requests. Opening a form is a choice for this visit only.
+    var reviewed by remember(connection, sessionId, state.sessionResetEpoch, generation, snapshot?.approvalVisit) {
+        mutableStateOf<MobileApproval?>(null)
+    }
+    var approvalListOpen by remember(connection, sessionId, state.sessionResetEpoch, generation, snapshot?.approvalVisit) {
+        mutableStateOf(false)
+    }
     var transcriptJump by remember(sessionId) { mutableIntStateOf(0) }
-    val approval = approvals.firstOrNull { it.id == approvalId }
+    val approval = currentReviewRequest(reviewed, approvals)
     val turnId = snapshot?.runningTurnId
     val currentFailure = latestReplyError(snapshot?.transcript.orEmpty())
     val localReplyFailed = state.local && active && (currentFailure != null || snapshot?.lastFailure != null)
@@ -353,11 +358,14 @@ internal fun SessionConversation(
             title = { Text(stringResource(R.string.chat_requests_pending_count, approvals.size)) },
             text = {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
-                    items(approvals, key = { it.id }) { request ->
-                        TextButton(onClick = {
-                            approvalListOpen = false
-                            approvalId = request.id
-                        }) {
+                    items(approvals) { request ->
+                        TextButton(
+                            enabled = currentReviewRequest(request, approvals) != null,
+                            onClick = {
+                                approvalListOpen = false
+                                reviewed = request
+                            },
+                        ) {
                             Column {
                                 Text(stringResource(
                                     if (request.isQuestion) R.string.chat_question_title else R.string.chat_approval_title,
@@ -395,7 +403,7 @@ internal fun SessionConversation(
                 reviewStatus = reviewStatus,
                 busy = authorizingApproval || approvalPending,
                 failure = view?.error,
-                onClose = { approvalId = null },
+                onClose = { reviewed = null },
                 onReply = ::respond,
                 onSkip = { respond(ApprovalDecision.REJECTED, null) },
             )
@@ -408,13 +416,14 @@ internal fun SessionConversation(
                 busy = authorizingApproval || approvalPending,
                 failure = view?.error,
                 allowRejectionReason = onRespond != null,
-                onClose = { approvalId = null },
+                onClose = { reviewed = null },
                 onDecide = ::respond,
             )
         }
     }
-    LaunchedEffect(approvalId, approval, snapshot) {
-        if (approval == null && snapshot != null) approvalId = null
+    LaunchedEffect(reviewed, approval, approvals.isEmpty()) {
+        if (approval == null) reviewed = null
+        if (approvals.isEmpty()) approvalListOpen = false
     }
     val archiveRevision = observedArchiveRevision(
         sessionId, snapshot?.sessionId, active, reloading, snapshot?.head,
@@ -699,7 +708,7 @@ internal fun SessionConversation(
                         (if (onRespond != null) snapshot?.approvalVisit != null
                         else onDecide != null && approvals.singleOrNull()?.isQuestion == false),
                     onClick = {
-                        if (approvals.size == 1) approvalId = approvals.first().id
+                        if (approvals.size == 1) reviewed = approvals.first()
                         else approvalListOpen = true
                     },
                     modifier = Modifier.padding(horizontal = 15.dp, vertical = 5.dp),
@@ -2319,6 +2328,11 @@ internal fun WorkspaceState.canRetryApprovalReplay(sessionId: String, generation
         snapshot.sessionId == sessionId && snapshot.online && !view.answerReloadPending &&
         snapshot.detail == ApprovalReplayIncompleteNotice &&
         pendingActions.none { it.sessionId == sessionId }
+}
+
+internal fun currentReviewRequest(reviewed: MobileApproval?, pending: List<MobileApproval>): MobileApproval? {
+    if (reviewed == null) return null
+    return pending.singleOrNull { it.id == reviewed.id }?.takeIf { it == reviewed }
 }
 
 internal fun approvalStripAction(approvals: List<MobileApproval>, canDecide: Boolean): Int {

@@ -58,6 +58,38 @@ class SessionContextUsageTest {
         state.copy(windows = mapOf("session-a" to replacement))
 
     @Test
+    fun explicitBoardReadIsTiedToTheExactDisplayedSessionAndWorkspace() {
+        val head = SessionCursor(generation = 1u, durable = 2uL, live = 3u)
+        val current = snapshot.copy(head = head)
+        val live = window.copy(snapshot = current)
+        val source = withWindow(live).copy(local = true, overviewLink = "link-a")
+        val target = requireNotNull(SessionBoardTarget.capture(source, "session-a", "project-a"))
+        assertTrue(target.current(source))
+        assertFalse(target.current(source.copy(overviewLink = "link-b")))
+        assertFalse(target.current(source.copy(sessionResetEpoch = 1L)))
+        assertFalse(target.current(source.copy(generation = 6L)))
+        assertFalse(target.current(source.invalidated()))
+        assertFalse(target == SessionBoardTarget.capture(source, "session-a", "project-b"))
+        fun accepts(next: WindowState) = target.current(source.copy(windows = mapOf("session-a" to next)))
+        assertFalse(accepts(live.copy(snapshot = current.copy(approvalVisit = "new-attachment"))))
+        assertFalse(accepts(live.copy(snapshot = current.copy(head = head.copy(live = 4u)))))
+        assertFalse(accepts(live.copy(snapshot = current.copy(sessionId = "foreign"))))
+        assertFalse(accepts(live.copy(snapshot = current.copy(online = false))))
+        assertFalse(accepts(live.copy(answerReloadPending = true)))
+        assertFalse(accepts(live.copy(preserveAnswerWhileReloading = true)))
+    }
+
+    @Test
+    fun boardExpiryUsesBothClocksAndNeverGrantsAFreshMinuteOnDelivery() {
+        assertEquals(500L, sessionBoardLifetime(10_000, 70_000, 69_500, 140))
+        assertEquals(100L, sessionBoardLifetime(10_000, 70_000, 10_000, 59_900))
+        assertEquals(0L, sessionBoardLifetime(10_000, 70_000, 70_000, 30))
+        assertEquals(0L, sessionBoardLifetime(10_000, 70_001, 10_000, 0))
+        assertEquals(0L, sessionBoardLifetime(10_000, 70_000, 9_999, 25))
+        assertEquals(0L, sessionBoardLifetime(10_000, 70_000, 10_000, 60_000))
+    }
+
+    @Test
     fun sessionPlansRequireThisOnlineWindowAndAnObservedCursor() {
         val head = SessionCursor(generation = 4u, durable = 17uL, live = 9u)
         val root = MobileSessionPlanUpdate(
@@ -169,7 +201,17 @@ class SessionContextUsageTest {
                 options = listOf(MobileApprovalQuestionOption(label = "Daily", description = null)),
             )), details = null,
         )
+        assertEquals(question, currentReviewRequest(question, listOf(question.copy())))
+        val replaced = question.copy(summary = "Different question")
+        assertNull(currentReviewRequest(question, listOf(replaced)))
+        assertNull(currentReviewRequest(question, listOf(question, replaced)))
+        assertNull(currentReviewRequest(null, listOf(question)))
+        val observer = snapshot.copy(canApprove = false, approvals = listOf(question))
+        assertEquals(question, currentReviewRequest(question, observer.approvals))
+        assertNull(withWindow(window.copy(snapshot = observer)).currentApproval("session-a", 5L, question.id))
         val ready = snapshot.copy(canApprove = true, approvals = listOf(question), approvalVisit = "attachment-2")
+        val ambiguous = ready.copy(approvals = listOf(question, replaced))
+        assertNull(withWindow(window.copy(snapshot = ambiguous)).currentApproval("session-a", 5L, question.id))
         // The last observer left during reload. Its window survived the configuration change.
         val retained = window.copy(
             snapshot = snapshot.copy(detail = ApprovalReplayIncompleteNotice, liveText = "Prior answer"),

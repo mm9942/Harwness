@@ -3,6 +3,8 @@
 
 mod line;
 mod pin;
+#[cfg(target_os = "linux")]
+mod plan_status;
 #[cfg(test)]
 mod tests;
 
@@ -51,7 +53,10 @@ pub(in crate::attach_cmd) fn run(args: &AttachArgs, home: Option<PathBuf>) -> Re
         let _entered = runtime.enter();
         crate::build_serve_provider(&config, Some(&pin.home), resolver.as_ref())?
     };
-    let source = Arc::new(Source::open(pin, Arc::from(provider))?);
+    let source = Source::open(pin, Arc::from(provider))?;
+    #[cfg(target_os = "linux")]
+    let source = plan_status::offer(source, args.session.as_deref())?;
+    let source = Arc::new(source);
     let result = runtime.block_on(async {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             harw_tui::hosted::run_hosted_attach(
@@ -74,6 +79,7 @@ pub(in crate::attach_cmd) fn run(args: &AttachArgs, home: Option<PathBuf>) -> Re
 
 struct Source {
     host: LocalHost,
+    plan_status: bool,
     pin: Arc<Pin>,
     node: String,
     caller: Caller,
@@ -108,6 +114,7 @@ impl Source {
         let node = format!("local-{}", &pin.fingerprint[..16]);
         Ok(Self {
             host,
+            plan_status: false,
             pin,
             node,
             caller,
@@ -123,6 +130,10 @@ impl Source {
 }
 
 impl HostedConnector for Source {
+    fn supports_plan_status(&self) -> bool {
+        self.plan_status
+    }
+
     fn alias(&self) -> &str {
         "local"
     }

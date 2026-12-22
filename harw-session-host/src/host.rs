@@ -170,6 +170,7 @@ const HOST_FEATURES: &[&str] = &[
     features::SESSION_MEDIA_PREVIEW_V1,
     features::SESSION_FILES_V1,
     features::OVERVIEW,
+    features::PLAN_STATUS_V1,
     features::ARCHIVE_CHECKPOINT_V1,
     features::ARCHIVE_RETAINED_REWRITE_V1,
     features::EXACT_REWIND_V1,
@@ -234,6 +235,7 @@ struct ConnEntry {
 
 struct AttachEntry {
     connection: ConnectionId,
+    plan_attachment: Option<u64>,
     device: Option<DeviceId>,
     queue: AttachmentQueue,
     presence: PresenceEntry,
@@ -341,6 +343,7 @@ struct HostInner {
     /// Backend of the `overview` feature (global jobs and agents views); empty
     /// until [`SessionHost::install_overview`].
     overview: std::sync::OnceLock<Arc<crate::overview::Overview>>,
+    plan_status: std::sync::OnceLock<Arc<dyn plan_status::PlanStatusSource>>,
     cloud_assistant: std::sync::OnceLock<Arc<crate::cloud_assistant::CloudAssistant>>,
     user_memberships: std::sync::OnceLock<Arc<dyn crate::membership::UserMembershipResolver>>,
     owner_process: std::sync::OnceLock<owner_relay::ProcessCoordinates>,
@@ -466,6 +469,7 @@ impl SessionHost {
                 profile_journals,
                 ops: std::sync::OnceLock::new(),
                 overview: std::sync::OnceLock::new(),
+                plan_status: std::sync::OnceLock::new(),
                 cloud_assistant: std::sync::OnceLock::new(),
                 user_memberships: std::sync::OnceLock::new(),
                 owner_process: std::sync::OnceLock::new(),
@@ -819,6 +823,8 @@ impl SessionHost {
             stepup: AtomicBool::new(false),
             uia_stepup: AtomicBool::new(false),
             overview: AtomicBool::new(false),
+            plan_status: AtomicBool::new(false),
+            plan_status_carrier: std::sync::OnceLock::new(),
             cloud_assistant: AtomicBool::new(false),
             cloud_assistant_recall: AtomicBool::new(false),
             cloud_assistant_models: AtomicBool::new(false),
@@ -1923,7 +1929,13 @@ struct SlotSink {
     rewrite_receipt: Option<String>,
 }
 
+mod work_audit;
+
 impl EventSink for SlotSink {
+    fn work_audit(&self, input: &TurnInput) -> Option<harw_tools::executor::WorkAudit> {
+        work_audit::bind(self, input)
+    }
+
     fn emit(&self, event: DriverEvent) {
         // A shared session's live job channel is for child agents only.
         // Durable jobs need the overview's origin check. This non-blocking
@@ -2429,6 +2441,8 @@ pub struct HostConnection {
     uia_stepup: AtomicBool,
     /// Feature `overview` was granted at hello.
     overview: AtomicBool,
+    plan_status: AtomicBool,
+    plan_status_carrier: std::sync::OnceLock<plan_status::PlanStatusGate>,
     cloud_assistant: AtomicBool,
     cloud_assistant_recall: AtomicBool,
     cloud_assistant_models: AtomicBool,
@@ -3080,6 +3094,17 @@ impl HostConnection {
             .filter(|feature| HOST_FEATURES.contains(&feature.as_str()))
             .filter(|feature| !managed_status || feature.as_str() == MANAGED_OWNER_STATUS_FEATURE)
             .filter(|feature| match feature.as_str() {
+                features::PLAN_STATUS_V1 => {
+                    caps.observe
+                        && wire_minor >= harw_protocol::plan_status::PLAN_STATUS_WIRE_MINOR
+                        && params
+                            .features
+                            .iter()
+                            .filter(|name| name.as_str() == features::PLAN_STATUS_V1)
+                            .count()
+                            == 1
+                        && self.plan_status_available()
+                }
                 harw_protocol::fleet_turn::FEATURE => {
                     caps.observe && caps.steer && self.supports_fleet_turn()
                 }
@@ -3337,6 +3362,12 @@ impl HostConnection {
             .iter()
             .any(|feature| feature.as_str() == features::OVERVIEW);
         self.overview.store(overview, Ordering::SeqCst);
+        self.plan_status.store(
+            granted_features
+                .iter()
+                .any(|name| name == features::PLAN_STATUS_V1),
+            Ordering::Release,
+        );
         self.existing_project_assignment.store(
             granted_features
                 .iter()
@@ -3905,6 +3936,7 @@ impl HostConnection {
             }
             state.attachments.push(AttachEntry {
                 connection,
+                plan_attachment: self.new_plan_attachment(),
                 device: self.identity.device.clone(),
                 queue,
                 presence,
@@ -7121,6 +7153,22 @@ impl SessionPort for HostConnection {
         Box::pin(self.stepup_cancel_inner(params).map_err_port())
     }
 
+    fn plan_status(
+        &self,
+        request: harw_protocol::plan_status::PlanStatusRequest,
+    ) -> PortFuture<'_, harw_protocol::plan_status::PlanStatusReply> {
+        Box::pin(async move { self.read_plan_status(&request) })
+    }
+
+    fn while_plan_status_current(
+        &self,
+        request: &harw_protocol::plan_status::PlanStatusRequest,
+        reply: &harw_protocol::plan_status::PlanStatusReply,
+        transmit: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        self.publish_plan_status(request, reply, transmit)
+    }
+
     fn jobs_list(&self, params: JobsListParams) -> PortFuture<'_, JobsListResult> {
         Box::pin(self.jobs_list_inner(params).map_err_port())
     }
@@ -7264,6 +7312,7 @@ mod manual_cloud_work;
 mod media_preview;
 mod owner_relay;
 mod persistent_uia;
+pub mod plan_status;
 mod profile_journals;
 mod session_files;
 pub use endpoint_diagnostics::{

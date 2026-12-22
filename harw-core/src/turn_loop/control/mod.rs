@@ -212,6 +212,7 @@ pub struct TurnControl {
     tool_call_meter: Option<Arc<dyn ToolCallMeter>>,
     // The host receives a signal only after the complete rewind frame is durable.
     history_replaced: Option<Arc<dyn Fn() + Send + Sync>>,
+    work_audit: Option<harw_tools::executor::WorkAudit>,
     rewind_media: Option<Arc<RewindMediaCheck>>,
     rewrite_replacement_id: Option<harw_types::ItemId>,
     // Only the trusted hosted driver sets source provenance; not model metadata.
@@ -302,6 +303,7 @@ impl TurnControl {
             token_budget: None,
             tool_call_meter: None,
             history_replaced: None,
+            work_audit: None,
             rewind_media: None,
             rewrite_replacement_id: None,
             title_seed_human: None,
@@ -421,6 +423,20 @@ impl TurnControl {
     pub fn with_hosted_title_source(mut self, human: bool) -> Self {
         self.title_seed_human = Some(human);
         self
+    }
+
+    /// Per-turn diagnostics for an authenticated hosted session.
+    #[must_use]
+    pub fn with_work_audit(mut self, audit: Option<harw_tools::executor::WorkAudit>) -> Self {
+        self.work_audit = audit;
+        self
+    }
+
+    pub(super) fn work_audit(&self) -> Option<harw_tools::executor::WorkAudit> {
+        if self.personal_turn.is_some() {
+            return None;
+        }
+        self.work_audit.clone()
     }
 
     /// Installs the hosted driver's post-commit notification for an exact history edit.

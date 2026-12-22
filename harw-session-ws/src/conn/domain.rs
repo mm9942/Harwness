@@ -46,6 +46,10 @@ pub(super) fn fits(dispatched: &Dispatched, limit: usize) -> bool {
     }
 }
 
+pub(super) fn request_fits(request: &harw_protocol::RequestEnvelope, limit: usize) -> bool {
+    serde_json::to_writer(Remaining(limit), request).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

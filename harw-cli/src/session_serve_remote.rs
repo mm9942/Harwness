@@ -152,6 +152,8 @@ mod dod_wake;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) mod personal_uia;
 #[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod plan_status;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 mod uia_model_owner;
 #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
 mod writer_readiness_lane;
@@ -1746,6 +1748,15 @@ async fn start_remote_composed(
             let resolver = Arc::new(resolver);
             host.install_user_memberships(resolver.clone())
                 .map_err(|error| format!("remote membership composition: {error}"))?;
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            plan_status::mount(
+                config,
+                &host,
+                resolver.clone(),
+                Arc::clone(&pins),
+                &authenticated_local_node,
+                server.local_public_key(),
+            );
             #[cfg(all(target_os = "linux", feature = "onion"))]
             match personal_uia::mount_services(
                 &host,

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_board_action">Freigegebenen Ziel-, Plan- und Kanban-Status lesen</string>
+    <string name="session_board_title">Sitzungsstatus</string>
+    <string name="session_board_reading">Zugriff wird geprüft…</string>
+    <string name="session_board_unavailable">Status für diese Sitzung nicht verfügbar.</string>
+    <string name="session_board_scope">Nur ausdrücklich freigegebene Einträge erscheinen hier. Die Ansicht schließt spätestens nach einer Minute.</string>
+    <string name="session_board_goal">Ziel %1$s · Revision %2$s</string>
+    <string name="session_board_plan">Plan %1$s · Revision %2$s</string>
+    <string name="session_board_kanban">Kanban %1$s · Revision %2$s</string>
+    <string name="session_board_counts">%1$s insgesamt · %2$s abgeschlossen · %3$s blockiert</string>
+    <string name="session_board_total_only">%1$s insgesamt · Einzelstatus nicht verfügbar</string>
+    <string name="session_board_draft">Entwurf</string>
+    <string name="session_board_active">Aktiv</string>
+    <string name="session_board_blocked">Blockiert</string>
+    <string name="session_board_achieved">Erreicht</string>
+    <string name="session_board_abandoned">Aufgegeben</string>
+    <string name="session_board_superseded">Ersetzt</string>
+</resources>

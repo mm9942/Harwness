@@ -110,6 +110,32 @@ pub struct PlacedToolOutput {
     pub placement: Option<ExecutionPlacement>,
 }
 
+/// Write-only diagnostics for a real local command start. No return value
+/// can authorize, modify or veto the command.
+pub type WorkObserver =
+    Arc<dyn Fn(&harw_types::WorkId, Option<harw_types::ContentDigest>) + Send + Sync>;
+
+/// A hosted turn's observer is never inherited by a different session.
+/// It travels only in memory and has no wire representation.
+#[derive(Clone)]
+pub struct WorkAudit {
+    session: SessionId,
+    observer: WorkObserver,
+}
+
+impl WorkAudit {
+    #[must_use]
+    pub fn new(session: SessionId, observer: WorkObserver) -> Self {
+        Self { session, observer }
+    }
+}
+
+impl std::fmt::Debug for WorkAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkAudit").finish_non_exhaustive()
+    }
+}
+
 /// Immutable execution authority established by the harness, not by a model
 /// response or inbound channel payload.
 ///
@@ -134,6 +160,7 @@ pub struct ToolExecutionContext {
     session_id: SessionId,
     turn_id: TurnId,
     sandbox: SandboxSpec,
+    work_audit: Option<WorkAudit>,
     cancel: Option<CancelToken>,
     lifetime_guard: Option<crate::ToolLifetimeGuard>,
     workspace_only_reads: bool,
@@ -148,12 +175,28 @@ impl ToolExecutionContext {
             session_id,
             turn_id,
             sandbox,
+            work_audit: None,
             cancel: None,
             lifetime_guard: None,
             workspace_only_reads: false,
             described_tool: None,
             tool_discovery: None,
         }
+    }
+
+    /// Attach only the observer issued for this exact originating session.
+    #[must_use]
+    pub fn with_work_audit(mut self, audit: Option<WorkAudit>) -> Self {
+        self.work_audit = audit.filter(|binding| binding.session == self.session_id);
+        self
+    }
+
+    /// In-process diagnostic receiver for the local command port.
+    #[must_use]
+    pub fn work_observer(&self) -> Option<WorkObserver> {
+        self.work_audit
+            .as_ref()
+            .map(|audit| Arc::clone(&audit.observer))
     }
 
     /// Constrain cooperating filesystem reads to the workspace descriptor.
@@ -613,6 +656,23 @@ mod tests {
             TurnId::new(),
             spec,
         ))
+    }
+
+    #[test]
+    fn hosted_work_audit_only_follows_its_own_session() -> TestResult {
+        let ctx = make_ctx("work-audit")?;
+        let other = make_ctx("other-work-audit")?;
+        let audit = super::WorkAudit::new(ctx.session_id().clone(), Arc::new(|_, _| {}));
+        assert!(!format!("{audit:?}").contains(ctx.session_id().as_str()));
+        assert!(ctx.work_observer().is_none());
+        assert!(
+            other
+                .with_work_audit(Some(audit.clone()))
+                .work_observer()
+                .is_none()
+        );
+        assert!(ctx.with_work_audit(Some(audit)).work_observer().is_some());
+        Ok(())
     }
 
     #[test]

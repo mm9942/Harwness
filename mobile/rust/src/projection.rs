@@ -1024,6 +1024,25 @@ impl SessionState {
         self.ready && self.granted.steer && !self.readonly && !self.closed
     }
 
+    /// The attachment nonce is issued to observers too. No approval capability
+    /// is inferred from it or used for this read.
+    pub(crate) fn plan_status_observer(
+        &self,
+        id: &SessionId,
+        expected_visit: &str,
+        head: Cursor,
+        epoch: u64,
+    ) -> bool {
+        self.ready
+            && !self.closed
+            && self.granted.observe
+            && self.host_epoch == Some(epoch)
+            && self.attached_session.as_ref() == Some(id)
+            && self.head == Some(head)
+            && self.approval_visit_id.as_ref().map(ActionId::as_str) == Some(expected_visit)
+            && !self.approval_visit.is_cancelled()
+    }
+
     pub(super) fn chat_file_attachment(&self) -> Option<(u32, CancellationToken)> {
         if !self.ready || self.closed || !self.granted.observe {
             return None;
@@ -1744,6 +1763,38 @@ mod tests {
 
     fn snapshot(state: &SessionState) -> crate::SessionSnapshot {
         state.snapshot(&SessionId::from_str("s1"), true)
+    }
+
+    #[test]
+    fn board_observer_requires_the_live_exact_attachment_and_cursor() -> TestResult {
+        let session = SessionId::from_str("s1");
+        let mut state = SessionState::default();
+        let mut attachment = ack(HostedState::Running, at(0));
+        attachment.granted.observe = true;
+        let _ = state.resume(attachment.host_epoch);
+        state.attached(&attachment, true);
+        feed(&mut state, 0, presence());
+        let visitor = snapshot(&state).approval_visit.ok_or("missing visit")?;
+        assert!(state.plan_status_observer(&session, &visitor, at(0), 1));
+        assert!(!state.plan_status_observer(&session, "different", at(0), 1));
+        assert!(!state.plan_status_observer(&SessionId::from_str("other"), &visitor, at(0), 1));
+        assert!(!state.plan_status_observer(&session, &visitor, at(0), 2));
+        feed(&mut state, 1, presence());
+        assert!(!state.plan_status_observer(&session, &visitor, at(0), 1));
+        assert!(state.plan_status_observer(&session, &visitor, at(1), 1));
+        state.begin_attach("Reconnecting");
+        assert!(!state.plan_status_observer(&session, &visitor, at(1), 1));
+        attachment.head = at(1);
+        attachment.granted.observe = false;
+        attachment.granted.approve = true;
+        state.attached(&attachment, false);
+        feed(&mut state, 1, presence());
+        let fresh = snapshot(&state)
+            .approval_visit
+            .ok_or("missing second visit")?;
+        assert_ne!(fresh, visitor);
+        assert!(!state.plan_status_observer(&session, &fresh, at(1), 1));
+        Ok(())
     }
 
     fn plan_frame(child: Option<&str>, revision: u64, summary: &str) -> SessionFrame {

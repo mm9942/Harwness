@@ -1,7 +1,7 @@
 //! Optional single-device wake delivery. The ordinary DoD feed, questions
 //! and decision receipts do not depend on the presence of a relay.
 
-mod policy;
+pub(super) mod policy;
 mod relay;
 mod signal;
 mod store;

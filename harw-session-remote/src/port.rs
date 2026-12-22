@@ -432,6 +432,7 @@ impl SessionPort for RemotePort {
                     Effect::Subscribe(params.session_id.clone(), sub.clone()),
                 )
                 .await?;
+            sub.admit_plan_status(&params.session_id, &ack, self.connection.hello_ack());
             let frames: Box<dyn FrameSource> = Box::new(RemoteFrames::new(sub, &self.connection));
             Ok((ack, frames))
         })
@@ -451,6 +452,13 @@ impl SessionPort for RemotePort {
             let result: HistoryResult = self.query(METHOD_SESSION_HISTORY, &params).await?;
             Ok(result.frames)
         })
+    }
+
+    fn plan_status(
+        &self,
+        request: harw_protocol::plan_status::PlanStatusRequest,
+    ) -> PortFuture<'_, harw_protocol::plan_status::PlanStatusReply> {
+        Box::pin(self.connection.plan_status(request))
     }
 
     fn archive_checkpoint_issue(

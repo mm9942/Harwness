@@ -124,6 +124,9 @@ pub use core::personal_uia::{
 pub use core::route::managed::{
     MobileOnionRolloverCheckpointStore, MobileOnionRolloverReview, MobileOnionRolloverStorageError,
 };
+pub use core::session_board::{
+    MobileBoardGoal, MobileBoardKanban, MobileBoardPlan, MobileSessionBoard,
+};
 pub use core::uia_model::MobileUiaModelAccess;
 #[cfg(feature = "onion")]
 pub use core::workspace::{

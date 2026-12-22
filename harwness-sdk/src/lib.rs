@@ -232,8 +232,9 @@ pub use agent_tools::{
 pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
 #[cfg(feature = "remote")]
 pub use remote::{
-    AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, RemoteBuilder,
-    RemoteHarwness, RemoteSession, RemoteSessionInfo, SessionRowV1, WorkspaceV1,
+    AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, ObservedGoalV1,
+    ObservedKanbanV1, ObservedPlanV1, PlanStatusSnapshotV1, RemoteBuilder, RemoteHarwness,
+    RemoteSession, RemoteSessionInfo, SessionRowV1, WorkspaceV1,
 };
 #[cfg(feature = "remote")]
 pub use remote_error::{

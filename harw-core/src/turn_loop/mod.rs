@@ -2281,6 +2281,11 @@ fn tool_execution_context(
         })?;
     Ok(
         ToolExecutionContext::new(ctx.session_id.clone(), ctx.turn_id.clone(), sandbox)
+            .with_work_audit(
+                session
+                    .active_turn_control()
+                    .and_then(TurnControl::work_audit),
+            )
             .with_cancel(cancel.clone()),
     )
 }

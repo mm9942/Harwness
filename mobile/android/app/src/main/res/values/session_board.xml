@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_board_action">Read shared goal, plan and Kanban status</string>
+    <string name="session_board_title">Session status</string>
+    <string name="session_board_reading">Checking access…</string>
+    <string name="session_board_unavailable">Status unavailable for this session.</string>
+    <string name="session_board_scope">Only explicitly shared items are shown. This view expires within one minute.</string>
+    <string name="session_board_goal">Goal %1$s · Revision %2$s</string>
+    <string name="session_board_plan">Plan %1$s · Revision %2$s</string>
+    <string name="session_board_kanban">Kanban %1$s · Revision %2$s</string>
+    <string name="session_board_counts">%1$s total · %2$s completed · %3$s blocked</string>
+    <string name="session_board_total_only">%1$s total · Individual states unavailable</string>
+    <string name="session_board_draft">Draft</string>
+    <string name="session_board_active">Active</string>
+    <string name="session_board_blocked">Blocked</string>
+    <string name="session_board_achieved">Achieved</string>
+    <string name="session_board_abandoned">Abandoned</string>
+    <string name="session_board_superseded">Superseded</string>
+</resources>

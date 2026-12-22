@@ -913,6 +913,7 @@ impl TurnDriver for CoreTurnDriver {
             let rewrite_sink = Arc::clone(&sink);
             let media = self.media.clone();
             let control = TurnControl::new()
+                .with_work_audit(sink.work_audit(&input))
                 .with_hosted_title_source(input.title_seed_human)
                 .with_rewrite_replacement_id(input.rewrite_replacement_id.clone())
                 .with_history_replaced(Arc::new(move || {

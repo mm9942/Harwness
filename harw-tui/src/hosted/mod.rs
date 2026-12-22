@@ -8,7 +8,9 @@ mod driver;
 pub mod personal;
 mod replay;
 
-pub(crate) use driver::{Action, Attached, AttachmentRef, Driver, DriverEvent, SessionRef, Visit};
+pub(crate) use driver::{
+    Action, Attached, AttachmentRef, Driver, DriverEvent, PlanSnapshot, SessionRef, Visit,
+};
 
 #[cfg(feature = "onion-dod")]
 mod dod;
@@ -63,6 +65,12 @@ pub trait HostedConnector: Send + Sync {
 
     /// Confirm the current enrolled caller key before a local recovery or mutation.
     fn verify_caller(&self) -> PortFuture<'_, ()>;
+
+    /// True only for a local owner connector with an explicitly mounted
+    /// session grant. The host still checks every read and display.
+    fn supports_plan_status(&self) -> bool {
+        false
+    }
 
     /// Write a recovery record before issuing a mutation on this source.
     fn begin_mutation(

@@ -60,6 +60,7 @@ pub(crate) mod personal_uia;
 #[cfg(feature = "onion")]
 pub(crate) mod remote_terminal;
 pub(crate) mod route;
+pub(crate) mod session_board;
 pub(crate) mod uia_model;
 #[cfg(feature = "onion")]
 pub(crate) mod workspace;
@@ -134,6 +135,7 @@ struct Shared {
     notifier: Notifier,
     /// Platform shell and file access for the on-device agent's device tools.
     device: Mutex<DeviceHandles>,
+    session_board_active: std::sync::OnceLock<Arc<Semaphore>>,
     #[cfg(feature = "onion")]
     owner_status_active: std::sync::OnceLock<Arc<Semaphore>>,
     #[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
@@ -2954,6 +2956,7 @@ fn retry_delay(attempt: u32, entropy: u64) -> Duration {
 fn requested_features() -> Vec<String> {
     [
         features::BACKGROUND_RESULTS_V1,
+        features::PLAN_STATUS_V1,
         features::COMPACT,
         features::CHILD_FRAMES,
         features::COMPACT_REASONING,

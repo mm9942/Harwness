@@ -24,6 +24,7 @@ pub mod onion_rollover;
 pub mod operator_command;
 pub mod orchestration;
 pub mod owner_placement;
+pub mod plan_status;
 pub mod session_port;
 pub mod session_projection;
 pub mod session_wire;

@@ -65,6 +65,11 @@ fn unsupported<'a, T: Send + 'a>(method: &'static str) -> PortFuture<'a, T> {
 pub trait FrameSource: Send {
     /// Next frame, or `None` when the attachment ended.
     fn next(&mut self) -> PortFuture<'_, Option<FrameEnvelope>>;
+    /// Current head of this exact ready attachment for the optional plan read.
+    /// A disconnected or unsupported source cannot establish a head.
+    fn plan_status_head(&self) -> Option<crate::Cursor> {
+        None
+    }
 }
 
 /// The session control plane as seen by a client.
@@ -293,6 +298,25 @@ pub trait SessionPort: Send + Sync {
         _command: crate::cloud_library::CloudLibraryCommandV1,
     ) -> PortFuture<'_, crate::cloud_library::CloudLibraryReplyV1> {
         unsupported(crate::methods::METHOD_CLOUD_LIBRARY)
+    }
+
+    /// Bind or inspect a separately released owner snapshot for a live attachment.
+    fn plan_status(
+        &self,
+        _request: crate::plan_status::PlanStatusRequest,
+    ) -> PortFuture<'_, crate::plan_status::PlanStatusReply> {
+        unsupported(crate::methods::METHOD_PLAN_STATUS)
+    }
+
+    /// Host-only delivery guard for the exact request and reply, never an RPC.
+    /// The callback must run under the same current grant on every write poll.
+    fn while_plan_status_current(
+        &self,
+        _request: &crate::plan_status::PlanStatusRequest,
+        _reply: &crate::plan_status::PlanStatusReply,
+        _write: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        Err(PortError::Revoked)
     }
 
     /// `session.projects` (observe, feature `projects`).
