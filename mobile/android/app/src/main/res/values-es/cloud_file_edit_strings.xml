@@ -193,4 +193,12 @@
     <string name="cloud_edit_discard_title">¿Descartar el texto sin guardar?</string>
     <string name="cloud_edit_discard_body">Se pierden tus cambios en este texto. El archivo del dispositivo se queda como está.</string>
     <string name="cloud_edit_discard_open">Se pierde tu texto de este teléfono. Puede que el cambio ya se haya hecho en el dispositivo.</string>
+    <string name="cloud_terminal_open">Abrir terminal aquí</string>
+    <string name="cloud_terminal_title">Terminal</string>
+    <string name="cloud_terminal_checking">Comprobando si se puede abrir un terminal aquí.</string>
+    <string name="cloud_terminal_no_path">El dispositivo no ha dado una ruta completa utilizable para esta carpeta.</string>
+    <string name="cloud_terminal_no_right">Este teléfono no tiene permiso de terminal en este dispositivo.</string>
+    <string name="cloud_terminal_old_host">El servicio de terminal de este dispositivo necesita una actualización.</string>
+    <string name="cloud_terminal_unavailable">Ahora no se puede acceder al terminal. Toca el icono otra vez para reintentarlo.</string>
+    <string name="cloud_terminal_files_host_unknown">Este dispositivo ya no está disponible en Archivos.</string>
 </resources>

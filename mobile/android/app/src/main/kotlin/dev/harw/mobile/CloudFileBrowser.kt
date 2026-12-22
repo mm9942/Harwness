@@ -3,6 +3,7 @@ package dev.harw.mobile
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -483,6 +484,7 @@ internal class CloudFileBrowser(
         uploadRequest = null
         uploadReview = null
         placeRequest = null
+        arrival = null
         profileDocument = null
         awaitingProfile = false
         folder = null
@@ -506,6 +508,10 @@ internal class CloudFileBrowser(
     var catalog by mutableStateOf(emptyList<CloudCatalogRow>())
         private set
     private var knownShared = emptySet<String>()
+    /** The scroll positions survive the screen, which leaves while the terminal covers it. */
+    var folderScroll by mutableStateOf(LazyListState())
+        private set
+    val catalogScroll = LazyListState()
     val devices get() = visibleCloudSources(catalog, knownShared)
     var page by mutableStateOf<CloudFilePage?>(null)
         private set
@@ -714,6 +720,7 @@ internal class CloudFileBrowser(
     }
 
     private fun show(location: CloudFolder, result: CloudFilePage) {
+        if (folder != location) folderScroll = LazyListState()
         folder = location
         page = result
         visitedCursors = emptySet()
@@ -774,8 +781,12 @@ internal class CloudFileBrowser(
     private var catalogLoaded = false
 
     fun prepare() {
-        if (!catalogLoaded && !busy) {
+        if (busy) return
+        if (!catalogLoaded) {
             if (folder == null) perform { loadCatalog(it, warmHome = true) } else refresh()
+        } else if (folder != null && page == null) {
+            // A pause can have ended the listing while the screen was covered.
+            refresh()
         }
     }
 
@@ -819,8 +830,11 @@ internal class CloudFileBrowser(
             page = null
             visitedCursors = emptySet()
             clearSelection()
+            folderScroll = LazyListState()
         }
         folder = location
+        // A folder the person opens ends the wait for where the terminal led.
+        if (arrival?.place == null) arrival?.place = placeOf(null)
         treeRequest = null
         reloaded = false
         val ready = prefetchedHome?.takeIf { it.folder == location && it.hidden == hidden && ownerCurrent() }
@@ -833,6 +847,140 @@ internal class CloudFileBrowser(
             return
         }
         perform { load(it, location) }
+    }
+
+    // ---- coming from the terminal ----
+
+    /** What was shown before the terminal asked for a host. */
+    private class Held(
+        val tab: CloudFilesTab, val device: CloudFileSource?, val folder: CloudFolder?, val page: CloudFilePage?,
+        val visitedCursors: Set<String>, val selection: Set<String>, val pane: CloudPane, val folderScroll: LazyListState,
+    )
+
+    /** [place] is where the terminal led to, null while that is still loading. */
+    private class Arrival(var place: List<String?>?, val held: Held?)
+    private var arrival: Arrival? = null
+
+    private fun placeOf(location: CloudFolder?): List<String?> =
+        if (location == null) emptyList() else listOf(location.source.id, location.export.id) + location.crumbs.map { it.id }
+
+    /**
+     * Shows the folder [directory] of this host, or its start view if no export holds it. [keep]:
+     * [restoreHeld] leads back to what is shown now. An open text or question stays as it is.
+     */
+    fun openHost(sourceId: String, directory: String?, keep: Boolean) {
+        if (editor != null || question != null) return
+        val held = arrival?.held ?: if (keep && arrival == null) {
+            Held(tab, device, folder, page, visitedCursors, selection, pane, folderScroll)
+        } else null
+        val visit = Arrival(null, held)
+        arrival = visit
+        pane = CloudPane.Files
+        clearSelection()
+        // Nothing of another host may be touched by what happens to this one.
+        tab = CloudFilesTab.Devices
+        device = null
+        folder = null
+        page = null
+        visitedCursors = emptySet()
+        pageFailed = false
+        treeRequest = null
+        reloaded = false
+        perform { token ->
+            val source = port.sources().firstOrNull { it.id == sourceId }
+            checkCurrent(token)
+            if (source == null) {
+                say(CloudNotice(R.string.cloud_terminal_files_host_unknown))
+                loadCatalog(token)
+                visit.place = placeOf(null)
+                return@perform
+            }
+            val exports = try {
+                port.exports(source.id)
+            } catch (failure: Exception) {
+                val reason = failure.cloudIssue()
+                checkCurrent(token)
+                loadCatalog(token)
+                issue = reason
+                visit.place = placeOf(null)
+                return@perform
+            }
+            checkCurrent(token)
+            takeExports(source, exports)
+            if (exports.isNotEmpty()) knownShared += source.id
+            val shown = directory != null && showDirectory(token, source, exports, directory)
+            if (!shown) {
+                device = source
+                val home = homeExport(CloudCatalogRow(source, exports))
+                // Recorded before loading: a failure or a pause must not leave the place open.
+                visit.place = placeOf(null)
+                if (home != null) load(token, CloudFolder(source, home))
+                else {
+                    folder = null
+                    page = null
+                }
+            }
+            device = source
+            visit.place = placeOf(folder)
+        }
+    }
+
+    /** False: no export holds [directory], or it cannot be listed. */
+    private suspend fun showDirectory(
+        token: Any, source: CloudFileSource, exports: List<CloudFileExport>, directory: String,
+    ): Boolean {
+        val (export, rest) = cloudCoveringExport(exports, directory) ?: return false
+        return try {
+            val target = if (export.sealed) {
+                CloudFolder(source, export).at(rest.joinToString("/").ifEmpty { null })
+            } else walk(token, CloudFolder(source, export), rest) ?: return false
+            load(token, target)
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            checkCurrent(token)
+            false
+        }
+    }
+
+    /** References of this export are opaque, so each part has to be found in its listing. */
+    private suspend fun walk(token: Any, root: CloudFolder, parts: List<String>): CloudFolder? {
+        var location = root
+        for (part in parts) {
+            var cursor: String? = null
+            val seen = mutableSetOf<String>()
+            var found: CloudFileEntry? = null
+            while (found == null) {
+                val result = port.directory(location.source.id, location.export, location.crumbs.last().id, true, cursor)
+                checkCurrent(token)
+                found = result.entries.firstOrNull { it.isDirectory && it.addressable && it.label == part }
+                cursor = result.nextCursor
+                if (cursor == null || !seen.add(cursor)) break
+            }
+            location = location.child(found ?: return null) ?: return null
+        }
+        return location
+    }
+
+    /** Back to what was shown before the terminal led here. False: there is nothing to go back to. */
+    fun restoreHeld(): Boolean {
+        val held = arrival?.held ?: return false
+        cancel()
+        tab = held.tab
+        device = held.device
+        folder = held.folder
+        page = held.page
+        visitedCursors = held.visitedCursors
+        selection = held.selection
+        pane = held.pane
+        folderScroll = held.folderScroll
+        pageFailed = false
+        issue = null
+        notices = emptyList()
+        arrival = null
+        if (folder != null && page == null) refresh()
+        return true
     }
 
     fun enter(source: CloudFileSource, export: CloudFileExport) = list(CloudFolder(source, export))
@@ -931,6 +1079,12 @@ internal class CloudFileBrowser(
             else -> {
                 cancel()
                 val location = folder
+                // Back from where the terminal led goes back to it, not further up.
+                val visit = arrival
+                if (visit != null && (visit.place == null || visit.place == placeOf(location))) {
+                    exit()
+                    return
+                }
                 when {
                     location != null && hasParent -> up()
                     location != null -> { folder = null; page = null; treeRequest = null; refresh() }
@@ -963,7 +1117,7 @@ internal class CloudFileBrowser(
     fun closePane() {
         if (pane == CloudPane.Files) return
         cancel()
-        val stale = pane is CloudPane.Trash || (folder != null && page == null)
+        val stale = pane is CloudPane.Trash || (folder != null && page == null) || (folder == null && !catalogLoaded)
         pane = CloudPane.Files
         issue = null
         if (stale) reload(keep = false, renew = false)

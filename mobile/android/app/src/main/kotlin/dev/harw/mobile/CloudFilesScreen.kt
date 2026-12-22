@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -45,6 +46,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -201,7 +203,10 @@ private sealed interface CloudPrompt {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun CloudFilesScreen(browser: CloudFileBrowser, authorization: ApprovalAuthorization, onBack: () -> Unit) {
+internal fun CloudFilesScreen(
+    browser: CloudFileBrowser, authorization: ApprovalAuthorization, terminal: CloudFolderTerminal? = null,
+    onBack: () -> Unit,
+) {
     val context = LocalContext.current
     val app = context.applicationContext
     val ownerCurrent = browser.ownerCurrent
@@ -383,6 +388,7 @@ internal fun CloudFilesScreen(browser: CloudFileBrowser, authorization: Approval
                         Icon(Icons.Outlined.SwapVert, stringResource(R.string.cloud_edit_transfers))
                     }
                 }
+                if (folder != null && terminal != null) CloudTerminalButton(browser, terminal, folder)
             }
         }
         if (pane != CloudPane.Transfers) CloudTransferHint(transfers, browser::openTransfers)
@@ -479,6 +485,39 @@ internal fun CloudFilesScreen(browser: CloudFileBrowser, authorization: Approval
         }
     }
     CloudFileQuestions(browser, authorization)
+}
+
+/** Always enabled, so that a tap can say why no terminal can be opened here. */
+@Composable
+private fun CloudTerminalButton(browser: CloudFileBrowser, terminal: CloudFolderTerminal, folder: CloudFolder) {
+    var retry by remember { mutableIntStateOf(0) }
+    var block by remember(browser, folder.source.id) { mutableStateOf<CloudTerminalBlock?>(CloudTerminalBlock.Checking) }
+    LaunchedEffect(browser, folder.source.id, retry) { block = terminal.probe(folder.source.id) }
+    var explained by remember(folder) { mutableStateOf<CloudTerminalBlock?>(null) }
+    val path = cloudTerminalFolder(folder)
+    val reason = if (path == null) CloudTerminalBlock.NoPath else block
+    val state = reason?.let { stringResource(it.message) }
+    IconButton(
+        onClick = {
+            if (reason != null) {
+                explained = reason
+                if (reason == CloudTerminalBlock.Unavailable) retry++
+            } else if (path != null && browser.ownerCurrent()) terminal.open(folder.source.id, path)
+        },
+        modifier = Modifier.semantics { if (state != null) stateDescription = state },
+    ) {
+        Icon(
+            Icons.Outlined.Terminal, stringResource(R.string.cloud_terminal_open),
+            tint = LocalContentColor.current.copy(alpha = if (reason == null) 1f else 0.38f),
+        )
+    }
+    explained?.let { shown ->
+        AlertDialog(
+            onDismissRequest = { explained = null }, title = { Text(stringResource(R.string.cloud_terminal_title)) },
+            text = { Text(stringResource(shown.message)) },
+            confirmButton = { TextButton(onClick = { explained = null }) { Text(stringResource(R.string.cloud_edit_close)) } },
+        )
+    }
 }
 
 @Composable
@@ -755,7 +794,10 @@ private fun CloudFolderList(
     val listing = browser.page
     val adding = folder.export.sealed && browser.selection.isEmpty()
     Box(modifier.fillMaxWidth()) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = if (adding) 88.dp else 8.dp)) {
+        LazyColumn(
+            Modifier.fillMaxSize(), state = browser.folderScroll,
+            contentPadding = PaddingValues(bottom = if (adding) 88.dp else 8.dp),
+        ) {
             if (browser.hasParent && browser.selection.isEmpty()) item(key = "up") {
                 TextButton(onClick = browser::up, modifier = Modifier.padding(start = 8.dp).heightIn(min = 48.dp)) { Text("..") }
             }
@@ -1205,7 +1247,7 @@ private fun CloudFilesCatalog(browser: CloudFileBrowser, modifier: Modifier) {
     }
     val profiles = browser.tab == CloudFilesTab.Profiles
     val rows = if (profiles) browser.catalog else browser.devices.filter { device == null || it.source.id == device.id }
-    LazyColumn(modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+    LazyColumn(modifier.fillMaxWidth().padding(horizontal = 16.dp), state = browser.catalogScroll) {
         if (!profiles && device == null) cloudDrafts(browser)
         if (device != null) item { Text(cloudDisplayName(device.label), style = MaterialTheme.typography.titleMedium) }
         if (!browser.busy && rows.isEmpty()) item {

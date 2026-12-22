@@ -58,6 +58,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +70,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.harw_mobile_ffi.ApprovalDecision
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.ConnectionRoute
@@ -395,7 +397,10 @@ internal open class MainActivity : HarwLocaleActivity() {
         if (notification != null) setIntent(Intent(Intent.ACTION_MAIN))
         else if (!privateWindow) {
             val update = intent?.requestsUpdate() == true
-            setIntent(Intent(intent?.action).apply {
+            // A restored or reopened task must not open the transfer list a second time.
+            val staleTransfers = intent?.action == OpenCloudTransfersAction && (savedInstanceState != null ||
+                (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0)
+            setIntent(Intent(if (staleTransfers) Intent.ACTION_MAIN else intent?.action).apply {
                 data = this@MainActivity.intent?.data
                 if (update) putExtra(ExtraOpenUpdate, true)
             })
@@ -523,6 +528,10 @@ internal open class MainActivity : HarwLocaleActivity() {
                         // automatic connection effect on a wake notification tap.
                         DodWakeDestination(cloud, dodAuthorization, this@MainActivity.wakeLink, ::finish)
                     } else {
+                        // Only reached once the app lock is open.
+                        LaunchedEffect(window.transfersWanted) {
+                            if (window.transfersWanted) openWantedCloudTransfers()
+                        }
                         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                             EndpointDisclosureBar(cloud.endpointAccess)
                             EndpointLocalSession(cloud.endpointAccess, onDevice)
@@ -530,17 +539,28 @@ internal open class MainActivity : HarwLocaleActivity() {
                             val commands = window.operatorCommands
                             val terminal = window.remoteTerminal?.takeIf { it.isPresentedBy(terminalPresentation) }
                             val temporaryChat = window.temporaryChat?.takeIf { it.shown }
+                            // Files opened from the terminal lies on top; the terminal and its tabs stay.
+                            val filesOnTop = window.terminalStack.filesAbove &&
+                                window.cloudFiles?.ownerCurrent?.invoke() == true
                             // A retained terminal can only be hidden by its rebound presenter.
                             if (openUpdateAfterUnlock && (window.remoteTerminal == null || terminal != null)) {
                                 LaunchedEffect(terminal) { showUpdateRequest() }
                             }
-                            if (terminal != null) {
+                            if (terminal != null && !filesOnTop) {
                                 RemoteTerminalScreen(
                                     terminal,
                                     terminalPresentation,
                                     volumeAction = { readTerminalVolumeAction(this@MainActivity, it) },
                                     onVolumeHandler = { terminalVolumeHandler = it },
-                                    onBack = { window.closeRemoteTerminal(terminalPresentation) },
+                                    onBack = { window.terminalBack(terminalPresentation) },
+                                    onOpenFiles = { sourceId, directory ->
+                                        if (!viewLocal && canPrepareRemoteTerminal()) {
+                                            val owner = cloudFilesOwner(cloud.state.value)
+                                            if (owner()) window.openFilesAt(
+                                                application as HarwApplication, cloud, owner, sourceId, directory,
+                                            )
+                                        }
+                                    },
                                 )
                             } else if (temporaryChat != null) {
                                 CompositionLocalProvider(LocalDeviceMemoryProtection provides ::preparePrivateWindow) {
@@ -585,7 +605,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         super.onNewIntent(intent)
         if (intent.action != Intent.ACTION_MAIN) window.assistantStart = null
         if (intent.action == OpenDodAction || intent.action == OpenPersonalUiaAction ||
-            intent.action == OpenLocalUiaReminderAction ||
+            intent.action == OpenLocalUiaReminderAction || intent.action == OpenCloudTransfersAction ||
             intent.action == HarwConnectionService.OpenSessionAlertAction
         ) {
             if (startupPin != null && !startupAuthenticated) deferredLink = intent
@@ -648,10 +668,49 @@ internal open class MainActivity : HarwLocaleActivity() {
                 personalAlert = visit
             }
             OpenLocalUiaReminderAction -> handleReminderLink(intent)
+            OpenCloudTransfersAction -> {
+                intent.action = null
+                window.transfersWanted = true
+            }
             OpenDodAction -> handleDodLink(intent)
             HarwConnectionService.OpenSessionAlertAction -> handleSessionAlertLink(intent)
             else -> handleWorkspaceLink(intent)
         }
+    }
+
+    private fun cloudFilesOwner(state: WorkspaceState): () -> Boolean {
+        val pinned = state.profile
+        val generation = state.generation
+        val device = state.deviceNodeId
+        val epoch = state.sessionResetEpoch
+        val authority = CloudFileHandoff.authorityEpoch
+        val backend = cloud
+        return {
+            val now = backend.state.value
+            pinned != null && device != null && !now.stopping && !now.forgetRequired && !now.setupPending &&
+                now.phase != ConnectionPhase.REVOKED && now.profile == pinned && now.generation == generation &&
+                now.deviceNodeId == device && now.sessionResetEpoch == epoch && CloudFileHandoff.authorityEpoch == authority
+        }
+    }
+
+    /** The tap on a transfer notification. If the list cannot be opened, nothing happens. */
+    private suspend fun openWantedCloudTransfers() {
+        val connected = withTimeoutOrNull(60_000) { cloud.state.first { PinnedOnionAnchor.of(it) != null } } != null
+        if (connected) lifecycle.withResumed {
+            val owner = cloudFilesOwner(cloud.state.value)
+            if (canPrepareRemoteTerminal() && owner()) {
+                viewLocal = false
+                viewChosen = true
+                window.dodRoute = null
+                window.closeOperatorCommands()
+                window.hideTemporaryChat()
+                cloudLibrary = cloudLibrary.close()
+                cloudAssistant = null
+                preparePrivateWindow()
+                window.openFilesAt(application as HarwApplication, cloud, owner, null, null)
+            }
+        }
+        window.transfersWanted = false
     }
 
     /** Untrusted, and consumed here. Workspace checks the UIA, the profile and the vault before a room opens. */
@@ -934,18 +993,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             cloudProfile != null && cloudGeneration != null
         val fileAuthorityEpoch = CloudFileHandoff.authorityEpoch
         val fileOwner = remember(cloudProfile, cloudGeneration, cloudState.deviceNodeId, cloudState.sessionResetEpoch, fileAuthorityEpoch) {
-            val pinned = cloudProfile
-            val generation = cloudGeneration
-            val device = cloudState.deviceNodeId
-            val epoch = cloudState.sessionResetEpoch
-            val backend = cloud
-            val current = {
-                val now = backend.state.value
-                pinned != null && device != null && !now.stopping && !now.forgetRequired && !now.setupPending &&
-                    now.phase != ConnectionPhase.REVOKED && now.profile == pinned && now.generation == generation &&
-                    now.deviceNodeId == device && now.sessionResetEpoch == epoch && CloudFileHandoff.authorityEpoch == fileAuthorityEpoch
-            }
-            current
+            cloudFilesOwner(cloudState)
         }
         val fileBrowser = window.cloudFiles
         val filesOnline = cloudState.online && cloudState.activeRoute == ConnectionRoute.ONION
@@ -957,7 +1005,24 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
         if (fileBrowser != null && !viewLocal && fileBrowser.ownerCurrent()) {
             SideEffect { preparePrivateWindow() }
-            CloudFilesScreen(fileBrowser, approvalAuthorization, onBack = window::closeCloudFiles)
+            val folderTerminal = remember(fileBrowser) {
+                CloudFolderTerminal(
+                    probe = { cloudTerminalBlock(cloud.pinnedOnionAccess(), it) },
+                    open = { sourceId, directory ->
+                        if (!viewLocal && canPrepareRemoteTerminal() && fileBrowser.ownerCurrent()) {
+                            val access = cloud.pinnedOnionAccess()
+                            val service = terminalService.value
+                            if (access != null && service != null) {
+                                preparePrivateWindow()
+                                window.openTerminalIn(
+                                    service, access, terminalPresentation, hasWindowFocus(), sourceId, directory,
+                                )
+                            }
+                        }
+                    },
+                )
+            }
+            CloudFilesScreen(fileBrowser, approvalAuthorization, folderTerminal, onBack = window::leaveCloudFiles)
             return
         }
         LaunchedEffect(fileBrowser, viewLocal) {
@@ -2561,7 +2626,53 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     fun setTerminalWindowFocus(presentation: Any, focused: Boolean) =
         preparedTerminal?.setWindowFocus(presentation, focused)
 
+    /** Which of Files and the terminal is on top. Only in memory. */
+    var terminalStack by mutableStateOf(CloudTerminalStack())
+        private set
+    /** A tap on the transfer notification that has not been served yet. */
+    var transfersWanted by mutableStateOf(false)
+
+    fun openTerminalIn(
+        service: RemoteTerminalServiceOwner, access: PinnedOnionAccess, presentation: Any, focused: Boolean,
+        sourceId: String, directory: String,
+    ) {
+        // A newly prepared visit resets the stack, so the current one is taken before.
+        val before = terminalStack
+        openRemoteTerminal(service, access, presentation, focused)
+        val visit = remoteTerminal?.takeIf { it.isPresentedBy(presentation) } ?: return
+        terminalStack = before.openTerminal()
+        if (!visit.openIn(sourceId, directory)) visit.requestNew()
+    }
+
+    fun terminalBack(presentation: Any) {
+        val next = terminalStack.terminalBack()
+        if (next != null && cloudFiles != null) terminalStack = next
+        else {
+            terminalStack = CloudTerminalStack()
+            closeRemoteTerminal(presentation)
+        }
+    }
+
+    /** Files on the host [sourceId], or without one the list of transfers. The terminal is not closed. */
+    fun openFilesAt(
+        app: HarwApplication, cloud: HarwConnection, ownerCurrent: () -> Boolean, sourceId: String?, directory: String?,
+    ) {
+        val shown = cloudFiles
+        openCloudFiles(app, cloud, ownerCurrent)
+        val browser = cloudFiles ?: return
+        // After opening, which can close an older visit. Without a terminal there is nothing to lie above.
+        terminalStack = if (remoteTerminal != null) terminalStack.openFiles() else CloudTerminalStack()
+        if (sourceId != null) browser.openHost(sourceId, directory, keep = shown === browser)
+        else browser.openTransfers()
+    }
+
+    fun leaveCloudFiles() {
+        if (terminalStack.filesAbove && cloudFiles?.restoreHeld() == true) terminalStack = CloudTerminalStack()
+        else closeCloudFiles()
+    }
+
     fun retireRemoteTerminal() {
+        terminalStack = CloudTerminalStack()
         val previous = preparedTerminal
         lastRemoteTerminal = previous?.resumeTarget() ?: lastRemoteTerminal
         preparedTerminal = null
@@ -2633,6 +2744,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         val previous = preparedFiles
         preparedFiles = null
         cloudFiles = null
+        terminalStack = CloudTerminalStack()
         previous?.close()
     }
     private data class FirstMessage(
@@ -2807,6 +2919,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         chatFileRequests.discardWhere { !it.owner.local }
         chatFiles.clearCloud()
         dodRoute = null
+        transfersWanted = false
         closeCloudFiles()
         closeOperatorCommands()
         retireRemoteTerminal()

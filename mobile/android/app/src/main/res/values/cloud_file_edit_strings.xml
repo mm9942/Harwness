@@ -193,4 +193,12 @@
     <string name="cloud_edit_discard_title">Discard the unsaved text?</string>
     <string name="cloud_edit_discard_body">Your changes to this text are lost. The file on the device stays as it is.</string>
     <string name="cloud_edit_discard_open">Your text on this phone is lost. The change may already have been made on the device.</string>
+    <string name="cloud_terminal_open">Open terminal here</string>
+    <string name="cloud_terminal_title">Terminal</string>
+    <string name="cloud_terminal_checking">Checking whether a terminal can be opened here.</string>
+    <string name="cloud_terminal_no_path">The device did not give a usable full path for this folder.</string>
+    <string name="cloud_terminal_no_right">This phone has no terminal permission on this device.</string>
+    <string name="cloud_terminal_old_host">The terminal service on this device needs an update.</string>
+    <string name="cloud_terminal_unavailable">The terminal cannot be reached right now. Tap the icon again to retry.</string>
+    <string name="cloud_terminal_files_host_unknown">This device is no longer available in Files.</string>
 </resources>
