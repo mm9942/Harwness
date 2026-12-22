@@ -334,6 +334,7 @@ fn enroll(
             (Access::On, Enrollment::AutomationResearch) => vec![
                 "unattended_get_of_the_exact_reviewed_https_page",
                 "edit_or_resume_research",
+                "allow_or_refuse_websites_asked_for_by_a_topic_research",
             ],
             (Access::On, Enrollment::Watches) => {
                 vec!["create_and_remove_read_only_watches_reported_to_the_own_inbox"]
@@ -394,6 +395,9 @@ fn enroll(
         Enrollment::Watches => grant.watches = next == Access::On,
     }
     let applied = answer("applied", grant);
+    if matches!(enrollment, Enrollment::AutomationResearch) && next != Access::On {
+        session.state.agenda.void_domain_answers(binding.digest);
+    }
     session.save_guarded(owner.grant.expires_at, None, || {
         owner.require_live(owner.grant.expires_at).is_ok()
     })?;

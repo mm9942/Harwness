@@ -216,7 +216,10 @@ impl ResearchProgress {
             && self.parked.as_ref().is_none_or(|parked| {
                 self.running.is_none()
                     && (1..=MAX_ASKED).contains(&parked.hosts.len())
-                    && parked.decided.iter().all(|host| parked.hosts.contains(host))
+                    && parked
+                        .decided
+                        .iter()
+                        .all(|host| parked.hosts.contains(host))
                     && parked.created_at < parked.until
             })
     }
@@ -490,16 +493,17 @@ impl Agenda {
     ) -> Result<(), &'static str> {
         let approval = self
             .find(id)
-            .filter(|row| {
-                row.status.active() && row.plan.surveys() && now < row.plan.expires_at
-            })
+            .filter(|row| row.status.active() && row.plan.surveys() && now < row.plan.expires_at)
             .ok_or("Der Termin ist beendet oder keine Themenrecherche.")?
             .approval;
         self.settle_surveys();
         if !self.pending_domains(id).contains(&host) {
-            return match self.domains.iter().rev().find(|row| {
-                &row.schedule == id && row.host == host && row.sources == sources
-            }) {
+            return match self
+                .domains
+                .iter()
+                .rev()
+                .find(|row| &row.schedule == id && row.host == host && row.sources == sources)
+            {
                 Some(known) if known.allowed == allow => Ok(()),
                 Some(_) => Err("Über diese Website wurde bereits anders entschieden."),
                 None => Err("Diese Website wartet auf keine Entscheidung."),
@@ -538,6 +542,12 @@ impl Agenda {
             }
         }
         Ok(())
+    }
+
+    /// The device lost its right to answer, so its answers no longer count.
+    /// A later run asks the owner again.
+    pub fn void_domain_answers(&mut self, remote: ContentDigest) {
+        self.domains.retain(|row| row.remote != Some(remote));
     }
 
     /// Answers that still count for this schedule and source list.
@@ -912,6 +922,28 @@ mod tests {
         assert!(row.agenda.survey(&id()).is_none());
         row.agenda.settle_surveys();
         assert!(row.agenda.surveys.is_empty() && row.agenda.domains.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn answers_of_a_device_without_the_right_no_longer_count() -> TestResult {
+        let mut row = Fixture::new(None)?;
+        row.wait(at(HOUR), &["a.example.org", "b.example.org"])?;
+        let device = ContentDigest::of(b"phone");
+        for (host, remote) in [("a.example.org", Some(device)), ("b.example.org", None)] {
+            row.agenda
+                .decide_domain(&id(), host, true, list(), remote, at(HOUR + 1))
+                .map_err(ctx("decide"))?;
+        }
+        row.agenda.void_domain_answers(ContentDigest::of(b"other"));
+        assert_eq!(row.agenda.domain_decisions(&id(), list()).count(), 2);
+        row.agenda.void_domain_answers(device);
+        let left: Vec<_> = row
+            .agenda
+            .domain_decisions(&id(), list())
+            .map(|row| row.host.as_str())
+            .collect();
+        assert_eq!(left, ["b.example.org"]);
         Ok(())
     }
 
