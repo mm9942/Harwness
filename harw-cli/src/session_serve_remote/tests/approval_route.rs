@@ -12,9 +12,9 @@ use harw_session_store::{ApprovalRecord, ApprovalStore};
 use harw_tools::{ToolCall, ToolName};
 use harw_types::{ApprovalId, ItemId, ReviewDecision};
 
-const PROMPT: &str = "request a test write";
+pub(super) const PROMPT: &str = "request a test write";
 
-struct RequestWrite;
+pub(super) struct RequestWrite;
 
 impl ModelProvider for RequestWrite {
     fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
@@ -47,7 +47,7 @@ impl ModelProvider for RequestWrite {
     }
 }
 
-fn reject(record: &ApprovalRecord) -> ApprovalRespondParams {
+pub(super) fn reject(record: &ApprovalRecord) -> ApprovalRespondParams {
     ApprovalRespondParams {
         request_id: ApprovalId::from_str(record.request.as_str()),
         decision: ReviewDecision::Rejected,
@@ -83,6 +83,14 @@ async fn next_approval(frames: &mut dyn harw_protocol::FrameSource) -> TestResul
 
 async fn park_request(port: &RemotePort, store: &ApprovalStore) -> TestResult<ApprovalRecord> {
     let session = port.create(CreateParams::default()).await?.session_id;
+    park_in_session(port, store, session).await
+}
+
+pub(super) async fn park_in_session(
+    port: &RemotePort,
+    store: &ApprovalStore,
+    session: SessionId,
+) -> TestResult<ApprovalRecord> {
     let (ack, mut frames) = port
         .attach(AttachParams {
             session_id: session.clone(),

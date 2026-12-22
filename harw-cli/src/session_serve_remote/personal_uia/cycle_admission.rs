@@ -3,6 +3,8 @@
 
 #[path = "cycle_admission/observer.rs"]
 mod observer;
+#[path = "cycle_admission/reattach.rs"]
+mod reattach;
 #[path = "cycle_admission/worker.rs"]
 mod worker;
 
@@ -188,7 +190,7 @@ impl Owner<'_> {
 #[ignore = "requires live Tor for verified Client Onion admission"]
 async fn live_onion_owner_prepares_and_sdk_confirms_one_personal_cycle_from_a_real_receipt()
 -> TestResult {
-    tokio::time::timeout(Duration::from_secs(720), Box::pin(run(None))).await?
+    tokio::time::timeout(Duration::from_secs(720), Box::pin(run(None, false))).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -199,10 +201,27 @@ async fn live_onion_sdk_recovers_one_verified_detached_cycle_after_losing_the_st
         return Err("select the fixture CLI with --with-cli".into());
     }
     let script = Arc::new(worker::Script::default());
-    tokio::time::timeout(Duration::from_secs(720), Box::pin(run(Some(script)))).await?
+    tokio::time::timeout(Duration::from_secs(720), Box::pin(run(Some(script), false))).await?
 }
 
-async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires live Tor and HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
+async fn live_onion_sdk_observer_reattaches_after_completion_with_an_independent_pending_approval()
+-> TestResult {
+    if std::env::var_os("HARW_DETACHED_TEST_BIN").is_none() {
+        return Err("select the fixture CLI with --with-cli".into());
+    }
+    let script = Arc::new(worker::Script::default());
+    tokio::time::timeout(Duration::from_secs(720), Box::pin(run(Some(script), true))).await?
+}
+
+struct Detached<'a> {
+    script: &'a worker::Script,
+    peer: observer::Observer,
+    pair: Option<reattach::Pair<'a>>,
+}
+
+async fn run(script: Option<Arc<worker::Script>>, separate_approval: bool) -> TestResult {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let profile = harw_home::profile_dir(&home, &harw_home::active_profile_name(&home))?;
@@ -265,9 +284,18 @@ async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
         .await?;
     assert_eq!(applied["state"], "applied");
 
+    // Only the separate hosted session uses this provider. The personal
+    // conversation and detached worker keep the reviewed loopback route.
+    let hosted: Arc<dyn ModelProvider> = if separate_approval {
+        serve.tier = PermissionTier::Operator;
+        serve.approval_device = Some(device.clone());
+        Arc::new(approval_route::RequestWrite)
+    } else {
+        Arc::new(harw_core::RecordingModelProvider::new())
+    };
     let ingress = Box::pin(start_remote_ingress(
         &serve,
-        Arc::new(harw_core::RecordingModelProvider::new()),
+        hosted,
         gateway.local.clone(),
         Arc::new(TranscriptWrappedVerifier::new(pins)),
         None,
@@ -330,9 +358,16 @@ async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
                         &server,
                     ))
                     .await?;
-                    Some((script, peer))
+                    let pair = separate_approval.then_some(reattach::Pair {
+                        serve: &serve,
+                        ingress: &ingress,
+                        gateway: &gateway,
+                        sender: &phone,
+                        reader: other,
+                    });
+                    Some(Detached { script, peer, pair })
                 }
-                (None, None) => None,
+                (None, None) if !separate_approval => None,
                 _ => return Err("missing detached observer fixture".into()),
             };
             let jobs = JobStore::new(&profile);
@@ -363,7 +398,7 @@ async fn confirm_and_recover(
     jobs: &JobStore,
     client: &sdk::AssistantPresentationClient,
     model: &mut LoopbackModel,
-    detached: Option<(&worker::Script, observer::Observer)>,
+    detached: Option<Detached<'_>>,
 ) -> TestResult {
     let discovery = client
         .discover(&DiscoveryRequest::default())
@@ -405,6 +440,34 @@ async fn confirm_and_recover(
     assert_eq!(source.assistant_message, assistant_message);
     assert_eq!(source.text_digest, ContentDigest::of(OBJECTIVE.as_bytes()));
 
+    let parked = if let Some(Detached {
+        peer,
+        pair: Some(pair),
+        ..
+    }) = &detached
+    {
+        let status = client.lookup_submit_receipt(&selection, &receipt).await?;
+        assert!(matches!(status, sdk::AssistantSubmitStatus::Completed {
+            user_message: user, assistant_message: reply
+        } if user == user_message && reply == assistant_message));
+        let history = client.open_history(&selection).await?;
+        let pair_page = history
+            .page(None, NonZeroU16::new(3).ok_or("pair limit")?)
+            .await?;
+        let [user, reply] = pair_page.messages.as_slice() else {
+            return Err("expected exactly one canonical turn before worker launch".into());
+        };
+        assert!(pair_page.next.is_none() && !user.truncated && !reply.truncated);
+        assert_eq!(user.id, user_message);
+        assert_eq!(reply.id, assistant_message);
+        drop(history);
+        let cursor = peer.read_pair(&pair_page.messages, None).await?;
+        let approval = Box::pin(pair.park(&target.record().canonical_session)).await?;
+        Some((approval, pair_page.messages, cursor))
+    } else {
+        None
+    };
+
     let triggers = TriggerAdmissionStore::new(&target.instance_dir());
     let key = trigger_key(target.record(), WorkId::try_from_str(TRIGGER)?)?;
     let no_admission = || -> TestResult {
@@ -416,7 +479,7 @@ async fn confirm_and_recover(
     let prepared = owner.prepare(root, &source).await?;
     no_admission()?;
     let work_id = WorkId::try_from_str(prepared["work_id"].as_str().ok_or("work ID")?)?;
-    let pending = if let Some((script, peer)) = &detached {
+    let pending = if let Some(Detached { script, peer, .. }) = &detached {
         let worker = script.install(owner.home, root, &work_id)?;
         Box::pin(peer.refuse_preview(&selection, &receipt)).await?;
         no_admission()?;
@@ -474,6 +537,21 @@ async fn confirm_and_recover(
             &watch,
         ))
         .await?;
+        if let Some((approval, messages, cursor)) = parked {
+            let stored = jobs.get(work)?;
+            assert_eq!(stored.job.state, harw_job_runtime::JobState::Completed);
+            assert_eq!(stored.lease_epoch, 1);
+            Box::pin(approval.reattach_twice()).await?;
+            let next = peer.read_pair(&messages, Some(&cursor)).await?;
+            peer.read_pair(&messages, Some(&next)).await?;
+            let history = client.open_history(&selection).await?;
+            let after = history
+                .page(None, NonZeroU16::new(3).ok_or("pair limit")?)
+                .await?;
+            assert!(after.next.is_none() && after.messages == messages);
+            assert_eq!(jobs.get(work)?, stored);
+            approval.still_pending()?;
+        }
         let terminal = Box::pin(watch.finish_and_revoke()).await?;
         (activity, Some((worker, terminal)))
     } else {

@@ -4655,7 +4655,10 @@ async fn settings_busy_failures_use_captured_locale_and_typed_success() -> TestR
         start_busy_work(app);
     }
     japanese.language = harw_config::UiLanguage::Hindi;
-    let (fr, ja) = tokio::join!(french.busy_jobs.recv(), japanese.busy_jobs.recv());
+    let (fr, ja) = tokio::join!(
+        french.turn_ui.busy_jobs.recv(),
+        japanese.turn_ui.busy_jobs.recv()
+    );
     for (app, result, prefix) in [
         (&mut french, fr, "Erreur :"),
         (&mut japanese, ja, "エラー:"),

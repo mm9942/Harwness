@@ -191,6 +191,7 @@ use crate::runtime_jobs::{JobAssemblyInputs, JobEntry, job_assembly, job_princip
 use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
 
+mod dependency_context;
 mod profile;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) use profile::personal_admission;
@@ -3189,6 +3190,16 @@ impl ModelProvider for BudgetedModelProvider {
                 .reserve_round()
                 .await
                 .map_err(harw_core::ModelError::RequestFailed)?;
+            // Reservation may have waited for a lease. Reject a stale projection
+            // while dropping the reservation still releases the unspent budget.
+            harw_core::model::check_model_context_freshness()?;
+            if request
+                .cancel
+                .as_ref()
+                .is_some_and(harw_core::cancel::CancelToken::is_cancelled)
+            {
+                return Err(harw_core::ModelError::Cancelled);
+            }
             // Ab dem Aufruf beweist kein Fehler und kein Abbruch mehr, dass
             // nichts ausgegeben wurde (Review P1 4394111159): wird dieses
             // Future ab jetzt verworfen (Timeout, Abbruch), bleibt die Runde
@@ -3329,17 +3340,20 @@ async fn execute_plan_node_claim(
             return JobOutcome::Blocked { reason };
         }
     };
-    if let Err(error) = PlanJobBridge::validate_execution_binding(
+    let binding_revision = match PlanJobBridge::execution_binding_revision(
         services.plan(),
         &payload.plan_id,
         &payload.task_id,
         &work_id,
         payload.assignment_attempt,
     ) {
-        return JobOutcome::Blocked {
-            reason: format!("plan-node admission binding rejected before execution: {error}"),
-        };
-    }
+        Ok(revision) => revision,
+        Err(error) => {
+            return JobOutcome::Blocked {
+                reason: format!("plan-node admission binding rejected before execution: {error}"),
+            };
+        }
+    };
     let kind = match node_kind(services.plan(), &payload.task_id) {
         Ok(kind) => kind,
         Err(reason) => {
@@ -3453,7 +3467,10 @@ async fn execute_plan_node_claim(
     let (entry, narrowing) = plan_node_narrowing(&payload, kind, &sandbox);
     let profile = narrowing.registry_profile;
     let may_write = sandbox.permissions().contains(Permission::WriteWorkspace);
-    let assembled = assemble_job_turn(
+    let dependencies =
+        dependency_context::for_claim(&claim, &payload, binding_revision, &services, &job_store)
+            .map(|source| Arc::new(source) as Arc<dyn AssemblyContributor>);
+    let assembled = assemble_job_turn_with(
         JobAssemblyInputs {
             entry,
             home: &runtime_root.home,
@@ -3470,6 +3487,7 @@ async fn execute_plan_node_claim(
         // sandbox to the derived workspace root (R0-F); this check only fires
         // on a genuine deviation.
         Some(&sandbox),
+        dependencies.into_iter().collect(),
     );
     let (setup, model) = match assembled {
         Ok(assembled) => assembled,

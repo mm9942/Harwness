@@ -24,6 +24,33 @@ pub(super) struct Watch<'a> {
 }
 
 impl Observer {
+    // History cursors are local to a single SDK visit. Reconcile a fresh,
+    // independently paginated view with A's receipt and complete projection.
+    pub(super) async fn read_pair(
+        &self,
+        expected: &[sdk::AssistantHistoryMessage],
+        previous: Option<&sdk::AssistantHistoryCursor>,
+    ) -> TestResult<sdk::AssistantHistoryCursor> {
+        let history = self.client.open_history(&self.selection).await?;
+        if let Some(cursor) = previous {
+            assert!(matches!(
+                history.page(Some(cursor), NonZeroU16::MIN).await,
+                Err(sdk::SdkError::RemoteCall(
+                    sdk::RemoteCallErrorKind::AuthorityDenied
+                ))
+            ));
+        }
+        let latest = history.page(None, NonZeroU16::MIN).await?;
+        let cursor = latest.next.ok_or("B did not receive a page cursor")?;
+        let older = history.page(Some(&cursor), NonZeroU16::MIN).await?;
+        assert!(older.next.is_none());
+        assert_eq!((older.messages.len(), latest.messages.len()), (1, 1));
+        let mut rows = older.messages;
+        rows.extend(latest.messages);
+        assert!(rows.as_slice() == expected);
+        Ok(cursor)
+    }
+
     pub(super) async fn open(
         root: &Path,
         owner: &Owner<'_>,
