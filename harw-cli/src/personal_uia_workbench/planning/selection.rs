@@ -525,7 +525,11 @@ impl Selection {
             json!({
                 "workspace":self.workspace,
                 "goal":records.goal.map(|goal|json!({
-                    "revision":goal.revision,"status":goal.status,"statement":view::display(&goal.statement).0
+                    "revision":goal.revision,"status":goal.status,"statement":view::display(&goal.statement).0,
+                    "priority":goal.priority(),
+                    "due_at":goal.due_at().map(|at| jiff::Timestamp::from_nanosecond(at.unix_timestamp_nanos()).unwrap_or(jiff::Timestamp::MAX)),
+                    "criteria":goal.acceptance_criteria.iter().map(|row| view::display(&row.description).0).collect::<Vec<_>>(),
+                    "depends_on":goal.depends_on().map(|id| view::display(id.as_str()).0).collect::<Vec<_>>(),
                 })),
                 "plan":records.plan.map(|(plan,meta)|json!({
                     "revision":plan.revision.value(),"approval":meta.approval,"statement":view::display(&plan.goal_statement).0,

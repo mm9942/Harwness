@@ -4,7 +4,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.MobileException
+import uniffi.harw_mobile_ffi.MobileProject
+import uniffi.harw_mobile_ffi.MobileProjectMemoryState
+import uniffi.harw_mobile_ffi.MobileProjectPage
 import uniffi.harw_mobile_ffi.MobileSessionState
+import uniffi.harw_mobile_ffi.MobileWatchSource as WatchSource
+import uniffi.harw_mobile_ffi.MonitorGap
 import uniffi.harw_mobile_ffi.MonitorJob
 import uniffi.harw_mobile_ffi.MonitorSession
 import uniffi.harw_mobile_ffi.MonitorSnapshot
@@ -157,3 +162,102 @@ internal fun MonitorFilter.shows(bucket: MonitorBucket?, current: Boolean): Bool
 /** Null means unknown. A source without a snapshot has no rows to count and is never zero. */
 internal fun monitorCount(rows: List<MonitorRow>?, filter: MonitorFilter, current: Boolean): Int? =
     rows?.count { filter.shows(it.bucket, current) }
+
+// ---------------------------------------------------------------------------
+// Lists to choose the subject of a watch from
+// ---------------------------------------------------------------------------
+
+private const val WatchProjectPages = 8
+
+/** One chat, project or background job to choose. [id] is never shown. A job has the title of its chat. */
+internal class WatchChoice(
+    val id: String, val title: String?, val state: MobileSessionState? = null,
+    val jobKind: String? = null, val jobState: String? = null,
+    val chats: UInt? = null, val active: UInt? = null,
+    /** Tells apart projects with the same label. */
+    val hint: String? = null,
+)
+
+/** One read of a list. A failed read is not an empty list, and only [NoList] lets the owner type an id. */
+internal sealed class WatchChoiceRead {
+    /** The host offers no such list. */
+    object NoList : WatchChoiceRead()
+    object Failed : WatchChoiceRead()
+    class Listed(val rows: List<WatchChoice>, val partial: Boolean) : WatchChoiceRead()
+}
+
+internal fun watchChats(snapshot: MonitorSnapshot): WatchChoiceRead = WatchChoiceRead.Listed(
+    snapshot.sessions.map { WatchChoice(it.sessionId, it.title?.takeIf(String::isNotBlank), it.state) },
+    MonitorGap.SESSIONS_TRUNCATED in snapshot.gaps || MonitorGap.LEGACY_SESSIONS in snapshot.gaps,
+)
+
+internal fun watchJobs(snapshot: MonitorSnapshot): WatchChoiceRead {
+    val jobs = snapshot.jobs
+        ?: return if (MonitorGap.JOBS_UNSUPPORTED in snapshot.gaps) WatchChoiceRead.NoList else WatchChoiceRead.Failed
+    val titles = snapshot.sessions.associate { it.sessionId to it.title?.takeIf(String::isNotBlank) }
+    return WatchChoiceRead.Listed(
+        jobs.map { WatchChoice(it.workId, it.sessionId?.let(titles::get), jobKind = it.kind, jobState = it.state) },
+        MonitorGap.JOBS_TRUNCATED in snapshot.gaps,
+    )
+}
+
+/** Without the pseudo project and without those whose memory is not ordinary, which the host refuses. */
+internal fun watchProjects(projects: List<MobileProject>): List<WatchChoice> = projects.filter {
+    val memory = it.memory
+    it.projectKey != NoProjectKey && (memory == null || memory.state == MobileProjectMemoryState.ORDINARY)
+}.distinctBy { it.projectKey }.map {
+    WatchChoice(
+        it.projectKey, it.displayLabel(), chats = it.sessionCount, active = it.activeCount,
+        hint = it.pathHint?.takeIf(String::isNotBlank),
+    )
+}
+
+/** Reads a bounded number of pages. A list built from chats by an older host is none. */
+internal fun watchProjectPages(read: (cursor: String?) -> MobileProjectPage): WatchChoiceRead {
+    val projects = mutableListOf<MobileProject>()
+    val seen = hashSetOf<String>()
+    var cursor: String? = null
+    for (round in 0 until WatchProjectPages) {
+        val page = read(cursor)
+        if (page.legacy) return WatchChoiceRead.NoList
+        projects += page.projects
+        cursor = page.nextCursor
+        if (cursor == null || !seen.add(cursor)) break
+    }
+    return WatchChoiceRead.Listed(watchProjects(projects), cursor != null)
+}
+
+/** A fresh read of the projects of exactly this visit. */
+internal suspend fun HarwConnection.readWatchProjects(visit: OverviewVisit): WatchChoiceRead =
+    overviewCall(visit) { core, _ ->
+        if (!core.projectsSupported()) WatchChoiceRead.NoList
+        else watchProjectPages { core.listProjects(null, it, null) }
+    }.getOrElse { WatchChoiceRead.Failed }
+
+/** A fresh read of the chats or background jobs of exactly this visit. */
+internal suspend fun HarwConnection.readWatchSnapshot(
+    visit: OverviewVisit, choices: (MonitorSnapshot) -> WatchChoiceRead,
+): WatchChoiceRead = overviewCall(visit) { core, link -> core.monitorSnapshot(link) }
+    .map(choices).getOrElse { WatchChoiceRead.Failed }
+
+/** What the monitor offers to watch. */
+internal sealed class MonitorWatchSubject {
+    abstract val id: String
+
+    class Chat(override val id: String, val title: String?) : MonitorWatchSubject()
+    class Project(override val id: String, val label: String) : MonitorWatchSubject()
+
+    fun source(node: String?): WatchSource = when (this) {
+        is Chat -> WatchSource.Session(node, id)
+        is Project -> WatchSource.Project(node, id)
+    }
+
+    /** True if [watched] is this subject on the server itself, named or not. */
+    fun isWatched(watched: WatchSource, serverNodeId: String): Boolean {
+        val (key, node) = when (this) {
+            is Chat -> (watched as? WatchSource.Session)?.let { it.session to it.node }
+            is Project -> (watched as? WatchSource.Project)?.let { it.project to it.node }
+        } ?: return false
+        return key == id && (node == null || node == serverNodeId)
+    }
+}

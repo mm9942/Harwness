@@ -40,6 +40,12 @@
     <string name="uia_monitor_watch_exists">Your assistant watches this chat.</string>
     <string name="uia_monitor_watch_none">Your assistant does not watch this chat.</string>
     <string name="uia_monitor_watch_unknown">Whether a watch exists is unknown.</string>
-    <string name="uia_monitor_watch_no_assistant">To watch a chat, first open an assistant of this server over the Onion connection.</string>
+    <string name="uia_monitor_watch_no_assistant">To watch a chat or a project, first open an assistant of this server over the Onion connection.</string>
     <string name="uia_monitor_watch_no_right">This device may not use watches with the selected assistant.</string>
+    <string name="uia_monitor_projects">Projects</string>
+    <string name="uia_monitor_project_chats">Chats: %1$s, active: %2$s</string>
+    <string name="uia_monitor_projects_unread">The projects cannot be read right now.</string>
+    <string name="uia_monitor_watch_project">Watch this project</string>
+    <string name="uia_monitor_watch_project_exists">Your assistant watches this project.</string>
+    <string name="uia_monitor_watch_project_none">Your assistant does not watch this project.</string>
 </resources>

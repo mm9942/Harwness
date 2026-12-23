@@ -1,4 +1,4 @@
-//! Only four mutations can be represented. Both inspection and Apply use
+//! Only five mutations can be represented. Both inspection and Apply use
 //! the same row policy. A review names one exact change within one grant.
 //! The durable store revision consumes it even across a lost response.
 //! The local owner can also add one draft task from a note. With its own right
@@ -386,6 +386,16 @@ impl Grant {
                     _ => Err(RejectedChange::Protected),
                 }
             }
+            Change::EditGoalDetails { id, expected, .. } => {
+                let goal = records.goal.ok_or(RejectedChange::Conflict)?;
+                if self.alias("goal", goal.id.as_str()) != *id || goal.revision != *expected {
+                    return Err(RejectedChange::Conflict);
+                }
+                let patch = self
+                    .goal_patch(goal, change)
+                    .ok_or(RejectedChange::Protected)?;
+                Ok(Mutation::Goal(GoalAction::Refine { patch }))
+            }
             Change::EditTask { id, expected, .. } | Change::BlockTask { id, expected } => {
                 let (plan, meta) = records.plan.ok_or(RejectedChange::Conflict)?;
                 if plan.revision.value() != *expected {
@@ -477,10 +487,11 @@ impl Grant {
             .stores(home, profile)
             .map_err(|_| HostError::Revoked)?;
         let change = match &request.action {
-            Action::Inspect { offset } => {
+            Action::Inspect { offset } | Action::InspectAll { offset } => {
+                let all = matches!(request.action, Action::InspectAll { .. });
                 return Ok(self
                     .selection
-                    .inspect(&stores, tenant, |records| self.view(records, *offset))
+                    .inspect(&stores, tenant, |records| self.view(records, *offset, all))
                     .unwrap_or(Reply::Conflict));
             }
             Action::Preview { change } | Action::Apply { change, .. } => change,

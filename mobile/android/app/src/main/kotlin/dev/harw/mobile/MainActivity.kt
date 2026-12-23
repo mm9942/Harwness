@@ -1733,56 +1733,58 @@ internal open class MainActivity : HarwLocaleActivity() {
                     phone != null && phone == onDevice.state.value.localPersonalUiaSource()
 
                 key(window.uiaAlertVisits) {
-                    PersonalUiaScreen(
-                        connection = cloud,
-                        alert = alert,
-                        consumeAlert = { if (personalAlert === it) personalAlert = null },
-                        openLocal = personalUiaLocal,
-                        localConnection = onDevice,
-                        localOpening = localUiaOpening,
-                        source = personalUiaSource(cloudState),
-                        onProtectHistory = ::preparePrivateWindow,
-                        workExport = window.workExport,
-                        chooseWorkFile = { workFilePicker.launch("harw-owner-work-reference.json") },
-                        jobImport = window.jobImport,
-                        chooseJobFile = { jobFilePicker.launch(serverProfileImportMimeTypes()) },
-                        documentPicker = window.personalDocument,
-                        chooseDocument = { personalDocumentPicker.launch(it) },
-                        workUnlocked = {
-                            !isFinishing && settingsRouteName == SettingsRoute.PersonalUia.name &&
-                                (startupPin == null || startupAuthenticated)
-                        },
-                        viewingLocal = viewLocal,
-                        privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
-                        onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,
-                        onOpenLocalUia = { if (currentPicker() && review == null) openLocalUia(it, devProfile?.key) },
-                        onNewLocalUiaWork = selected@{ uiaId ->
-                            if (!currentPicker() || review != null) return@selected
-                            review = window.localUiaDraftReview(uiaId)
-                            if (review == null && window.openLocalUiaDraft(uiaId)) openSettings(null)
-                        },
-                        onCancelLocalUia = ::cancelLocalUiaOpen,
-                        onOpenSettings = {
-                            openSettings(if (personalUiaLocal) SettingsRoute.AssistantLocal else SettingsRoute.AssistantCloud)
-                        },
-                        onOpenSession = open@{ id ->
-                            val current = cloud.state.value
-                            val profile = current.sessionSourceKey() ?: return@open false
-                            val valid = !personalUiaLocal && !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
-                                settingsRouteName == SettingsRoute.PersonalUia.name && (startupPin == null || startupAuthenticated) &&
-                                window.newChat == null && personalUiaSource(current) != null &&
-                                current.sessionSummariesGeneration == current.generation &&
-                                current.sessions.any { it.sessionId == id }
-                            if (!valid || !SessionIdPattern.matches(id) || !window.selectCloudSession(id, profile)) return@open false
-                            window.dodRoute = null
-                            viewChosen = true
-                            viewLocal = false
-                            openSettings(null)
-                            true
-                        },
-                        onBack = { openSettings(null) },
-                        onOpenMonitor = { openSettings(null); monitorOpen = true },
-                    )
+                    CompositionLocalProvider(LocalWatchListConnection provides cloud) {
+                        PersonalUiaScreen(
+                            connection = cloud,
+                            alert = alert,
+                            consumeAlert = { if (personalAlert === it) personalAlert = null },
+                            openLocal = personalUiaLocal,
+                            localConnection = onDevice,
+                            localOpening = localUiaOpening,
+                            source = personalUiaSource(cloudState),
+                            onProtectHistory = ::preparePrivateWindow,
+                            workExport = window.workExport,
+                            chooseWorkFile = { workFilePicker.launch("harw-owner-work-reference.json") },
+                            jobImport = window.jobImport,
+                            chooseJobFile = { jobFilePicker.launch(serverProfileImportMimeTypes()) },
+                            documentPicker = window.personalDocument,
+                            chooseDocument = { personalDocumentPicker.launch(it) },
+                            workUnlocked = {
+                                !isFinishing && settingsRouteName == SettingsRoute.PersonalUia.name &&
+                                    (startupPin == null || startupAuthenticated)
+                            },
+                            viewingLocal = viewLocal,
+                            privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
+                            onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,
+                            onOpenLocalUia = { if (currentPicker() && review == null) openLocalUia(it, devProfile?.key) },
+                            onNewLocalUiaWork = selected@{ uiaId ->
+                                if (!currentPicker() || review != null) return@selected
+                                review = window.localUiaDraftReview(uiaId)
+                                if (review == null && window.openLocalUiaDraft(uiaId)) openSettings(null)
+                            },
+                            onCancelLocalUia = ::cancelLocalUiaOpen,
+                            onOpenSettings = {
+                                openSettings(if (personalUiaLocal) SettingsRoute.AssistantLocal else SettingsRoute.AssistantCloud)
+                            },
+                            onOpenSession = open@{ id ->
+                                val current = cloud.state.value
+                                val profile = current.sessionSourceKey() ?: return@open false
+                                val valid = !personalUiaLocal && !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
+                                    settingsRouteName == SettingsRoute.PersonalUia.name && (startupPin == null || startupAuthenticated) &&
+                                    window.newChat == null && personalUiaSource(current) != null &&
+                                    current.sessionSummariesGeneration == current.generation &&
+                                    current.sessions.any { it.sessionId == id }
+                                if (!valid || !SessionIdPattern.matches(id) || !window.selectCloudSession(id, profile)) return@open false
+                                window.dodRoute = null
+                                viewChosen = true
+                                viewLocal = false
+                                openSettings(null)
+                                true
+                            },
+                            onBack = { openSettings(null) },
+                            onOpenMonitor = { openSettings(null); monitorOpen = true },
+                        )
+                    }
                 }
                 review?.let { request ->
                     AlertDialog(

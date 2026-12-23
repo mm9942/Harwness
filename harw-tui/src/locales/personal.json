@@ -6636,16 +6636,16 @@
     "hi": "कार्य संदर्भ की स्वीकृति के लिए स्वामी का सक्रिय डिवाइस आवश्यक है।"
   },
   "personal.context_contents_goals": {
-    "en": "Text and status of the current goal, text and progress of its plan, and the open tasks.",
-    "de": "Text und Status des aktuellen Ziels, Text und Fortschritt des Plans dazu und die offenen Aufgaben.",
-    "es": "Texto y estado del objetivo actual, texto y progreso de su plan, y las tareas abiertas.",
-    "fr": "Texte et état de l’objectif actuel, texte et progression de son plan, et les tâches ouvertes.",
-    "pt": "Texto e estado do objetivo atual, texto e progresso do plano, e as tarefas em aberto.",
-    "ja": "現在の目標の本文と状態、その計画の本文と進捗、未完了のタスク。",
-    "zh-CN": "当前目标的文本和状态、其计划的文本和进度，以及未完成的任务。",
-    "ko": "현재 목표의 내용과 상태, 해당 계획의 내용과 진행 상황, 미완료 작업.",
-    "vi": "Nội dung và trạng thái của mục tiêu hiện tại, nội dung và tiến độ của kế hoạch, cùng các việc còn mở.",
-    "hi": "वर्तमान लक्ष्य का पाठ और स्थिति, उसकी योजना का पाठ और प्रगति, तथा खुले कार्य।"
+    "en": "Text, status, priority, due date and first success criteria of the current goal, text and progress of its plan, and the open tasks.",
+    "de": "Text, Status, Priorität, Frist und erste Erfolgskriterien des aktuellen Ziels, Text und Fortschritt des Plans dazu und die offenen Aufgaben.",
+    "es": "Texto, estado, prioridad, fecha límite y primeros criterios de éxito del objetivo actual, texto y progreso de su plan, y las tareas abiertas.",
+    "fr": "Texte, état, priorité, échéance et premiers critères de réussite de l’objectif actuel, texte et progression de son plan, et les tâches ouvertes.",
+    "pt": "Texto, estado, prioridade, prazo e primeiros critérios de sucesso do objetivo atual, texto e progresso do plano, e as tarefas em aberto.",
+    "ja": "現在の目標の本文、状態、優先度、期限、最初の達成基準、その計画の本文と進捗、未完了のタスク。",
+    "zh-CN": "当前目标的文本、状态、优先级、截止日期和前几条成功标准、其计划的文本和进度，以及未完成的任务。",
+    "ko": "현재 목표의 내용, 상태, 우선순위, 기한 및 첫 성공 기준, 해당 계획의 내용과 진행 상황, 미완료 작업.",
+    "vi": "Nội dung, trạng thái, mức ưu tiên, thời hạn và các tiêu chí thành công đầu tiên của mục tiêu hiện tại, nội dung và tiến độ của kế hoạch, cùng các việc còn mở.",
+    "hi": "वर्तमान लक्ष्य का पाठ, स्थिति, प्राथमिकता, नियत तिथि और पहले सफलता मानदंड, उसकी योजना का पाठ और प्रगति, तथा खुले कार्य।"
   },
   "personal.context_contents_agenda": {
     "en": "Kind and time of the next scheduled entries, and the text of reminders.",

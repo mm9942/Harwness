@@ -152,4 +152,13 @@
     <string name="uia_watches_decisions_until">Heures calmes jusqu’à (HH:MM)</string>
     <string name="uia_watches_decisions_rule">Indiquez deux heures différentes pour les heures calmes, par exemple 22:00 et 08:00.</string>
     <string name="uia_watches_decisions_conflict">Les décisions ou leurs conditions ont changé entre-temps. Rien n’a été modifié. Chargez de nouveau la liste.</string>
+    <string name="uia_watches_pick_chat">Choisissez une discussion</string>
+    <string name="uia_watches_pick_project">Choisissez un projet</string>
+    <string name="uia_watches_pick_job">Choisissez une tâche en arrière-plan</string>
+    <string name="uia_watches_list_loading">Chargement de la liste…</string>
+    <string name="uia_watches_list_empty">Il n’y a rien à choisir.</string>
+    <string name="uia_watches_list_failed">La liste ne peut pas être lue pour le moment.</string>
+    <string name="uia_watches_list_old">Cette liste n’est plus à jour. Chargez-la de nouveau.</string>
+    <string name="uia_watches_list_partial">Toutes les entrées ne sont pas affichées.</string>
+    <string name="uia_watches_list_none">Il n’y a pas de liste pour cela ici. Saisissez l’identifiant.</string>
 </resources>

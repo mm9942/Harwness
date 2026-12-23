@@ -152,4 +152,13 @@
     <string name="uia_watches_decisions_until">Quiet time until (HH:MM)</string>
     <string name="uia_watches_decisions_rule">Enter two different times for the quiet time, for example 22:00 and 08:00.</string>
     <string name="uia_watches_decisions_conflict">The decisions or their terms changed in the meantime. Nothing was changed. Load the list again.</string>
+    <string name="uia_watches_pick_chat">Choose a chat</string>
+    <string name="uia_watches_pick_project">Choose a project</string>
+    <string name="uia_watches_pick_job">Choose a background job</string>
+    <string name="uia_watches_list_loading">Loading the list…</string>
+    <string name="uia_watches_list_empty">There is nothing to choose.</string>
+    <string name="uia_watches_list_failed">The list cannot be read right now.</string>
+    <string name="uia_watches_list_old">This list is no longer current. Load it again.</string>
+    <string name="uia_watches_list_partial">Not all entries are shown.</string>
+    <string name="uia_watches_list_none">There is no list for this here. Enter the ID.</string>
 </resources>

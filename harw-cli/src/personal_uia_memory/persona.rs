@@ -905,7 +905,7 @@ fn context_contents(language: harw_config::UiLanguage, field: ContextField) -> &
         ContextField::Goals => tr_for(
             language,
             "personal.context_contents_goals",
-            "Text and status of the current goal, text and progress of its plan, and the open tasks.",
+            "Text, status, priority, due date and first success criteria of the current goal, text and progress of its plan, and the open tasks.",
         ),
         ContextField::Agenda => tr_for(
             language,

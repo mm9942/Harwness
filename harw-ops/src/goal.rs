@@ -32,6 +32,14 @@
 //! wegzunehmen, um eine einzelne Aktion zu schützen, würde das Werkzeug
 //! entwerten statt es zu sichern.
 //!
+//! # Priorität, Frist und Abhängigkeiten: nur per Command
+//! `goal constraint` nimmt auf der Command-Fläche zusätzlich
+//! `priority <low|normal|high|none>`, `due <RFC3339|none>` und
+//! `goal <goal-id|none>` an. `none` entfernt die Angabe, `goal` ergänzt je eine
+//! ID. Ein Modell erhält dafür [`OpError::NotAvailable`]. Die Freitext-Arten,
+//! auch `time` und `dependency`, setzen keine dieser Angaben, und keine Angabe
+//! startet, blockiert oder beendet etwas.
+//!
 //! # Warum `NotAvailable` und nicht `PermissionDenied`
 //! [`harw_operations::OpError`] hat genau drei Varianten: `InvalidArguments`,
 //! `Execution`, `NotAvailable`. Eine `PermissionDenied`-Variante existiert
@@ -61,9 +69,11 @@
 //!
 //! # Fehler
 //! - [`OpError::NotAvailable`] — kein Goal-Store, Werkzeug deaktiviert, oder
-//!   ein Modell versucht `achieve`/`abandon`.
+//!   ein Modell versucht `achieve`/`abandon` oder will Priorität, Frist oder
+//!   Abhängigkeiten setzen.
 //! - [`OpError::InvalidArguments`] — Argumentgrammatik verletzt, noch kein Ziel
-//!   gesetzt, unbekannte Constraint-Art.
+//!   gesetzt, unbekannte Constraint-Art, ungültige Priorität, Frist oder
+//!   Abhängigkeit.
 //! - [`OpError::Execution`] — `harw-plan` lehnt die Mutation ab.
 
 use harw_macros::operation;
@@ -72,14 +82,15 @@ use harw_operations::{OpContext, OpError, OpOutput};
 use harw_plan::PlanStore;
 use harw_plan::error::PlanError;
 use harw_plan::goal::{
-    Constraint, ConstraintKind, Goal, GoalAction, GoalId, GoalPatch, GoalReport, GoalStatus,
-    GoalStore, Invariant, evaluate_goal_with_evidence,
+    Constraint, ConstraintKind, Goal, GoalAction, GoalId, GoalPatch, GoalPriority, GoalReport,
+    GoalStatus, GoalStore, Invariant, evaluate_goal_with_evidence,
 };
 use harw_plan::ids::RevisionId;
 use harw_plan::tenant_scope::{FOREIGN_GOAL_SET_ACTION, ScopedGoalStore, ScopedPlanStore};
 use harw_plan::types::{Criterion, Plan, VerificationStep};
 use harw_plan_bridge::OpContextPlanExt;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::plan::CallSurface;
 
@@ -391,8 +402,7 @@ async fn goal(ctx: &OpContext, call: GoalCall) -> Result<OpOutput, OpError> {
                 &actor,
             )?;
             format!(
-                "Statement geschärft (Revision {event}). Kriterien und Invarianten sind unberührt \
-                 — der Typ `GoalPatch` erreicht sie gar nicht."
+                "Statement geschärft (Revision {event}). Kriterien und Invarianten sind unberührt."
             )
         }
 
@@ -431,31 +441,51 @@ async fn goal(ctx: &OpContext, call: GoalCall) -> Result<OpOutput, OpError> {
         }
 
         GoalArgs::Constraint { kind, description } => {
-            let usage = "goal constraint <budget|scope|policy|time|dependency> <beschreibung…>";
-            let kind = parse_constraint_kind(&require_arg(kind, usage)?)?;
-            let description = require_arg(description, usage)?;
-            let goal = current(store)?;
-            let mut constraints = goal.constraints;
-            constraints.push(Constraint {
-                kind,
-                statement: description.clone(),
-            });
-            let count = constraints.len();
-            let event = apply_at(
-                store,
-                Some(goal.revision),
-                GoalAction::Refine {
-                    patch: GoalPatch {
-                        constraints: Some(constraints),
-                        ..GoalPatch::default()
+            let usage = if call.surface.is_model() {
+                "goal constraint <budget|scope|policy|time|dependency> <beschreibung…>"
+            } else {
+                "goal constraint <budget|scope|policy|time|dependency> <beschreibung…> oder \
+                 goal constraint <priority|due|goal> <wert|none>"
+            };
+            let kind = require_arg(kind, usage)?;
+            if let Some(term) = TermKind::parse(&kind) {
+                // Beide Grenzen vor dem ersten Lesen des Stores.
+                if call.surface.is_model() || actor.starts_with("model:") {
+                    return Err(OpError::NotAvailable(
+                        "Priorität, Frist und Abhängigkeiten eines Ziels setzt nur ein \
+                         menschlicher Akteur über die Command-Fläche"
+                            .to_owned(),
+                    ));
+                }
+                set_term(store, term, description, &actor)?
+            } else {
+                let kind = parse_constraint_kind(&kind)?;
+                let description = require_arg(description, usage)?;
+                let goal = current(store)?;
+                let mut constraints = goal.constraints;
+                constraints.push(Constraint {
+                    kind,
+                    statement: description.clone(),
+                    term: None,
+                });
+                let count = constraints.len();
+                let event = apply_at(
+                    store,
+                    Some(goal.revision),
+                    GoalAction::Refine {
+                        patch: GoalPatch {
+                            constraints: Some(constraints),
+                            ..GoalPatch::default()
+                        },
                     },
-                },
-                &actor,
-            )?;
-            format!(
-                "Rahmenbedingung [{}] ergänzt (Revision {event}); {count} insgesamt: {description}",
-                constraint_label(kind)
-            )
+                    &actor,
+                )?;
+                format!(
+                    "Rahmenbedingung [{}] ergänzt (Revision {event}); {count} insgesamt: \
+                     {description}",
+                    constraint_label(kind)
+                )
+            }
         }
 
         GoalArgs::Question { text } => {
@@ -533,6 +563,107 @@ fn apply_at(
         .apply_at_revision(expected, action, actor)
         .map(|event| event.revision)
         .map_err(map_goal_error)
+}
+
+/// Die strukturierten Angaben von `goal constraint` (siehe Modulkopf).
+#[derive(Clone, Copy)]
+enum TermKind {
+    Priority,
+    Due,
+    Goal,
+}
+
+impl TermKind {
+    /// `None` für jede Freitext-Art und jedes unbekannte Wort.
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "priority" => Some(Self::Priority),
+            "due" => Some(Self::Due),
+            "goal" => Some(Self::Goal),
+            _ => None,
+        }
+    }
+}
+
+/// Setzt, ersetzt oder entfernt Priorität, Frist oder Abhängigkeiten des Ziels.
+///
+/// # Errors
+/// - [`OpError::InvalidArguments`]: kein Ziel, fehlender oder ungültiger Wert,
+///   das eigene Ziel, eine doppelte ID oder zu viele Abhängigkeiten.
+/// - Sonst wie [`map_goal_error`].
+fn set_term(
+    store: &dyn GoalStore,
+    kind: TermKind,
+    value: Option<String>,
+    actor: &str,
+) -> Result<String, OpError> {
+    let value = require_arg(value, "goal constraint <priority|due|goal> <wert|none>")?;
+    let set = !value.eq_ignore_ascii_case("none");
+    let goal = current(store)?;
+    let (mut priority, mut due_at) = (goal.priority(), goal.due_at());
+    let mut depends_on: Vec<GoalId> = goal.depends_on().cloned().collect();
+    let label = match kind {
+        TermKind::Priority => {
+            priority = set.then(|| parse_priority(&value)).transpose()?;
+            "Priorität"
+        }
+        TermKind::Due => {
+            due_at = set.then(|| parse_due(&value)).transpose()?;
+            "Frist"
+        }
+        TermKind::Goal if set => {
+            if value.contains(char::is_whitespace) {
+                return Err(OpError::InvalidArguments(
+                    "`goal constraint goal` nimmt genau eine Ziel-ID an".to_owned(),
+                ));
+            }
+            depends_on.push(GoalId::new(value.as_str()));
+            "Abhängigkeit"
+        }
+        TermKind::Goal => {
+            depends_on.clear();
+            "Abhängigkeiten"
+        }
+    };
+    let patch = GoalPatch {
+        constraints: Some(goal.constraints_with(priority, due_at, depends_on)),
+        ..GoalPatch::default()
+    };
+    let event = store
+        .apply_at_revision(Some(goal.revision), GoalAction::Refine { patch }, actor)
+        .map_err(|error| match error {
+            PlanError::InvalidId { value, .. } => OpError::InvalidArguments(format!(
+                "'{value}' ist hier nicht zulässig: das eigene Ziel, eine doppelte ID oder mehr \
+                 als {} Abhängigkeiten",
+                harw_plan::goal::MAX_GOAL_DEPENDENCIES
+            )),
+            other => map_goal_error(other),
+        })?;
+    Ok(format!(
+        "{label}: {value} (Revision {}). Die Angabe startet, blockiert oder beendet nichts.",
+        event.revision
+    ))
+}
+
+/// Parst die Priorität eines Ziels.
+fn parse_priority(raw: &str) -> Result<GoalPriority, OpError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "low" => Ok(GoalPriority::Low),
+        "normal" => Ok(GoalPriority::Normal),
+        "high" => Ok(GoalPriority::High),
+        other => Err(OpError::InvalidArguments(format!(
+            "unbekannte Priorität '{other}'; erwartet eines von: low, normal, high, none"
+        ))),
+    }
+}
+
+/// Parst die Frist eines Ziels. Eine vergangene Frist ist zulässig.
+fn parse_due(raw: &str) -> Result<OffsetDateTime, OpError> {
+    OffsetDateTime::parse(raw, &Rfc3339).map_err(|_| {
+        OpError::InvalidArguments(format!(
+            "'{raw}' ist kein Zeitpunkt nach RFC 3339, z. B. 2027-03-01T18:00:00+01:00, oder none"
+        ))
+    })
 }
 
 /// Setzt einen terminalen Zielstatus und nennt Akteur und Begründung im Bericht.
@@ -1103,7 +1234,7 @@ mod tests {
     use harw_operations::{FromRawArgs, OpContext, OpError};
     use harw_plan::actions::PlanAction;
     use harw_plan::error::PlanError;
-    use harw_plan::goal::{GoalAction, GoalStatus, GoalStore};
+    use harw_plan::goal::{GoalAction, GoalId, GoalPriority, GoalStatus, GoalStore};
     use harw_plan::ids::{PlanId, TaskId};
     use harw_plan::types::{EvidenceKind, EvidenceRef, PlanNode, PlanNodeKind, PlanNodeStatus};
     use harw_plan::{InMemoryGoalStore, InMemoryPlanStore, PlanStore, PlanToolConfig};
@@ -1856,6 +1987,92 @@ mod tests {
                 )));
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_owner_sets_replaces_and_clears_priority_due_date_and_dependencies() -> TestResult {
+        let (op_ctx, store, _plan, root) = context_with_stores()?;
+        let run = async |tokens: &[&str]| {
+            run_command(&op_ctx, tokens)
+                .await
+                .map_err(ctx("goal constraint"))?;
+            store.current().map_err(ctx("Ziel lesen"))
+        };
+        run(&["set", "g-1", "Rahmen"]).await?;
+        let goal = run(&["constraint", "time", "2020-01-01T00:00:00Z"]).await?;
+        assert_eq!(goal.due_at(), None, "Freitext ist keine Frist");
+
+        run(&["constraint", "priority", "low"]).await?;
+        let goal = run(&["constraint", "priority", "HIGH"]).await?;
+        assert_eq!(goal.priority(), Some(GoalPriority::High));
+        run(&["constraint", "due", "2030-01-01T00:00:00Z"]).await?;
+        let goal = run(&["constraint", "due", "2020-06-01T12:00:00+02:00"]).await?;
+        assert_eq!(
+            goal.due_at().map(|at| at.unix_timestamp()),
+            Some(1_591_005_600)
+        );
+        run(&["constraint", "goal", "g-2"]).await?;
+        let goal = run(&["constraint", "goal", "g-3"]).await?;
+        assert!(goal.depends_on().map(GoalId::as_str).eq(["g-2", "g-3"]));
+        // Je eine Angabe für Freitext, Priorität und Frist, dazu zwei Ziele.
+        assert_eq!(goal.constraints.len(), 5);
+        assert_eq!(goal.status, GoalStatus::Active, "eine Frist beendet nichts");
+        let shown = run_command(&op_ctx, &["show"]).await.map_err(ctx("show"))?;
+        for line in ["[policy] priority: high", "[dependency] g-2", "[active]"] {
+            assert!(shown.contains(line), "{line} fehlt:\n{shown}");
+        }
+
+        run(&["constraint", "priority", "none"]).await?;
+        run(&["constraint", "due", "none"]).await?;
+        let goal = run(&["constraint", "goal", "none"]).await?;
+        cleanup(root);
+        assert_eq!((goal.priority(), goal.due_at()), (None, None));
+        assert_eq!(goal.depends_on().count(), 0);
+        assert_eq!(goal.constraints.len(), 1);
+        assert_eq!(goal.constraints[0].statement, "2020-01-01T00:00:00Z");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bad_values_and_models_change_no_priority_due_date_or_dependency() -> TestResult {
+        let (op_ctx, store, _plan, root) = context_with_stores()?;
+        for tokens in [
+            &["set", "g-1", "Rahmen"][..],
+            &["constraint", "goal", "g-2"],
+        ] {
+            run_command(&op_ctx, tokens).await.map_err(ctx("Fixture"))?;
+        }
+        let before = store.revision();
+        for tokens in [
+            &["constraint", "priority", "urgent"][..],
+            &["constraint", "due", "tomorrow"],
+            &["constraint", "due", "2030-01-01"],
+            &["constraint", "due"],
+            &["constraint", "goal", "g-1"],
+            &["constraint", "goal", "g-2"],
+            &["constraint", "goal", "g-3", "g-4"],
+        ] {
+            let result = run_command(&op_ctx, tokens).await;
+            assert!(
+                matches!(result, Err(OpError::InvalidArguments(_))),
+                "{tokens:?}: {result:?}"
+            );
+        }
+        for (kind, value) in [("priority", "high"), ("due", "none"), ("goal", "none")] {
+            let call = GoalCall::from_model(GoalArgs::Constraint {
+                kind: Some(kind.to_owned()),
+                description: Some(value.to_owned()),
+            });
+            let result = super::goal(&op_ctx, call).await;
+            assert!(
+                matches!(result, Err(OpError::NotAvailable(_))),
+                "{kind}: {result:?}"
+            );
+        }
+        let after = store.revision();
+        cleanup(root);
+        assert_eq!(after, before);
         Ok(())
     }
 

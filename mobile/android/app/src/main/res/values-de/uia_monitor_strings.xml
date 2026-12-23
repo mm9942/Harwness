@@ -40,6 +40,12 @@
     <string name="uia_monitor_watch_exists">Dein Assistent beobachtet diesen Chat.</string>
     <string name="uia_monitor_watch_none">Dein Assistent beobachtet diesen Chat nicht.</string>
     <string name="uia_monitor_watch_unknown">Ob eine Beobachtung besteht, ist unbekannt.</string>
-    <string name="uia_monitor_watch_no_assistant">Um einen Chat zu beobachten, öffne zuerst einen Assistenten dieses Servers über die Onion-Verbindung.</string>
+    <string name="uia_monitor_watch_no_assistant">Um einen Chat oder ein Projekt zu beobachten, öffne zuerst einen Assistenten dieses Servers über die Onion-Verbindung.</string>
     <string name="uia_monitor_watch_no_right">Dieses Gerät darf mit dem ausgewählten Assistenten keine Beobachtungen nutzen.</string>
+    <string name="uia_monitor_projects">Projekte</string>
+    <string name="uia_monitor_project_chats">Chats: %1$s, aktiv: %2$s</string>
+    <string name="uia_monitor_projects_unread">Die Projekte können gerade nicht gelesen werden.</string>
+    <string name="uia_monitor_watch_project">Dieses Projekt beobachten</string>
+    <string name="uia_monitor_watch_project_exists">Dein Assistent beobachtet dieses Projekt.</string>
+    <string name="uia_monitor_watch_project_none">Dein Assistent beobachtet dieses Projekt nicht.</string>
 </resources>

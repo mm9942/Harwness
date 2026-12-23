@@ -40,6 +40,12 @@
     <string name="uia_monitor_watch_exists">Votre assistant surveille cette discussion.</string>
     <string name="uia_monitor_watch_none">Votre assistant ne surveille pas cette discussion.</string>
     <string name="uia_monitor_watch_unknown">On ne sait pas si une surveillance existe.</string>
-    <string name="uia_monitor_watch_no_assistant">Pour surveiller une discussion, ouvrez d’abord un assistant de ce serveur par la connexion Onion.</string>
+    <string name="uia_monitor_watch_no_assistant">Pour surveiller une discussion ou un projet, ouvrez d’abord un assistant de ce serveur par la connexion Onion.</string>
     <string name="uia_monitor_watch_no_right">Cet appareil n’a pas le droit d’utiliser des surveillances avec l’assistant sélectionné.</string>
+    <string name="uia_monitor_projects">Projets</string>
+    <string name="uia_monitor_project_chats">Discussions : %1$s, actives : %2$s</string>
+    <string name="uia_monitor_projects_unread">Les projets ne peuvent pas être lus pour le moment.</string>
+    <string name="uia_monitor_watch_project">Surveiller ce projet</string>
+    <string name="uia_monitor_watch_project_exists">Votre assistant surveille ce projet.</string>
+    <string name="uia_monitor_watch_project_none">Votre assistant ne surveille pas ce projet.</string>
 </resources>

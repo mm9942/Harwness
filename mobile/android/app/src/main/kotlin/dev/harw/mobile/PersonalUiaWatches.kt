@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +32,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -80,6 +82,11 @@ private val JobId = Regex("[A-Za-z0-9_-]{1,128}")
 private val DailyLimits = listOf(1, 2, 4, 8, 12, 24)
 /** Four decisions a day, quiet from 22:00 to 08:00. */
 private val UsualLimits = Limits(4.toUByte(), 1_320.toUShort(), 480.toUShort())
+/** How long a read list stays a choice. */
+private const val WatchListFreshMs = 60_000L
+
+/** The connection whose lists the form offers. Without it there is no list and the id is typed. */
+internal val LocalWatchListConnection = staticCompositionLocalOf<HarwConnection?> { null }
 
 internal val personalUiaWatchesSlot = PersonalUiaSlot(management = { PersonalUiaWatches(it) })
 
@@ -92,8 +99,11 @@ internal enum class WatchKind(@StringRes val label: Int) {
     GOAL(R.string.uia_watches_source_goal),
     NODE(R.string.uia_watches_source_node);
 
-    /** Needs an id typed by the owner. */
+    /** Needs an id, chosen from a list where [listed] and typed otherwise. */
     val typed get() = this != APPROVALS && this != WORK
+
+    /** The app has a list of these. It is typed only if the host offers none. */
+    val listed get() = this == SESSION || this == PROJECT || this == JOB
 
     /** Only these sources have a state to compare. */
     val comparable get() = this != APPROVALS && this != NODE
@@ -122,6 +132,39 @@ internal enum class WatchKind(@StringRes val label: Int) {
 }
 
 private fun validScopeId(id: String) = validOwnerText(id, ScopeBytes, multiline = false) && id == id.trim()
+
+/** What the form can offer for the id of the chosen source. */
+internal sealed class WatchListing {
+    /** There is no list, so the id is typed. */
+    object NoList : WatchListing()
+    object Loading : WatchListing()
+    object Failed : WatchListing()
+    object Old : WatchListing()
+    /** [node] names the server of a worker profile. */
+    class Ready(val rows: List<WatchChoice>, val partial: Boolean, val node: String?) : WatchListing()
+}
+
+/** The source of a kind with an id. Null while the entry cannot be valid or its list does not have it. */
+internal fun watchSource(kind: WatchKind, id: String, node: String, listing: WatchListing): WatchSource? {
+    if (!kind.accepts(id)) return null
+    if (kind == WatchKind.NODE) return WatchSource.Node(id)
+    val on = if (!kind.listed) node.takeIf { it.isNotEmpty() } else when (listing) {
+        WatchListing.NoList -> node.takeIf { it.isNotEmpty() }
+        is WatchListing.Ready -> {
+            if (listing.rows.none { it.id == id }) return null
+            listing.node
+        }
+        WatchListing.Loading, WatchListing.Failed, WatchListing.Old -> return null
+    }
+    if (on != null && !validScopeId(on)) return null
+    return when (kind) {
+        WatchKind.SESSION -> WatchSource.Session(on, id)
+        WatchKind.PROJECT -> WatchSource.Project(on, id)
+        WatchKind.JOB -> WatchSource.Job(on, id)
+        WatchKind.GOAL -> WatchSource.Goal(on, id)
+        WatchKind.APPROVALS, WatchKind.WORK, WatchKind.NODE -> null
+    }
+}
 
 /** One answer with the time before its read. It owns the review of the next step. */
 private class WatchesPage(val reply: MobileWatchesPage, private val started: Long, first: Boolean = false) {
@@ -174,20 +217,10 @@ private class WatchDraft {
         listOf(kind, id, node, work?.work, events, polling, fields, interval, days, once)
 
     /** Null while an entry is missing or cannot be valid. */
-    fun source(): WatchSource? {
-        val on = node.takeIf { it.isNotEmpty() }
-        if (kind == WatchKind.APPROVALS) return WatchSource.Approvals
-        if (kind == WatchKind.WORK) return work?.let { WatchSource.Work(it.work) }
-        if (!kind.accepts(id)) return null
-        if (kind == WatchKind.NODE) return WatchSource.Node(id)
-        if (on != null && !validScopeId(on)) return null
-        return when (kind) {
-            WatchKind.SESSION -> WatchSource.Session(on, id)
-            WatchKind.PROJECT -> WatchSource.Project(on, id)
-            WatchKind.JOB -> WatchSource.Job(on, id)
-            WatchKind.GOAL -> WatchSource.Goal(on, id)
-            WatchKind.APPROVALS, WatchKind.WORK, WatchKind.NODE -> null
-        }
+    fun source(listing: WatchListing): WatchSource? = when (kind) {
+        WatchKind.APPROVALS -> WatchSource.Approvals
+        WatchKind.WORK -> work?.let { WatchSource.Work(it.work) }
+        else -> watchSource(kind, id, node, listing)
     }
 
     fun predicate(): WatchPredicate? = if (polling && kind.comparable) {
@@ -196,8 +229,8 @@ private class WatchDraft {
         kind.events.filter { it in events }.takeIf { it.isNotEmpty() }?.let { WatchPredicate.Events(it) }
     }
 
-    fun command(): WatchesCommand? {
-        val source = source() ?: return null
+    fun command(listing: WatchListing): WatchesCommand? {
+        val source = source(listing) ?: return null
         val predicate = predicate() ?: return null
         val events: UShort? = if (once) 1u.toUShort() else null
         return WatchesCommand.Create(source, predicate, (days * DaySeconds).toUInt(), events)
@@ -586,7 +619,7 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
                                 }
                             }
                             WatchEditor(
-                                draft, choices, window.workOffered, enabled, canChange && fits,
+                                draft, props.coordinator, choices, window.workOffered, enabled, canChange && fits,
                                 onChoose = { choose(window, it) }, onPreview = ::send,
                             )
                             TextButton(onClick = { leave {
@@ -952,8 +985,8 @@ private fun IdField(@StringRes label: Int, value: String, valid: Boolean, onValu
 
 @Composable
 private fun WatchEditor(
-    draft: WatchDraft, choices: WorkChoices?, workOffered: Boolean, enabled: Boolean, canPreview: Boolean,
-    onChoose: (String?) -> Unit, onPreview: (WatchesCommand) -> Unit,
+    draft: WatchDraft, coordinator: String, choices: WorkChoices?, workOffered: Boolean, enabled: Boolean,
+    canPreview: Boolean, onChoose: (String?) -> Unit, onPreview: (WatchesCommand) -> Unit,
 ) {
     val kind = draft.kind
     Text(stringResource(R.string.uia_watches_pick_source), style = MaterialTheme.typography.titleSmall)
@@ -962,10 +995,16 @@ private fun WatchEditor(
         words = { stringResource(it.label) }, onChoice = draft::choose,
     )
     if (kind == WatchKind.WORK) WorkPicker(draft, choices, enabled, onChoose)
+    val (listing, reload) = watchListing(kind, coordinator)
     if (kind.typed) {
-        IdField(R.string.uia_watches_field_id, draft.id, kind.accepts(draft.id)) { draft.id = it }
-        if (kind != WatchKind.NODE) {
-            IdField(R.string.uia_watches_field_node, draft.node, validScopeId(draft.node)) { draft.node = it }
+        if (listing == WatchListing.NoList) {
+            if (kind.listed) Text(stringResource(R.string.uia_watches_list_none))
+            IdField(R.string.uia_watches_field_id, draft.id, kind.accepts(draft.id)) { draft.id = it }
+            if (kind != WatchKind.NODE) {
+                IdField(R.string.uia_watches_field_node, draft.node, validScopeId(draft.node)) { draft.node = it }
+            }
+        } else {
+            ListedPicker(draft, listing, reload)
         }
     }
     HorizontalDivider()
@@ -1000,10 +1039,100 @@ private fun WatchEditor(
     }) { draft.days = it }
     Check(stringResource(R.string.uia_watches_once), draft.once, true) { draft.once = it }
     Text(stringResource(R.string.uia_watches_explained))
-    val command = draft.command()
+    val command = draft.command(listing)
     if (command == null) Text(stringResource(R.string.uia_watches_incomplete))
-    OutlinedButton(enabled = canPreview && command != null, onClick = { draft.command()?.let(onPreview) }) {
+    OutlinedButton(enabled = canPreview && command != null, onClick = { draft.command(listing)?.let(onPreview) }) {
         Text(stringResource(R.string.uia_watches_preview))
+    }
+}
+
+/** Reads the list of [kind] for the live visit of this coordinator. The second value reads it again. */
+@Composable
+private fun watchListing(kind: WatchKind, coordinator: String): Pair<WatchListing, () -> Unit> {
+    val connection = LocalWatchListConnection.current
+    if (!kind.listed || connection == null) return WatchListing.NoList to {}
+    val state by connection.state.collectAsState()
+    var round by remember { mutableStateOf(0) }
+    val reload: () -> Unit = { round++ }
+    val visit = state.overviewVisit()
+    // A list of another server is never a choice.
+    if (visit == null || personalUiaSource(state)?.profile?.serverNodeId != coordinator) {
+        return WatchListing.Failed to reload
+    }
+    // Without a node the coordinator is meant. A worker is named, so the host refuses it instead of guessing.
+    val node = coordinator.takeIf { state.workerProfile }
+    var listing by remember(connection, visit, kind, round) { mutableStateOf<WatchListing>(WatchListing.Loading) }
+    LaunchedEffect(connection, visit, kind, round) {
+        val read = when (kind) {
+            WatchKind.PROJECT -> connection.readWatchProjects(visit)
+            WatchKind.JOB -> connection.readWatchSnapshot(visit, ::watchJobs)
+            else -> connection.readWatchSnapshot(visit, ::watchChats)
+        }
+        listing = when (read) {
+            WatchChoiceRead.NoList -> WatchListing.NoList
+            WatchChoiceRead.Failed -> WatchListing.Failed
+            is WatchChoiceRead.Listed -> WatchListing.Ready(read.rows, read.partial, node)
+        }
+        if (listing is WatchListing.Ready) {
+            delay(WatchListFreshMs)
+            listing = WatchListing.Old
+        }
+    }
+    return listing to reload
+}
+
+/** The entries in words. Their ids are never shown. */
+@Composable
+private fun ListedPicker(draft: WatchDraft, listing: WatchListing, onReload: () -> Unit) {
+    val kind = draft.kind
+    Text(
+        stringResource(when (kind) {
+            WatchKind.PROJECT -> R.string.uia_watches_pick_project
+            WatchKind.JOB -> R.string.uia_watches_pick_job
+            else -> R.string.uia_watches_pick_chat
+        }),
+        style = MaterialTheme.typography.titleSmall,
+    )
+    when (listing) {
+        WatchListing.NoList -> Unit
+        WatchListing.Loading -> Text(stringResource(R.string.uia_watches_list_loading))
+        WatchListing.Failed, WatchListing.Old -> {
+            Text(stringResource(
+                if (listing == WatchListing.Old) R.string.uia_watches_list_old else R.string.uia_watches_list_failed,
+            ))
+            OutlinedButton(onClick = onReload) { Text(stringResource(R.string.uia_watches_reload)) }
+        }
+        is WatchListing.Ready -> {
+            if (listing.rows.isEmpty()) Text(stringResource(R.string.uia_watches_list_empty))
+            listing.rows.forEach { row ->
+                val open = kind.accepts(row.id)
+                Row(
+                    Modifier.fillMaxWidth().selectable(
+                        selected = draft.id == row.id, enabled = open, role = Role.RadioButton,
+                        onClick = { draft.id = row.id },
+                    ),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = draft.id == row.id, enabled = open, onClick = null)
+                    Column { ChoiceWords(kind, row) }
+                }
+            }
+            if (listing.partial) Text(stringResource(R.string.uia_watches_list_partial))
+        }
+    }
+}
+
+@Composable
+private fun ChoiceWords(kind: WatchKind, row: WatchChoice) {
+    val untitled = stringResource(R.string.uia_monitor_untitled)
+    if (kind == WatchKind.JOB) {
+        val state = row.jobState?.let(::jobStateLabel) ?: R.string.uia_monitor_job_state_unknown
+        Text(stringResource(R.string.uia_monitor_job, row.jobKind.orEmpty(), stringResource(state)))
+        row.title?.let { Text(it) }
+    } else {
+        Text(row.title ?: untitled)
+        row.hint?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        row.state?.let { Text(stringResource(homeStateLabel(it))) }
     }
 }
 

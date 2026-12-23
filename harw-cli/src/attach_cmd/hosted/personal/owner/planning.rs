@@ -9,11 +9,11 @@ use zeroize::Zeroizing;
 
 fn target_scope(action: &Plan) -> Scope<'_> {
     match action {
-        Plan::Inspect { .. } => Scope::Planning,
+        Plan::Inspect { .. } | Plan::InspectAll { .. } => Scope::Planning,
         Plan::Preview { change } => match change {
-            Change::EditGoal { id, expected, .. } | Change::BlockGoal { id, expected } => {
-                Scope::Goal(id, *expected)
-            }
+            Change::EditGoal { id, expected, .. }
+            | Change::EditGoalDetails { id, expected, .. }
+            | Change::BlockGoal { id, expected } => Scope::Goal(id, *expected),
             Change::EditTask { id, expected, .. } | Change::BlockTask { id, expected } => {
                 Scope::Task(id, *expected)
             }
@@ -220,6 +220,26 @@ impl Chat {
                         expected,
                         statement,
                     } => format!("{key} · {id} · v{expected}\n{statement}"),
+                    Change::EditGoalDetails {
+                        id,
+                        expected,
+                        statement,
+                        priority,
+                        due_at,
+                        criteria,
+                        depends_on,
+                    } => {
+                        let mut lines = vec![format!("{key} · {id} · v{expected}")];
+                        lines.extend(statement.clone());
+                        lines.push(
+                            json!({
+                                "priority": priority, "due_at": due_at,
+                                "criteria": criteria, "depends_on": depends_on,
+                            })
+                            .to_string(),
+                        );
+                        lines.join("\n")
+                    }
                     Change::EditTask {
                         id,
                         expected,

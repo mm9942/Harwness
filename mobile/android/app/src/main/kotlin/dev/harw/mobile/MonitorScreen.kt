@@ -68,7 +68,6 @@ import uniffi.harw_mobile_ffi.MobileWatchChange as WatchChange
 import uniffi.harw_mobile_ffi.MobileWatchEvent as WatchEvent
 import uniffi.harw_mobile_ffi.MobileWatchPredicate as WatchPredicate
 import uniffi.harw_mobile_ffi.MobileWatchRow as WatchRow
-import uniffi.harw_mobile_ffi.MobileWatchSource as WatchSource
 import uniffi.harw_mobile_ffi.MobileWatchStatus as WatchStatus
 import uniffi.harw_mobile_ffi.MobileWatchesCommand as WatchesCommand
 import uniffi.harw_mobile_ffi.MobileWatchesPage
@@ -160,8 +159,22 @@ internal fun MonitorScreen(
     val cloudInterval = if (activeLocal) OtherRefreshMs else SelectedRefreshMs
     val phoneWake = remember { Channel<Unit>(Channel.CONFLATED) }
     val cloudWake = remember { Channel<Unit>(Channel.CONFLATED) }
+    val projectsWake = remember { Channel<Unit>(Channel.CONFLATED) }
     MonitorRefresh(local, phoneVisit, phoneInterval, phoneWake, memory)
     MonitorRefresh(cloud, cloudVisit, cloudInterval, cloudWake, memory)
+    // Held only in memory and only for the live visit of the selected server.
+    var projects by remember(cloudVisit) { mutableStateOf<WatchChoiceRead?>(null) }
+    LaunchedEffect(cloud, cloudVisit, lifecycle) {
+        val visit = cloudVisit ?: return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            // A list from before a pause is not offered again.
+            projects = null
+            while (true) {
+                projects = cloud.readWatchProjects(visit)
+                withTimeoutOrNull(OtherRefreshMs) { projectsWake.receive() }
+            }
+        }
+    }
 
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     val phoneEntry = localState.monitorKey()?.let(entries::get)
@@ -236,9 +249,9 @@ internal fun MonitorScreen(
         watchRefused -> R.string.uia_monitor_watch_no_right
         else -> null
     }
-    fun checkWatch(session: MonitorSession, visit: OverviewVisit) {
+    fun checkWatch(subject: MonitorWatchSubject, visit: OverviewVisit) {
         if (source == null || assistant == null || watchHint != null || watching != null || !unlocked()) return
-        val target = MonitorWatchTarget(session, visit, source, assistant, cloudState.workerProfile)
+        val target = MonitorWatchTarget(subject, visit, source, assistant, cloudState.workerProfile)
         if (!target.current(cloud)) return
         onProtect()
         watchNotice = null
@@ -250,6 +263,7 @@ internal fun MonitorScreen(
             TextButton(enabled = phoneVisit != null || cloudVisit != null, onClick = {
                 phoneWake.trySend(Unit)
                 cloudWake.trySend(Unit)
+                projectsWake.trySend(Unit)
             }) { Text(stringResource(R.string.overview_refresh)) }
         }
         FlowRow(
@@ -270,14 +284,28 @@ internal fun MonitorScreen(
                     OutlinedButton(onClick = onStartLocal) { Text(stringResource(R.string.overview_start_local)) }
                 }
             }
-            if (server != null) monitorGroup(
-                server, filter, onOpenSession,
-                onWatch = if (watchHint == null) ::checkWatch else null,
-            ) {
-                watchNotice?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
-                if (watchHint != null && server.visit != null && !server.rows.isNullOrEmpty()) {
-                    Text(stringResource(watchHint), style = MaterialTheme.typography.bodySmall)
+            if (server != null) {
+                // Project entries are no chats: only the unfiltered current view has them.
+                val offered = projects.takeIf {
+                    server.visit != null && server.visit == cloudVisit && server.current && filter == MonitorFilter.All
                 }
+                val hasProjects = (offered as? WatchChoiceRead.Listed)?.rows?.isNotEmpty() == true
+                monitorGroup(
+                    server, filter, onOpenSession,
+                    onWatch = if (watchHint == null) ({ session, visit ->
+                        checkWatch(MonitorWatchSubject.Chat(session.sessionId, session.title), visit)
+                    }) else null,
+                ) {
+                    watchNotice?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+                    if (watchHint != null && server.visit != null && (!server.rows.isNullOrEmpty() || hasProjects)) {
+                        Text(stringResource(watchHint), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                val visit = server.visit
+                if (offered != null && visit != null) monitorProjects(
+                    server.key, offered,
+                    onWatch = if (watchHint == null) ({ checkWatch(it, visit) }) else null,
+                )
             }
             others.forEach { monitorGroup(it, filter, onOpenSession) }
         }
@@ -330,6 +358,59 @@ private fun LazyListScope.monitorGroup(
             Text(stringResource(R.string.uia_monitor_jobs_without_chat), style = MaterialTheme.typography.titleSmall)
             if (!group.current) Text(stringResource(R.string.uia_monitor_last_known), style = MaterialTheme.typography.bodySmall)
             jobs.forEach { MonitorJobText(it) }
+        }
+    }
+}
+
+/** The projects of the selected server. Without such a list nothing is shown. */
+private fun LazyListScope.monitorProjects(
+    group: String, read: WatchChoiceRead, onWatch: ((MonitorWatchSubject) -> Unit)?,
+) {
+    when (read) {
+        WatchChoiceRead.NoList -> Unit
+        WatchChoiceRead.Failed -> item(key = "projects:$group") {
+            Text(stringResource(R.string.uia_monitor_projects_unread), style = MaterialTheme.typography.bodySmall)
+        }
+        is WatchChoiceRead.Listed -> {
+            if (read.rows.isEmpty() && !read.partial) return
+            item(key = "projects:$group") {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        stringResource(R.string.uia_monitor_projects),
+                        Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
+                    )
+                    if (read.partial) {
+                        Text(stringResource(R.string.uia_watches_list_partial), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            items(read.rows, key = { "project:$group:${it.id}" }) { project ->
+                val label = project.title.orEmpty()
+                MonitorProjectCard(
+                    label, project,
+                    onWatch = onWatch?.let { { it(MonitorWatchSubject.Project(project.id, label)) } },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MonitorProjectCard(label: String, project: WatchChoice, onWatch: (() -> Unit)?) {
+    Surface(
+        Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            project.hint?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            val chats = project.chats
+            val active = project.active
+            if (chats != null && active != null) {
+                Text(stringResource(R.string.uia_monitor_project_chats, chats.toString(), active.toString()))
+            }
+            if (onWatch != null) TextButton(onClick = onWatch) { Text(stringResource(R.string.uia_monitor_watch_check)) }
         }
     }
 }
@@ -419,9 +500,9 @@ private const val MonitorWatchSeconds = 7 * 86_400
 /** The host keeps at most 32 watches, 16 on a page. */
 private const val MonitorWatchPages = 4
 
-/** One chat of the live server and the assistant that was selected at the tap. */
+/** One chat or project of the live server and the assistant that was selected at the tap. */
 private class MonitorWatchTarget(
-    val session: MonitorSession, private val visit: OverviewVisit,
+    val subject: MonitorWatchSubject, private val visit: OverviewVisit,
     val source: PersonalUiaSource, val entry: PersonalUiaEntry, worker: Boolean,
 ) {
     // Without a node the coordinator is meant. A worker is named, so the host refuses it instead of guessing.
@@ -433,14 +514,11 @@ private class MonitorWatchTarget(
             selected?.reference === entry.reference && cloud.personalUiaReceipts.value.isEmpty()
     }
 
-    fun watchedBy(row: WatchRow): Boolean {
-        val watched = row.source as? WatchSource.Session ?: return false
-        return row.status == WatchStatus.ACTIVE && watched.session == session.sessionId &&
-            (watched.node == null || watched.node == source.profile.serverNodeId)
-    }
+    fun watchedBy(row: WatchRow): Boolean =
+        row.status == WatchStatus.ACTIVE && subject.isWatched(row.source, source.profile.serverNodeId)
 
     fun create() = WatchesCommand.Create(
-        WatchSource.Session(node, session.sessionId),
+        subject.source(node),
         WatchPredicate.Events(listOf(WatchEvent.WAITING, WatchEvent.COMPLETED, WatchEvent.FAILED)),
         MonitorWatchSeconds.toUInt(), 1u.toUShort(),
     )
@@ -549,7 +627,7 @@ private fun watchAnswer(reply: MobileWatchesPage?, started: Long, writing: Boole
     }
 }
 
-/** Shows, creates or ends the watch of one chat. A change is sent once and never repeated. No saved state. */
+/** Shows, creates or ends the watch of one chat or project. A change is sent once and never repeated. No saved state. */
 @Composable
 private fun MonitorWatchDialog(
     target: MonitorWatchTarget, cloud: HarwConnection, unlocked: () -> Boolean,
@@ -659,14 +737,23 @@ private fun MonitorWatchDialog(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         window.name?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-                        Text(target.session.title?.takeIf(String::isNotBlank) ?: stringResource(R.string.uia_monitor_untitled))
+                        val subject = target.subject
+                        Text(when (subject) {
+                            is MonitorWatchSubject.Chat ->
+                                subject.title?.takeIf(String::isNotBlank) ?: stringResource(R.string.uia_monitor_untitled)
+                            is MonitorWatchSubject.Project -> subject.label
+                        })
                         when (step) {
                             is WatchStep.Busy ->
                                 Text(stringResource(if (step.writing) R.string.uia_notes_writing else R.string.uia_management_check))
                             is WatchStep.Listed -> {
-                                Text(stringResource(
-                                    if (step.index == null) R.string.uia_monitor_watch_none else R.string.uia_monitor_watch_exists,
-                                ))
+                                val project = subject is MonitorWatchSubject.Project
+                                Text(stringResource(when {
+                                    step.index != null && project -> R.string.uia_monitor_watch_project_exists
+                                    step.index != null -> R.string.uia_monitor_watch_exists
+                                    project -> R.string.uia_monitor_watch_project_none
+                                    else -> R.string.uia_monitor_watch_none
+                                }))
                                 Text(stringResource(
                                     if (step.writable) R.string.uia_watches_explained else R.string.uia_watches_read_only,
                                 ))
@@ -682,7 +769,11 @@ private fun MonitorWatchDialog(
                     is WatchStep.Listed -> if (step.writable) TextButton(onClick = {
                         send(step.index?.let { WatchesCommand.Remove(it.toUInt()) } ?: target.create())
                     }) {
-                        Text(stringResource(if (step.index == null) R.string.uia_monitor_watch else R.string.uia_monitor_unwatch))
+                        Text(stringResource(when {
+                            step.index != null -> R.string.uia_monitor_unwatch
+                            target.subject is MonitorWatchSubject.Project -> R.string.uia_monitor_watch_project
+                            else -> R.string.uia_monitor_watch
+                        }))
                     }
                     is WatchStep.Review -> TextButton(onClick = { send(WatchesCommand.Confirm) }) {
                         Text(stringResource(R.string.uia_watches_confirm))

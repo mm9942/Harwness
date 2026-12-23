@@ -152,4 +152,13 @@
     <string name="uia_watches_decisions_until">Horas de silencio hasta (HH:MM)</string>
     <string name="uia_watches_decisions_rule">Indica dos horas distintas para las horas de silencio, por ejemplo 22:00 y 08:00.</string>
     <string name="uia_watches_decisions_conflict">Las decisiones o sus condiciones han cambiado entretanto. No se modificó nada. Vuelve a cargar la lista.</string>
+    <string name="uia_watches_pick_chat">Elige un chat</string>
+    <string name="uia_watches_pick_project">Elige un proyecto</string>
+    <string name="uia_watches_pick_job">Elige una tarea en segundo plano</string>
+    <string name="uia_watches_list_loading">Cargando la lista…</string>
+    <string name="uia_watches_list_empty">No hay nada que elegir.</string>
+    <string name="uia_watches_list_failed">Ahora no se puede leer la lista.</string>
+    <string name="uia_watches_list_old">Esta lista ya no está actualizada. Vuelve a cargarla.</string>
+    <string name="uia_watches_list_partial">No se muestran todas las entradas.</string>
+    <string name="uia_watches_list_none">Aquí no hay ninguna lista para esto. Escribe el identificador.</string>
 </resources>

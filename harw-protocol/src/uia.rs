@@ -73,9 +73,11 @@ pub use outreach::{
 };
 mod planning;
 pub use planning::{
-    ASSISTANT_PLANNING_PAGE, ASSISTANT_PLANNING_REVIEW_SECS, ASSISTANT_PLANNING_TEXT_BYTES,
-    AssistantGoalRow, AssistantPlanRow, AssistantPlanningAction, AssistantPlanningChange,
-    AssistantPlanningReply, AssistantPlanningRequest, AssistantPlanningResult, AssistantTaskRow,
+    ASSISTANT_GOAL_CRITERIA, ASSISTANT_GOAL_DEPENDENCIES, ASSISTANT_PLANNING_PAGE,
+    ASSISTANT_PLANNING_REVIEW_SECS, ASSISTANT_PLANNING_TEXT_BYTES, AssistantGoalDetails,
+    AssistantGoalPriority, AssistantGoalRow, AssistantPlanRow, AssistantPlanningAction,
+    AssistantPlanningChange, AssistantPlanningReply, AssistantPlanningRequest,
+    AssistantPlanningResult, AssistantTaskRow,
 };
 mod project;
 pub use project::{

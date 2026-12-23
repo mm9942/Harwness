@@ -40,6 +40,12 @@
     <string name="uia_monitor_watch_exists">Tu asistente sigue este chat.</string>
     <string name="uia_monitor_watch_none">Tu asistente no sigue este chat.</string>
     <string name="uia_monitor_watch_unknown">No se sabe si existe un seguimiento.</string>
-    <string name="uia_monitor_watch_no_assistant">Para seguir un chat, abre primero un asistente de este servidor por la conexión Onion.</string>
+    <string name="uia_monitor_watch_no_assistant">Para seguir un chat o un proyecto, abre primero un asistente de este servidor por la conexión Onion.</string>
     <string name="uia_monitor_watch_no_right">Este dispositivo no puede usar seguimientos con el asistente seleccionado.</string>
+    <string name="uia_monitor_projects">Proyectos</string>
+    <string name="uia_monitor_project_chats">Chats: %1$s, activos: %2$s</string>
+    <string name="uia_monitor_projects_unread">Ahora no se pueden leer los proyectos.</string>
+    <string name="uia_monitor_watch_project">Seguir este proyecto</string>
+    <string name="uia_monitor_watch_project_exists">Tu asistente sigue este proyecto.</string>
+    <string name="uia_monitor_watch_project_none">Tu asistente no sigue este proyecto.</string>
 </resources>
