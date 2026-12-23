@@ -17,10 +17,11 @@ mod evidence;
 mod recurrence;
 mod survey;
 pub use evidence::{
-    Delta, Gap, MAX_FETCHES, MAX_FINDINGS, MAX_HIT_BYTES, MAX_HITS, MAX_OPEN_POINTS,
-    MAX_PASSAGE_BYTES, MAX_QUERIES, MAX_UPDATES, Measurement, Observation, ResearchAnswer,
-    ResearchFinding, ResearchGap, ResearchQuery, ResearchRun, ResearchSource, ResearchState,
-    ResearchStep, ResearchUpdate, SetupHealth, measure, passages,
+    Delta, ExpiryBucket, ExtendedHealth, Gap, HealthCheck, HealthReason, HealthRow, HealthState,
+    MAX_FETCHES, MAX_FINDINGS, MAX_HIT_BYTES, MAX_HITS, MAX_OPEN_POINTS, MAX_PASSAGE_BYTES,
+    MAX_QUERIES, MAX_UPDATES, Measurement, Observation, ResearchAnswer, ResearchFinding,
+    ResearchGap, ResearchQuery, ResearchRun, ResearchSource, ResearchState, ResearchStep,
+    ResearchUpdate, SetupHealth, SetupScope, measure, passages,
 };
 pub use recurrence::{
     MAX_JITTER_SECS, MAX_OCCURRENCES, QuietHours, Recurrence, RecurrenceEnd, RecurrenceRule,
@@ -83,6 +84,10 @@ pub enum Action {
     /// contacts a provider, starts services or performs repairs.
     SetupHealth {
         receipt: ContentDigest,
+        /// Further read-only checks, approved on their own. Omitting it
+        /// preserves the exact approval bytes of a schedule without them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<SetupScope>,
         interval_seconds: u32,
         max_runs: u16,
         notify_changes: bool,
@@ -485,6 +490,24 @@ impl Plan {
     #[must_use]
     pub fn research(&self) -> bool {
         matches!(self.action, Action::Research { .. })
+    }
+
+    /// A setup check that the owner approved with the further checks.
+    #[must_use]
+    pub fn extended_setup(&self) -> bool {
+        matches!(self.action, Action::SetupHealth { scope: Some(_), .. })
+    }
+
+    /// An extended setup check that asks the update service once per run.
+    #[must_use]
+    pub fn requests_update(&self) -> bool {
+        matches!(
+            &self.action,
+            Action::SetupHealth {
+                scope: Some(scope),
+                ..
+            } if scope.online_update_check
+        )
     }
 
     /// One bounded model call at each occurrence.
@@ -949,14 +972,24 @@ impl Entry {
             (
                 Action::SetupHealth {
                     receipt,
+                    scope,
                     notify_changes,
                     ..
                 },
                 Observation::Setup(snapshot),
             ) if &snapshot.receipt == receipt
                 && snapshot.observed_at >= reservation.reserved_at
-                && snapshot.observed_at <= completed_at =>
+                && snapshot.observed_at <= completed_at
+                && scope.is_some() == snapshot.extended.is_some()
+                && snapshot.extended.as_ref().is_none_or(ExtendedHealth::valid) =>
             {
+                let notable = scope.is_none()
+                    || snapshot.notable(self.runs.iter().filter_map(
+                        |run| match &run.observation {
+                            Observation::Setup(value) => Some(value),
+                            _ => None,
+                        },
+                    ));
                 let previous = self
                     .runs
                     .iter()
@@ -969,7 +1002,7 @@ impl Entry {
                 (
                     previous.map(|(work, _)| work.clone()),
                     Some(change),
-                    *notify_changes && change.material(),
+                    *notify_changes && change.material() && notable,
                 )
             }
             (

@@ -664,6 +664,80 @@ pub(crate) fn gateway_service_state(home: &Path) -> Result<GatewayServiceState, 
     })
 }
 
+/// Was eine regelmäßige Prüfung über den Gateway-Dienst beobachtet.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GatewayObservation {
+    /// Weder Dienstdatei noch PID-Datei vorhanden.
+    Absent,
+    /// Eine Dienstdatei, die dieses harw so nicht schreiben würde.
+    Foreign,
+    Stopped,
+    Running,
+}
+
+/// Liest den Laufzustand für eine regelmäßige Prüfung: ohne Änderung, Ausgabe
+/// und Logzeile. Anders als [`gateway_state`] gilt eine nicht deutbare Antwort
+/// nie als gestoppt.
+///
+/// # Errors
+/// Wenn der Zustand nicht sicher feststellbar ist.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn gateway_observation(home: &Path) -> Result<GatewayObservation, String> {
+    let backend = detect_gateway_backend()?;
+    if backend == GatewayBackend::Detached {
+        return detached_observation(&gateway_pid_path(home));
+    }
+    let (spec, path, text) = gateway_unit(backend, home)?;
+    match compare_own_unit(&path, &text) {
+        GatewayUnit::Missing => Ok(GatewayObservation::Absent),
+        GatewayUnit::Foreign => Ok(GatewayObservation::Foreign),
+        GatewayUnit::Same if backend == GatewayBackend::SystemdUser => {
+            let output = run_command(&systemd_status_command(&spec.name))?;
+            systemd_observation(&String::from_utf8_lossy(&output.stdout))
+        }
+        GatewayUnit::Same => Ok(match gateway_state(backend, &spec, home)? {
+            GatewayRunState::Running(_) => GatewayObservation::Running,
+            GatewayRunState::Stopped => GatewayObservation::Stopped,
+            GatewayRunState::NotInstalled => GatewayObservation::Absent,
+        }),
+    }
+}
+
+/// Deutet `systemctl --user is-active` (rein). Ohne Verbindung zum
+/// Dienstmanager bleibt die Ausgabe leer; das ist kein gestoppter Dienst.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn systemd_observation(stdout: &str) -> Result<GatewayObservation, String> {
+    match stdout.lines().next().map(str::trim) {
+        Some("active" | "activating" | "reloading" | "refreshing") => {
+            Ok(GatewayObservation::Running)
+        }
+        Some("inactive" | "failed" | "deactivating") => Ok(GatewayObservation::Stopped),
+        _ => Err("Antwort des Dienstmanagers nicht deutbar".to_owned()),
+    }
+}
+
+/// Wie [`detached_running_pid`], aber ohne Logzeile bei einer veralteten
+/// PID-Datei. Ungültiger Inhalt ist hier ein Fehler.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn detached_observation(pid_path: &Path) -> Result<GatewayObservation, String> {
+    let raw = match std::fs::read_to_string(pid_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(GatewayObservation::Absent);
+        }
+        Err(_) => return Err("PID-Datei nicht lesbar".to_owned()),
+    };
+    let pid = parse_pid_file(&raw).ok_or("PID-Datei ohne gültigen Inhalt")?;
+    if !pid_alive(ProcFamily::current(), pid)? {
+        return Ok(GatewayObservation::Stopped);
+    }
+    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(cmdline) if !cmdline_is_gateway(&cmdline) => Ok(GatewayObservation::Stopped),
+        _ => Ok(GatewayObservation::Running),
+    }
+}
+
 /// Richtet den Dienst ein, startet ihn oder schaltet den Autostart ein.
 /// Stoppt nichts und überschreibt keine fremde Dienstdatei.
 pub(crate) fn ensure_gateway_service(home: &Path) -> Result<(), String> {
@@ -2987,6 +3061,60 @@ mod tests {
         remove_pid_file(&pid_path).map_err(ctx("remove pid file"))?;
         remove_pid_file(&pid_path).map_err(ctx("remove missing pid file"))?;
         assert!(!pid_path.exists());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn test_systemd_observation_never_reads_silence_as_stopped() {
+        for (stdout, expected) in [
+            ("active\n", Some(GatewayObservation::Running)),
+            ("activating\n", Some(GatewayObservation::Running)),
+            ("reloading\n", Some(GatewayObservation::Running)),
+            ("inactive\n", Some(GatewayObservation::Stopped)),
+            ("failed\n", Some(GatewayObservation::Stopped)),
+            ("deactivating\n", Some(GatewayObservation::Stopped)),
+            ("", None),
+            ("\n", None),
+            ("unknown\n", None),
+        ] {
+            assert_eq!(systemd_observation(stdout).ok(), expected, "{stdout:?}");
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn test_detached_observation_reads_the_pid_file_only() -> TestResult {
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().map_err(ctx("temporary home"))?;
+        let pid_path = gateway_pid_path(tmp.path());
+        let observe = || detached_observation(&pid_path);
+        assert_eq!(observe().ok(), Some(GatewayObservation::Absent));
+        assert!(!pid_path.exists());
+        write_pid_file(&pid_path, 0).map_err(ctx("invalid pid file"))?;
+        assert!(observe().is_err());
+        assert!(pid_path.exists());
+        // Über der größten PID des Kernels.
+        write_pid_file(&pid_path, 4_194_305).map_err(ctx("stale pid file"))?;
+        assert_eq!(observe().ok(), Some(GatewayObservation::Stopped));
+        // `read` läuft in der Shell selbst; das letzte Argument ist ihr `$0`.
+        for (name, expected) in [
+            ("gateway", GatewayObservation::Running),
+            ("other", GatewayObservation::Stopped),
+        ] {
+            let mut child = Command::new("sh")
+                .args(["-c", "read line; exit 0", name])
+                .stdin(Stdio::piped())
+                .spawn()
+                .map_err(ctx("start shell"))?;
+            let written = write_pid_file(&pid_path, child.id());
+            let observed = observe();
+            drop(child.stdin.take());
+            child.wait().map_err(ctx("end shell"))?;
+            written.map_err(ctx("pid file"))?;
+            assert_eq!(observed.ok(), Some(expected), "{name}");
+        }
         Ok(())
     }
 

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_projects_title">Projekte</string>
+    <string name="uia_projects_unnamed">Projekt</string>
+    <string name="uia_projects_empty">Hier erscheinen Projekte mit eigenem Gedächtnis: Was der Assistent in einem lernt, bleibt darin.</string>
+    <string name="uia_projects_own">Eigenes Gedächtnis</string>
+    <string name="uia_projects_locked">Gesperrt</string>
+    <string name="uia_projects_deleting">Wird gelöscht</string>
+    <string name="uia_projects_deleted">Gedächtnis gelöscht</string>
+    <string name="uia_projects_unavailable">Gedächtnis gerade nicht prüfbar</string>
+    <string name="uia_projects_unknown">Zustand unbekannt</string>
+    <string name="uia_projects_reads_general">Liest: allgemeines Wissen</string>
+    <string name="uia_projects_reads_projects">Liest: andere Projekte</string>
+    <string name="uia_projects_open">Öffnen</string>
+    <string name="uia_projects_new">Neues Projekt</string>
+    <string name="uia_projects_leave">Projekt verlassen</string>
+    <string name="uia_projects_settings">Gedächtnis einstellen</string>
+    <string name="uia_projects_start_empty">Mit leerem Gedächtnis beginnen</string>
+    <string name="uia_projects_limits">Dateien, Erinnerungen, Notizen und Recherche sind in einem Projekt mit eigenem Gedächtnis noch nicht verfügbar. Nutze die allgemeine Unterhaltung.</string>
+    <string name="uia_projects_deleted_read">Du kannst diesen Chat lesen. Um wieder zu schreiben, beginne mit einem leeren Gedächtnis.</string>
+    <string name="uia_projects_locked_here">Dieses Projekt ist gesperrt, bis du über seinen Ordner entscheidest.</string>
+    <string name="uia_projects_state_unknown">Der Zustand dieses Projekts ist nicht bekannt. Bis zur Prüfung kannst du nicht schreiben.</string>
+    <string name="uia_projects_gone">Dieses Projekt ist hier nicht mehr verfügbar.</string>
+    <string name="uia_projects_changed">Das Projekt wurde inzwischen geändert. Hier wurde nichts geändert. Das ist die aktuelle Liste.</string>
+    <string name="uia_projects_unconfirmed">Es ist nicht klar, ob das leere Gedächtnis angelegt wurde. Lade die Liste neu.</string>
+    <string name="uia_projects_open_unclear">Es ist nicht klar, ob das Projekt geöffnet wurde. Du kannst es noch einmal öffnen.</string>
+    <string name="uia_projects_open_failed">Diese Projekt-Unterhaltung ließ sich nicht öffnen. Du kehrst zu deiner anderen Unterhaltung zurück.</string>
+    <string name="uia_projects_read_only">Dieses Gerät kann die Projekte sehen, aber nicht öffnen oder ändern.</string>
+    <string name="uia_projects_refused_locked">Dieses Projekt ist gesperrt. Entscheide zuerst über seinen Ordner.</string>
+    <string name="uia_projects_refused_deleting">Das Gedächtnis dieses Projekts wird gerade gelöscht.</string>
+    <string name="uia_projects_refused_deleted">Das Gedächtnis dieses Projekts wurde gelöscht.</string>
+    <string name="uia_projects_refused_unavailable">Das lässt sich gerade nicht prüfen. Nichts wurde geändert.</string>
+    <string name="uia_projects_refused_too_many">Es gibt zu viele Projekte mit eigenem Gedächtnis.</string>
+    <string name="uia_projects_created_normal">Dieses Projekt nutzt das normale Gedächtnis. Sprich darüber in der allgemeinen Unterhaltung.</string>
+    <string name="uia_projects_scope">Diese Einstellungen gelten nur für diesen Assistenten.</string>
+    <string name="uia_projects_general_recall">Allgemeines Wissen wird nur gelesen, wenn dieser Assistent sich automatisch erinnert.</string>
+    <string name="uia_projects_switch_off">Ausschalten beendet neues Lesen. Was schon im Chat steht, bleibt dort.</string>
+    <string name="uia_projects_delete_chat">Der Chat bleibt lesbar. Das Modell beginnt neu.</string>
+    <string name="uia_projects_relink_all">Diese Entscheidung gilt für das ganze Projekt und für die Gedächtnisse aller Assistenten darin.</string>
+</resources>

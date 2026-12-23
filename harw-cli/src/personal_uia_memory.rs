@@ -53,6 +53,7 @@ pub(crate) use spaces::{Finding, Kept, RememberDirective, keep_finding};
 #[cfg(test)]
 pub(crate) use spaces::{LessonCopy, LessonDestination};
 pub(crate) use spaces::{OutreachFact, SpaceSelection, outreach_fact_stands, with_outreach_fact};
+pub(crate) use spaces::{SetupMemory, setup_memory};
 pub(crate) use spaces::{SetupSpace, setup_space};
 pub(crate) use spaces::{
     SharedAuthor, SharedChange, SharedLessons, SharedRecord, SharedWithdrawal,
@@ -75,10 +76,14 @@ pub(crate) const PERSONA_DISCLOSURE_SLOT: &str = "persona/definition";
 // The standing approval for ordinary messages. Also not a valid fact name, and
 // no memory row can use it.
 pub(crate) const PERSONA_STANDING_SLOT: &str = "persona/standing";
+// The approval to send setup checks with a setup question. Not a valid fact
+// name either, so neither a fact nor a Persona approval can stand in for it.
+pub(crate) const SETUP_DISCLOSURE_SLOT: &str = "setup/checks";
 
 const MAX_STDIN_BYTES: usize = 3 * 1024;
 const MAX_TTL: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
 const FACT_DESCRIPTION: &str = "Owner-approved Personal UIA fact";
+const SETUP_DISCLOSURE_NOTE: &str = "With every /setup question from this device, these check results are sent to the shown model until you revoke it. They name the memories in use, but contain no paths, addresses, keys, logs or facts. Answers can repeat them to all authorized readers of this conversation.";
 const EXPIRY_REQUIRED: &str = "Ohne Ablaufzeitpunkt erfordert die Freigabe ein aktives Owner-Gerät. Gib für andere Geräte --expires-at an.";
 
 #[derive(Args, Debug)]
@@ -148,6 +153,27 @@ enum MemoryAction {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Erlaubt, dass jede /setup-Frage dieses Geräts die lokalen Prüfergebnisse
+    /// an das angezeigte Modell sendet. Liest kein stdin.
+    #[command(verbatim_doc_comment)]
+    SetupDisclosure(SetupDisclosureArgs),
+}
+
+#[derive(Args, Debug)]
+struct SetupDisclosureArgs {
+    /// Absoluter RFC-3339-Ablauf. Ohne Angabe gilt die Freigabe eines Owner-Geräts bis zum Ende
+    /// der Gerätefreigabe. Andere Geräte brauchen einen Zeitpunkt innerhalb von 24 Stunden.
+    #[arg(long, conflicts_with = "revoke")]
+    expires_at: Option<String>,
+    /// Die Prüfergebnisse dürfen dem Modell mitgeteilt und in Antworten des kanonischen Gesprächs sichtbar werden.
+    #[arg(long, conflicts_with = "revoke")]
+    allow_canonical_readership: bool,
+    /// Widerruft die Freigabe für künftige Fragen.
+    #[arg(long)]
+    revoke: bool,
+    /// Bestätigungscode aus der Vorschau.
+    #[arg(long)]
+    confirm: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -181,14 +207,34 @@ struct GrantArgs {
 
 impl GrantArgs {
     fn expiry(&self) -> Result<Option<Timestamp>, String> {
-        if !self.allow_canonical_readership {
-            return Err("Bestätige die Leserschaft des kanonischen Gesprächs mit --allow-canonical-readership.".into());
+        requested_expiry(self.allow_canonical_readership, self.expires_at.as_deref())
+    }
+}
+
+/// `None` without a date. Every grant first names its readers.
+fn requested_expiry(
+    allow_canonical_readership: bool,
+    expires_at: Option<&str>,
+) -> Result<Option<Timestamp>, String> {
+    if !allow_canonical_readership {
+        return Err(
+            "Bestätige die Leserschaft des kanonischen Gesprächs mit --allow-canonical-readership."
+                .into(),
+        );
+    }
+    expires_at
+        .map(str::parse::<Timestamp>)
+        .transpose()
+        .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.".into())
+}
+
+impl SetupDisclosureArgs {
+    /// The requested end of a grant, or `None` for a revocation.
+    fn change(&self) -> Result<Option<Option<Timestamp>>, String> {
+        if self.revoke {
+            return Ok(None);
         }
-        self.expires_at
-            .as_deref()
-            .map(str::parse::<Timestamp>)
-            .transpose()
-            .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.".into())
+        requested_expiry(self.allow_canonical_readership, self.expires_at.as_deref()).map(Some)
     }
 }
 
@@ -402,18 +448,16 @@ fn run_report(
         MemoryAction::Revoke { fact, confirm } | MemoryAction::Forget { fact, confirm } => {
             (fact.as_str(), confirm.as_deref())
         }
+        // Its slot is no fact name.
+        MemoryAction::SetupDisclosure(request) => {
+            return setup_disclosure(global, &args.device, args.instance.as_deref(), request)
+                .map(|report| Some(CommandReport::Spaces(report)));
+        }
     };
     if !valid_fact_name(fact_name) {
         return Err("Gib einen Faktnamen aus Kleinbuchstaben, Zahlen und Bindestrichen an.".into());
     }
-    if confirmation.is_some_and(|token| {
-        token.len() != 64
-            || !token
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    }) {
-        return Err(INVALID_CONFIRMATION.into());
-    }
+    check_confirmation(confirmation)?;
     // Never hold the owner, epoch or memory locks while waiting for stdin.
     let (stdin_grant, candidate) = match &args.action {
         MemoryAction::Grant(grant) => {
@@ -516,12 +560,97 @@ fn run_report(
                 apply(directory, catalog, stdin_grant.as_ref())
             })
         }
-        MemoryAction::Correct(_) | MemoryAction::Feedback(_) | MemoryAction::Spaces(_) => {
+        MemoryAction::Correct(_)
+        | MemoryAction::Feedback(_)
+        | MemoryAction::Spaces(_)
+        | MemoryAction::SetupDisclosure(_) => {
             return Err(INVALID_CONFIRMATION.into());
         }
     }
     .map_err(|error| error.to_string())?;
     Ok(Some(CommandReport::Change(Box::new(report))))
+}
+
+/// The form of a confirmation code. Whether it is the right one is decided
+/// later with the current record.
+fn check_confirmation(confirmation: Option<&str>) -> Result<(), String> {
+    if confirmation.is_some_and(|token| {
+        token.len() != 64
+            || !token
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(INVALID_CONFIRMATION.into());
+    }
+    Ok(())
+}
+
+/// Preview, grant or revoke the approval for the setup checks of one device.
+/// It covers fixed categories and no particular result, so it stays valid when
+/// a check changes.
+fn setup_disclosure(
+    global: &GlobalArgs,
+    device: &str,
+    instance: Option<&str>,
+    request: &SetupDisclosureArgs,
+) -> Result<serde_json::Value, String> {
+    let change = request.change()?;
+    let confirmation = request.confirm.as_deref();
+    check_confirmation(confirmation)?;
+    let home = crate::home::resolve_home(global.home.clone())?;
+    let device = DeviceId::try_from_str(device)
+        .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
+    let target = runtime.block_on(Target::open(&home, &device, instance))?;
+    target
+        .with_current_work_directory(|directory, catalog| {
+            let grant = match change {
+                Some(expires_at) => Some(GrantInput {
+                    body: None,
+                    processor_route: Some(current_processor(&home, &target, catalog)?),
+                    digest: crate::personal_uia_setup::disclosure_digest(),
+                    expires_at,
+                    result_source: None,
+                    allow_corrections: false,
+                }),
+                None => None,
+            };
+            let report = review(
+                &target,
+                directory,
+                catalog,
+                &home,
+                SETUP_DISCLOSURE_SLOT,
+                grant.as_ref(),
+                confirmation,
+            )?;
+            let row = serde_json::json!({
+                "state": report.state,
+                "action": report.action,
+                "instance": report.instance,
+                "device": report.device,
+                "processor_route": grant.as_ref().and_then(|grant| grant.processor_route.as_deref()),
+                "disclosure_digest": report.fact_digest,
+                "revision": report.revision,
+                "allow_canonical_readership": report.allow_canonical_readership,
+                "model_route": report.model_route,
+                "contents": crate::personal_uia_setup::CATEGORIES,
+                // Neither is true of a revocation.
+                "note": grant.is_some().then(|| harw_tui::i18n::tr_for(
+                    crate::onboarding::setup_language(&home)
+                        .unwrap_or(harw_config::UiLanguage::English),
+                    "personal.setup_disclosure_note",
+                    SETUP_DISCLOSURE_NOTE,
+                )),
+                "request": grant.is_some().then_some("/setup <Frage>"),
+                "confirmation": report.confirmation,
+            });
+            Ok(with_term(row, report.term.0))
+        })
+        .map_err(|error| error.to_string())
 }
 
 fn review(
@@ -1150,6 +1279,52 @@ mod tests {
         );
         assert!(!valid_fact_name(PERSONA_DISCLOSURE_SLOT));
         Ok(())
+    }
+
+    #[test]
+    fn a_setup_disclosure_is_granted_or_revoked_and_never_both() -> TestResult {
+        let base = ["memory", "--device", "device-a", "setup-disclosure"];
+        let parse = |tail: &[&str]| {
+            let args = [base.as_slice(), tail].concat();
+            MemoryCommand::try_parse_from(args).map(|command| match command.args.action {
+                MemoryAction::SetupDisclosure(request) => Some(request.change()),
+                _ => None,
+            })
+        };
+        let readers = "--allow-canonical-readership";
+        let lasting = parse(&[readers]).map_err(ctx("lasting approval"))?;
+        assert!(matches!(lasting, Some(Ok(Some(None)))));
+        let dated = parse(&[readers, "--expires-at", "2026-12-13T23:59:00Z"])
+            .map_err(ctx("dated approval"))?;
+        assert!(matches!(dated, Some(Ok(Some(Some(_))))));
+        let malformed =
+            parse(&[readers, "--expires-at", "tomorrow"]).map_err(ctx("malformed approval"))?;
+        assert!(matches!(malformed, Some(Err(_))));
+        // The readers of the conversation are always confirmed on their own.
+        let silent = parse(&[]).map_err(ctx("approval without readers"))?;
+        assert!(matches!(silent, Some(Err(_))));
+        let revoked = parse(&["--revoke", "--confirm", "code"]).map_err(ctx("revocation"))?;
+        assert!(matches!(revoked, Some(Ok(None))));
+        assert!(parse(&["--revoke", readers]).is_err());
+        assert!(parse(&["--revoke", "--expires-at", "2026-12-13T23:59:00Z"]).is_err());
+        assert!(parse(&["--fact", "named-fact", readers]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_setup_slot_is_its_own_and_no_fact() {
+        assert!(!valid_fact_name(SETUP_DISCLOSURE_SLOT));
+        assert_ne!(SETUP_DISCLOSURE_SLOT, PERSONA_DISCLOSURE_SLOT);
+        assert_ne!(SETUP_DISCLOSURE_SLOT, PERSONA_STANDING_SLOT);
+    }
+
+    #[test]
+    fn a_confirmation_code_has_one_exact_form() {
+        assert!(check_confirmation(None).is_ok());
+        assert!(check_confirmation(Some(&"0a".repeat(32))).is_ok());
+        for wrong in ["", "code", &"0A".repeat(32), &"0a".repeat(33)] {
+            assert!(check_confirmation(Some(wrong)).is_err());
+        }
     }
 
     #[test]

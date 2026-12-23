@@ -77,9 +77,9 @@ pub fn purpose(language: UiLanguage, purpose: Option<AssistantTurnPurpose>) -> &
         Some(P::ExploreIdea) => ("uia_chat_settings.purpose_explore", "Explore an idea"),
         Some(P::Draft) => ("uia_chat_settings.purpose_draft", "Write a draft"),
         Some(P::Plan) => ("uia_chat_settings.purpose_plan", "Make a plan"),
-        Some(P::Research | P::Recall | P::Execute | P::FollowUp | P::Reflect | P::Report) => {
-            ("uia_chat_settings.purpose_other", "Another purpose")
-        }
+        Some(
+            P::Research | P::Recall | P::Execute | P::FollowUp | P::Reflect | P::Report | P::Setup,
+        ) => ("uia_chat_settings.purpose_other", "Another purpose"),
     };
     tr_for(language, key, english)
 }

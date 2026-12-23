@@ -225,6 +225,11 @@ impl Dialer {
         AssistantSessionControlConnection
     );
     reviewed_dial!(
+        connect_assistant_project,
+        connect_assistant_project_over,
+        AssistantProjectConnection
+    );
+    reviewed_dial!(
         connect_assistant_conversation_v2,
         connect_assistant_conversation_v2_over,
         AssistantConversationV2Connection

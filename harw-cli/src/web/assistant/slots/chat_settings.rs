@@ -480,9 +480,9 @@ fn purpose_name(purpose: Option<AssistantTurnPurpose>) -> &'static str {
         Some(P::Draft) => "Entwurf schreiben",
         Some(P::Plan) => "Plan erstellen",
         // The host does not accept these as a default.
-        Some(P::Research | P::Recall | P::Execute | P::FollowUp | P::Reflect | P::Report) => {
-            "anderer Zweck"
-        }
+        Some(
+            P::Research | P::Recall | P::Execute | P::FollowUp | P::Reflect | P::Report | P::Setup,
+        ) => "anderer Zweck",
     }
 }
 

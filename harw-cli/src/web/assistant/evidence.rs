@@ -147,11 +147,20 @@ fn recheck_step(name: String) -> Result<AssistantSetupStepId> {
         .ok_or(Failure::Invalid)
 }
 
+/// Approves the setup results for the model, for one device. Text for the
+/// operator of that computer, who replaces the placeholder. The host does not
+/// report whether this was done.
+const QUESTION_APPROVAL: &str =
+    "harw uia memory --device DEVICE setup-disclosure --allow-canonical-readership";
+
 /// The setup plan of that computer. Every command is text for its operator.
 /// Null counts mean that nothing is planned or known, never zero.
 fn steps_view(steps: &AssistantSetupSteps) -> Value {
     let counts = steps.required_done();
+    // `question_approval` tells the page that the host reported this extension
+    // and therefore answers a question that starts with /setup.
     json!({
+        "question_approval":QUESTION_APPROVAL,
         "observed_at":steps.observed_at.to_string(), "state":steps.state,
         "topology":steps.topology, "done":counts.map(|(done, _)| done),
         "total":counts.map(|(_, total)| total), "command":steps.plan_command(),
@@ -567,6 +576,10 @@ mod tests {
         }))?;
         let view = steps_view(&steps);
         assert_eq!((&view["done"], &view["total"]), (&json!(1), &json!(1)));
+        assert_eq!(
+            view["question_approval"],
+            "harw uia memory --device DEVICE setup-disclosure --allow-canonical-readership"
+        );
         assert!(view["command"].is_null());
         assert_eq!(
             view["steps"][1],
@@ -582,6 +595,7 @@ mod tests {
         )?;
         let view = steps_view(&unknown);
         assert!(view["done"].is_null() && view["total"].is_null() && view["topology"].is_null());
+        assert_eq!(view["question_approval"], QUESTION_APPROVAL);
         let stale: AssistantSetupSteps = serde_json::from_value(json!({
             "observed_at":"2026-03-01T12:00:00Z", "state":"stale", "topology":"this_computer",
             "steps":[{"id":"bootstrap", "required":true, "state":"ready"}],

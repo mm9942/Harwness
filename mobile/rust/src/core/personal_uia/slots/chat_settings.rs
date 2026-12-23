@@ -63,6 +63,8 @@ pub enum MobileChatSettingsPurpose {
     FollowUp,
     Reflect,
     Report,
+    /// Only a message that starts with /setup has it. Never offered.
+    Setup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -898,7 +900,8 @@ mirrored!(
     Execute,
     FollowUp,
     Reflect,
-    Report
+    Report,
+    Setup
 );
 #[cfg(feature = "onion")]
 mirrored!(

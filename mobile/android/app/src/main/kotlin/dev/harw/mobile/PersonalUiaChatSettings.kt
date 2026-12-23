@@ -656,7 +656,7 @@ internal fun Purpose?.chatSettingsLabel(): Int = when (this) {
     Purpose.EXPLORE_IDEA -> R.string.uia_chat_settings_purpose_explore
     Purpose.DRAFT -> R.string.uia_chat_settings_purpose_draft
     Purpose.PLAN -> R.string.uia_chat_settings_purpose_plan
-    Purpose.RESEARCH, Purpose.RECALL, Purpose.EXECUTE, Purpose.FOLLOW_UP, Purpose.REFLECT, Purpose.REPORT ->
+    Purpose.RESEARCH, Purpose.RECALL, Purpose.EXECUTE, Purpose.FOLLOW_UP, Purpose.REFLECT, Purpose.REPORT, Purpose.SETUP ->
         R.string.uia_chat_settings_purpose_other
 }
 

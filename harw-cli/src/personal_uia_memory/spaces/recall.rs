@@ -161,6 +161,50 @@ fn admitted<'a>(
     Ok((remote, context, destination))
 }
 
+/// What the canonical conversation may use now, for a setup question. Names
+/// and states only.
+pub(crate) struct SetupMemory {
+    pub(crate) preset: harw_protocol::uia::AssistantMemoryPreset,
+    pub(crate) automatic_recall: bool,
+    pub(crate) write: Option<String>,
+    /// Each with whether it is online.
+    pub(crate) read: Vec<(String, bool)>,
+}
+
+/// The caller holds the sender gate. None covers every failure.
+pub(crate) fn setup_memory(
+    location: (&Path, &RecallDirectory),
+    catalog: &PersonalUiaRecord,
+    admission: &AssistantAdmission,
+    processor: &str,
+) -> Option<SetupMemory> {
+    let (_, context, _) = admitted(location, catalog, admission, processor).ok()?;
+    let namespace = Namespace::new(catalog, admission.member(), Mode::Hosted).ok()?;
+    let mut store = store::Store::open(context.instance, &namespace, false).ok()?;
+    let state = store.read().ok()?;
+    let profile = state
+        .effective(&context, profile::Conversation::Canonical)
+        .ok()?;
+    let automatic_recall =
+        profile.automatic_recall && may_remember(context.instance, &catalog.canonical_session);
+    let read = profile
+        .read
+        .into_iter()
+        .map(|name| {
+            let online = state.online(&name).is_ok();
+            (name, online)
+        })
+        .collect();
+    store.current().ok()?;
+    location.1.require_current().ok()?;
+    Some(SetupMemory {
+        preset: profile.preset,
+        automatic_recall,
+        write: profile.write,
+        read,
+    })
+}
+
 impl SpaceSelection {
     pub(crate) fn parse(text: &str) -> Option<Self> {
         RecordSelector::selection(text).map(|records| Self {

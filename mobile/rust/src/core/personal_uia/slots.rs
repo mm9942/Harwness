@@ -13,6 +13,7 @@ mod memory_profile;
 mod notices;
 mod persona_editor;
 mod policy;
+mod projects;
 mod proposals;
 mod provisioning;
 mod remember;
@@ -99,6 +100,10 @@ pub use policy::{
     MobilePolicyMode, MobilePolicyPage, MobilePolicyResearch, MobilePolicyResource,
     MobilePolicyResult, MobilePolicyReview, MobilePolicySettings, MobilePolicySource,
     MobilePolicyState, MobilePolicyStepUp, MobilePolicyUsage,
+};
+pub use projects::{
+    MobileAssistantProjectRefusal, MobileAssistantProjectRow, MobileAssistantProjectsCommand,
+    MobileAssistantProjectsPage, MobileAssistantProjectsResult,
 };
 pub use proposals::{
     MobileProposal, MobileProposalAnswer, MobileProposalBlock, MobileProposalBody,
@@ -208,13 +213,14 @@ pub enum MobilePersonalUiaFunction {
     Teams,
     Defense,
     Sessions,
+    Projects,
 }
 
 /// Whether the selected host offers this function now. Local state only.
 type Available = fn(&MobilePersonalUiaVisit) -> bool;
 
 /// Every function once, in the order the app shows them.
-const FUNCTIONS: [(MobilePersonalUiaFunction, Available); 24] = [
+const FUNCTIONS: [(MobilePersonalUiaFunction, Available); 25] = [
     (MobilePersonalUiaFunction::Live, live::available),
     (MobilePersonalUiaFunction::Notices, notices::available),
     (MobilePersonalUiaFunction::Approvals, approvals::available),
@@ -263,6 +269,7 @@ const FUNCTIONS: [(MobilePersonalUiaFunction, Available); 24] = [
     (MobilePersonalUiaFunction::Teams, teams::available),
     (MobilePersonalUiaFunction::Defense, defense::available),
     (MobilePersonalUiaFunction::Sessions, sessions::available),
+    (MobilePersonalUiaFunction::Projects, projects::available),
 ];
 
 #[uniffi::export]

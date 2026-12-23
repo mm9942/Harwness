@@ -2,7 +2,7 @@ import { useEffect, useState, type JSX } from "react";
 
 import {
   actions, advice, answers, approvals, checks, consequences, effects, operations, preferences, progress,
-  proposalEffects, proposalTitles, reversibilities, setupPlans, setupTopologies, sources, stepActions, stepDetails,
+  proposalEffects, proposalTitles, reversibilities, setupPlans, setupQuestion, setupTopologies, sources, stepActions, stepDetails,
   stepReasons, stepStates, stepTargets, stepTitles, uncertainties,
   type Candidate, type Detail, type Incidents, type Operation, type PreparedProposal, type Prior, type Proposal,
   type Reference, type SelectionProposal, type Setup, type SetupStep, type SetupSteps,
@@ -168,7 +168,26 @@ function Steps({ value, busy, run }: Props & { value: SetupSteps }) {
   </section>;
 }
 
-export function SetupEvidence({ setup, busy, run }: Props & { setup?: Setup }): JSX.Element {
+/** The unsent text of the main conversation. `take` replaces it and sends nothing. */
+type Ask = { draft: string; take: (text: string) => void };
+
+/** The host does not report whether the model may see the results. */
+function SetupQuestion({ approval, busy, ask }: { approval: string; busy: boolean; ask?: Ask }) {
+  const text = ask && setupQuestion(ask.draft);
+  return <section>
+    {ask && <div className="assistant-bar">
+      <button disabled={busy || text === undefined}
+        onClick={() => { if (text !== undefined) ask.take(text); }}>Frage zur Einrichtung</button>
+    </div>}
+    {ask && text === undefined
+      && <p>Dein Entwurf beginnt mit einem anderen Befehl oder ist zu lang. Er bleibt unverändert.</p>}
+    <p>Das Modell deines Assistenten erhält diese Prüfergebnisse erst, wenn du es für dieses Gerät auf dem Rechner mit diesem Befehl freigibst; bis dahin siehst du sie nur hier.</p>
+    <p><code>{approval}</code></p>
+    <div className="assistant-bar"><Copy label="Befehl kopieren" text={approval} /></div>
+  </section>;
+}
+
+export function SetupEvidence({ setup, busy, run, ask }: Props & { setup?: Setup; ask?: Ask }): JSX.Element {
   const handoff = setup?.status === "ready" ? setup.handoff : undefined;
   const health = handoff?.health;
   return (
@@ -181,6 +200,8 @@ export function SetupEvidence({ setup, busy, run }: Props & { setup?: Setup }): 
         <p>Übergeben am <Time value={handoff.handed_off_at} /></p>
         {handoff.proposal && <OfferedProposal value={handoff.proposal} copy={handoff.steps !== undefined} />}
         {handoff.steps && <Steps value={handoff.steps} busy={busy} run={run} />}
+        {handoff.steps?.question_approval !== undefined
+          && <SetupQuestion approval={handoff.steps.question_approval} busy={busy} ask={ask} />}
         {health ? <>
           <h4>Lokale Momentaufnahme vom <Time value={health.observed_at} /></h4>
           <dl className="assistant-facts">

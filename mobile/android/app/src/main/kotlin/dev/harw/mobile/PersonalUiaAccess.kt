@@ -433,6 +433,15 @@ internal class PersonalUiaAccess(
     suspend fun rememberThread(entry: PersonalUiaEntry, thread: String?): MobilePersonalUiaSettingsStatus =
         if (matchesSelection(entry)) visit.rememberThread(thread) else MobilePersonalUiaSettingsStatus.REFRESH_REQUIRED
 
+    /** Null after the call leaves the outcome of a start unknown. */
+    suspend fun assistantProjects(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileAssistantProjectsCommand,
+    ): uniffi.harw_mobile_ffi.MobileAssistantProjectsPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.assistantProjects(command)
+        return reply.takeIf { matchesSelection(entry) }
+    }
+
     /** Null after the call leaves the outcome of a change unknown. */
     suspend fun chatSettings(
         entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileChatSettingsCommand,

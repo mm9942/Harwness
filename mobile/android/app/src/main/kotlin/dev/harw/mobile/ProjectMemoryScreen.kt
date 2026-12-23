@@ -50,6 +50,7 @@ import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileCore
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.MobileNewProject
+import uniffi.harw_mobile_ffi.MobileProject
 import uniffi.harw_mobile_ffi.MobileProjectConfirmation
 import uniffi.harw_mobile_ffi.MobileProjectCreateOutcome
 import uniffi.harw_mobile_ffi.MobileProjectCreateRefusal
@@ -66,10 +67,14 @@ import uniffi.harw_mobile_ffi.MobileProjectSourceSelection
 // Projects with their own memory: create, settings, release, relink, delete.
 // Every change is shown first, sent once after a tap and never repeated.
 
-/** Holds only the kind of a running change and the owner key of its host. */
+/** Holds only the kind of a running change, the owner key of its host and the assistant it was for. */
 private const val SendingKey = "project.memory.sending"
 private const val MaxNameChars = 80
 private const val MaxNameBytes = 256
+
+// A project of an assistant is searched in at most this many pages of the project list.
+private const val ProjectPages = 10
+private const val ProjectPageRows = 200u
 
 /** The host refuses a longer selection. */
 internal const val ProjectSourceLimit = 16
@@ -199,6 +204,23 @@ internal fun projectSourcesReady(
 ): Boolean = selected.size <= ProjectSourceLimit &&
     projectSourceRows(listed, selected).none { !it.listed }
 
+/**
+ * Keys of the projects that can be the one with [projectId], the likely ones first. The list describes the
+ * host's own assistant, so its state only says that a project has a separated memory. A label proves nothing.
+ */
+internal fun projectMemoryCandidates(rows: List<MobileProject>, projectId: String, label: String?): List<String> =
+    rows.filter { row ->
+        val memory = row.memory
+        row.projectKey.isNotEmpty() && memory != null && memory.state != MobileProjectMemoryState.ORDINARY &&
+            (memory.projectId == null || memory.projectId == projectId)
+    }.sortedBy { row ->
+        when {
+            row.memory?.projectId == projectId -> 0
+            row.label == label -> 1
+            else -> 2
+        }
+    }.map { it.projectKey }.distinct()
+
 /** What a change came to, independent of the page that asked. */
 internal sealed interface ProjectMemoryAnswer<out T> {
     data class Got<out T>(val value: T) : ProjectMemoryAnswer<T>
@@ -262,7 +284,9 @@ internal sealed interface ProjectMemoryChange {
 
 internal sealed interface ProjectMemoryPage {
     data object Create : ProjectMemoryPage
-    data class Project(val key: String) : ProjectMemoryPage
+
+    /** [projectId] is set for a project of an assistant. Its [key] is empty until it was found. */
+    data class Project(val key: String, val projectId: String? = null, val label: String? = null) : ProjectMemoryPage
 
     /** The app ended while a change was running. */
     data object Lost : ProjectMemoryPage
@@ -279,7 +303,14 @@ internal sealed interface ProjectMemoryStage {
         val confirmation: MobileProjectConfirmation,
     ) : ProjectMemoryStage
 
-    data class Created(val key: String, val label: String, val sessionId: String?) : ProjectMemoryStage
+    data class Created(
+        val key: String,
+        val label: String,
+        val sessionId: String?,
+        val projectId: String? = null,
+        val isolated: Boolean = false,
+    ) : ProjectMemoryStage
+
     data class Refused(
         val reason: MobileProjectCreateRefusal,
         val existingKey: String?,
@@ -327,7 +358,10 @@ internal fun projectCreateStep(
 ): ProjectMemoryStep = when (answer) {
     is ProjectMemoryAnswer.Got -> when (val outcome = answer.value) {
         is MobileProjectCreateOutcome.Created -> ProjectMemoryStep(
-            ProjectMemoryStage.Created(outcome.memory.projectKey, outcome.memory.label, outcome.sessionId),
+            ProjectMemoryStage.Created(
+                outcome.memory.projectKey, outcome.memory.label, outcome.sessionId, outcome.memory.projectId,
+                isolated = outcome.memory.state == MobileProjectMemoryState.ISOLATED,
+            ),
         )
         is MobileProjectCreateOutcome.ConfirmationRequired ->
             ProjectMemoryStep(ProjectMemoryStage.Confirm(change, outcome.confirmation), askAgain(confirming))
@@ -411,6 +445,10 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
     var edit by mutableStateOf<ProjectMemoryDraft?>(null)
         private set
 
+    /** The server assistant whose memory the open page shows. Null is the host's own assistant. */
+    var instance by mutableStateOf<String?>(null)
+        private set
+
     /** Null until the owner wants to delete. */
     var deleteName by mutableStateOf<String?>(null)
         private set
@@ -429,6 +467,7 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
         val action = ProjectMemoryAction.entries.firstOrNull { it.name == saved?.firstOrNull() }
         if (action != null) {
             owner = saved?.getOrNull(1)
+            instance = saved?.getOrNull(2)
             page = ProjectMemoryPage.Lost
             stage = ProjectMemoryStage.Unknown(action)
         }
@@ -475,7 +514,9 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
     }
 
     /** [legacy] is the old dialog, for a host that does not offer this. */
-    fun startCreate(connection: HarwConnection, visit: OverviewVisit?, legacy: () -> Unit) {
+    fun startCreate(
+        connection: HarwConnection, visit: OverviewVisit?, instance: String? = null, legacy: () -> Unit,
+    ) {
         if (page != null || starting) return
         if (visit != null && support?.first != visit) {
             starting = true
@@ -485,27 +526,37 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
                 } finally {
                     starting = false
                 }
-                if (supported(visit)) open(ProjectMemoryPage.Create, visit) else legacy()
+                if (supported(visit)) open(ProjectMemoryPage.Create, visit, instance) else legacy()
             }
         } else if (visit != null && supported(visit)) {
-            open(ProjectMemoryPage.Create, visit)
+            open(ProjectMemoryPage.Create, visit, instance)
         } else {
             legacy()
         }
     }
 
-    fun openProject(connection: HarwConnection, visit: OverviewVisit?, projectKey: String) {
+    fun openProject(connection: HarwConnection, visit: OverviewVisit?, projectKey: String, instance: String? = null) {
         if (page != null || visit == null || projectKey.isEmpty() || !supported(visit)) return
-        open(ProjectMemoryPage.Project(projectKey), visit)
+        open(ProjectMemoryPage.Project(projectKey), visit, instance)
         reload(connection)
     }
 
-    private fun open(target: ProjectMemoryPage, on: OverviewVisit) {
+    /** The list of an assistant names no key, so the page looks for it first. */
+    fun openAssistantProject(
+        connection: HarwConnection, visit: OverviewVisit?, instance: String, projectId: String, label: String?,
+    ) {
+        if (page != null || visit == null || projectId.isEmpty() || !supported(visit)) return
+        open(ProjectMemoryPage.Project("", projectId, label?.takeIf(String::isNotBlank)), visit, instance)
+        reload(connection)
+    }
+
+    private fun open(target: ProjectMemoryPage, on: OverviewVisit, assistant: String?) {
         if (page != null) return
         reset()
         page = target
         visit = on
         owner = on.owner
+        instance = assistant
     }
 
     fun back() {
@@ -548,6 +599,7 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
         deleteName = null
         visit = null
         owner = null
+        instance = null
     }
 
     private fun dropConfirmation() {
@@ -574,7 +626,8 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
 
     private fun reload(connection: HarwConnection) {
         val on = visit ?: return
-        val key = (page as? ProjectMemoryPage.Project)?.key ?: return
+        val target = page as? ProjectMemoryPage.Project ?: return
+        val assistant = instance
         dropConfirmation()
         stage = ProjectMemoryStage.Edit
         loaded = ProjectMemoryRead.Loading
@@ -582,8 +635,13 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
         deleteName = null
         reading?.cancel()
         reading = viewModelScope.launch {
-            connection.overviewCall(on) { core, link -> core.projectMemoryOnLink(key, link) }
+            connection.overviewCall(on) { core, link -> core.readProjectMemory(target, link, assistant) }
                 .onSuccess { view ->
+                    if (view == null) {
+                        loaded = ProjectMemoryRead.Failed(null)
+                        return@onSuccess
+                    }
+                    if (target.key != view.projectKey && page == target) page = target.copy(key = view.projectKey)
                     show(view)
                     readSources(connection, on, view)
                 }
@@ -600,8 +658,10 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
     private suspend fun readSources(connection: HarwConnection, on: OverviewVisit, view: MobileProjectMemory) {
         if (view.state != MobileProjectMemoryState.ORDINARY && view.state != MobileProjectMemoryState.ISOLATED) return
         sources = ProjectSourcesRead.Loading
-        sources = connection.overviewCall(on) { core, link -> core.projectMemorySourcesOnLink(view.projectKey, link) }
-            .fold({ ProjectSourcesRead.Loaded(it) }, { ProjectSourcesRead.Failed })
+        val assistant = instance
+        sources = connection.overviewCall(on) { core, link ->
+            core.projectMemorySourcesOnLink(view.projectKey, link, assistant)
+        }.fold({ ProjectSourcesRead.Loaded(it) }, { ProjectSourcesRead.Failed })
     }
 
     /** The change the shown settings page would send; null = nothing to send, or not possible yet. */
@@ -663,16 +723,17 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
         confirmation: MobileProjectConfirmation?,
     ) {
         val on = visit ?: return
+        val assistant = instance
         val confirming = confirmation != null
         notice = null
         stage = ProjectMemoryStage.Sending(change)
-        savedState[SendingKey] = arrayListOf(change.action.name, on.owner)
+        savedState[SendingKey] = arrayListOf(change.action.name, on.owner).apply { if (assistant != null) add(assistant) }
         val requestId = connection.overviewMsgId()
         viewModelScope.launch {
             if (change is ProjectMemoryChange.Create) {
                 val answer = ask(connection, on) { core, link ->
                     if (confirmation != null) core.projectCreateConfirm(confirmation, link)
-                    else core.projectCreateOnLink(change.draft.request(requestId), link)
+                    else core.projectCreateOnLink(change.draft.request(requestId), link, assistant)
                 }
                 answered(confirmation)
                 val step = projectCreateStep(change, answer, confirming)
@@ -681,10 +742,16 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
             } else {
                 val answer = ask(connection, on) { core, link ->
                     if (confirmation != null) core.projectMemoryConfirm(confirmation, link)
-                    else core.sendProjectChange(change, link)
+                    else core.sendProjectChange(change, link, assistant)
                 }
                 answered(confirmation)
-                take(connection, projectMemoryStep(change, answer, confirming))
+                val step = projectMemoryStep(change, answer, confirming)
+                val moved = step.view?.projectKey
+                if (assistant != null && change is ProjectMemoryChange.Relink && moved != null) {
+                    relinked(connection, step, moved)
+                } else {
+                    take(connection, step)
+                }
             }
         }
     }
@@ -709,9 +776,18 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
         return projectMemoryAnswer(ran, kept)
     }
 
-    /** The first chat, created once with the key the host returned. */
+    /** The answer describes the host's own assistant and can name a new key. The page reads its assistant again. */
+    private fun relinked(connection: HarwConnection, step: ProjectMemoryStep, key: String) {
+        notice = step.notice
+        stage = step.stage
+        page = (page as? ProjectMemoryPage.Project)?.copy(key = key) ?: page
+        connection.refreshProjects()
+        reload(connection)
+    }
+
+    /** The first chat, created once with the key the host returned. An assistant talks in its own conversation. */
     private suspend fun created(connection: HarwConnection, on: OverviewVisit, made: ProjectMemoryStage.Created) {
-        val session = made.sessionId ?: (
+        val session = if (instance != null) null else made.sessionId ?: (
             ask(connection, on) { core, link -> core.createInProjectOnLink(made.key, null, link) }
                 as? ProjectMemoryAnswer.Got
             )?.value?.sessionId
@@ -737,16 +813,42 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
     }
 }
 
-/** A creation never comes here; it has its own outcome. */
-private fun MobileCore.sendProjectChange(change: ProjectMemoryChange, link: String): MobileProjectMemoryOutcome =
+/** Null when the project of the assistant was not found. */
+private fun MobileCore.readProjectMemory(
+    target: ProjectMemoryPage.Project, link: String, assistant: String?,
+): MobileProjectMemory? {
+    val projectId = target.projectId ?: return projectMemoryOnLink(target.key, link, assistant)
+    // A refused candidate says nothing about the others.
+    fun read(key: String): MobileProjectMemory? = try {
+        projectMemoryOnLink(key, link, assistant).takeIf { it.projectId == projectId }
+    } catch (_: MobileException.Denied) {
+        null
+    } catch (_: MobileException.Session) {
+        null
+    }
+    if (target.key.isNotEmpty()) read(target.key)?.let { return it }
+    val rows = mutableListOf<MobileProject>()
+    var cursor: String? = null
+    for (page in 0 until ProjectPages) {
+        val found = listProjects(null, cursor, ProjectPageRows)
+        rows += found.projects
+        cursor = found.nextCursor ?: break
+    }
+    return projectMemoryCandidates(rows, projectId, target.label).firstNotNullOfOrNull(::read)
+}
+
+/** A creation never comes here; it has its own outcome. A relink covers the memories of all assistants. */
+private fun MobileCore.sendProjectChange(
+    change: ProjectMemoryChange, link: String, assistant: String?,
+): MobileProjectMemoryOutcome =
     when (change) {
         is ProjectMemoryChange.Create -> error("not a memory change")
-        is ProjectMemoryChange.Update -> projectMemoryUpdateOnLink(change.edit, link)
+        is ProjectMemoryChange.Update -> projectMemoryUpdateOnLink(change.edit, link, assistant)
         is ProjectMemoryChange.Relink -> projectMemoryRelinkOnLink(
             change.view.projectKey, change.projectId, change.view.revision, change.decision, link,
         )
         is ProjectMemoryChange.Delete -> projectMemoryDeleteOnLink(
-            change.view.projectKey, change.projectId, change.partId, change.view.revision, change.name, link,
+            change.view.projectKey, change.projectId, change.partId, change.view.revision, change.name, link, assistant,
         )
     }
 
@@ -804,7 +906,10 @@ private fun onOff(on: Boolean): String =
 // Screen
 // ---------------------------------------------------------------------------
 
-/** Placed once per window. [onOpenChat] returns false when the window cannot show the chat now. */
+/**
+ * Placed once per window. [onOpenChat] returns false when the window cannot show the chat now, and so does
+ * [onOpenAssistantProject] for the conversation of a project ID.
+ */
 @Composable
 internal fun ProjectMemoryHost(
     model: ProjectMemoryModel,
@@ -812,8 +917,10 @@ internal fun ProjectMemoryHost(
     visit: OverviewVisit?,
     onOpenChat: (String, String) -> Boolean,
     onOpenProject: (String) -> Unit,
+    onOpenAssistantProject: ((String) -> Boolean)? = null,
 ) {
     val openChat by rememberUpdatedState(onOpenChat)
+    val openAssistant by rememberUpdatedState(onOpenAssistantProject)
     LaunchedEffect(model, connection, visit, model.busy) { model.follow(connection, visit) }
     model.closed?.let { why ->
         AlertDialog(
@@ -833,6 +940,11 @@ internal fun ProjectMemoryHost(
     val created = model.stage as? ProjectMemoryStage.Created
     LaunchedEffect(created, onHost) {
         val made = created ?: return@LaunchedEffect
+        if (model.instance != null) {
+            val project = made.projectId?.takeIf { made.isolated } ?: return@LaunchedEffect
+            if (onHost && openAssistant?.invoke(project) == true) model.close()
+            return@LaunchedEffect
+        }
         val session = made.sessionId ?: return@LaunchedEffect
         if (onHost && openChat(made.key, session)) model.close()
     }
@@ -859,7 +971,7 @@ internal fun ProjectMemoryHost(
                             ProjectMemoryPage.Lost -> Unit
                         }
                         is ProjectMemoryStage.Preview -> {
-                            changeEffect(stage.change)
+                            changeEffect(stage.change, model.instance != null)
                             item {
                                 Actions {
                                     Button(onClick = { model.send(connection) }, enabled = model.connected) {
@@ -874,12 +986,12 @@ internal fun ProjectMemoryHost(
                         is ProjectMemoryStage.Sending -> {
                             item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                             item { StatusMessage(stringResource(R.string.project_memory_sending)) }
-                            changeEffect(stage.change)
+                            changeEffect(stage.change, model.instance != null)
                         }
                         is ProjectMemoryStage.Confirm -> {
                             item { Heading(R.string.project_memory_confirm_title) }
                             item { StatusMessage(stringResource(R.string.project_memory_confirm_text)) }
-                            changeEffect(stage.change)
+                            changeEffect(stage.change, model.instance != null)
                             item {
                                 Actions {
                                     Button(onClick = { model.confirm(connection) }, enabled = model.connected) {
@@ -891,7 +1003,9 @@ internal fun ProjectMemoryHost(
                                 }
                             }
                         }
-                        is ProjectMemoryStage.Created -> createdResult(stage, onHost, model, openChat, openProject)
+                        is ProjectMemoryStage.Created -> if (model.instance != null) {
+                            assistantProjectCreated(stage, onHost, model, openAssistant)
+                        } else createdResult(stage, onHost, model, openChat, openProject)
                         is ProjectMemoryStage.Refused -> refusedResult(stage, onHost, model, openProject)
                         is ProjectMemoryStage.Unknown -> unknownResult(stage.action, page, onHost, model, connection)
                     }
@@ -906,6 +1020,7 @@ private fun pageTitle(model: ProjectMemoryModel, page: ProjectMemoryPage): Strin
     ProjectMemoryPage.Create -> stringResource(R.string.directory_new_project)
     is ProjectMemoryPage.Project -> (model.loaded as? ProjectMemoryRead.Loaded)
         ?.let { stringResource(R.string.project_memory_title_of, it.view.label) }
+        ?: page.label?.let { stringResource(R.string.project_memory_title_of, it) }
         ?: stringResource(R.string.project_memory_title)
     ProjectMemoryPage.Lost -> stringResource(R.string.project_memory_title)
 }
@@ -949,6 +1064,7 @@ private fun LazyListScope.createForm(model: ProjectMemoryModel) {
                 model.write(draft.copy(readGeneral = it))
             }
         }
+        if (model.instance != null && draft.readGeneral) item { Note(R.string.uia_projects_general_recall) }
         item {
             SwitchLine(stringResource(R.string.project_memory_read_projects), draft.readProjects) {
                 model.write(draft.copy(readProjects = it))
@@ -1035,12 +1151,15 @@ private fun LazyListScope.isolatedSettings(
     edit: ProjectMemoryDraft,
     settings: MobileProjectMemorySettings,
 ) {
+    val assistant = model.instance != null
+    if (assistant) item { Note(R.string.uia_projects_scope) }
     item { StatusMessage(stringResource(R.string.project_memory_isolated_text)) }
     item {
         SwitchLine(stringResource(R.string.project_memory_read_general), settings.readGeneral) {
             model.write(edit.readGeneral(it))
         }
     }
+    if (assistant) item { Note(R.string.uia_projects_general_recall) }
     if (settings.readGeneral) {
         item {
             val count = view.unknownOriginEntries
@@ -1059,6 +1178,7 @@ private fun LazyListScope.isolatedSettings(
         }
     }
     if (settings.readProjects) sourceList(model, connection, edit)
+    if (assistant) item { Note(R.string.uia_projects_switch_off) }
     item {
         SwitchLine(
             stringResource(R.string.project_memory_released), settings.released,
@@ -1068,6 +1188,7 @@ private fun LazyListScope.isolatedSettings(
     saveButton(model)
     item { Heading(R.string.project_memory_delete_title) }
     item { Note(R.string.project_memory_delete_text) }
+    if (assistant) item { Note(R.string.uia_projects_delete_chat) }
     val typed = model.deleteName
     if (typed == null) {
         item {
@@ -1140,6 +1261,7 @@ private fun LazyListScope.sourceList(
 
 private fun LazyListScope.lockedChoices(model: ProjectMemoryModel, view: MobileProjectMemory) {
     item { StatusMessage(stringResource(R.string.project_memory_locked_text), error = true) }
+    if (model.instance != null) item { Note(R.string.uia_projects_relink_all) }
     if (view.projectId == null) return
     for (decision in MobileProjectFolderDecision.entries) {
         item {
@@ -1153,8 +1275,8 @@ private fun LazyListScope.lockedChoices(model: ProjectMemoryModel, view: MobileP
     }
 }
 
-/** The same lines before sending, while sending and at the host's confirmation. */
-private fun LazyListScope.changeEffect(change: ProjectMemoryChange) {
+/** The same lines before sending, while sending and at the host's confirmation. [assistant] is a server assistant. */
+private fun LazyListScope.changeEffect(change: ProjectMemoryChange, assistant: Boolean) {
     when (change) {
         is ProjectMemoryChange.Create -> {
             val draft = change.draft
@@ -1176,10 +1298,11 @@ private fun LazyListScope.changeEffect(change: ProjectMemoryChange) {
                 Note(if (draft.isolated) R.string.project_memory_isolated_text else R.string.project_memory_normal_text)
             }
             item { Note(R.string.project_memory_choice_final) }
+            if (assistant && draft.isolated && draft.readGeneral) item { Note(R.string.uia_projects_general_recall) }
             if (draft.released) item { Note(R.string.project_memory_release_effect) }
             if (draft.isolated) item { Note(R.string.project_memory_update_services) }
         }
-        is ProjectMemoryChange.Update -> updateEffect(change)
+        is ProjectMemoryChange.Update -> updateEffect(change, assistant)
         is ProjectMemoryChange.Relink -> {
             item { ValueLine(R.string.directory_project, change.view.label) }
             item { Heading(decisionTitle(change.decision)) }
@@ -1188,11 +1311,12 @@ private fun LazyListScope.changeEffect(change: ProjectMemoryChange) {
         is ProjectMemoryChange.Delete -> {
             item { ValueLine(R.string.directory_project, change.view.label) }
             item { StatusMessage(stringResource(R.string.project_memory_delete_text), error = true) }
+            if (assistant) item { Note(R.string.uia_projects_delete_chat) }
         }
     }
 }
 
-private fun LazyListScope.updateEffect(change: ProjectMemoryChange.Update) {
+private fun LazyListScope.updateEffect(change: ProjectMemoryChange.Update, assistant: Boolean) {
     val old = change.view.settings
     val edit = change.edit
     item { ValueLine(R.string.directory_project, change.view.label) }
@@ -1211,6 +1335,10 @@ private fun LazyListScope.updateEffect(change: ProjectMemoryChange.Update) {
         for (source in change.view.selected.filterNot { it in wanted }) {
             item { SourceEffect(R.string.project_memory_source_removed, change.labels[source.projectId]) }
         }
+    }
+    if (assistant && edit.readGeneral == true) item { Note(R.string.uia_projects_general_recall) }
+    if (assistant && (edit.readGeneral == false || edit.readProjects == false)) {
+        item { Note(R.string.uia_projects_switch_off) }
     }
     when (edit.released) {
         true -> {
@@ -1245,6 +1373,28 @@ private fun LazyListScope.createdResult(
             } else {
                 Button(onClick = { openProject(stage.key) }, enabled = onHost) {
                     Text(stringResource(R.string.project_memory_open_project))
+                }
+            }
+            CloseButton(model)
+        }
+    }
+}
+
+/** An assistant talks in the conversation of the project, never in a chat of the host. */
+private fun LazyListScope.assistantProjectCreated(
+    stage: ProjectMemoryStage.Created,
+    onHost: Boolean,
+    model: ProjectMemoryModel,
+    openProject: ((String) -> Boolean)?,
+) {
+    val project = stage.projectId?.takeIf { stage.isolated }
+    item { StatusMessage(stringResource(R.string.project_memory_created, stage.label)) }
+    if (!stage.isolated) item { Note(R.string.uia_projects_created_normal) }
+    item {
+        Actions {
+            if (project != null && openProject != null) {
+                Button(onClick = { if (openProject(project)) model.close() }, enabled = onHost) {
+                    Text(stringResource(R.string.uia_projects_open))
                 }
             }
             CloseButton(model)

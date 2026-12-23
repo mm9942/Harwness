@@ -171,3 +171,48 @@ describe("weitere Vorschläge", () => {
     }
   });
 });
+
+describe("Frage zur Einrichtung", () => {
+  const question_approval = "harw uia memory --device DEVICE setup-disclosure --allow-canonical-readership";
+  const steps = {
+    observed_at: handed_off_at, state: "unknown", topology: null, done: null, total: null, steps: [], command: null,
+  };
+  const take = vi.fn();
+  async function ask(draft: string | undefined, extra: Record<string, unknown> = { question_approval }) {
+    const setup = readSetup({
+      status: "ready", handoff: { handed_off_at, health: null, steps: { ...steps, ...extra } },
+    });
+    await act(async () => root.render(<SetupEvidence setup={setup} busy={false} run={run}
+      ask={draft === undefined ? undefined : { draft, take }} />));
+    return [...container.querySelectorAll("button")].find(button => button.textContent === "Frage zur Einrichtung");
+  }
+  beforeEach(() => { take.mockClear(); });
+
+  it("bietet sie nur mit gemeldeter Erweiterung und offenem Entwurf an", async () => {
+    expect(await ask("Warum?", {})).toBeUndefined();
+    expect(container.textContent).not.toContain(question_approval);
+    expect(await ask(undefined)).toBeUndefined();
+    expect(container.textContent).toContain(question_approval);
+  });
+
+  it("stellt /setup vor den Entwurf und sendet nichts", async () => {
+    const button = await ask("Warum?");
+    await act(async () => button!.click());
+    expect(take).toHaveBeenCalledExactlyOnceWith("/setup Warum?");
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("lässt einen anderen Befehl oder einen zu langen Entwurf unverändert", async () => {
+    for (const draft of ["/persona x", "x".repeat(4090)]) {
+      const button = await ask(draft);
+      expect(button!.disabled).toBe(true);
+      expect(container.textContent).toContain("Er bleibt unverändert.");
+    }
+    expect(take).not.toHaveBeenCalled();
+  });
+
+  it("verwirft eine ungültige Freigabe", async () => {
+    await expect(ask("", { question_approval: 1 })).rejects.toThrow();
+    await expect(ask("", { question_approval: null })).rejects.toThrow();
+  });
+});

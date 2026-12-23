@@ -250,7 +250,8 @@ pub(super) struct HistoryLane {
     // Only the explicit newest conversation page can grant this. A part
     // response must never turn a read-only or older page into a composer.
     submit_reviewed: bool,
-    /// The named conversation of this page. None is the main conversation.
+    /// The named conversation or conversation of a project of this page. None
+    /// is the main conversation.
     thread: Option<ThreadId>,
 }
 
@@ -437,8 +438,9 @@ fn alert_index(messages: &[AssistantHistoryMessage], id: &ItemId) -> Result<usiz
     Ok(index)
 }
 
-/// Only the second version names a conversation, and only the interactive read
-/// speaks it. Everything else would silently read the main conversation.
+/// Only the second version selects a named conversation or conversation of a
+/// project, and only the interactive read speaks it. Everything else would
+/// silently read the main conversation.
 fn thread_allowed(thread: Option<&ThreadId>, interactive: bool, second: bool) -> bool {
     thread.is_none() || (interactive && second)
 }
@@ -459,7 +461,8 @@ fn continues<C>(
 /// proof, cursor or earlier pages for note suggestions.
 pub(super) struct VisibleNotes {
     pub(super) page: harw_protocol::uia::AssistantHistoryPage,
-    /// The named conversation of the page. None is the main conversation.
+    /// The named conversation or conversation of a project of the page. None
+    /// is the main conversation.
     pub(super) thread: Option<ThreadId>,
     /// When this page was asked for. Only a newest page has this.
     pub(super) newest: Option<jiff::Timestamp>,
@@ -530,8 +533,9 @@ impl MobilePersonalUiaVisit {
         self.read_page_in(older, interactive, target, None).await
     }
 
-    /// `thread` is a selection and never a grant. A named conversation that
-    /// cannot be read is an error, never a page of the main conversation.
+    /// `thread` is a selection and never a grant. A named conversation or
+    /// conversation of a project that cannot be read is an error, never a page
+    /// of the main conversation.
     pub(super) async fn read_page_in(
         &self,
         older: bool,
@@ -700,7 +704,8 @@ impl MobilePersonalUiaVisit {
                             .ok_or_else(unavailable)?
                             .linked_alert = true;
                     }
-                    // A named conversation has no notes to take from a message.
+                    // A named conversation or conversation of a project has no
+                    // notes to take from a message.
                     let selectors = if thread.is_some() {
                         vec![None; messages.len()]
                     } else {
@@ -864,6 +869,29 @@ mod tests {
                 thread_allowed(Some(&named), interactive, second),
                 interactive && second
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_is_read_only_as_its_own_conversation() -> Result<(), MobileError> {
+        let project = thread(&format!("project-{}", "b".repeat(64)))?;
+        let other = thread(&format!("project-{}", "c".repeat(64)))?;
+        assert!(thread_allowed(Some(&project), true, true));
+        for (interactive, second) in [(false, false), (false, true), (true, false)] {
+            assert!(!thread_allowed(Some(&project), interactive, second));
+        }
+        let (_, parts) = PageParts::<u8>::project(true, vec![message("row", false)], vec![None])?;
+        assert!(continues(
+            &parts,
+            true,
+            Some(&project),
+            true,
+            Some(&project)
+        ));
+        for asked in [None, Some(&other)] {
+            assert!(!continues(&parts, true, Some(&project), true, asked));
+            assert!(!continues(&parts, true, asked, true, Some(&project)));
         }
         Ok(())
     }

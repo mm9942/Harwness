@@ -152,6 +152,9 @@ export type SetupSteps = {
   done: number | null; total: number | null; steps: SetupStep[];
   // Leads to a usable plan where there is none. Also only text.
   command: string | null;
+  // How the operator lets the model see these results. An older gateway omits
+  // it, and then no setup question is offered.
+  question_approval?: string;
 };
 
 type Health = Record<keyof typeof checks, boolean> & { observed_at: string };
@@ -456,7 +459,9 @@ function validStep(value: SetupStep, observed: number) {
 
 function validSteps(value: SetupSteps) {
   const observed = timestamp(value.observed_at);
-  if (!known(setupPlans, value.state) || !Array.isArray(value.steps) || !validCommand(value.command)) return false;
+  if (!known(setupPlans, value.state) || !Array.isArray(value.steps) || !validCommand(value.command)
+    || (value.question_approval !== undefined
+      && (typeof value.question_approval !== "string" || !validCommand(value.question_approval)))) return false;
   if (value.state === "unknown" || value.state === "not_started") {
     return value.steps.length === 0 && value.topology === null && value.done === null && value.total === null;
   }
@@ -466,6 +471,30 @@ function validSteps(value: SetupSteps) {
     && new Set(value.steps.map(step => step.id)).size === value.steps.length
     && value.total === required.length
     && value.done === required.filter(step => step.state === "verified" && step.reason !== "drift").length;
+}
+
+// Starts a question that the host answers from its own setup checks.
+const setupDirective = "/setup";
+const maxMessageBytes = 4096;
+
+/** Like the host, this reads only the first word and removes no blanks before it. */
+function isSetupQuestion(text: string) {
+  return text === setupDirective || (text.startsWith(setupDirective) && /\s/.test(text.charAt(setupDirective.length)));
+}
+
+/** The directive without a question after it. */
+export function emptySetupQuestion(text: string): boolean {
+  return isSetupQuestion(text) && text.trim() === setupDirective;
+}
+
+/** The draft as a setup question. Undefined if it is another command or gets
+ * too long. The draft then stays as it is. */
+export function setupQuestion(draft: string): string | undefined {
+  const rest = draft.trimStart();
+  const asked = isSetupQuestion(rest);
+  if (rest.startsWith("/") && !asked) return undefined;
+  const text = rest === setupDirective ? setupDirective + " " : asked ? rest : `${setupDirective} ${rest}`;
+  return new TextEncoder().encode(text).length <= maxMessageBytes ? text : undefined;
 }
 
 export function readSetup(data: unknown): Setup {

@@ -28,14 +28,19 @@ use std::{
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
 use harw_knowledge::workbench::assistant::{Author, Note};
-use harw_ops::workbench::agenda::{Action, Binding, Observation, Status};
+use harw_ops::workbench::agenda::{
+    Action, Binding, ExpiryBucket, ExtendedHealth, HealthCheck, HealthReason, HealthState,
+    Observation, Status,
+};
 use harw_protocol::{
     PortError,
     uia::{
-        AssistantInstanceRef, AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupPlanState,
-        AssistantSetupProposal, AssistantSetupStep, AssistantSetupStepId, AssistantSetupStepReason,
-        AssistantSetupStepState, AssistantSetupSteps, AssistantSetupTopology,
-        MAX_ASSISTANT_SETUP_STEPS,
+        AssistantInstanceRef, AssistantSetupExpiry, AssistantSetupExtendedHealth,
+        AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupHealthCheck,
+        AssistantSetupHealthReason, AssistantSetupHealthRow, AssistantSetupHealthState,
+        AssistantSetupPlanState, AssistantSetupProposal, AssistantSetupStep, AssistantSetupStepId,
+        AssistantSetupStepReason, AssistantSetupStepState, AssistantSetupSteps,
+        AssistantSetupTopology, MAX_ASSISTANT_SETUP_STEPS,
     },
 };
 use harw_session_host::{
@@ -444,6 +449,53 @@ pub(super) fn latest(state: &State) -> Option<(&Note, ContentDigest)> {
         .max_by_key(|(note, _)| note.current.at)
 }
 
+/// The last recorded observation for the sending device. It starts no new
+/// check. The caller holds the sender gate.
+pub(crate) fn recorded_health(
+    home: &Path,
+    record: &PersonalUiaRecord,
+    admission: &AssistantAdmission,
+) -> Result<Option<AssistantSetupHealth>, HostError> {
+    let profile = harw_home::active_profile_name(home);
+    let remote = crate::session_serve_remote::remote_state_dir_for_profile(home, &profile)
+        .map_err(|_| HostError::Revoked)?;
+    let pinned = open_private(&remote)?;
+    let instance = admission.instance().clone();
+    let slot = load_profile(&pinned)?
+        .slot(&instance.key)
+        .ok_or(HostError::Revoked)?;
+    let state = open_dir_at(pinned.as_fd(), Path::new(STORE))?;
+    ensure_owned_directory(&state)?;
+    let directory = Arc::new(slot.open_root(&state, &instance.key)?);
+    let source = Source {
+        home: home.to_owned(),
+        remote,
+        profile,
+        identity: identity(&pinned)?,
+        instance,
+        directory,
+    };
+    let expires_at = admission.expires_at();
+    let Opened {
+        scope,
+        session,
+        binding,
+        snapshot,
+    } = source.open(
+        record,
+        admission.member(),
+        admission.grant_revision(),
+        expires_at,
+    )?;
+    let current = authority(&binding, record, source.instance.coordinator.epoch)?;
+    let (handoff, until) = project(&session.state, scope, &binding, expires_at, current)?;
+    snapshot.confirm(&source.directory)?;
+    if Timestamp::now() >= until {
+        return Err(HostError::Revoked);
+    }
+    Ok(handoff.and_then(|handoff| handoff.health))
+}
+
 fn project(
     state: &State,
     scope: ContentDigest,
@@ -498,6 +550,8 @@ fn project(
                 local_storage_ready: item.local_storage_ready,
                 configured_model_available: item.configured_model_available,
                 configured_uia_installed: item.configured_uia_installed,
+                // The host leaves it out for a peer without the steps feature.
+                extended: item.extended.as_ref().map(extended_health),
             });
             until = entry.plan.expires_at;
         }
@@ -524,6 +578,86 @@ fn project(
         }),
         until,
     ))
+}
+
+/// The stored checks in the wire vocabulary. Neither side has a field for a
+/// path, an address, a name or a time.
+fn extended_health(stored: &ExtendedHealth) -> AssistantSetupExtendedHealth {
+    AssistantSetupExtendedHealth {
+        rows: stored
+            .rows
+            .iter()
+            .map(|row| AssistantSetupHealthRow {
+                check: health_check(row.check),
+                state: health_state(row.state),
+                reason: health_reason(row.reason),
+            })
+            .collect(),
+        expires_within: stored.expires_within.map(|bucket| match bucket {
+            ExpiryBucket::Days30 => AssistantSetupExpiry::Days30,
+            ExpiryBucket::Days7 => AssistantSetupExpiry::Days7,
+            ExpiryBucket::Day1 => AssistantSetupExpiry::Day1,
+        }),
+        latest_version: stored.latest_version.clone(),
+    }
+}
+
+fn health_check(check: HealthCheck) -> AssistantSetupHealthCheck {
+    use AssistantSetupHealthCheck as Wire;
+    match check {
+        HealthCheck::GatewayService => Wire::GatewayService,
+        HealthCheck::LocalListener => Wire::LocalListener,
+        HealthCheck::Update => Wire::Update,
+        HealthCheck::AccessExpiry => Wire::AccessExpiry,
+        HealthCheck::OnionIdentity => Wire::OnionIdentity,
+        HealthCheck::Configuration => Wire::Configuration,
+        HealthCheck::SetupSteps => Wire::SetupSteps,
+    }
+}
+
+fn health_state(state: HealthState) -> AssistantSetupHealthState {
+    use AssistantSetupHealthState as Wire;
+    match state {
+        HealthState::Pass => Wire::Pass,
+        HealthState::Warn => Wire::Warn,
+        HealthState::Fail => Wire::Fail,
+        HealthState::Unknown => Wire::Unknown,
+        HealthState::Absent => Wire::Absent,
+    }
+}
+
+fn health_reason(reason: HealthReason) -> AssistantSetupHealthReason {
+    use AssistantSetupHealthReason as Wire;
+    match reason {
+        HealthReason::Running => Wire::Running,
+        HealthReason::Stopped => Wire::Stopped,
+        HealthReason::NotInstalled => Wire::NotInstalled,
+        HealthReason::ForeignService => Wire::ForeignService,
+        HealthReason::Listening => Wire::Listening,
+        HealthReason::NotListening => Wire::NotListening,
+        HealthReason::NotConfigured => Wire::NotConfigured,
+        HealthReason::UpToDate => Wire::UpToDate,
+        HealthReason::UpdateAvailable => Wire::UpdateAvailable,
+        HealthReason::UpdateDismissed => Wire::UpdateDismissed,
+        HealthReason::NotChecked => Wire::NotChecked,
+        HealthReason::Stale => Wire::Stale,
+        HealthReason::OtherChannel => Wire::OtherChannel,
+        HealthReason::CheckFailed => Wire::CheckFailed,
+        HealthReason::NoExpiry => Wire::NoExpiry,
+        HealthReason::NotSoon => Wire::NotSoon,
+        HealthReason::ExpiresSoon => Wire::ExpiresSoon,
+        HealthReason::Ready => Wire::Ready,
+        HealthReason::Managed => Wire::Managed,
+        HealthReason::Incomplete => Wire::Incomplete,
+        HealthReason::Unchanged => Wire::Unchanged,
+        HealthReason::Drifted => Wire::Drifted,
+        HealthReason::NoPlan => Wire::NoPlan,
+        HealthReason::Settled => Wire::Settled,
+        HealthReason::StepRunning => Wire::StepRunning,
+        HealthReason::StepFailed => Wire::StepFailed,
+        HealthReason::StepUncertain => Wire::StepUncertain,
+        HealthReason::Unreadable => Wire::Unreadable,
+    }
 }
 
 pub(super) struct Witness {

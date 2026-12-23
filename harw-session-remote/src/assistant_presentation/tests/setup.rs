@@ -49,6 +49,7 @@ fn reply(request: &AssistantSetupRequest) -> TestResult<AssistantSetupReply> {
                 local_storage_ready: true,
                 configured_model_available: false,
                 configured_uia_installed: true,
+                extended: None,
             }),
         }),
     })

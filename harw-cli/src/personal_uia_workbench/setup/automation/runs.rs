@@ -503,6 +503,7 @@ mod tests {
             configured_model_available: true,
             configured_uia_installed: true,
             configuration_revision: ContentDigest::of(b"revision"),
+            extended: None,
         });
         assert!(runs(&mut case, "watch", None).is_err());
         case.entry("watch")?.runs[0].delta = Some(Delta::Unchanged);

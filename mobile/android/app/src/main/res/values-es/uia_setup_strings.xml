@@ -116,4 +116,10 @@
     <string name="uia_setup_step_action_operator">Planifica y confirma este paso en ese equipo.</string>
     <string name="uia_setup_step_action_reconcile">Aclara el resultado pendiente en ese equipo. No vuelvas a iniciar el paso.</string>
     <string name="uia_setup_step_action_repair">Corrige la causa en ese equipo y comprueba de nuevo.</string>
+    <string name="uia_setup_ask">Pregunta sobre la configuración</string>
+    <string name="uia_setup_ask_empty">Escribe tu pregunta después de /setup.</string>
+    <string name="uia_setup_ask_kept">Tu texto empieza con otro comando o es demasiado largo. Se queda como está.</string>
+    <string name="uia_setup_ask_blocked">Abre primero la conversación para escribir. Un texto que empieza con otro comando o que es demasiado largo se queda como está.</string>
+    <string name="uia_setup_ask_approval">El modelo de tu asistente no recibe los resultados de las comprobaciones hasta que lo permitas para este dispositivo en ese equipo con este comando; hasta entonces solo los ves en la vista de configuración.</string>
+    <string name="uia_setup_purpose">Pregunta sobre la configuración</string>
 </resources>

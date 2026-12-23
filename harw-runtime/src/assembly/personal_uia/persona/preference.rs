@@ -30,6 +30,8 @@ impl From<PersonalTurnPurpose> for PreferenceScope {
             PersonalTurnPurpose::ExploreIdea => Self::ExploreIdea,
             PersonalTurnPurpose::Draft => Self::Draft,
             PersonalTurnPurpose::Plan => Self::Plan,
+            // No scope of its own, so the ordinary style applies.
+            PersonalTurnPurpose::Setup => Self::Converse,
         }
     }
 }
@@ -204,6 +206,14 @@ mod tests {
         for field in PreferenceField::ALL {
             assert_eq!(field.sensitivity(), Sensitivity::Normal);
         }
+    }
+
+    #[test]
+    fn a_setup_question_uses_the_style_of_a_conversation() {
+        assert_eq!(
+            PreferenceScope::from(PersonalTurnPurpose::Setup),
+            PreferenceScope::Converse
+        );
     }
 
     #[test]

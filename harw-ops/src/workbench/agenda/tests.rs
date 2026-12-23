@@ -352,6 +352,7 @@ fn setup_checks_only_compare_the_handed_off_receipt_and_do_not_spend_web_budget(
     let receipt = ContentDigest::of(b"verified bootstrap");
     let (notes, mut agenda, id) = fixture(Action::SetupHealth {
         receipt,
+        scope: None,
         interval_seconds: 3600,
         max_runs: 3,
         notify_changes: true,
@@ -379,6 +380,7 @@ fn setup_checks_only_compare_the_handed_off_receipt_and_do_not_spend_web_budget(
             configured_model_available: false,
             configured_uia_installed: false,
             configuration_revision: ContentDigest::of(b"same configuration"),
+            extended: None,
         };
         assert!(
             row.finish(
@@ -406,6 +408,303 @@ fn setup_checks_only_compare_the_handed_off_receipt_and_do_not_spend_web_budget(
             assert_eq!(row.status, Status::Finished);
             assert!(row.next_due.is_none());
         }
+    }
+    Ok(())
+}
+
+fn row(check: HealthCheck, state: HealthState, reason: HealthReason) -> HealthRow {
+    HealthRow {
+        check,
+        state,
+        reason,
+    }
+}
+
+/// Everything in order, except for the given rows.
+fn extended(findings: &[HealthRow]) -> ExtendedHealth {
+    use HealthCheck as Check;
+    use HealthReason as Reason;
+    let rows = [
+        (Check::GatewayService, Reason::Running),
+        (Check::LocalListener, Reason::Listening),
+        (Check::Update, Reason::UpToDate),
+        (Check::AccessExpiry, Reason::NoExpiry),
+        (Check::OnionIdentity, Reason::Ready),
+        (Check::Configuration, Reason::Unchanged),
+        (Check::SetupSteps, Reason::Settled),
+    ]
+    .map(|(check, reason)| {
+        findings
+            .iter()
+            .find(|finding| finding.check == check)
+            .copied()
+            .unwrap_or(row(check, HealthState::Pass, reason))
+    });
+    ExtendedHealth {
+        rows: rows.to_vec(),
+        expires_within: None,
+        latest_version: None,
+    }
+}
+
+fn health(extended: Option<ExtendedHealth>, revision: &str) -> SetupHealth {
+    SetupHealth {
+        receipt: ContentDigest::of(b"verified bootstrap"),
+        observed_at: NOW,
+        local_configuration_valid: true,
+        auth_file_private: true,
+        local_storage_ready: true,
+        configured_model_available: true,
+        configured_uia_installed: true,
+        configuration_revision: ContentDigest::of(revision.as_bytes()),
+        extended,
+    }
+}
+
+fn setup_action(scope: Option<SetupScope>, notify_changes: bool) -> Action {
+    Action::SetupHealth {
+        receipt: ContentDigest::of(b"verified bootstrap"),
+        scope,
+        interval_seconds: 3600,
+        max_runs: 32,
+        notify_changes,
+    }
+}
+
+fn scope() -> SetupScope {
+    SetupScope {
+        baseline: ContentDigest::of(b"approved"),
+        online_update_check: false,
+    }
+}
+
+/// Record the snapshots one after the other. True is a pending notice.
+fn notices(action: Action, snapshots: &[SetupHealth]) -> TestResult<Vec<bool>> {
+    let (notes, mut agenda, id) = fixture(action)?;
+    let mut notices = Vec::new();
+    for (time, snapshot) in (10..).step_by(3600).zip(snapshots) {
+        let reservation = agenda
+            .reserve(&id, &binding(), &notes, at(time))
+            .map_err(ctx("setup reservation"))?
+            .ok_or(TestError::Missing("setup reservation"))?;
+        assert!(agenda.web_reservations.is_empty());
+        let entry = entry(&mut agenda, &id)?;
+        let mut snapshot = snapshot.clone();
+        snapshot.observed_at = at(time);
+        let run = entry
+            .finish(
+                reservation,
+                WorkId::from_str(format!("setup-{time}")),
+                at(time),
+                Observation::Setup(snapshot),
+                at(time),
+            )
+            .map_err(ctx("setup result"))?;
+        let pending = run.inbox == Notification::Pending;
+        // Otherwise the scheduler could not deliver the notice.
+        assert!(!pending || run.delta.is_some_and(Delta::material));
+        notices.push(pending);
+        // Delivered before the next run.
+        entry.suppress_pending();
+    }
+    Ok(notices)
+}
+
+#[test]
+fn a_schedule_without_the_scope_keeps_its_approval_bytes() -> TestResult {
+    let (_, mut agenda, id) = fixture(setup_action(None, true))?;
+    let plan = entry(&mut agenda, &id)?.plan.clone();
+    assert!(!plan.extended_setup() && !plan.requests_update());
+    let receipt = ContentDigest::of(b"verified bootstrap");
+    let action = serde_json::to_string(&plan.action).map_err(ctx("action"))?;
+    let older = format!(
+        r#"{{"kind":"setup_health","receipt":"{receipt}","interval_seconds":3600,"max_runs":32,"notify_changes":true}}"#
+    );
+    assert_eq!(action, older);
+    let parsed: Action = serde_json::from_str(&older).map_err(ctx("older action"))?;
+    assert_eq!(parsed, plan.action);
+
+    let snapshot = serde_json::to_string(&health(None, "same")).map_err(ctx("snapshot"))?;
+    assert!(!snapshot.contains("extended"));
+    let mut wider = plan;
+    wider.action = setup_action(Some(scope()), true);
+    assert!(wider.extended_setup() && !wider.requests_update());
+    let bytes = serde_json::to_string(&wider.action).map_err(ctx("scoped action"))?;
+    assert!(bytes.contains("baseline") && !bytes.contains("online_update_check"));
+    wider.action = setup_action(
+        Some(SetupScope {
+            online_update_check: true,
+            ..scope()
+        }),
+        true,
+    );
+    assert!(wider.requests_update());
+    Ok(())
+}
+
+#[test]
+fn a_result_has_exactly_the_approved_checks() -> TestResult {
+    let full = extended(&[]);
+    let mut short = full.clone();
+    short.rows.pop();
+    let mut twice = full.clone();
+    twice.rows[6] = twice.rows[0];
+    let expiry = row(
+        HealthCheck::AccessExpiry,
+        HealthState::Warn,
+        HealthReason::ExpiresSoon,
+    );
+    let update = row(
+        HealthCheck::Update,
+        HealthState::Warn,
+        HealthReason::UpdateAvailable,
+    );
+    let named = |version: &str| ExtendedHealth {
+        latest_version: Some(version.into()),
+        ..extended(&[update])
+    };
+    for (scope, value, accepted) in [
+        (None, None, true),
+        (None, Some(full.clone()), false),
+        (Some(scope()), None, false),
+        (Some(scope()), Some(full.clone()), true),
+        (Some(scope()), Some(short), false),
+        (Some(scope()), Some(twice), false),
+        (Some(scope()), Some(extended(&[expiry])), false),
+        (Some(scope()), Some(extended(&[update])), false),
+        (Some(scope()), Some(named("1.2.3-beta.1+7")), true),
+        (Some(scope()), Some(named("")), false),
+        (Some(scope()), Some(named("1.2 now")), false),
+        (Some(scope()), Some(named(&"1".repeat(65))), false),
+        (
+            Some(scope()),
+            Some(ExtendedHealth {
+                latest_version: Some("1.2.3".into()),
+                ..full
+            }),
+            false,
+        ),
+    ] {
+        let result = notices(setup_action(scope, true), &[health(value, "approved")]);
+        assert_eq!(result.is_ok(), accepted);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_extended_check_reports_each_new_finding_once() -> TestResult {
+    use HealthState::{Absent, Fail, Pass, Unknown, Warn};
+    let gateway = |state| {
+        let reason = match state {
+            Pass | Warn => HealthReason::Running,
+            Fail => HealthReason::Stopped,
+            Unknown => HealthReason::Unreadable,
+            Absent => HealthReason::NotInstalled,
+        };
+        health(
+            Some(extended(&[row(HealthCheck::GatewayService, state, reason)])),
+            "approved",
+        )
+    };
+    for (states, expected) in [
+        // The first run is the baseline, whatever it finds.
+        (&[Fail, Fail][..], &[false, false][..]),
+        (&[Pass, Fail, Fail], &[false, true, false]),
+        (&[Pass, Warn, Fail, Warn], &[false, true, true, false]),
+        (&[Absent, Fail], &[false, true]),
+        (&[Pass, Unknown, Pass], &[false, false, false]),
+        (&[Pass, Unknown, Fail], &[false, false, true]),
+        (&[Fail, Unknown, Fail], &[false, false, false]),
+        (&[Unknown, Fail], &[false, true]),
+        (&[Pass, Fail, Pass, Fail], &[false, true, false, true]),
+        (&[Pass, Absent, Pass], &[false, false, false]),
+    ] {
+        let runs = states.iter().copied().map(gateway).collect::<Vec<_>>();
+        let action = |notify| setup_action(Some(scope()), notify);
+        assert_eq!(notices(action(true), &runs)?, expected, "{states:?}");
+        assert!(!notices(action(false), &runs)?.contains(&true));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_extended_check_compares_buckets_versions_and_the_approved_configuration() -> TestResult {
+    let expiry = |bucket: Option<ExpiryBucket>| {
+        let row = row(
+            HealthCheck::AccessExpiry,
+            HealthState::Warn,
+            HealthReason::ExpiresSoon,
+        );
+        let findings = bucket.map(|_| row);
+        health(
+            Some(ExtendedHealth {
+                expires_within: bucket,
+                ..extended(findings.as_slice())
+            }),
+            "approved",
+        )
+    };
+    let (month, week, day) = (
+        Some(ExpiryBucket::Days30),
+        Some(ExpiryBucket::Days7),
+        Some(ExpiryBucket::Day1),
+    );
+    let update = |version: Option<&str>| {
+        let row = row(
+            HealthCheck::Update,
+            HealthState::Warn,
+            HealthReason::UpdateAvailable,
+        );
+        let findings = version.map(|_| row);
+        health(
+            Some(ExtendedHealth {
+                latest_version: version.map(str::to_owned),
+                ..extended(findings.as_slice())
+            }),
+            "approved",
+        )
+    };
+    let config = |revision: &str| {
+        let row = row(
+            HealthCheck::Configuration,
+            HealthState::Warn,
+            HealthReason::Drifted,
+        );
+        let findings = (revision != "approved").then_some(row);
+        health(Some(extended(findings.as_slice())), revision)
+    };
+    let mut lost = expiry(None);
+    lost.local_storage_ready = false;
+    for (runs, expected) in [
+        (
+            [None, month, month, week, week, day, day]
+                .map(expiry)
+                .to_vec(),
+            &[false, true, false, true, false, true, false][..],
+        ),
+        // A renewed access is no news, its next approaching end is.
+        (
+            [day, None, month].map(expiry).to_vec(),
+            &[false, false, true],
+        ),
+        (
+            [None, Some("1.2.3"), Some("1.2.3"), Some("1.2.4")]
+                .map(update)
+                .to_vec(),
+            &[false, true, false, true],
+        ),
+        (
+            ["approved", "first", "first", "second", "approved"]
+                .map(config)
+                .to_vec(),
+            &[false, true, false, true, false],
+        ),
+        (
+            vec![expiry(None), lost.clone(), lost, expiry(None)],
+            &[false, true, false, false],
+        ),
+    ] {
+        assert_eq!(notices(setup_action(Some(scope()), true), &runs)?, expected);
     }
     Ok(())
 }
@@ -921,6 +1220,7 @@ fn calendar_plans_are_limited_to_their_reviewed_rule() -> TestResult {
 
     let (notes, mut agenda, id) = fixture(Action::SetupHealth {
         receipt: ContentDigest::of(b"verified bootstrap"),
+        scope: None,
         interval_seconds: 3600,
         max_runs: 3,
         notify_changes: true,
@@ -939,6 +1239,7 @@ fn an_approval_never_ends_while_a_change_notice_may_still_be_held() -> TestResul
     let morning = DAY + 8 * HOUR;
     let setup = Action::SetupHealth {
         receipt: ContentDigest::of(b"verified bootstrap"),
+        scope: None,
         interval_seconds: 3600,
         max_runs: 3,
         notify_changes: true,

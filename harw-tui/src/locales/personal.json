@@ -8134,5 +8134,17 @@
     "ko": "제가 직접 실행하지 않습니다. 결정은 사용자만 합니다.",
     "vi": "Tôi không tự làm việc này. Chỉ bạn quyết định.",
     "hi": "मैं यह स्वयं नहीं करता। निर्णय केवल आपका है।"
-  }
+  },
+  "personal.setup_disclosure_note": {
+  "en": "With every /setup question from this device, these check results are sent to the shown model until you revoke it. They name the memories in use, but contain no paths, addresses, keys, logs or facts. Answers can repeat them to all authorized readers of this conversation.",
+  "de": "Mit jeder /setup-Frage dieses Geräts werden diese Prüfergebnisse an das angezeigte Modell gesendet, bis du die Freigabe widerrufst. Sie nennen die verwendeten Speicher, enthalten aber keine Pfade, Adressen, Schlüssel, Protokolle oder Fakten. Antworten können sie für alle berechtigten Leser dieses Gesprächs wiederholen.",
+  "es": "Con cada pregunta /setup de este dispositivo, estos resultados se envían al modelo mostrado hasta que revoques la autorización. Nombran las memorias en uso, pero no contienen rutas, direcciones, claves, registros ni datos guardados. Las respuestas pueden repetirlos a todos los lectores autorizados de esta conversación.",
+  "fr": "À chaque question /setup de cet appareil, ces résultats sont envoyés au modèle affiché jusqu’à ce que vous révoquiez l’autorisation. Ils nomment les mémoires utilisées, mais ne contiennent ni chemins, ni adresses, ni clés, ni journaux, ni faits. Les réponses peuvent les répéter à tous les lecteurs autorisés de cette conversation.",
+  "pt": "Com cada pergunta /setup deste dispositivo, estes resultados são enviados ao modelo indicado até revogares a autorização. Indicam os nomes das memórias em uso, mas não contêm caminhos, endereços, chaves, registos nem factos. As respostas podem repeti-los a todos os leitores autorizados desta conversa.",
+  "ja": "このデバイスから /setup で質問するたびに、許可を取り消すまで、これらの確認結果が表示中のモデルに送信されます。使用中のメモリの名前は含まれますが、パス、アドレス、キー、ログ、記憶の内容は含まれません。回答を通じて、この会話を読む権限のある全員に結果が伝わる場合があります。",
+  "zh-CN": "此设备每次使用 /setup 提问时，这些检查结果都会发送给所示模型，直到你撤销授权。结果包含正在使用的记忆库名称，但不包含路径、地址、密钥、日志或记忆内容。回答可能会向此对话的所有授权读者重复这些结果。",
+  "ko": "이 기기에서 /setup 질문을 할 때마다 승인을 취소할 때까지 이 점검 결과가 표시된 모델로 전송됩니다. 사용 중인 메모리의 이름은 포함되지만 경로, 주소, 키, 로그, 기억 내용은 포함되지 않습니다. 답변을 통해 이 대화의 모든 승인된 독자에게 결과가 전달될 수 있습니다.",
+  "vi": "Với mỗi câu hỏi /setup từ thiết bị này, các kết quả kiểm tra này được gửi đến mô hình đang hiển thị cho đến khi bạn thu hồi. Chúng nêu tên các bộ nhớ đang dùng nhưng không chứa đường dẫn, địa chỉ, khóa, nhật ký hay nội dung ghi nhớ. Câu trả lời có thể lặp lại chúng cho mọi người đọc được cấp quyền của cuộc trò chuyện này.",
+  "hi": "इस डिवाइस के हर /setup प्रश्न के साथ ये जाँच परिणाम दिखाए गए मॉडल को भेजे जाते हैं, जब तक आप स्वीकृति वापस नहीं लेते। इनमें उपयोग की जा रही मेमोरी के नाम होते हैं, लेकिन पथ, पते, कुंजियाँ, लॉग या तथ्य नहीं होते। उत्तर इन्हें इस बातचीत के सभी अधिकृत पाठकों को दोहरा सकते हैं।"
+}
 }

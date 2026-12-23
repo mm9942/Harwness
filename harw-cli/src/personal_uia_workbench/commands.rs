@@ -22,7 +22,7 @@ use harw_knowledge::{
 use harw_memory::facts::redact;
 use harw_ops::workbench::agenda::{
     Action, Binding, Control, Entry, LinkChoice, MAX_ACTIVE, MAX_WAKES_PER_DAY, MAX_WEB_BYTES,
-    MAX_WEB_PER_DAY, MemoryPick, Notification, Observation, Plan, Question, Status,
+    MAX_WEB_PER_DAY, MemoryPick, Notification, Observation, Plan, Question, SetupScope, Status,
     WEB_TIMEOUT_SECS,
 };
 use harw_protocol::uia::{
@@ -385,7 +385,8 @@ enum Command {
         #[arg(long, default_value = "08:00")]
         quiet_until: String,
     },
-    /// Prüft den lokalen Einrichtungsstand eines bereits übergebenen Belegs ohne Netzwerk oder Reparaturen.
+    /// Prüft den lokalen Einrichtungsstand eines bereits übergebenen Belegs ohne Reparaturen, ohne
+    /// --online-update-check auch ohne Netzwerk.
     SetupHealth {
         #[command(flatten)]
         schedule: Schedule,
@@ -398,6 +399,15 @@ enum Command {
         max_runs: u16,
         #[arg(long)]
         notify_changes: bool,
+        /// Zusätzlich Gateway-Dienst, lokalen Zugang, bekannte Updates, ablaufende Freigaben,
+        /// Onion-Identität, Abweichung von der jetzigen Konfiguration und offene
+        /// Einrichtungsschritte nur lesend prüfen.
+        #[arg(long)]
+        extended: bool,
+        /// Dabei je Lauf mit genau einer Anfrage ohne Zugangsdaten nach einer neuen Version fragen.
+        /// Sonst zählt nur das gespeicherte Ergebnis der letzten Update-Prüfung.
+        #[arg(long, requires = "extended")]
+        online_update_check: bool,
         #[command(flatten)]
         quiet: Quiet,
     },
@@ -1005,6 +1015,8 @@ fn dispatch(
             every_seconds,
             max_runs,
             notify_changes,
+            extended,
+            online_update_check,
             quiet,
         } => {
             let receipt = source_receipt
@@ -1024,8 +1036,33 @@ fn dispatch(
                     "Nur die unveränderte übergebene Einrichtungsnotiz ist zulässig.",
                 ));
             }
-            crate::setup_cmd::scheduled_health(owner.home, owner.target.profile_name(), receipt)
-                .map_err(|_| denied("Lokaler Einrichtungsbeleg nicht verfügbar."))?;
+            let current = crate::setup_cmd::scheduled_health(
+                owner.home,
+                owner.target.profile_name(),
+                receipt,
+            )
+            .map_err(|_| denied("Lokaler Einrichtungsbeleg nicht verfügbar."))?;
+            let scope = if extended {
+                // A repeated confirmation stays a replay of the approved plan,
+                // even if the configuration changed since.
+                let approved =
+                    session.state.agenda.find(&id(&input.id)?).and_then(|row| {
+                        match &row.plan.action {
+                            Action::SetupHealth {
+                                receipt: known,
+                                scope: Some(scope),
+                                ..
+                            } if *known == receipt => Some(scope.baseline),
+                            _ => None,
+                        }
+                    });
+                Some(SetupScope {
+                    baseline: approved.unwrap_or(current.configuration_revision),
+                    online_update_check,
+                })
+            } else {
+                None
+            };
             let calendar = Calendar {
                 recurrence: None,
                 quiet_hours: quiet.hours(false)?,
@@ -1037,6 +1074,7 @@ fn dispatch(
                 input,
                 Action::SetupHealth {
                     receipt,
+                    scope,
                     interval_seconds: every_seconds,
                     max_runs,
                     notify_changes,
@@ -2070,6 +2108,42 @@ fn reviewed_plan(
     })
 }
 
+/// What a setup check may do, as shown before its approval.
+fn setup_budget(scope: Option<&SetupScope>) -> Value {
+    let Some(scope) = scope else {
+        return json!({"role":"local_setup_status","network":false,"resolves_credentials":false,
+            "remote_setup_read":"five_status_flags_and_observation_time_for_this_enrollment_only",
+            "changes_configuration":false,"starts_services":false,"automatic_repair":false,
+            "checks":["local_configuration","private_auth_metadata","local_storage","provider_and_uia_configuration"],
+            "missed":"coalesce_one","change_rule":"local_status_or_configuration_revision_changed"});
+    };
+    let mut budget = json!({
+        "role":"local_setup_status_extended", "network":scope.online_update_check,
+        "resolves_credentials":false,
+        "remote_setup_read":"five_status_flags_check_states_expiry_bucket_and_version_for_this_enrollment_only",
+        "changes_configuration":false, "starts_services":false, "automatic_repair":false,
+        "checks":["local_configuration","private_auth_metadata","local_storage","provider_and_uia_configuration",
+            "gateway_service","local_listener","update","access_expiry","onion_identity","configuration","setup_steps"],
+        "missed":"coalesce_one",
+        "change_rule":"new_finding_nearer_expiry_new_version_or_new_drift",
+        // Read-only commands for the operator. No run starts one of them.
+        "next_steps":{
+            "gateway_service":"harw gateway status",
+            "local_listener":"harw gateway status",
+            "update":"harw update --check",
+            "access_expiry":"harw device list",
+            "onion_identity":"harw setup progress",
+            "configuration":"harw setup status",
+            "setup_steps":"harw setup progress",
+        },
+    });
+    if scope.online_update_check {
+        budget["update_request"] = json!({"requests_per_run":1,"redirects":0,"retries":0,
+            "timeout_seconds":10,"credentials":false});
+    }
+    budget
+}
+
 fn schedule(
     owner: &Owner<'_>,
     session: &mut Session<'_>,
@@ -2119,14 +2193,8 @@ fn schedule(
                 "mute_space":"persona", "mute_fact":"birthday",
                 "approved_message":session.state.notes.resolve(&plan.source).map(|note| &note.text),
             }))
-        } else if matches!(plan.action, Action::SetupHealth { .. }) {
-            Some(
-                json!({"role":"local_setup_status","network":false,"resolves_credentials":false,
-                "remote_setup_read":"five_status_flags_and_observation_time_for_this_enrollment_only",
-                "changes_configuration":false,"starts_services":false,"automatic_repair":false,
-                "checks":["local_configuration","private_auth_metadata","local_storage","provider_and_uia_configuration"],
-                "missed":"coalesce_one","change_rule":"local_status_or_configuration_revision_changed"}),
-            )
+        } else if let Action::SetupHealth { scope, .. } = &plan.action {
+            Some(setup_budget(scope.as_ref()))
         } else if plan.thinks() {
             Some(wake_budget(&plan, owner.record))
         } else if plan.surveys() {

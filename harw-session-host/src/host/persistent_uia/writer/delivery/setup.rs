@@ -181,6 +181,12 @@ impl HostConnection {
                         }) {
                             item.proposal = None;
                         }
+                        // The same for the further checks.
+                        if !request.include_steps
+                            && let Some(health) = &mut item.health
+                        {
+                            health.extended = None;
+                        }
                         if let Some(proposal) = &item.proposal {
                             expires_at = expires_at.min(proposal.expires_at());
                         }

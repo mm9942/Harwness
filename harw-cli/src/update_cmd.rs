@@ -86,6 +86,10 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Zeitlimit für Prüfungen und kleine Dateien.
 const FOREGROUND_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Zeitlimit der einen Anfrage von [`observe_update`].
+#[cfg(all(target_os = "linux", feature = "onion"))]
+const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Zeitlimit für ein Release-Archiv, auch über eine langsame Leitung.
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -229,7 +233,10 @@ pub fn run(home_override: Option<PathBuf>, args: UpdateArgs) -> Result<(), Strin
         return dismiss(&checker);
     }
     if args.rollback {
-        return rollback(&Installation::locate(&home, home_override.as_deref())?, args);
+        return rollback(
+            &Installation::locate(&home, home_override.as_deref())?,
+            args,
+        );
     }
     let remembered = checker.read_channel().map_err(|error| error.to_string());
     let (channel, changed) = select_channel(args.channel, remembered)?;
@@ -481,6 +488,121 @@ pub fn on_start(home_override: Option<PathBuf>) {
     }
 }
 
+/// Was eine regelmäßige Prüfung über neue Versionen weiß.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpdateObservation {
+    Current,
+    Available(String),
+    /// Neuer, aber mit `--dismiss` ausgeblendet.
+    Dismissed,
+    /// Noch keine gespeicherte Prüfung.
+    NotChecked,
+    /// Die gespeicherte Prüfung ist zu alt, um „aktuell“ zu belegen.
+    Stale,
+    /// Die gespeicherte Prüfung betrifft einen anderen Kanal.
+    OtherChannel,
+    /// Die Anfrage lieferte keine brauchbare Antwort.
+    Failed,
+    Unreadable,
+}
+
+/// Beobachtet den Stand für eine regelmäßige Prüfung, ohne Ausgabe, Logzeile
+/// oder Änderung an `version.json`. Mit `online` genau eine Anfrage ohne
+/// Zugangsdaten, Umleitung, Wiederholung und Ersatzweg, sonst kein Netz.
+///
+/// Mit `online` nur auf einem blockierenden Thread aufrufen, siehe
+/// [`http_get`].
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn observe_update(home: &Path, online: bool) -> UpdateObservation {
+    if !online {
+        return observe_recorded(home, jiff::Timestamp::now());
+    }
+    match configured_api() {
+        Ok(api) => observe_online(home, api.as_deref()),
+        Err(_) => UpdateObservation::Failed,
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn observe_recorded(home: &Path, now: jiff::Timestamp) -> UpdateObservation {
+    let checker = UpdateChecker::new(home);
+    let (Ok(channel), Ok(info)) = (checker.read_channel(), checker.read()) else {
+        return UpdateObservation::Unreadable;
+    };
+    let Some(info) = info else {
+        return UpdateObservation::NotChecked;
+    };
+    if info.channel != channel {
+        return UpdateObservation::OtherChannel;
+    }
+    if info.last_checked_at > now {
+        return UpdateObservation::Unreadable;
+    }
+    match observed_version(info.latest_version, info.dismissed_version.as_deref()) {
+        // Eine neuere Version bleibt neuer, wie alt die Prüfung auch ist.
+        UpdateObservation::Current if checker.is_stale(now, DEFAULT_TTL_SECS) => {
+            UpdateObservation::Stale
+        }
+        observed => observed,
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn observe_online(home: &Path, api: Option<&str>) -> UpdateObservation {
+    let checker = UpdateChecker::new(home);
+    let (Ok(channel), Ok(info)) = (checker.read_channel(), checker.read()) else {
+        return UpdateObservation::Unreadable;
+    };
+    let dismissed = info.and_then(|info| info.dismissed_version);
+    match published_version(api, channel) {
+        Some(latest) => observed_version(latest, dismissed.as_deref()),
+        None => UpdateObservation::Failed,
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn observed_version(latest: String, dismissed: Option<&str>) -> UpdateObservation {
+    match compare_versions(&latest, CURRENT_VERSION) {
+        None => UpdateObservation::Unreadable,
+        Some(Ordering::Greater) if dismissed == Some(latest.as_str()) => {
+            UpdateObservation::Dismissed
+        }
+        Some(Ordering::Greater) => UpdateObservation::Available(latest),
+        Some(Ordering::Equal | Ordering::Less) => UpdateObservation::Current,
+    }
+}
+
+/// Fragt genau einmal nach der neuesten Version des Kanals. [`query`] taugt
+/// dafür nicht: es fragt notfalls ein zweites Mal und schreibt Meldungen.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn published_version(api: Option<&str>, channel: UpdateChannel) -> Option<String> {
+    let (url, feed, limit) = match api {
+        Some(_) if channel == UpdateChannel::Beta => return None,
+        Some(api) => (api.to_owned(), false, MAX_METADATA_BYTES),
+        None => (
+            channel_manifest_url(CHANNEL_FEED, channel),
+            true,
+            MAX_MANIFEST_BYTES,
+        ),
+    };
+    // reqwest würde Name und Passwort aus der Adresse als Anmeldung senden.
+    let parsed = reqwest::Url::parse(&url).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let body = http_get(&url, Endpoint::Once { feed }, OBSERVATION_TIMEOUT, limit).ok()??;
+    if feed {
+        parse_channel_manifest(&body, CHANNEL_FEED, channel, &host_target())
+            .ok()
+            .map(|release| release.version)
+    } else {
+        parse_latest_release(&body)
+            .ok()
+            .map(|release| release.version)
+    }
+}
+
 fn dismiss(checker: &UpdateChecker) -> Result<(), String> {
     let info = checker
         .read()
@@ -624,12 +746,7 @@ fn record_check(
     };
     let previous = checker.read().ok().flatten();
     checker
-        .write(&recorded(
-            previous,
-            latest,
-            channel,
-            jiff::Timestamp::now(),
-        ))
+        .write(&recorded(previous, latest, channel, jiff::Timestamp::now()))
         .map_err(|error| error.to_string())
 }
 
@@ -657,6 +774,10 @@ enum Endpoint {
     Github,
     /// Der Update-Dienst: nur `https`, keine Umleitung auf andere Hosts.
     Feed,
+    /// Wie [`Self::Feed`] oder [`Self::Github`], aber für beide ohne Umleitung
+    /// und ohne die stille Wiederholung des HTTP-Clients.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Once { feed: bool },
 }
 
 /// Warum [`http_get`] nichts geliefert hat.
@@ -702,6 +823,18 @@ fn http_get(
                     .redirect(reqwest::redirect::Policy::none()),
                 "application/json",
             ),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            Endpoint::Once { feed } => (
+                builder
+                    .https_only(feed)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never()),
+                if feed {
+                    "application/json"
+                } else {
+                    "application/vnd.github+json"
+                },
+            ),
         };
         let client = builder.build().map_err(|error| {
             HttpError::Unreachable(format!("HTTP-Client nicht verfügbar: {error}"))
@@ -711,9 +844,7 @@ fn http_get(
             .header("Accept", accept)
             .send()
             .await
-            .map_err(|error| {
-                HttpError::Unreachable(format!("{url} nicht erreichbar: {error}"))
-            })?;
+            .map_err(|error| HttpError::Unreachable(format!("{url} nicht erreichbar: {error}")))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -852,8 +983,8 @@ fn install_release(install: &Installation<'_>, offer: &Offer) -> Result<(), Stri
         set_executable(file)?;
     }
     // Eine Version, die hier nicht startet, darf keine laufende ersetzen.
-    let started = version_of(&unpacked.join("harw"))
-        .map_err(|error| format!("{error}; nichts ersetzt"))?;
+    let started =
+        version_of(&unpacked.join("harw")).map_err(|error| format!("{error}; nichts ersetzt"))?;
     if started != offer.version {
         return Err(format!(
             "{name} enthält harw {started:?} statt {}; nichts ersetzt",
@@ -1492,6 +1623,95 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn test_recorded_state_is_observed_without_a_claim_it_cannot_support() -> TestResult {
+        use UpdateObservation as Seen;
+
+        let home = tempfile::tempdir()?;
+        let checker = UpdateChecker::new(home.path());
+        let now = jiff::Timestamp::from_second(1_790_000_000)?;
+        let observe = || observe_recorded(home.path(), now);
+        assert_eq!(observe(), Seen::NotChecked);
+        let (stable, beta) = (UpdateChannel::Stable, UpdateChannel::Beta);
+        let (own, newer) = (CURRENT_VERSION, "99.0.0");
+        let old = DEFAULT_TTL_SECS + 1;
+        let available = Seen::Available(newer.to_owned());
+        for (latest, age, dismissed, channel, expected) in [
+            (own, 60, None, stable, Seen::Current),
+            ("0.0.1", 60, None, stable, Seen::Current),
+            (own, old, None, stable, Seen::Stale),
+            (own, -60, None, stable, Seen::Unreadable),
+            (newer, 60, None, beta, Seen::OtherChannel),
+            (newer, 60, Some(newer), stable, Seen::Dismissed),
+            (newer, old, Some("98.0.0"), stable, available),
+            ("latest", 60, None, stable, Seen::Unreadable),
+        ] {
+            checker.write(&VersionInfo {
+                latest_version: latest.to_owned(),
+                last_checked_at: jiff::Timestamp::from_second(now.as_second() - age)?,
+                dismissed_version: dismissed.map(str::to_owned),
+                channel,
+            })?;
+            assert_eq!(observe(), expected, "{latest} {age}");
+        }
+        std::fs::write(home.path().join("version.json"), b"{}")?;
+        assert_eq!(observe(), Seen::Unreadable);
+        std::fs::remove_file(home.path().join("version.json"))?;
+        std::fs::write(home.path().join("update-channel"), b"nightly")?;
+        assert_eq!(observe(), Seen::Unreadable);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn test_online_observation_is_one_request_without_side_effects() -> TestResult {
+        use UpdateObservation as Seen;
+
+        let home = tempfile::tempdir()?;
+        let checker = UpdateChecker::new(home.path());
+        checker.write(&VersionInfo {
+            latest_version: CURRENT_VERSION.to_owned(),
+            last_checked_at: jiff::Timestamp::now(),
+            dismissed_version: Some("98.0.0".to_owned()),
+            channel: UpdateChannel::Stable,
+        })?;
+        let state = home.path().join("version.json");
+        let before = std::fs::read(&state)?;
+        let current = release_body(&format!("v{CURRENT_VERSION}"));
+        // Folgte die Prüfung der Umleitung, fände sie hier eine neuere Version.
+        let elsewhere = serve_once("200 OK", release_body("v99.0.0"))?;
+        let moved: &'static str = format!("302 Found\r\nLocation: {elsewhere}").leak();
+        let newer = Seen::Available("99.0.0".to_owned());
+        for (status, body, expected) in [
+            ("200 OK", release_body("v99.0.0"), newer),
+            ("200 OK", release_body("v98.0.0"), Seen::Dismissed),
+            ("200 OK", current, Seen::Current),
+            ("200 OK", "{}".to_owned(), Seen::Failed),
+            ("404 Not Found", "{}".to_owned(), Seen::Failed),
+            ("500 Error", "{}".to_owned(), Seen::Failed),
+            (moved, String::new(), Seen::Failed),
+        ] {
+            let url = serve_once(status, body)?;
+            let seen = observe_online(home.path(), Some(&url));
+            assert_eq!(seen, expected, "{status}");
+        }
+
+        let url = serve_once("200 OK", release_body("v99.0.0"))?;
+        let named = url.replace("http://", "http://user:secret@");
+        assert_eq!(observe_online(home.path(), Some(&named)), Seen::Failed);
+        // Der Endpunkt liefert nur stable und wird für beta nicht gefragt.
+        checker.write_channel(UpdateChannel::Beta)?;
+        assert_eq!(observe_online(home.path(), Some(&url)), Seen::Failed);
+        assert_eq!(std::fs::read(&state)?, before);
+        // Keiner der beiden Aufrufe hat die eine Antwort verbraucht.
+        assert!(matches!(
+            http_get(&url, Endpoint::Github, OBSERVATION_TIMEOUT, 4096),
+            Ok(Some(_))
+        ));
+        Ok(())
+    }
+
     fn manifest(channel: &str, version: &str) -> Vec<u8> {
         serde_json::json!({
             "schema": 1,
@@ -1513,8 +1733,7 @@ mod tests {
     #[test]
     fn test_only_stable_falls_back_to_github() -> TestResult {
         let decide = |reply, channel, target| {
-            read_feed(reply, channel, target)
-                .and_then(|answer| after_feed(answer, channel, target))
+            read_feed(reply, channel, target).and_then(|answer| after_feed(answer, channel, target))
         };
         let unreachable = || Err(HttpError::Unreachable("offline".to_owned()));
         let (stable, beta) = (UpdateChannel::Stable, UpdateChannel::Beta);
@@ -1530,15 +1749,16 @@ mod tests {
         assert_eq!(decide(Ok(None), beta, TARGET)?, Some(Check::NoBeta));
         assert!(decide(unreachable(), beta, TARGET).is_err());
         let body = manifest("beta", "99.0.0-beta.1");
-        assert!(
-            decide(Ok(Some(body)), beta, missing).is_err_and(|error| error.contains(missing))
-        );
+        assert!(decide(Ok(Some(body)), beta, missing).is_err_and(|error| error.contains(missing)));
 
         for (channel, version) in [(stable, "99.0.0"), (beta, "99.0.0-beta.1")] {
             let body = manifest(channel.as_str(), version);
             assert!(matches!(
                 decide(Ok(Some(body)), channel, TARGET)?,
-                Some(Check::Available(Offer { source: Source::Feed(_), .. }))
+                Some(Check::Available(Offer {
+                    source: Source::Feed(_),
+                    ..
+                }))
             ));
             // Ein ungültiges Manifest ist kein Anlass für den Ersatzweg.
             assert!(decide(Ok(Some(b"{}".to_vec())), channel, TARGET).is_err());
@@ -1581,7 +1801,11 @@ mod tests {
                 yes,
                 ..UpdateArgs::default()
             };
-            assert_eq!(downgrade_allowed(args, changed), allowed, "{args:?} {changed}");
+            assert_eq!(
+                downgrade_allowed(args, changed),
+                allowed,
+                "{args:?} {changed}"
+            );
         }
         Ok(())
     }

@@ -65,6 +65,7 @@ private fun panel(function: Function): PersonalUiaSlot? = when (function) {
     Function.TEAMS -> null
     Function.DEFENSE -> null
     Function.SESSIONS -> personalUiaSessionsSlot
+    Function.PROJECTS -> null
 }
 
 /** The offered functions of one visit. Nothing is laid out for any other function. */

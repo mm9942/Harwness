@@ -1186,5 +1186,65 @@
     "ko": "이 버전은 이 제안을 지원하지 않습니다.",
     "vi": "Phiên bản này không hỗ trợ đề xuất này.",
     "hi": "यह संस्करण इस प्रस्ताव का समर्थन नहीं करता।"
+  },
+  "uia_setup_steps.question": {
+    "en": "Setup question",
+    "de": "Frage zur Einrichtung",
+    "es": "Pregunta sobre la configuración",
+    "fr": "Question sur la configuration",
+    "pt": "Pergunta sobre a configuração",
+    "ja": "セットアップについて質問",
+    "zh-CN": "设置问题",
+    "ko": "설정 질문",
+    "vi": "Câu hỏi về thiết lập",
+    "hi": "सेटअप का सवाल"
+  },
+  "uia_setup_steps.question_hint": {
+    "en": "To ask about the setup, start a message in the conversation with /setup.",
+    "de": "Beginne für eine Frage zur Einrichtung eine Nachricht im Gespräch mit /setup.",
+    "es": "Para preguntar por la configuración, empieza un mensaje en la conversación con /setup.",
+    "fr": "Pour poser une question sur la configuration, commencez un message dans la conversation par /setup.",
+    "pt": "Para perguntar sobre a configuração, comece uma mensagem na conversa com /setup.",
+    "ja": "セットアップについて質問するには、会話のメッセージを /setup で始めてください。",
+    "zh-CN": "要询问设置情况，请在对话中以 /setup 开头发送消息。",
+    "ko": "설정에 대해 질문하려면 대화에서 메시지를 /setup으로 시작하세요.",
+    "vi": "Để hỏi về thiết lập, hãy bắt đầu một tin nhắn trong cuộc trò chuyện bằng /setup.",
+    "hi": "सेटअप के बारे में पूछने के लिए बातचीत में संदेश /setup से शुरू करें।"
+  },
+  "uia_setup_steps.question_approval": {
+    "en": "Your assistant's model receives the check results only after you allow it for this device on that computer with this command; until then you see them only in the setup view.",
+    "de": "Das Modell deines Assistenten erhält die Prüfergebnisse erst, wenn du es für dieses Gerät auf dem Rechner mit diesem Befehl freigibst; bis dahin siehst du sie nur in der Einrichtungsansicht.",
+    "es": "El modelo de tu asistente no recibe los resultados de las comprobaciones hasta que lo permitas para este dispositivo en ese equipo con este comando; hasta entonces solo los ves en la vista de configuración.",
+    "fr": "Le modèle de votre assistant ne reçoit les résultats des vérifications qu’une fois que vous l’avez autorisé pour cet appareil sur cet ordinateur avec cette commande ; d’ici là, vous ne les voyez que dans la vue de configuration.",
+    "pt": "O modelo do seu assistente só recebe os resultados das verificações depois que você permitir isso para este dispositivo nesse computador com este comando; até lá, você os vê apenas na tela de configuração.",
+    "ja": "アシスタントのモデルが確認結果を受け取るのは、そのコンピューターでこのコマンドを使ってこのデバイスに許可した後だけです。それまでは結果はセットアップ画面にだけ表示されます。",
+    "zh-CN": "只有在该计算机上用此命令为此设备授权后，助手的模型才会收到检查结果；在此之前，你只能在设置视图中看到这些结果。",
+    "ko": "해당 컴퓨터에서 이 명령으로 이 기기에 허용한 뒤에만 어시스턴트의 모델이 확인 결과를 받습니다. 그 전에는 설정 화면에서만 볼 수 있습니다.",
+    "vi": "Mô hình của trợ lý chỉ nhận được kết quả kiểm tra sau khi bạn cho phép thiết bị này trên máy tính đó bằng lệnh này; cho đến lúc đó, bạn chỉ thấy chúng trong màn hình thiết lập.",
+    "hi": "आपके सहायक के मॉडल को जाँच के नतीजे तभी मिलते हैं जब आप उस कंप्यूटर पर इस कमांड से इस डिवाइस के लिए अनुमति देते हैं; तब तक वे आपको केवल सेटअप दृश्य में दिखते हैं।"
+  },
+  "uia_setup_steps.question_empty": {
+    "en": "Write your question after /setup.",
+    "de": "Schreibe deine Frage hinter /setup.",
+    "es": "Escribe tu pregunta después de /setup.",
+    "fr": "Écrivez votre question après /setup.",
+    "pt": "Escreva sua pergunta depois de /setup.",
+    "ja": "/setup の後に質問を書いてください。",
+    "zh-CN": "请在 /setup 后写下你的问题。",
+    "ko": "/setup 뒤에 질문을 쓰세요.",
+    "vi": "Hãy viết câu hỏi của bạn sau /setup.",
+    "hi": "अपना सवाल /setup के बाद लिखें।"
+  },
+  "uia_setup_steps.question_blocked": {
+    "en": "Your unsent text starts with another command or is too long. It stays as it is.",
+    "de": "Dein nicht gesendeter Text beginnt mit einem anderen Befehl oder ist zu lang. Er bleibt unverändert.",
+    "es": "Tu texto sin enviar empieza con otro comando o es demasiado largo. Se queda como está.",
+    "fr": "Votre texte non envoyé commence par une autre commande ou est trop long. Il reste inchangé.",
+    "pt": "Seu texto não enviado começa com outro comando ou é longo demais. Ele fica como está.",
+    "ja": "未送信のテキストが別のコマンドで始まっているか、長すぎます。テキストはそのまま残ります。",
+    "zh-CN": "你未发送的文本以其他命令开头或过长。文本保持不变。",
+    "ko": "보내지 않은 텍스트가 다른 명령으로 시작하거나 너무 깁니다. 텍스트는 그대로 유지됩니다.",
+    "vi": "Văn bản chưa gửi của bạn bắt đầu bằng một lệnh khác hoặc quá dài. Nó được giữ nguyên.",
+    "hi": "आपका न भेजा गया टेक्स्ट किसी दूसरे कमांड से शुरू होता है या बहुत लंबा है। वह जैसा है वैसा ही रहता है।"
   }
 }

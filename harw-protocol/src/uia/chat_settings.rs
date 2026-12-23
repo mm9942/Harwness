@@ -23,9 +23,11 @@ const MAX_BUDGET_ROWS: usize = 6;
 
 impl AssistantTurnPurpose {
     /// Reflection and reports start on the host and are never a user choice.
+    /// Only the text `/setup <question>` opens a setup question, so a choice of
+    /// that purpose alone would do nothing.
     #[must_use]
     pub const fn selectable(self) -> bool {
-        !matches!(self, Self::Reflect | Self::Report)
+        !matches!(self, Self::Reflect | Self::Report | Self::Setup)
     }
 }
 
@@ -735,7 +737,7 @@ mod tests {
         for value in ["converse", "research", "execute", "follow_up"] {
             assert!(valid(purpose(value))?, "{value}");
         }
-        for value in ["reflect", "report"] {
+        for value in ["reflect", "report", "setup"] {
             assert!(!valid(purpose(value))?, "{value}");
             let mut wrong = view();
             wrong["default_purpose"] = json!(value);

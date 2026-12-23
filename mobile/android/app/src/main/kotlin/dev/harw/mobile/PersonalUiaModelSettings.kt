@@ -166,6 +166,7 @@ internal fun PersonalUiaModelSettings(
     canChange: () -> Boolean,
     onProtect: () -> Unit,
     onRetire: (Int) -> Unit,
+    onAskSetup: (() -> Boolean)? = null,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     fun current() = lifecycle.currentState == Lifecycle.State.RESUMED && currentVisit() &&
@@ -185,7 +186,7 @@ internal fun PersonalUiaModelSettings(
     PersonalUiaManagement(
         access, entry, displayName, source.profile.serverNodeId, ::current,
         idle = idle,
-        canChange = canChange, onProtect = onProtect, onRetire = onRetire,
+        canChange = canChange, onProtect = onProtect, onRetire = onRetire, onAskSetup = onAskSetup,
     )
 }
 

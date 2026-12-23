@@ -1,4 +1,4 @@
-import { useState, type JSX } from "react";
+import { useState, type ComponentProps, type JSX } from "react";
 
 import type { Activity, ActivityKind, Model, Session } from "@/lib/assistant";
 import { SetupEvidence } from "./Evidence";
@@ -18,7 +18,8 @@ const grants: Record<string, string> = {
   read_persona_revision: "Persona prüfen", observe_activity: "Aufträge verfolgen", delegate_tasks: "Aufträge erteilen",
 };
 
-export function Preferences({ session, state, busy, run }: Props): JSX.Element {
+export function Preferences({ session, state, busy, run, ask }:
+  Props & { ask?: ComponentProps<typeof SetupEvidence>["ask"] }): JSX.Element {
   const [index, setIndex] = useState(-1);
   const view = session.view!;
   const selected = state.settings?.choices[index];
@@ -55,7 +56,7 @@ export function Preferences({ session, state, busy, run }: Props): JSX.Element {
       </>}
       {session.permissions_supported && view.capabilities.includes("send_message")
         && view.capabilities.includes("read_conversation")
-        && <SetupEvidence setup={state.setup} busy={busy} run={run} />}
+        && <SetupEvidence setup={state.setup} busy={busy} run={run} ask={ask} />}
       <h3>Persönlichkeit</h3>
       {view.capabilities.includes("read_persona_revision") ? <>
         <button disabled={busy} onClick={() => void run({ action: "persona" })}>Aktuelle Revision abrufen</button>

@@ -37,6 +37,7 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
         source: reference,
         action: Action::SetupHealth {
             receipt: source,
+            scope: None,
             interval_seconds: 3600,
             max_runs: 3,
             notify_changes: false,
@@ -67,6 +68,7 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
             configured_model_available: false,
             configured_uia_installed: true,
             configuration_revision: configuration,
+            extended: None,
         }),
         began,
     )?;

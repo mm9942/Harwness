@@ -121,4 +121,10 @@
     <string name="uia_setup_step_action_operator">Plan and confirm this step on that computer.</string>
     <string name="uia_setup_step_action_reconcile">Settle the open result on that computer. Do not start the step again.</string>
     <string name="uia_setup_step_action_repair">Fix the cause on that computer, then check again.</string>
+    <string name="uia_setup_ask">Setup question</string>
+    <string name="uia_setup_ask_empty">Write your question after /setup.</string>
+    <string name="uia_setup_ask_kept">Your text starts with another command or is too long. It stays as it is.</string>
+    <string name="uia_setup_ask_blocked">Open the conversation for writing first. A text that starts with another command, or that is too long, stays as it is.</string>
+    <string name="uia_setup_ask_approval">Your assistant\'s model receives the check results only after you allow it for this device on that computer with this command; until then you see them only in the setup view.</string>
+    <string name="uia_setup_purpose">Setup question</string>
 </resources>

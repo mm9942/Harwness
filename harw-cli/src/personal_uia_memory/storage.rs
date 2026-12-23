@@ -40,7 +40,10 @@ use crate::{
 
 use super::correction::{CorrectionCode, Feedback, Observation};
 
-use super::{FACT_DESCRIPTION, PERSONA_DISCLOSURE_SLOT, PERSONA_STANDING_SLOT, valid_fact_name};
+use super::{
+    FACT_DESCRIPTION, PERSONA_DISCLOSURE_SLOT, PERSONA_STANDING_SLOT, SETUP_DISCLOSURE_SLOT,
+    valid_fact_name,
+};
 
 const DIR: &str = "memory-disclosures";
 const LOCK: &str = ".disclosures.lock";
@@ -807,8 +810,10 @@ pub(crate) fn open_fact_store(
     instance_dir: &Path,
     record: &MemoryRecord,
 ) -> Result<Arc<FactStore>, HostError> {
-    if record.fact_name == PERSONA_DISCLOSURE_SLOT
-        || record.revoked
+    if matches!(
+        record.fact_name.as_str(),
+        PERSONA_DISCLOSURE_SLOT | SETUP_DISCLOSURE_SLOT
+    ) || record.revoked
         || Timestamp::now() >= record.expires_at
     {
         return Err(HostError::Revoked);
@@ -837,7 +842,11 @@ pub(super) fn publish(
     body: Option<&str>,
 ) -> Result<(), HostError> {
     let revision = expected.map_or(Some(NonZeroU64::MIN), |row| row.revision.checked_add(1));
-    let body_required = !next.revoked && next.fact_name != PERSONA_DISCLOSURE_SLOT;
+    let body_required = !next.revoked
+        && !matches!(
+            next.fact_name.as_str(),
+            PERSONA_DISCLOSURE_SLOT | SETUP_DISCLOSURE_SLOT
+        );
     if Some(next.revision) != revision
         || body.is_some() != body_required
         || next.reflection_receipt().is_some()
@@ -1477,6 +1486,8 @@ pub(super) fn same_identity(expected: &File, actual: &File) -> io::Result<bool> 
 fn slot_name(device: &DeviceId, fact_name: &str) -> Result<String, HostError> {
     let domain = if fact_name == PERSONA_DISCLOSURE_SLOT {
         "harw.personal-uia.persona-slot/v1"
+    } else if fact_name == SETUP_DISCLOSURE_SLOT {
+        "harw.personal-uia.setup-slot/v1"
     } else if valid_fact_name(fact_name) {
         "harw.personal-uia.memory-slot/v1"
     } else {
@@ -3065,6 +3076,16 @@ mod tests {
             assert_eq!(read.is_ok(), allowed);
             assert_eq!(checked.get(), allowed);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_disclosure_has_its_own_place() -> TestResult {
+        let device = DeviceId::from_str("owner-device");
+        let own = slot_name(&device, SETUP_DISCLOSURE_SLOT)?;
+        assert!(!valid_fact_name(SETUP_DISCLOSURE_SLOT));
+        assert_ne!(own, slot_name(&device, PERSONA_DISCLOSURE_SLOT)?);
+        assert_ne!(own, slot_name(&device, "calendar")?);
         Ok(())
     }
 

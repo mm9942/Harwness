@@ -45,6 +45,10 @@ pub enum AssistantTurnPurpose {
     FollowUp,
     Reflect,
     Report,
+    /// A question about the setup, opened with `/setup` in the text. It is
+    /// younger than the others, so a reply names it only to a peer that asked
+    /// for it.
+    Setup,
 }
 
 /// A limit on one turn. It only narrows what the configuration allows.
@@ -282,6 +286,10 @@ impl AssistantSubmitV2Reply {
             } => {
                 valid_pair(user_message, assistant_message)
                     && turn.valid()
+                    // A peer that did not name this value may not know it, and
+                    // an unknown one would make its whole reply unreadable.
+                    && (!turn.purposes.contains(&AssistantTurnPurpose::Setup)
+                        || request.purposes.contains(&AssistantTurnPurpose::Setup))
                     && request.restriction.is_none_or(|requested| {
                         turn.restriction
                             .is_some_and(|effective| effective.covers(requested))
@@ -505,6 +513,24 @@ mod tests {
         let mut same = completed(json!({"purposes": ["converse"]}));
         same["assistant_message"] = json!("user-1");
         assert!(!accepts(body(), same)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_turn_is_named_only_to_a_peer_that_asked_for_it() -> TestResult {
+        assert_eq!(
+            serde_json::to_value(AssistantTurnPurpose::Setup).map_err(ctx("purpose"))?,
+            json!("setup")
+        );
+        let setup = completed(json!({"purposes": ["setup"], "restriction": "no_tools"}));
+        assert!(!accepts(body(), setup.clone())?);
+        let explain = with("purposes", json!(["explain"]));
+        assert!(!accepts(explain, setup.clone())?);
+        let asked = with("purposes", json!(["setup"]));
+        assert!(accepts(asked.clone(), setup)?);
+        let explained = completed(json!({"purposes": ["explain"], "restriction": "no_tools"}));
+        assert!(accepts(body(), explained.clone())?);
+        assert!(accepts(asked, explained)?);
         Ok(())
     }
 

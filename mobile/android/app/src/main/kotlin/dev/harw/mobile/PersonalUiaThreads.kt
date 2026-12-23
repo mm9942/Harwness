@@ -70,7 +70,19 @@ private const val ThreadSearchMillis = 20_000L
 private const val DraftSaveMillis = 600L
 
 /** A named conversation. Null in its place always means the main conversation. */
-internal class PersonalUiaThread(val id: String, val name: String?)
+internal class PersonalUiaThread(
+    val id: String,
+    val name: String?,
+    /** Only for the conversation of a project. Null while its state is unknown. */
+    val project: PersonalUiaProject? = null,
+    /** The conversation shown before a project. Null is the main one. */
+    val back: PersonalUiaThread? = null,
+)
+
+private val ProjectThread = Regex("project-[0-9a-f]{64}")
+
+/** The conversation of a project with its own memory. A receipt knows only this ID. */
+internal fun isPersonalUiaProjectThread(id: String?): Boolean = id != null && ProjectThread.matches(id)
 
 /** What one visit shows. */
 internal class PersonalUiaThreads {
@@ -95,6 +107,8 @@ internal class PersonalUiaThreadMemory {
     private val chosen = IdentityHashMap<Any, PersonalUiaThreadChoice>()
     private val unsupported = IdentityHashMap<Any, Boolean>()
     private val interrupted = IdentityHashMap<Any, Boolean>()
+    private val projects = IdentityHashMap<Any, Boolean>()
+    private val unclearStarts = IdentityHashMap<Any, Boolean>()
 
     fun choice(slot: Any): PersonalUiaThreadChoice? = chosen[slot]
     fun store(slot: Any, thread: PersonalUiaThread?) { chosen[slot] = PersonalUiaThreadChoice(thread) }
@@ -104,6 +118,15 @@ internal class PersonalUiaThreadMemory {
     /** The app was left while a change had no answer yet. */
     fun interrupt(slot: Any) { interrupted[slot] = true }
     fun takeInterrupted(slot: Any): Boolean = interrupted.remove(slot) == true
+
+    /** Whether the host offers projects. Null until it answered a list. */
+    fun projects(slot: Any): Boolean? = projects[slot]
+    fun storeProjects(slot: Any, supported: Boolean) { projects[slot] = supported }
+
+    /** Whether an empty memory was started without a clear answer. It stays until the owner sees a new list. */
+    fun startUnclear(slot: Any): Boolean = slot in unclearStarts
+    fun storeUnclearStart(slot: Any) { unclearStarts[slot] = true }
+    fun clearUnclearStart(slot: Any) { unclearStarts.remove(slot) }
 }
 
 /**
@@ -128,8 +151,16 @@ internal fun personalUiaThreadChoice(
 internal suspend fun resolvePersonalUiaThread(
     access: PersonalUiaAccess, entry: PersonalUiaEntry, receiptThread: String?, memory: PersonalUiaThreadMemory,
 ): PersonalUiaThreadChoice {
-    memory.choice(entry.slot)?.let { return it }
-    if (memory.unsupported(entry.slot) || MobilePersonalUiaFunction.THREADS !in access.offeredFunctions()) {
+    val offered = access.offeredFunctions()
+    val projects = MobilePersonalUiaFunction.PROJECTS in offered
+    memory.choice(entry.slot)?.let { if (projects || !isPersonalUiaProjectThread(it.thread?.id)) return it }
+    // The list of conversations never names a project.
+    receiptThread?.takeIf { projects && isPersonalUiaProjectThread(it) }?.let { id ->
+        val thread = PersonalUiaThread(id, null)
+        memory.store(entry.slot, thread)
+        return PersonalUiaThreadChoice(thread)
+    }
+    if (memory.unsupported(entry.slot) || MobilePersonalUiaFunction.THREADS !in offered) {
         return PersonalUiaThreadChoice(null, supported = false)
     }
     val choice = withTimeoutOrNull(ThreadSearchMillis) { findPersonalUiaThread(access, entry, receiptThread) }
@@ -278,7 +309,9 @@ internal fun PersonalUiaSavedDraftEffect(saved: PersonalUiaSavedDraft, text: () 
 @Composable
 internal fun personalUiaThreadTitle(assistant: String, thread: PersonalUiaThread?): String =
     if (thread == null) assistant else stringResource(
-        R.string.uia_threads_header, assistant, thread.name ?: stringResource(R.string.uia_threads_unnamed),
+        R.string.uia_threads_header, assistant, thread.name ?: stringResource(
+            if (isPersonalUiaProjectThread(thread.id)) R.string.uia_projects_unnamed else R.string.uia_threads_unnamed,
+        ),
     )
 
 @Composable

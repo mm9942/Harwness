@@ -50,7 +50,7 @@ use crate::{
 
 use super::{
     Mount, Owner, Session, diagnosis, digest,
-    jobs::{self, Attempt, Receipt, Step},
+    jobs::{self, Attempt, Receipt, SetupCheck, Step},
     research::{
         Started,
         pipeline::{self, Call, Next, Reach},
@@ -230,6 +230,8 @@ enum Advance {
     Think(Attempt, Box<wake::Material>, Charge),
     /// One step of a topic research, either a web request or a model call.
     Research(Attempt, Box<Call>, Charge),
+    /// The further checks of a setup schedule, made without the notebook guards.
+    Setup(Attempt, Box<SetupCheck>, Charge),
     Done(Option<Run>),
 }
 
@@ -338,7 +340,10 @@ pub(super) async fn run_due(
             .filter(|row| row.binding == binding && selected.is_none_or(|id| &row.plan.id == id))
             .filter_map(|row| {
                 let wake = row.wake()?;
-                let slow = row.plan.research() || row.plan.thinks() || row.plan.surveys();
+                let slow = row.plan.research()
+                    || row.plan.thinks()
+                    || row.plan.surveys()
+                    || row.plan.extended_setup();
                 (wake <= now).then(|| (slow, wake, row.plan.id.clone()))
             })
             .collect::<Vec<_>>();
@@ -368,6 +373,23 @@ pub(super) async fn run_due(
                         return Err(HostError::Revoked);
                     }
                     if !row.plan.research() {
+                        return Err(HostError::Revoked);
+                    }
+                    let deadline = row.plan.expires_at;
+                    let receipt = jobs::complete(owner, row, &attempt, observation)?;
+                    record(owner, session, &id, receipt, deadline).map(Some)
+                });
+                charge.settle_check();
+                result
+            }
+            Ok(Advance::Setup(attempt, check, charge)) => {
+                slow_started = true;
+                let observation = check.observe().await;
+                let result = with_owner(home, target, mount, |owner, session| {
+                    let binding = owner.enrollment(session)?;
+                    super::links::refresh(owner, session)?;
+                    let row = authorized(owner, session, &binding, &id)?;
+                    if !row.source_live(&session.state.notes) || !row.plan.extended_setup() {
                         return Err(HostError::Revoked);
                     }
                     let deadline = row.plan.expires_at;
@@ -606,7 +628,7 @@ fn begin_current(
         return Ok(Advance::Done(None));
     }
     // The same before and after the calendar reservation and a restart.
-    let web_requests = u64::from(row.plan.research());
+    let web_requests = u64::from(row.plan.research() || row.plan.requests_update());
     let check = match wall {
         Some(wall) => Some((
             digest(&(
@@ -670,7 +692,9 @@ fn begin_current(
     let mut attempted = false;
     let mut advance = dispatch(owner, session, id, binding, deadline, &mut attempted);
     match &mut advance {
-        Ok(Advance::Fetch(_, _, slot) | Advance::Think(_, _, slot)) => *slot = charge,
+        Ok(
+            Advance::Fetch(_, _, slot) | Advance::Setup(_, _, slot) | Advance::Think(_, _, slot),
+        ) => *slot = charge,
         // Waiting or cancelled. This pass claimed no attempt.
         Ok(Advance::Done(None)) => charge.release(),
         // Refused before the claim, or an earlier result was recorded. Nothing ran.
@@ -1101,7 +1125,7 @@ fn claim_step(
         Step::Committed(receipt) => {
             record_step(owner, session, id, binding, receipt, deadline).map(Claimed::Done)
         }
-        Step::Fetch(..) | Step::Think(_) => Err(HostError::Revoked),
+        Step::Fetch(..) | Step::Setup(..) | Step::Think(_) => Err(HostError::Revoked),
     }
 }
 
@@ -1363,6 +1387,8 @@ fn dispatch(
             }
         },
         Step::Fetch(attempt, request) => Ok(Advance::Fetch(attempt, request, Charge::new(1))),
+        // The caller sets the real charge.
+        Step::Setup(attempt, check) => Ok(Advance::Setup(attempt, check, Charge::new(0))),
         // Only `begin_survey` starts the steps of a topic research.
         Step::Research(..) => Err(HostError::Revoked),
         Step::Cancelled => {
@@ -1942,6 +1968,7 @@ mod tests {
     fn setup() -> Action {
         Action::SetupHealth {
             receipt: ContentDigest::of(b"receipt"),
+            scope: None,
             interval_seconds: 3600,
             max_runs: 1,
             notify_changes: true,
@@ -2299,6 +2326,7 @@ mod tests {
         };
         let setup = Action::SetupHealth {
             receipt: ContentDigest::of(b"receipt"),
+            scope: None,
             interval_seconds: 3600,
             max_runs: 1,
             notify_changes: true,

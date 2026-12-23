@@ -4,14 +4,22 @@
 //! Job metadata contains opaque commitments only. A terminal result is
 //! sealed before JobStore completion and can be replayed after a lost ACK.
 
-use std::{fs::File, num::NonZeroU64, os::unix::fs::MetadataExt as _, path::Path};
+use std::{
+    fs::File,
+    num::NonZeroU64,
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use data_encoding::BASE64URL_NOPAD;
 use harw_job_runtime::{
     Budget, BudgetUsage, Job, JobKind, JobOutcome, JobScope, JobState, LeaseToken, RetryPolicy,
     StoredJob,
 };
-use harw_ops::workbench::agenda::{Action, Entry, Gap, Observation, ResearchStep, Reservation};
+use harw_ops::workbench::agenda::{
+    Action, Entry, Gap, Observation, ResearchStep, Reservation, SetupScope,
+};
 use harw_session_host::HostError;
 use harw_session_store::{
     CancelRequest, ClaimRequest, CompleteRequest, JobStore, SessionStoreError,
@@ -39,6 +47,8 @@ mod cancellation;
 pub(crate) use cancellation::reserve_for_restart;
 const ROOT: &str = "notebook-runtime";
 const LEASE: SignedDuration = SignedDuration::from_secs(45);
+/// Ends an extended setup check while its lease still holds.
+const SETUP_LIMIT: Duration = Duration::from_secs(35);
 const RESULT_PURPOSE: &str = "workbench-result";
 
 pub(super) struct Attempt {
@@ -58,8 +68,43 @@ pub(super) struct Receipt {
     pub(super) observation: Observation,
 }
 
+/// The extended checks of one claimed attempt. They ask the service manager,
+/// read the device registry and may send one request, so they only run after
+/// every guard of the owner and the notebook was released.
+pub(super) struct SetupCheck {
+    home: PathBuf,
+    profile: String,
+    receipt: ContentDigest,
+    scope: SetupScope,
+    grant_end: Timestamp,
+    user_id: String,
+}
+
+impl SetupCheck {
+    pub(super) async fn observe(self) -> Observation {
+        let check = tokio::task::spawn_blocking(move || {
+            crate::setup_cmd::extended_health(
+                &self.home,
+                &self.profile,
+                self.receipt,
+                &self.scope,
+                self.grant_end,
+                &self.user_id,
+            )
+        });
+        match tokio::time::timeout(SETUP_LIMIT, check).await {
+            Ok(Ok(Ok(snapshot))) => Observation::Setup(snapshot),
+            Ok(Ok(Err(_))) => Observation::Unavailable(Gap::Refused),
+            Ok(Err(_)) => Observation::Unavailable(Gap::Interrupted),
+            Err(_) => Observation::Unavailable(Gap::Timeout),
+        }
+    }
+}
+
 pub(super) enum Step {
     Fetch(Attempt, research::Started),
+    /// The claimed attempt of an extended setup check.
+    Setup(Attempt, Box<SetupCheck>),
     /// The claimed attempt of a wake. Its result comes from `wake.rs`.
     Think(Attempt),
     /// The claimed attempt of one step of a topic research.
@@ -157,6 +202,14 @@ fn job(
     let research = matches!(action, Action::Research { .. });
     let surveys = matches!(action, Action::Survey { .. });
     let thinks = matches!(action, Action::Briefing { .. } | Action::Reflect { .. });
+    // Every other setup check keeps the exact job of earlier versions.
+    let online = matches!(
+        action,
+        Action::SetupHealth {
+            scope: Some(scope),
+            ..
+        } if scope.online_update_check
+    );
     let mut job = Job::new(
         schedule.occurrence_id().ok_or_else(unavailable)?,
         JobKind::Custom(
@@ -177,11 +230,15 @@ fn job(
             } else {
                 LEASE.saturating_add(LEASE)
             }),
-            max_tool_calls: Some(u32::from(research || surveys)),
+            max_tool_calls: Some(u32::from(research || surveys || online)),
         },
         RetryPolicy::try_new(
             // Neither a request nor a model call is ever repeated.
-            if research || thinks || surveys { 1 } else { 2 },
+            if research || thinks || surveys || online {
+                1
+            } else {
+                2
+            },
             SignedDuration::from_secs(1),
             2.0,
             SignedDuration::from_secs(5),
@@ -506,7 +563,10 @@ fn claim(owner: &Owner<'_>, row: &Entry, attempted: &mut bool) -> Result<Claimed
         stored = occurrence.jobs.get(work).map_err(|_| unavailable())?;
         occurrence.validate(&stored)?;
     }
-    let single = row.plan.research() || row.plan.thinks() || row.plan.surveys();
+    let single = row.plan.research()
+        || row.plan.thinks()
+        || row.plan.surveys()
+        || row.plan.requests_update();
     match stored.job.state {
         JobState::Failed | JobState::Completed => {
             return occurrence
@@ -569,7 +629,37 @@ pub(super) fn begin(
         Action::Briefing { .. } | Action::Reflect { .. } => return Ok(Step::Think(attempt)),
         Action::Survey { .. } => return Err(HostError::Revoked),
         Action::Reminder | Action::PersonaAnniversary { .. } => Observation::Reminder,
-        Action::SetupHealth { receipt, .. } => {
+        Action::SetupHealth {
+            receipt,
+            scope: Some(scope),
+            ..
+        } => {
+            owner.require_live(row.plan.expires_at)?;
+            let admitted = if row.plan.requests_update() {
+                occurrence.request(owner, row, &attempt, || Ok(()))?
+            } else {
+                Ok(())
+            };
+            match admitted {
+                Ok(()) => {
+                    let check = SetupCheck {
+                        home: owner.home.to_owned(),
+                        profile: owner.target.profile_name().to_owned(),
+                        receipt: *receipt,
+                        scope: scope.clone(),
+                        grant_end: owner.grant.expires_at,
+                        user_id: owner.target.member().user_id.clone(),
+                    };
+                    return Ok(Step::Setup(attempt, Box::new(check)));
+                }
+                Err(gap) => Observation::Unavailable(gap),
+            }
+        }
+        Action::SetupHealth {
+            receipt,
+            scope: None,
+            ..
+        } => {
             owner.require_live(row.plan.expires_at)?;
             match crate::setup_cmd::scheduled_health(
                 owner.home,
@@ -756,6 +846,40 @@ mod wake_tests {
         let reminder = draft(&Action::Reminder)?;
         assert_eq!(reminder.job.budget.max_tokens, Some(0));
         assert_eq!(reminder.job.retry.max_attempts, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_setup_check_with_a_request_is_limited_to_one_attempt() -> TestResult {
+        let setup = |scope| Action::SetupHealth {
+            receipt: ContentDigest::of(b"receipt"),
+            scope,
+            interval_seconds: 3600,
+            max_runs: 2,
+            notify_changes: true,
+        };
+        let scope = |online_update_check| {
+            Some(SetupScope {
+                baseline: ContentDigest::of(b"approved"),
+                online_update_check,
+            })
+        };
+        for (scope, requests, attempts) in [(None, 0, 2), (scope(false), 0, 2), (scope(true), 1, 1)]
+        {
+            let check = draft(&setup(scope))?;
+            assert_eq!(
+                check.job.kind,
+                JobKind::Custom("personal-uia.setup-health".into())
+            );
+            assert_eq!(check.job.budget.max_tokens, Some(0));
+            assert_eq!(check.job.budget.max_tool_calls, Some(requests));
+            assert_eq!(
+                check.job.budget.max_wall,
+                Some(SignedDuration::from_secs(90))
+            );
+            assert_eq!(check.job.retry.max_attempts, attempts);
+        }
+        assert!(SignedDuration::try_from(SETUP_LIMIT)? < LEASE);
         Ok(())
     }
 

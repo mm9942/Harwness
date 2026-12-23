@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
@@ -38,6 +39,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -47,6 +50,9 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
 import uniffi.harw_mobile_ffi.personalMemoryMessage
 
 private const val MaxPersonalUiaMessageBytes = 4 * 1024
+
+/** Starts a question that the host answers from its own setup checks. */
+private const val SetupDirective = "/setup"
 
 /** Null lets the rules of the coordinator choose. The others are never offered for a message. */
 internal val PersonalUiaTurnPurposes: List<MobileChatSettingsPurpose?> = listOf(
@@ -116,6 +122,13 @@ internal class PersonalUiaComposerPermit(
         return true
     }
 
+    /** Puts /setup before the draft. It never drops what the owner wrote and never sends it. */
+    fun askSetup(): Boolean {
+        if (used || invalidated) return false
+        draft = setupQuestionDraft(draft) ?: return false
+        return true
+    }
+
     fun consume(): Boolean {
         if (used || invalidated) return false
         used = true
@@ -158,6 +171,26 @@ internal fun validPersonalUiaMessage(text: String): Boolean {
     return utf8.size <= MaxPersonalUiaMessageBytes
 }
 
+/** Like the host, this reads only the first word and removes no blanks before it. */
+internal fun isSetupQuestion(text: String): Boolean =
+    text.startsWith(SetupDirective) && text.getOrNull(SetupDirective.length)?.isWhitespace() != false
+
+/** /setup without a question after it. */
+internal fun emptySetupQuestion(text: String): Boolean =
+    isSetupQuestion(text) && text.substring(SetupDirective.length).isBlank()
+
+/** The draft as a setup question, or null if it is another command or gets too long. */
+internal fun setupQuestionDraft(draft: String): String? {
+    val rest = draft.trimStart()
+    val question = when {
+        rest == SetupDirective -> "$SetupDirective "
+        isSetupQuestion(rest) -> rest
+        rest.startsWith("/") -> return null
+        else -> "$SetupDirective $rest"
+    }
+    return question.takeIf(::validPersonalUiaMessage)
+}
+
 @Composable
 internal fun PersonalUiaComposer(
     permit: PersonalUiaComposerPermit,
@@ -174,6 +207,8 @@ internal fun PersonalUiaComposer(
     picks: PersonalUiaMemoryPicks? = null,
     choice: PersonalUiaTurnChoice? = null,
     files: PersonalUiaFileBar? = null,
+    /** The approval command for the operator. Null means that the host did not report setup questions. */
+    setupApproval: String? = null,
 ) {
     if (permit.used) return
     // Outside the paused view, so an upload survives the end of the proof.
@@ -241,8 +276,11 @@ internal fun PersonalUiaComposer(
         )
     }
     if (files != null) PersonalUiaFileArea(files, permit, writable = true)
+    if (setupApproval != null) SetupQuestionArea(permit, setupApproval, writable = files?.busy != true)
+    val unasked = setupApproval != null && emptySetupQuestion(permit.draft)
     fun dispatch() {
         val text = permit.draft
+        if (setupApproval != null && emptySetupQuestion(text)) return
         // Null keeps the draft and the proof while an entry has to be chosen again.
         val message = if (picks == null) text else picks.compose(text)
         val allowed = choice?.sendable(permit) ?: true
@@ -255,10 +293,19 @@ internal fun PersonalUiaComposer(
         }
     }
     val palette = MaterialTheme.colorScheme
+    var typed by remember(permit) { mutableStateOf(TextFieldValue(permit.draft, TextRange(permit.draft.length))) }
+    // A text from elsewhere puts the cursor at its end. The permit stays the only source of the message.
+    val field = if (typed.text == permit.draft) typed
+    else TextFieldValue(permit.draft, TextRange(permit.draft.length))
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(
-            value = permit.draft,
-            onValueChange = { if (!permit.invalidated && it.length <= MaxPersonalUiaMessageBytes) permit.draft = it },
+            value = field,
+            onValueChange = {
+                if (!permit.invalidated && it.text.length <= MaxPersonalUiaMessageBytes) {
+                    typed = it
+                    permit.draft = it.text
+                }
+            },
             readOnly = files?.busy == true,
             label = { Text(label) },
             supportingText = { Text(limitLabel) },
@@ -268,7 +315,7 @@ internal fun PersonalUiaComposer(
             modifier = Modifier.weight(1f),
         )
         FilledIconButton(
-            enabled = valid && fits && sendable && !paused() && files?.sendable(permit) != false,
+            enabled = valid && !unasked && fits && sendable && !paused() && files?.sendable(permit) != false,
             colors = IconButtonDefaults.filledIconButtonColors(
                 containerColor = palette.harwAccentButtonContainer(true),
                 contentColor = palette.harwAccentButtonContent(true),
@@ -282,6 +329,33 @@ internal fun PersonalUiaComposer(
                 else scope.launch { if (files.upload() && permit.draft == text) dispatch() }
             },
         ) { Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = sendLabel) }
+    }
+}
+
+/** Turns the draft into a setup question. The owner still writes and sends it like every message. */
+@Composable
+private fun SetupQuestionArea(permit: PersonalUiaComposerPermit, approval: String, writable: Boolean) {
+    val draft = permit.draft
+    if (isSetupQuestion(draft)) {
+        if (emptySetupQuestion(draft)) {
+            Text(
+                stringResource(R.string.uia_setup_ask_empty),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+        SetupApprovalNote(approval)
+        return
+    }
+    val possible = setupQuestionDraft(draft) != null
+    AssistChip(
+        enabled = writable && possible,
+        onClick = { permit.askSetup() },
+        label = { Text(stringResource(R.string.uia_setup_ask)) },
+    )
+    // While /setup is being typed by hand there is nothing to explain.
+    if (!possible && !SetupDirective.startsWith(draft.trimStart())) {
+        Text(stringResource(R.string.uia_setup_ask_kept), style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -353,6 +427,8 @@ private fun MobileChatSettingsPurpose?.turnLabel(): Int = when (this) {
     MobileChatSettingsPurpose.RECALL -> R.string.uia_turn_purpose_recall
     MobileChatSettingsPurpose.EXECUTE -> R.string.uia_turn_purpose_execute
     MobileChatSettingsPurpose.FOLLOW_UP -> R.string.uia_turn_purpose_follow_up
+    // Only a message that starts with /setup has it, so it is never offered.
+    MobileChatSettingsPurpose.SETUP -> R.string.uia_setup_purpose
     else -> chatSettingsLabel()
 }
 

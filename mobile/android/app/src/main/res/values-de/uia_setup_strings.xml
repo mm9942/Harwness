@@ -116,4 +116,10 @@
     <string name="uia_setup_step_action_operator">Plane und bestätige diesen Schritt auf dem Rechner.</string>
     <string name="uia_setup_step_action_reconcile">Kläre das offene Ergebnis auf dem Rechner. Starte den Schritt nicht erneut.</string>
     <string name="uia_setup_step_action_repair">Behebe die Ursache auf dem Rechner und prüfe dann erneut.</string>
+    <string name="uia_setup_ask">Frage zur Einrichtung</string>
+    <string name="uia_setup_ask_empty">Schreibe deine Frage hinter /setup.</string>
+    <string name="uia_setup_ask_kept">Dein Text beginnt mit einem anderen Befehl oder ist zu lang. Er bleibt unverändert.</string>
+    <string name="uia_setup_ask_blocked">Öffne zuerst das Gespräch zum Schreiben. Ein Text, der mit einem anderen Befehl beginnt oder zu lang ist, bleibt unverändert.</string>
+    <string name="uia_setup_ask_approval">Das Modell deines Assistenten erhält die Prüfergebnisse erst, wenn du es für dieses Gerät auf dem Rechner mit diesem Befehl freigibst; bis dahin siehst du sie nur in der Einrichtungsansicht.</string>
+    <string name="uia_setup_purpose">Frage zur Einrichtung</string>
 </resources>

@@ -23,7 +23,7 @@ pub(crate) use assistant::proposal_contributor;
 pub use flow::{PlanCommand, ResumeArgs, VerifyArgs};
 pub use graph::{StepId, Topology};
 #[cfg(all(target_os = "linux", feature = "onion"))]
-pub(crate) use maintenance::scheduled_health;
+pub(crate) use maintenance::{extended_health, scheduled_health};
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -68,7 +68,7 @@ pub(crate) fn progress(home: &Path) -> Result<graph::Progress, String> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Status {
+pub(crate) enum Status {
     Pass,
     Warn,
     Fail,
@@ -77,12 +77,12 @@ enum Status {
 }
 
 #[derive(Serialize)]
-struct Check {
-    id: &'static str,
-    status: Status,
-    evidence: &'static str,
+pub(crate) struct Check {
+    pub(crate) id: &'static str,
+    pub(crate) status: Status,
+    pub(crate) evidence: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    action: Option<&'static str>,
+    pub(crate) action: Option<&'static str>,
 }
 
 impl Check {
@@ -102,11 +102,11 @@ impl Check {
 }
 
 #[derive(Serialize)]
-struct Report {
+pub(crate) struct Report {
     version: u8,
     target: &'static str,
-    observed_at_unix: i64,
-    checks: Vec<Check>,
+    pub(crate) observed_at_unix: i64,
+    pub(crate) checks: Vec<Check>,
 }
 
 pub(crate) fn status(home_override: Option<PathBuf>) -> Result<(), String> {
@@ -117,7 +117,7 @@ pub(crate) fn status(home_override: Option<PathBuf>) -> Result<(), String> {
     Printer::new(OutputFormat::Json).value("", json)
 }
 
-fn inspect(home: Option<&Path>) -> Report {
+pub(crate) fn inspect(home: Option<&Path>) -> Report {
     let platform = match SystemCheck.run() {
         CheckOutcome::Ok(_) => Check::new("platform", Status::Pass, "supported_operating_system"),
         CheckOutcome::Warn(_) | CheckOutcome::Fail(_) => Check::new(

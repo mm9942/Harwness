@@ -15,6 +15,10 @@ use super::{
     local::{CHANGED, Site, digest, regular},
 };
 
+mod extended;
+
+pub(crate) use extended::extended_health;
+
 pub(crate) fn scheduled_health(
     home: &Path,
     profile: &str,
@@ -90,5 +94,6 @@ pub(crate) fn scheduled_health(
         configured_model_available,
         configured_uia_installed,
         configuration_revision: digest(&("harw.setup.health/v1", receipt, revision))?,
+        extended: None,
     })
 }

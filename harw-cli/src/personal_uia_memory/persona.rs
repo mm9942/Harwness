@@ -558,6 +558,8 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
                 PersonalTurnPurpose::Draft => "/persona --purpose=draft <Nachricht>",
                 PersonalTurnPurpose::Explain => "/persona --purpose=explain <Nachricht>",
                 PersonalTurnPurpose::ExploreIdea => "/persona --purpose=explore-idea <Nachricht>",
+                // Not selectable here.
+                PersonalTurnPurpose::Setup => "/setup <Frage>",
             },
         });
         Ok(with_term(row, report.term.0))

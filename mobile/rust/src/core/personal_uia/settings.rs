@@ -498,6 +498,14 @@ reviewed_exchange!(
     connect_assistant_session_control,
     session_control
 );
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_project,
+    harw_protocol::uia::AssistantProjectRequest,
+    harw_protocol::uia::AssistantProjectReply,
+    connect_assistant_project,
+    project
+);
 
 #[cfg(feature = "onion")]
 reviewed_exchange!(

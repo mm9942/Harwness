@@ -7,9 +7,12 @@
 //! consent comes back as a [`MobileProjectConfirmation`] and takes effect only
 //! when the app passes that value back after a tap.
 //!
-//! Only the host's own assistant is addressed here. Personal assistants follow
-//! with package PM-C, and deleting chats together with a memory is not offered.
+//! Without an assistant ID a call is for the host's own assistant, with one for
+//! the own memory of that hosted assistant. An answer for a locked folder covers
+//! the whole project and names no assistant. Deleting chats together with a
+//! memory is not offered.
 
+use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +21,7 @@ use std::time::Duration;
 
 use harw_protocol::PortError;
 use harw_protocol::project_memory as wire;
+use harw_protocol::uia::AssistantInstanceId;
 
 use super::{Link, MobileCore, session_error};
 use crate::MobileError;
@@ -53,14 +57,27 @@ pub struct MobileProjectMemorySettings {
     pub released: bool,
 }
 
-/// What a project row says about its memory. It carries no IDs, because the
-/// row derives `Debug`.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+/// What a project row says about its memory. `Debug` hides the ID, because the
+/// row derives it.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobileProjectMemoryBadge {
     pub state: MobileProjectMemoryState,
     /// `None` = not known, never off.
     #[uniffi(default = None)]
     pub settings: Option<MobileProjectMemorySettings>,
+    /// Joins this row with the same project of an assistant. A selection that
+    /// grants nothing. Absent for a folder that is only locked by a project.
+    #[uniffi(default = None)]
+    pub project_id: Option<String>,
+}
+
+impl fmt::Debug for MobileProjectMemoryBadge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MobileProjectMemoryBadge")
+            .field("state", &self.state)
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One selected project, pinned to the release the owner saw.
@@ -247,6 +264,11 @@ impl From<wire::ProjectMemoryBadge> for MobileProjectMemoryBadge {
         Self {
             state: badge.state.into(),
             settings: badge.settings.map(Into::into),
+            // A locked folder carries the ID of its project without a part.
+            project_id: badge
+                .part_id
+                .and(badge.project_id)
+                .map(|id| id.as_str().to_owned()),
         }
     }
 }
@@ -349,11 +371,23 @@ fn unconfirmed() -> MobileError {
     }
 }
 
-/// The host's own assistant. A personal assistant is refused until PM-C.
-fn target(project_key: String) -> wire::ProjectMemoryTarget {
+/// `None` is the host's own assistant. An invalid ID is an error and never
+/// falls back to it.
+fn assistant(instance_id: Option<String>) -> Result<Option<AssistantInstanceId>, MobileError> {
+    instance_id
+        .map(AssistantInstanceId::try_from)
+        .transpose()
+        .map_err(|_| session_error("Invalid assistant"))
+}
+
+/// The memory of one assistant in a project. `None` is the host's own one.
+fn target(
+    project_key: String,
+    instance_id: Option<AssistantInstanceId>,
+) -> wire::ProjectMemoryTarget {
     wire::ProjectMemoryTarget {
         project_key,
-        instance_id: None,
+        instance_id,
     }
 }
 
@@ -376,6 +410,16 @@ fn create_params(project: MobileNewProject) -> Result<wire::ProjectCreateParams,
     Ok(params)
 }
 
+fn create_params_for(
+    project: MobileNewProject,
+    instance_id: Option<String>,
+) -> Result<wire::ProjectCreateParams, MobileError> {
+    Ok(wire::ProjectCreateParams {
+        instance_id: assistant(instance_id)?,
+        ..create_params(project)?
+    })
+}
+
 fn source_selection(
     source: &MobileProjectSourceSelection,
 ) -> Result<wire::ProjectSourceSelection, MobileError> {
@@ -390,7 +434,7 @@ fn update_params(
     edit: MobileProjectMemoryEdit,
 ) -> Result<wire::ProjectMemoryUpdateParams, MobileError> {
     let params = wire::ProjectMemoryUpdateParams {
-        target: target(edit.project_key),
+        target: target(edit.project_key, None),
         project_id: edit
             .project_id
             .as_deref()
@@ -441,7 +485,7 @@ fn delete_params(
     name: String,
 ) -> Result<wire::ProjectMemoryDeleteParams, MobileError> {
     let params = wire::ProjectMemoryDeleteParams {
-        target: target(project_key),
+        target: target(project_key, None),
         project_id: wire::ProjectId::parse(project_id)?,
         part_id: wire::PartId::parse(part_id)?,
         expected_revision,
@@ -554,7 +598,7 @@ async fn send_change(
         // A separate folder answers with the revision of another project.
         MemoryChange::Relink(params) => (
             link.backend.port().project_memory_relink(params.clone()),
-            target(params.project_key.clone()),
+            target(params.project_key.clone(), None),
             None,
         ),
         MemoryChange::Delete(params) => (
@@ -590,6 +634,17 @@ async fn send_change(
 }
 
 impl MemoryChange {
+    /// The same change for the memory of this assistant. A relink covers the
+    /// parts of all assistants and names none.
+    fn for_assistant(mut self, instance_id: Option<AssistantInstanceId>) -> Self {
+        match &mut self {
+            Self::Update(params) => params.target.instance_id = instance_id,
+            Self::Delete(params) => params.target.instance_id = instance_id,
+            Self::Relink(_) => {}
+        }
+        self
+    }
+
     /// The same request with the host's token.
     fn confirmed(mut self, token: wire::ProjectConfirmation) -> Self {
         let confirmation = match &mut self {
@@ -613,13 +668,17 @@ impl MobileCore {
             .is_ok_and(|link| wire::negotiated(link.backend.ack()))
     }
 
+    /// The memory of the host's own assistant, or of the hosted one named by
+    /// `instance_id`.
+    #[uniffi::method(default(instance_id = None))]
     pub fn project_memory_on_link(
         &self,
         project_key: String,
         expected_link: String,
+        instance_id: Option<String>,
     ) -> Result<MobileProjectMemory, MobileError> {
         let link = self.project_memory_link(&expected_link)?;
-        let target = target(project_key);
+        let target = target(project_key, assistant(instance_id)?);
         target.validate()?;
         self.run(async move {
             let view = link
@@ -632,13 +691,15 @@ impl MobileCore {
     }
 
     /// The released projects this project may select.
+    #[uniffi::method(default(instance_id = None))]
     pub fn project_memory_sources_on_link(
         &self,
         project_key: String,
         expected_link: String,
+        instance_id: Option<String>,
     ) -> Result<Vec<MobileProjectMemorySource>, MobileError> {
         let link = self.project_memory_link(&expected_link)?;
-        let target = target(project_key);
+        let target = target(project_key, assistant(instance_id)?);
         target.validate()?;
         self.run(async move {
             let reply = link
@@ -649,25 +710,31 @@ impl MobileCore {
         })
     }
 
+    #[uniffi::method(default(instance_id = None))]
     pub fn project_create_on_link(
         &self,
         project: MobileNewProject,
         expected_link: String,
+        instance_id: Option<String>,
     ) -> Result<MobileProjectCreateOutcome, MobileError> {
         let link = self.project_memory_link(&expected_link)?;
-        self.create_project_once(link, create_params(project)?)
+        self.create_project_once(link, create_params_for(project, instance_id)?)
     }
 
+    #[uniffi::method(default(instance_id = None))]
     pub fn project_memory_update_on_link(
         &self,
         edit: MobileProjectMemoryEdit,
         expected_link: String,
+        instance_id: Option<String>,
     ) -> Result<MobileProjectMemoryOutcome, MobileError> {
         let link = self.project_memory_link(&expected_link)?;
-        self.change_project_memory_once(link, MemoryChange::Update(update_params(edit)?))
+        let instance_id = assistant(instance_id)?;
+        let change = MemoryChange::Update(update_params(edit)?).for_assistant(instance_id);
+        self.change_project_memory_once(link, change)
     }
 
-    /// Answers for a locked folder where it belongs.
+    /// Answers for a locked folder where it belongs, for all assistants.
     pub fn project_memory_relink_on_link(
         &self,
         project_key: String,
@@ -682,6 +749,8 @@ impl MobileCore {
     }
 
     /// Deletes the project's own memory. Its chats stay.
+    #[uniffi::method(default(instance_id = None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn project_memory_delete_on_link(
         &self,
         project_key: String,
@@ -690,10 +759,13 @@ impl MobileCore {
         expected_revision: u64,
         name: String,
         expected_link: String,
+        instance_id: Option<String>,
     ) -> Result<MobileProjectMemoryOutcome, MobileError> {
         let link = self.project_memory_link(&expected_link)?;
+        let instance_id = assistant(instance_id)?;
         let params = delete_params(project_key, &project_id, &part_id, expected_revision, name)?;
-        self.change_project_memory_once(link, MemoryChange::Delete(params))
+        let change = MemoryChange::Delete(params).for_assistant(instance_id);
+        self.change_project_memory_once(link, change)
     }
 
     /// Only after the owner tapped on the shown effect.
@@ -788,3 +860,128 @@ impl MobileCore {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod assistant_tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn project_id() -> String {
+        "a".repeat(32)
+    }
+
+    fn part_id() -> String {
+        "b".repeat(64)
+    }
+
+    fn isolated() -> MobileNewProject {
+        MobileNewProject {
+            request_id: "tap-1".into(),
+            name: "Garden".into(),
+            isolated: true,
+            read_general: false,
+            read_projects: false,
+            released: false,
+        }
+    }
+
+    fn update() -> Result<MemoryChange, MobileError> {
+        let edit = MobileProjectMemoryEdit {
+            project_key: "key".into(),
+            project_id: Some(project_id()),
+            expected_revision: 3,
+            read_general: Some(true),
+            include_unknown_origin: None,
+            read_projects: None,
+            released: None,
+            sources: None,
+        };
+        Ok(MemoryChange::Update(update_params(edit)?))
+    }
+
+    fn delete() -> Result<MemoryChange, MobileError> {
+        let params = delete_params("key".into(), &project_id(), &part_id(), 3, "Garden".into())?;
+        Ok(MemoryChange::Delete(params))
+    }
+
+    fn named(change: &MemoryChange) -> Option<&str> {
+        match change {
+            MemoryChange::Update(params) => params.target.instance_id.as_ref(),
+            MemoryChange::Delete(params) => params.target.instance_id.as_ref(),
+            MemoryChange::Relink(_) => None,
+        }
+        .map(AssistantInstanceId::as_str)
+    }
+
+    #[test]
+    fn an_invalid_assistant_is_never_the_own_one() -> TestResult {
+        assert!(assistant(None)?.is_none());
+        let known = assistant(Some("assistant-1".into()))?.ok_or("assistant missing")?;
+        assert_eq!(known.as_str(), "assistant-1");
+        for wrong in ["", "a b"] {
+            assert!(assistant(Some(wrong.into())).is_err());
+            assert!(create_params_for(isolated(), Some(wrong.into())).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_project_belongs_to_the_named_assistant() -> TestResult {
+        let own = create_params_for(isolated(), None)?;
+        assert!(own.instance_id.is_none() && own == create_params(isolated())?);
+        let hosted = create_params_for(isolated(), Some("assistant-1".into()))?;
+        assert!(!hosted.read_general && !hosted.read_projects && !hosted.released);
+        assert!(
+            hosted
+                == wire::ProjectCreateParams {
+                    instance_id: assistant(Some("assistant-1".into()))?,
+                    ..own
+                }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_keeps_its_assistant_through_the_confirmation() -> TestResult {
+        let token = wire::ProjectConfirmation::parse(&"c".repeat(64))?;
+        for change in [update, delete] {
+            assert!(named(&change()?.for_assistant(None)).is_none());
+            let hosted = change()?.for_assistant(assistant(Some("assistant-1".into()))?);
+            assert_eq!(named(&hosted), Some("assistant-1"));
+            let confirmed = hosted.confirmed(token.clone());
+            assert_eq!(named(&confirmed), Some("assistant-1"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_relink_names_no_assistant() -> TestResult {
+        let decision = MobileProjectFolderDecision::Moved;
+        let params = relink_params("key".into(), &project_id(), 3, decision)?;
+        let change = MemoryChange::Relink(params.clone())
+            .for_assistant(assistant(Some("assistant-1".into()))?);
+        assert!(matches!(change, MemoryChange::Relink(same) if same == params));
+        Ok(())
+    }
+
+    #[test]
+    fn a_badge_names_only_the_project_itself_and_never_in_debug() -> TestResult {
+        let badge = |part_id| -> Result<MobileProjectMemoryBadge, PortError> {
+            Ok(wire::ProjectMemoryBadge {
+                state: wire::ProjectMemoryState::Locked,
+                project_id: Some(wire::ProjectId::parse(&project_id())?),
+                part_id,
+                settings: None,
+                learned_in: None,
+            }
+            .into())
+        };
+        assert!(badge(None)?.project_id.is_none());
+        let project = badge(Some(wire::PartId::parse(&part_id())?))?;
+        assert_eq!(project.project_id, Some(project_id()));
+        let text = format!("{project:?}");
+        assert!(text.contains("Locked") && !text.contains(&project_id()));
+        Ok(())
+    }
+}

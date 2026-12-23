@@ -545,6 +545,160 @@ impl AssistantSetupSteps {
     }
 }
 
+/// The most rows of further checks one observation may carry.
+pub const MAX_ASSISTANT_SETUP_HEALTH_ROWS: usize = 7;
+
+/// The further checks of a schedule which the owner approved for them.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantSetupHealthCheck {
+    GatewayService,
+    LocalListener,
+    Update,
+    AccessExpiry,
+    OnionIdentity,
+    Configuration,
+    SetupSteps,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantSetupHealthState {
+    Pass,
+    Warn,
+    Fail,
+    /// Could not be checked. Never shown as a pass.
+    Unknown,
+    /// Does not exist on that computer, which is no finding.
+    Absent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantSetupHealthReason {
+    Running,
+    Stopped,
+    NotInstalled,
+    ForeignService,
+    Listening,
+    NotListening,
+    NotConfigured,
+    UpToDate,
+    UpdateAvailable,
+    UpdateDismissed,
+    NotChecked,
+    Stale,
+    OtherChannel,
+    CheckFailed,
+    NoExpiry,
+    NotSoon,
+    ExpiresSoon,
+    Ready,
+    Managed,
+    Incomplete,
+    Unchanged,
+    Drifted,
+    NoPlan,
+    Settled,
+    StepRunning,
+    StepFailed,
+    StepUncertain,
+    Unreadable,
+}
+
+/// The earliest end of an access as a range. The time itself is never sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantSetupExpiry {
+    Days30,
+    Days7,
+    Day1,
+}
+
+/// The one read-only next step of a finding for the operator of that
+/// computer. Derived and never sent. No client runs it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssistantSetupHealthAction {
+    GatewayStatus,
+    UpdateCheck,
+    DeviceList,
+    SetupStatus,
+    SetupProgress,
+}
+
+/// One redacted row. It has no name, path, address or time.
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantSetupHealthRow {
+    pub check: AssistantSetupHealthCheck,
+    pub state: AssistantSetupHealthState,
+    pub reason: AssistantSetupHealthReason,
+}
+
+impl AssistantSetupHealthRow {
+    /// None where nothing was found.
+    #[must_use]
+    pub fn next_action(self) -> Option<AssistantSetupHealthAction> {
+        use AssistantSetupHealthAction as Action;
+        use AssistantSetupHealthCheck as Check;
+        match self.state {
+            AssistantSetupHealthState::Pass
+            | AssistantSetupHealthState::Unknown
+            | AssistantSetupHealthState::Absent => None,
+            AssistantSetupHealthState::Warn | AssistantSetupHealthState::Fail => {
+                Some(match self.check {
+                    Check::GatewayService | Check::LocalListener => Action::GatewayStatus,
+                    Check::Update => Action::UpdateCheck,
+                    Check::AccessExpiry => Action::DeviceList,
+                    Check::Configuration => Action::SetupStatus,
+                    Check::OnionIdentity | Check::SetupSteps => Action::SetupProgress,
+                })
+            }
+        }
+    }
+}
+
+/// The further checks of one observation, sent only after the steps feature
+/// was acknowledged.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantSetupExtendedHealth {
+    pub rows: Vec<AssistantSetupHealthRow>,
+    /// Set exactly while an access ends soon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_within: Option<AssistantSetupExpiry>,
+    /// Set exactly while a newer version is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+}
+
+impl AssistantSetupExtendedHealth {
+    fn valid(&self) -> bool {
+        let mut seen = HashSet::new();
+        let warns = |check, reason: Option<AssistantSetupHealthReason>| {
+            self.rows.iter().any(|row| {
+                row.check == check
+                    && row.state == AssistantSetupHealthState::Warn
+                    && reason.is_none_or(|reason| row.reason == reason)
+            })
+        };
+        (1..=MAX_ASSISTANT_SETUP_HEALTH_ROWS).contains(&self.rows.len())
+            && self.rows.iter().all(|row| seen.insert(row.check))
+            && self.expires_within.is_some() == warns(AssistantSetupHealthCheck::AccessExpiry, None)
+            && self.latest_version.is_some()
+                == warns(
+                    AssistantSetupHealthCheck::Update,
+                    Some(AssistantSetupHealthReason::UpdateAvailable),
+                )
+            && self.latest_version.as_deref().is_none_or(|version| {
+                (1..=64).contains(&version.len())
+                    && version
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte))
+            })
+    }
+}
+
 /// A completed local observation. None of the flags implies a live network
 /// connection, access to credentials, or authority to make changes.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -556,6 +710,10 @@ pub struct AssistantSetupHealth {
     pub local_storage_ready: bool,
     pub configured_model_available: bool,
     pub configured_uia_installed: bool,
+    /// Only for a schedule with the further checks and a peer with the steps
+    /// feature. Absent means not checked or not sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended: Option<AssistantSetupExtendedHealth>,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -606,6 +764,10 @@ impl AssistantSetupReply {
                     || handoff.health.as_ref().is_some_and(|health| {
                         health.observed_at < handoff.handed_off_at
                             || health.observed_at > self.checked_at
+                            || health
+                                .extended
+                                .as_ref()
+                                .is_some_and(|extended| !request.include_steps || !extended.valid())
                     })
                     || handoff.steps.as_ref().is_some_and(|steps| {
                         !request.include_steps || !steps.valid(self.checked_at)
@@ -933,9 +1095,164 @@ mod tests {
                 )
             })
             .collect();
-        let bytes = serde_json::to_vec(&offering(&request, proposal, Some(plan(rows)))?)?;
+        let mut reply = offering(&request, proposal, Some(plan(rows)))?;
+        if let Some(handoff) = &mut reply.handoff {
+            handoff.health = Some(health(Some(extended())));
+        }
+        let bytes = serde_json::to_vec(&reply)?;
         assert!(bytes.len() < crate::channel::MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES);
         Ok(())
+    }
+
+    const CHECKS: [AssistantSetupHealthCheck; 7] = {
+        use AssistantSetupHealthCheck::*;
+        [
+            GatewayService,
+            LocalListener,
+            Update,
+            AccessExpiry,
+            OnionIdentity,
+            Configuration,
+            SetupSteps,
+        ]
+    };
+
+    /// Every check with its longest reason and both optional values.
+    fn extended() -> AssistantSetupExtendedHealth {
+        use AssistantSetupHealthReason as Reason;
+        use AssistantSetupHealthState as State;
+        AssistantSetupExtendedHealth {
+            rows: CHECKS
+                .into_iter()
+                .map(|check| {
+                    let (state, reason) = match check {
+                        AssistantSetupHealthCheck::Update => (State::Warn, Reason::UpdateAvailable),
+                        AssistantSetupHealthCheck::AccessExpiry => {
+                            (State::Warn, Reason::ExpiresSoon)
+                        }
+                        _ => (State::Unknown, Reason::UpdateDismissed),
+                    };
+                    AssistantSetupHealthRow {
+                        check,
+                        state,
+                        reason,
+                    }
+                })
+                .collect(),
+            expires_within: Some(AssistantSetupExpiry::Days30),
+            latest_version: Some("1".repeat(64)),
+        }
+    }
+
+    fn health(extended: Option<AssistantSetupExtendedHealth>) -> AssistantSetupHealth {
+        AssistantSetupHealth {
+            observed_at: Timestamp::UNIX_EPOCH,
+            local_configuration_valid: false,
+            auth_file_private: false,
+            local_storage_ready: false,
+            configured_model_available: false,
+            configured_uia_installed: false,
+            extended,
+        }
+    }
+
+    #[test]
+    fn older_health_keeps_its_form_and_further_checks_have_one_exact_form() -> TestResult {
+        let raw = json!({
+            "observed_at":"1970-01-01T00:00:00Z", "local_configuration_valid":false,
+            "auth_file_private":false, "local_storage_ready":false,
+            "configured_model_available":false, "configured_uia_installed":false,
+        });
+        let parsed: AssistantSetupHealth = serde_json::from_value(raw.clone())?;
+        assert!(parsed == health(None));
+        assert_eq!(serde_json::to_value(&parsed)?, raw);
+
+        let raw = json!({
+            "rows":[
+                {"check":"gateway_service", "state":"fail", "reason":"stopped"},
+                {"check":"update", "state":"warn", "reason":"update_available"},
+                {"check":"access_expiry", "state":"warn", "reason":"expires_soon"},
+            ],
+            "expires_within":"days7", "latest_version":"1.2.3",
+        });
+        let parsed: AssistantSetupExtendedHealth = serde_json::from_value(raw.clone())?;
+        assert!(parsed.valid());
+        assert_eq!(serde_json::to_value(&parsed)?, raw);
+        for field in ["path", "device", "expires_at", "address"] {
+            let mut named = raw.clone();
+            named[field] = json!("private");
+            assert!(serde_json::from_value::<AssistantSetupExtendedHealth>(named).is_err());
+            let mut named = raw.clone();
+            named["rows"][0][field] = json!("private");
+            assert!(serde_json::from_value::<AssistantSetupExtendedHealth>(named).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn further_checks_need_the_steps_feature_and_stay_consistent() -> TestResult {
+        let mut request: AssistantSetupRequest = serde_json::from_value(request())?;
+        request.include_proposal = true;
+        let base = offering(&request, proposals().remove(0), None)?;
+        let reply = |extended| {
+            let mut reply = base.clone();
+            if let Some(handoff) = &mut reply.handoff {
+                handoff.health = Some(health(Some(extended)));
+            }
+            reply
+        };
+        assert!(reply(extended()).validate_for(&request).is_err());
+        request.include_steps = true;
+        reply(extended()).validate_for(&request)?;
+
+        let edits: [fn(&mut AssistantSetupExtendedHealth); 9] = [
+            |value| value.rows.clear(),
+            |value| value.rows[0].check = AssistantSetupHealthCheck::SetupSteps,
+            |value| value.rows.push(value.rows[0]),
+            |value| value.expires_within = None,
+            |value| value.latest_version = None,
+            |value| value.latest_version = Some(String::new()),
+            |value| value.latest_version = Some("1.2 /etc".into()),
+            |value| value.latest_version = Some("1".repeat(65)),
+            |value| value.rows[2].reason = AssistantSetupHealthReason::NotChecked,
+        ];
+        for (index, edit) in edits.into_iter().enumerate() {
+            let mut value = extended();
+            edit(&mut value);
+            assert!(reply(value).validate_for(&request).is_err(), "{index}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_finding_has_a_next_step() {
+        use AssistantSetupHealthAction as Action;
+        use AssistantSetupHealthState as State;
+        let actions = [
+            Action::GatewayStatus,
+            Action::GatewayStatus,
+            Action::UpdateCheck,
+            Action::DeviceList,
+            Action::SetupProgress,
+            Action::SetupStatus,
+            Action::SetupProgress,
+        ];
+        for (check, action) in CHECKS.into_iter().zip(actions) {
+            for (state, expected) in [
+                (State::Pass, None),
+                (State::Unknown, None),
+                (State::Absent, None),
+                (State::Warn, Some(action)),
+                (State::Fail, Some(action)),
+            ] {
+                let row = AssistantSetupHealthRow {
+                    check,
+                    state,
+                    reason: AssistantSetupHealthReason::Unreadable,
+                };
+                assert_eq!(row.next_action(), expected);
+            }
+        }
     }
 
     #[test]

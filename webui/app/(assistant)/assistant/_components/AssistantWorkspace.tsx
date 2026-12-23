@@ -13,6 +13,7 @@ import { ManagementPanel } from "./ManagementPanel";
 import { RecallChoice } from "./MemoryPanel";
 import { DocumentDraft } from "./DocumentDraft";
 import { maxRecallFacts, recallPrefix, recallPrefixBytes, sameRecallFact, type RecallFact } from "@/lib/assistantManagement";
+import { emptySetupQuestion } from "@/lib/assistantEvidence";
 import { noteText } from "@/lib/assistantNotebook";
 import { NotebookPanel } from "./NotebookPanel";
 import { IncidentEvidence } from "./Evidence";
@@ -85,7 +86,7 @@ function choiceName(rows: typeof purposes, value: string) {
 }
 
 function appliedTurn(turn: { purposes: readonly string[]; restriction?: string | null }) {
-  const names = turn.purposes.map(word => choiceName(purposes, word)).join(", ");
+  const names = turn.purposes.map(word => word === "setup" ? "Einrichtung" : choiceName(purposes, word)).join(", ");
   return turn.restriction ? names + " · " + choiceName(restrictions, turn.restriction) : names;
 }
 
@@ -163,6 +164,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   const [purpose, setPurpose] = useConversationState(conversation, "");
   const [restriction, setRestriction] = useConversationState(conversation, "");
   const composer = useConversationState(conversation, { text: "", literal: false });
+  const [draft, setDraft] = composer;
   const underway = useRef<Message | undefined>(undefined);
   // A bridge may name an outcome this page does not list yet.
   const notice: string | undefined = state.notice;
@@ -197,6 +199,11 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   }
   function submit(text: string) {
     if (!history) return;
+    if (emptySetupQuestion(text)) {
+      setRefused(undefined);
+      setHeld(text);
+      return;
+    }
     if (facts.length && text.trimStart().startsWith("/")) {
       setRefused(undefined);
       setHeld(text);
@@ -279,7 +286,11 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
           {session.restored && <p>Ein verschlüsselter Prüfbeleg wurde gefunden. Du kannst nur den Empfang prüfen.</p>}
           <button disabled={disabled} onClick={() => void run({ action: "receipt", restart: false })}>Empfang prüfen</button>
         </aside>}
-        {tab === "preferences" && <Preferences session={session} state={state} busy={disabled} run={run} />}
+        {tab === "preferences" && <Preferences session={session} state={state} busy={disabled} run={run}
+          ask={named || !caps.includes("send_message") ? undefined : { draft: draft.text, take: text => {
+            setDraft(former => ({ ...former, text }));
+            show("chat");
+          } }} />}
         {tab === "manage" && <RecallChoice.Provider value={caps.includes("send_message") ? { facts, toggle } : undefined}>
           <ManagementPanel view={state.management} host={session.host}
             busy={disabled} pending={session.pending} run={run} dismiss={discardReview}
@@ -348,7 +359,8 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
               </li>)}</ul>
             </aside>}
             {ended && <p role="status">Die Auswahl der Einträge ist abgelaufen. Wähle sie erneut aus.</p>}
-            {held !== undefined && <p role="alert">Entferne zuerst die Einträge, wenn du einen Befehl mit / senden möchtest.</p>}
+            {held !== undefined && <p role="alert">{emptySetupQuestion(held) ? "Schreibe deine Frage hinter /setup."
+              : "Entferne zuerst die Einträge, wenn du einen Befehl mit / senden möchtest."}</p>}
             {refused && <aside>
               <p role="alert">{refusedFile !== undefined && <><bdi>{refusedFile}</bdi>: </>}{refused.reason
                 ? refused.reason + " Es wurde nichts gesendet." : notices[refused.notice]}</p>

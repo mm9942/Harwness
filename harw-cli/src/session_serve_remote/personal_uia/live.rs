@@ -999,7 +999,9 @@ const fn supported_purpose(purpose: AssistantTurnPurpose) -> Option<PersonalTurn
         | AssistantTurnPurpose::Execute
         | AssistantTurnPurpose::FollowUp
         | AssistantTurnPurpose::Reflect
-        | AssistantTurnPurpose::Report => None,
+        | AssistantTurnPurpose::Report
+        // Only the text of the message opens a setup question.
+        | AssistantTurnPurpose::Setup => None,
     }
 }
 
@@ -1009,7 +1011,11 @@ fn first_word(text: &str) -> &str {
 }
 
 fn names_purpose(text: &str) -> bool {
-    first_word(text) == "/persona" || names_recall(text)
+    first_word(text) == "/persona" || names_recall(text) || asks_setup(text)
+}
+
+fn asks_setup(text: &str) -> bool {
+    crate::personal_uia_persona::setup_question(text).is_some()
 }
 
 /// Whether a message opens with a directive that names general memories.
@@ -1022,7 +1028,8 @@ pub(super) fn names_recall(text: &str) -> bool {
 
 /// Guidance for one message. `primary` alone binds the approvals. Clients write
 /// `/recall-spaces` themselves for attached memories, so a requested purpose
-/// goes along there. Every other directive speaks for itself.
+/// goes along there. A setup question is named only to a peer that knows it.
+/// Every other directive speaks for itself.
 pub(super) fn turn_context(
     text: &str,
     primary: PersonalTurnPurpose,
@@ -1030,7 +1037,8 @@ pub(super) fn turn_context(
     defaults: TurnDefaults,
     restriction: Option<AssistantTurnRestriction>,
 ) -> PersonalTurnContext {
-    let asked: &[AssistantTurnPurpose] = if first_word(text) == "/recall-spaces" {
+    let asked: &[AssistantTurnPurpose] = if first_word(text) == "/recall-spaces" || asks_setup(text)
+    {
         requested
     } else if names_purpose(text) {
         &[]

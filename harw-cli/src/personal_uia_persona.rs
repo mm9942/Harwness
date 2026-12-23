@@ -80,14 +80,27 @@ pub(crate) fn disclosure_digest(revision: u64, projection: ContentDigest) -> Con
     ContentDigest::of(&bytes)
 }
 
-/// Only a leading Persona selection can change the trusted conversation
-/// purpose. Quoted options and all fact selectors stay ordinary conversation.
+/// Only a leading Persona selection or setup question can change the trusted
+/// conversation purpose. Quoted options and all fact selectors stay ordinary conversation.
 pub(crate) fn purpose(text: &str) -> PersonalTurnPurpose {
     checked_purpose(text).unwrap_or(PersonalTurnPurpose::Converse)
 }
 
+/// The question of a message that opens with `/setup`. The bare word, a longer
+/// one and a quoted one stay ordinary conversation.
+pub(crate) fn setup_question(text: &str) -> Option<&str> {
+    let question = text
+        .strip_prefix("/setup")?
+        .strip_prefix(char::is_whitespace)?
+        .trim();
+    (!question.is_empty()).then_some(question)
+}
+
 pub(crate) fn checked_purpose(text: &str) -> Option<PersonalTurnPurpose> {
     use PersonalTurnPurpose::*;
+    if setup_question(text).is_some() {
+        return Some(Setup);
+    }
     let Some(rest) = text.strip_prefix("/persona --purpose=") else {
         return Some(Converse);
     };
@@ -119,6 +132,7 @@ pub(crate) fn purpose_disclosure_digest(
         PersonalTurnPurpose::ExploreIdea => 2,
         PersonalTurnPurpose::Draft => 3,
         PersonalTurnPurpose::Plan => 4,
+        PersonalTurnPurpose::Setup => 5,
     };
     let mut bytes = b"harw.personal-uia.persona-purpose/v1\0".to_vec();
     bytes.push(tag);
@@ -730,6 +744,53 @@ mod tests {
         assert!(disclosure_digest(0, content) == content);
         assert!(disclosure_digest(1, content) != disclosure_digest(2, content));
         assert!(disclosure_digest(2, content) != disclosure_digest(0, content));
+    }
+
+    #[test]
+    fn only_a_leading_setup_question_selects_the_setup_purpose() {
+        use PersonalTurnPurpose::{Converse, Draft, Setup};
+        for (text, question) in [
+            ("/setup why is it offline?", "why is it offline?"),
+            ("/setup  \n which memory? ", "which memory?"),
+            ("/setup\twhat is missing?", "what is missing?"),
+        ] {
+            assert_eq!(setup_question(text), Some(question), "{text}");
+            assert_eq!(checked_purpose(text), Some(Setup), "{text}");
+            assert_eq!(purpose(text), Setup, "{text}");
+        }
+        for text in [
+            "/setup",
+            "/setup ",
+            "/setup \n\t",
+            "/setups why?",
+            "/setup-why?",
+            "/Setup why?",
+            " /setup why?",
+            "\"/setup why?\"",
+            "what does /setup why? do",
+        ] {
+            assert_eq!(setup_question(text), None, "{text}");
+            assert_eq!(checked_purpose(text), Some(Converse), "{text}");
+        }
+        assert_eq!(checked_purpose("/persona --purpose=setup why?"), None);
+        assert_eq!(
+            checked_purpose("/persona --purpose=draft /setup why?"),
+            Some(Draft)
+        );
+        assert_eq!(
+            checked_purpose("/recall-spaces a:b /setup why?"),
+            Some(Converse)
+        );
+    }
+
+    #[test]
+    fn a_setup_question_has_its_own_persona_digest() {
+        use PersonalTurnPurpose::{Converse, Draft, Explain, ExploreIdea, Plan, Setup};
+        let projection = ContentDigest::of(b"the same effective data");
+        let digest = |purpose| purpose_disclosure_digest(purpose, 3, projection);
+        for other in [Converse, Explain, ExploreIdea, Draft, Plan] {
+            assert!(digest(Setup) != digest(other));
+        }
     }
 
     #[test]

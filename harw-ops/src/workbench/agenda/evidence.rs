@@ -379,6 +379,178 @@ pub struct SetupHealth {
     pub configured_model_available: bool,
     pub configured_uia_installed: bool,
     pub configuration_revision: ContentDigest,
+    /// Only for a schedule approved with a [`SetupScope`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended: Option<ExtendedHealth>,
+}
+
+/// The separately approved extension of a recurring setup check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupScope {
+    /// The configuration revision the owner approved. Drift is a difference
+    /// from it, not from the last run.
+    pub baseline: ContentDigest,
+    /// One request without credentials per run. Otherwise only the stored
+    /// result of an earlier update check is read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub online_update_check: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCheck {
+    GatewayService,
+    LocalListener,
+    Update,
+    AccessExpiry,
+    OnionIdentity,
+    Configuration,
+    SetupSteps,
+}
+
+impl HealthCheck {
+    pub const ALL: [Self; 7] = [
+        Self::GatewayService,
+        Self::LocalListener,
+        Self::Update,
+        Self::AccessExpiry,
+        Self::OnionIdentity,
+        Self::Configuration,
+        Self::SetupSteps,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    Pass,
+    Warn,
+    Fail,
+    /// Could not be checked now. Never a pass.
+    Unknown,
+    /// Does not exist on this computer, which is no finding.
+    Absent,
+}
+
+impl HealthState {
+    #[must_use]
+    pub fn finding(self) -> bool {
+        matches!(self, Self::Warn | Self::Fail)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthReason {
+    Running,
+    Stopped,
+    NotInstalled,
+    ForeignService,
+    Listening,
+    NotListening,
+    NotConfigured,
+    UpToDate,
+    UpdateAvailable,
+    UpdateDismissed,
+    NotChecked,
+    Stale,
+    OtherChannel,
+    CheckFailed,
+    NoExpiry,
+    NotSoon,
+    ExpiresSoon,
+    Ready,
+    Managed,
+    Incomplete,
+    Unchanged,
+    Drifted,
+    NoPlan,
+    Settled,
+    StepRunning,
+    StepFailed,
+    StepUncertain,
+    Unreadable,
+}
+
+/// How close the earliest end of an access is. Never the time itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiryBucket {
+    Days30,
+    Days7,
+    Day1,
+}
+
+impl ExpiryBucket {
+    /// A higher rank is a nearer end.
+    #[must_use]
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Days30 => 0,
+            Self::Days7 => 1,
+            Self::Day1 => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthRow {
+    pub check: HealthCheck,
+    pub state: HealthState,
+    pub reason: HealthReason,
+}
+
+/// The additional checks of one run. No times, paths, identifiers, device
+/// names or addresses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtendedHealth {
+    pub rows: Vec<HealthRow>,
+    /// Set exactly while an access ends soon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_within: Option<ExpiryBucket>,
+    /// Set exactly while a newer version is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+}
+
+impl ExtendedHealth {
+    #[must_use]
+    pub fn row(&self, check: HealthCheck) -> Option<HealthRow> {
+        self.rows.iter().find(|row| row.check == check).copied()
+    }
+
+    /// The only form in which a version is stored.
+    #[must_use]
+    pub fn valid_version(version: &str) -> bool {
+        (1..=64).contains(&version.len())
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+    }
+
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let expires = self
+            .row(HealthCheck::AccessExpiry)
+            .is_some_and(|row| row.state == HealthState::Warn);
+        let update = self.row(HealthCheck::Update).is_some_and(|row| {
+            row.state == HealthState::Warn && row.reason == HealthReason::UpdateAvailable
+        });
+        // As many rows as checks, so none can occur twice.
+        self.rows.len() == HealthCheck::ALL.len()
+            && HealthCheck::ALL
+                .into_iter()
+                .all(|check| self.row(check).is_some())
+            && self.expires_within.is_some() == expires
+            && self.latest_version.is_some() == update
+            && self
+                .latest_version
+                .as_deref()
+                .is_none_or(Self::valid_version)
+    }
 }
 
 impl SetupHealth {
@@ -393,6 +565,70 @@ impl SetupHealth {
         } else {
             Delta::Changed
         }
+    }
+
+    /// Whether this extended run found something the owner does not know yet.
+    /// `earlier` holds the setup runs before it, oldest first. The first run
+    /// is the baseline. A check that could not be read neither reports
+    /// anything nor makes a known finding new.
+    pub(super) fn notable<'a>(&self, earlier: impl Iterator<Item = &'a Self>) -> bool {
+        let earlier: Vec<&Self> = earlier.collect();
+        let (Some(current), Some(previous)) = (&self.extended, earlier.last()) else {
+            return false;
+        };
+        let known = || earlier.iter().rev().filter_map(|run| run.extended.as_ref());
+        let finding = current.rows.iter().any(|row| {
+            let last = known()
+                .filter_map(|old| old.row(row.check))
+                .map(|old| old.state)
+                .find(|state| *state != HealthState::Unknown);
+            match last {
+                None | Some(HealthState::Pass | HealthState::Absent | HealthState::Unknown) => {
+                    row.state.finding()
+                }
+                Some(HealthState::Warn) => row.state == HealthState::Fail,
+                Some(HealthState::Fail) => false,
+            }
+        });
+        let nearer = current.expires_within.is_some_and(|now| {
+            known()
+                .find_map(|old| old.expires_within)
+                .is_some_and(|last| now.rank() > last.rank())
+        });
+        let version = current.latest_version.as_ref().is_some_and(|now| {
+            known()
+                .find_map(|old| old.latest_version.as_ref())
+                .is_none_or(|last| last != now)
+        });
+        let drift = self.drifted()
+            && earlier
+                .iter()
+                .rev()
+                .find(|run| run.drifted())
+                .is_none_or(|run| run.configuration_revision != self.configuration_revision);
+        let lost = previous
+            .flags()
+            .into_iter()
+            .zip(self.flags())
+            .any(|(before, now)| before && !now);
+        finding || nearer || version || drift || lost
+    }
+
+    fn drifted(&self) -> bool {
+        self.extended
+            .as_ref()
+            .and_then(|extended| extended.row(HealthCheck::Configuration))
+            .is_some_and(|row| row.state == HealthState::Warn)
+    }
+
+    fn flags(&self) -> [bool; 5] {
+        [
+            self.local_configuration_valid,
+            self.auth_file_private,
+            self.local_storage_ready,
+            self.configured_model_available,
+            self.configured_uia_installed,
+        ]
     }
 }
 

@@ -116,4 +116,10 @@
     <string name="uia_setup_step_action_operator">Planifiez et confirmez cette étape sur cet ordinateur.</string>
     <string name="uia_setup_step_action_reconcile">Clarifiez le résultat en suspens sur cet ordinateur. Ne relancez pas l’étape.</string>
     <string name="uia_setup_step_action_repair">Corrigez la cause sur cet ordinateur, puis vérifiez à nouveau.</string>
+    <string name="uia_setup_ask">Question sur la configuration</string>
+    <string name="uia_setup_ask_empty">Écrivez votre question après /setup.</string>
+    <string name="uia_setup_ask_kept">Votre texte commence par une autre commande ou est trop long. Il reste inchangé.</string>
+    <string name="uia_setup_ask_blocked">Ouvrez d’abord la conversation en écriture. Un texte qui commence par une autre commande ou qui est trop long reste inchangé.</string>
+    <string name="uia_setup_ask_approval">Le modèle de votre assistant ne reçoit les résultats des vérifications qu’une fois que vous l’avez autorisé pour cet appareil sur cet ordinateur avec cette commande ; d’ici là, vous ne les voyez que dans la vue de configuration.</string>
+    <string name="uia_setup_purpose">Question sur la configuration</string>
 </resources>

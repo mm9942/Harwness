@@ -72,7 +72,8 @@ fn uses_lessons(purpose: PersonalTurnPurpose) -> bool {
         PersonalTurnPurpose::Plan | PersonalTurnPurpose::Draft => true,
         PersonalTurnPurpose::Converse
         | PersonalTurnPurpose::Explain
-        | PersonalTurnPurpose::ExploreIdea => false,
+        | PersonalTurnPurpose::ExploreIdea
+        | PersonalTurnPurpose::Setup => false,
     }
 }
 
@@ -280,6 +281,7 @@ mod tests {
             (PersonalTurnPurpose::Converse, false),
             (PersonalTurnPurpose::Explain, false),
             (PersonalTurnPurpose::ExploreIdea, false),
+            (PersonalTurnPurpose::Setup, false),
         ] {
             assert_eq!(uses_lessons(purpose), used, "{purpose:?}");
         }

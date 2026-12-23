@@ -3,6 +3,7 @@ package dev.harw.mobile
 import androidx.compose.foundation.layout.size
 
 import android.os.SystemClock
+import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -45,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
@@ -227,6 +229,9 @@ private class PersonalUiaScreenState(
         conversation.cycle?.busy != true
 
     fun conversationIdle(): Boolean = selectionIdle() && conversation.historyRead == null
+
+    /** False in a project whose own memory is not certainly usable. Such a conversation can only be read. */
+    fun writable(): Boolean = personalUiaThreadWritable(threads.current)
 }
 
 // Returning from the job document picker retires the chat visit. Discovery
@@ -297,6 +302,7 @@ internal fun PersonalUiaScreen(
     }
     val context = LocalContext.current
     val threads = remember(selected) { PersonalUiaThreads() }
+    val projects = remember(selected) { PersonalUiaProjectsState() }
     val conversation = remember(selected, threads.current?.id) {
         val thread = threads.current?.id
         val instance = selected?.let { access ->
@@ -416,6 +422,13 @@ internal fun PersonalUiaScreen(
     PersonalUiaFollowUpEffect(connection, source, lifecycle, state, selected, onProtectHistory)
     PersonalUiaOfflineCopyEffect(connection, selected, conversation.history, conversation.older, threads.current)
 
+    val workspace by connection.state.collectAsState()
+    val projectVisit = workspace.overviewVisit()
+    val instance = remember(selected) { selected?.conversationOwner() }
+    val projectModel = rememberAssistantProjectModel()
+    if (projectModel != null) AssistantProjectPages(connection, projectModel, projectVisit, instance, projects)
+    PersonalUiaProjectRefreshEffect(state, projects)
+
     val presentation = selected?.presentation()
     val slots = if (source != null && selected != null && presentation != null && workOwner != null) {
         personalUiaScreenSlots(
@@ -443,7 +456,14 @@ internal fun PersonalUiaScreen(
         PersonalUiaSelectionControls(connection, source, lifecycle, state, selections, recovery.saved, outstanding)
         PersonalUiaReceiptControls(
             connection, source, lifecycle, state, outstanding, selections.selected?.cycleDocument != null, onProtectHistory,
-            onOpenThread = { id -> openThread(id?.let { PersonalUiaThread(it, null) }) },
+            onOpenThread = { id ->
+                openThread(id?.let {
+                    PersonalUiaThread(
+                        it, null,
+                        back = if (isPersonalUiaProjectThread(it)) personalUiaProjectBack(threads.current) else null,
+                    )
+                })
+            },
         )
     }
     Column(Modifier.fillMaxSize().imePadding()) {
@@ -460,6 +480,37 @@ internal fun PersonalUiaScreen(
             }
             if (presentation != null) AssistantModeBadge(AssistantMode.Persistent)
             slots?.Header()
+        }
+        if (presentation != null && selected != null && workOwner != null) {
+            val manager = projectModel?.takeIf { instance != null && it.supported(projectVisit) }
+            PersonalUiaProjectsBar(
+                selected, workOwner, projects, threads, requests.threads,
+                settled = { conversation.opened && state.conversationIdle() },
+                idle = state::conversationIdle,
+                current = {
+                    selection.access === selected && workUnlocked() &&
+                        lifecycle.currentState == Lifecycle.State.RESUMED && selected.presentation() != null
+                },
+                canSwitch = state::conversationIdle,
+                onProtect = onProtectHistory,
+                onRetire = { notice -> retirePersonalUiaVisit(connection, state, selected, workOwner, notice) },
+                onOpen = ::openThread,
+                onWritable = {
+                    // The shown page was read while nothing could be sent.
+                    if (conversation.history?.permit == null && !conversation.older) {
+                        requestPersonalUiaHistory(
+                            connection, lifecycle, state, onProtectHistory, older = false, interactive = true,
+                        )
+                    }
+                },
+                onNew = if (manager != null && instance != null) ({
+                    // Without the function nothing opens, also not the older dialog for projects.
+                    manager.startCreate(connection, projectVisit, instance) {}
+                }) else null,
+                onSettings = if (manager != null && instance != null) ({ projectId: String, label: String ->
+                    manager.openAssistantProject(connection, projectVisit, instance, projectId, label)
+                }) else null,
+            )
         }
         Column(
             Modifier.weight(1f).verticalScroll(scroll).padding(16.dp),
@@ -536,6 +587,7 @@ internal fun PersonalUiaScreen(
                     onRetire = { notice ->
                         retirePersonalUiaVisit(connection, state, selected, workOwner, notice)
                     },
+                    onAskSetup = if (threads.current == null) ({ conversation.history?.permit?.askSetup() == true }) else null,
                 )
                 slots?.Content()
             }
@@ -604,7 +656,9 @@ internal fun PersonalUiaScreen(
                     )
                 }
                 threads.notice?.let { Text(stringResource(it)) }
-                if (threads.current != null) PersonalUiaThreadNote()
+                if (isPersonalUiaProjectThread(threads.current?.id)) {
+                    Text(stringResource(R.string.uia_projects_limits), style = MaterialTheme.typography.bodySmall)
+                } else if (threads.current != null) PersonalUiaThreadNote()
                 PersonalUiaConversationControls(
                     connection, source, lifecycle, state, presentation.displayName, outstanding, onProtectHistory,
                     documentPicker, chooseDocument, workUnlocked, slots,
@@ -617,6 +671,67 @@ internal fun PersonalUiaScreen(
             PersonalUiaWritingArea(
                 connection, source, lifecycle, state, selected, outstanding, onProtectHistory, filePickers, workUnlocked,
             )
+        }
+    }
+}
+
+/** Apart from the page of the viewed connection, which can be the phone. It survives a rotation. */
+@Composable
+private fun rememberAssistantProjectModel(): ProjectMemoryModel? {
+    val activity = LocalContext.current.findVaultActivity() as? ComponentActivity
+    return remember(activity) {
+        activity?.let { ViewModelProvider(it)["assistant.projects", ProjectMemoryModel::class.java] }
+    }
+}
+
+/**
+ * New projects and memory settings of the server assistant [instance]. They stay open through a pause, so
+ * a running change keeps its one answer.
+ */
+@Composable
+private fun AssistantProjectPages(
+    connection: HarwConnection,
+    model: ProjectMemoryModel,
+    visit: OverviewVisit?,
+    instance: String?,
+    projects: PersonalUiaProjectsState,
+) {
+    val managed = model.instance
+    // A missing visit closes nothing. The page of another assistant must not stay.
+    LaunchedEffect(model, model.page != null, managed, instance, model.busy) {
+        if (instance != null && model.page != null && managed != instance && !model.busy) model.close()
+    }
+    var opened by remember(model) { mutableStateOf(false) }
+    LaunchedEffect(model, model.page != null) {
+        if (model.page != null) opened = true
+        else if (opened) {
+            opened = false
+            projects.refresh()
+        }
+    }
+    ProjectMemoryHost(
+        model = model,
+        connection = connection,
+        visit = visit,
+        // A server assistant never opens a chat of the host.
+        onOpenChat = { _, _ -> false },
+        onOpenProject = { key -> if (managed != null) model.openProject(connection, visit, key, managed) },
+        onOpenAssistantProject = { id -> managed != null && managed == instance && projects.request(id) },
+    )
+}
+
+/** The host can lock or delete a project while a message is under way. Its state is read again without a reply. */
+@Composable
+private fun PersonalUiaProjectRefreshEffect(state: PersonalUiaScreenState, projects: PersonalUiaProjectsState) {
+    LaunchedEffect(state.conversation, projects) {
+        val conversation = state.conversation
+        if (!isPersonalUiaProjectThread(conversation.thread)) return@LaunchedEffect
+        var sending = false
+        snapshotFlow { (conversation.send != null) to conversation.submitStatus }.collect { (now, status) ->
+            if (!now && (status == PersonalUiaSubmitState.RefreshRequired || (sending && status == null))) {
+                projects.refresh()
+            }
+            sending = now
         }
     }
 }
@@ -801,6 +916,8 @@ private fun openPersonalUiaThread(
     selected.thread = thread?.id
     threads.current = thread
     state.requests.threads.store(entry.slot, thread)
+    // The host keeps no pointer to a project. It stays at the conversation before.
+    if (isPersonalUiaProjectThread(thread?.id)) return
     state.scope.launch {
         fun wanted() = state.selection.access === selected && selected.thread == thread?.id
         // A failure never undoes the switch.
@@ -960,8 +1077,10 @@ private fun PersonalUiaHistoryEffect(
                 if (state.conversation.thread != null) {
                     // Says nothing about the main conversation, which opens next.
                     if (!pending.older) {
-                        state.requests.threads.store(pending.slot, null)
-                        state.selection.settingsNotice = R.string.uia_threads_open_failed
+                        val project = isPersonalUiaProjectThread(state.conversation.thread)
+                        state.requests.threads.store(pending.slot, state.threads.current?.back?.takeIf { project })
+                        state.selection.settingsNotice = if (project) R.string.uia_projects_open_failed
+                            else R.string.uia_threads_open_failed
                     }
                 } else if (pending.interactive && !pending.older) state.selection.writingRefused = true
                 connection.clearPersonalUiaNames()
@@ -1297,7 +1416,8 @@ private fun PersonalUiaFollowUpEffect(
         while (true) {
             val id = snapshotFlow {
                 followUps.next()?.id?.takeIf {
-                    state.conversationIdle() && conversation.edit == null && state.selection.access === selected
+                    state.conversationIdle() && conversation.edit == null && state.selection.access === selected &&
+                        state.writable()
                 }
             }.filterNotNull().first()
             val entry = connection.personalUiaSelections.value.selected
@@ -1306,7 +1426,7 @@ private fun PersonalUiaFollowUpEffect(
                 continue
             }
             fun mayAct() = state.conversationIdle() && conversation.edit == null && state.selection.access === selected &&
-                selected.thread == conversation.thread &&
+                selected.thread == conversation.thread && state.writable() &&
                 lifecycle.currentState == Lifecycle.State.RESUMED && connection.personalUiaSourceCurrent(source) &&
                 connection.personalUiaReceipts.value.isEmpty()
             val view = conversation.history
@@ -1634,6 +1754,8 @@ private fun PersonalUiaConversationControls(
             view.load(read, ::current, selected::historyPart)
         }
     }
+    // The host refuses everything the panels below a message could start from a project.
+    val project = isPersonalUiaProjectThread(state.conversation.thread)
     PersonalUiaHistory(
         view = view,
         name = name,
@@ -1666,7 +1788,7 @@ private fun PersonalUiaConversationControls(
                 requestPersonalUiaHistory(connection, lifecycle, state, onProtectHistory, older, interactive)
             }
         },
-        slots = slots,
+        slots = slots.takeUnless { project },
     )
     key(state.threads.current?.id) {
         PersonalUiaLiveReply(
@@ -1728,7 +1850,8 @@ private fun PersonalUiaWritingArea(
 ) {
     val view = state.conversation.history?.takeIf { it.selected(connection.personalUiaSelections.value.selectedSlot) }
     val permit = view?.permit
-    val writing = personalUiaWriting(
+    val project = isPersonalUiaProjectThread(state.conversation.thread)
+    val writing = if (!state.writable()) PersonalUiaWriting.Hidden else personalUiaWriting(
         loaded = view != null,
         outcomeOpen = outstanding != null,
         permitted = permit != null,
@@ -1740,7 +1863,8 @@ private fun PersonalUiaWritingArea(
     val followUps = conversation.followUps
     // The question from System setup only fills an empty field. It is taken once and never sent by itself.
     val setupQuestion = LocalAssistantSetupQuestion.current
-    if (permit != null && writing == PersonalUiaWriting.Ready) LaunchedEffect(permit) {
+    // A project refuses it, so there it waits for another conversation.
+    if (permit != null && writing == PersonalUiaWriting.Ready && !project) LaunchedEffect(permit) {
         val text = setupQuestion?.take(local = false)
         if (text != null && permit.draft.isEmpty() && !permit.used && !permit.invalidated) permit.draft = text
     }
@@ -1830,8 +1954,12 @@ private fun PersonalUiaWritingArea(
                     )
                 },
                 files = files,
-                picks = selected.memoryPicks,
+                // A project never reads entries of the assistant's own memory by name.
+                picks = selected.memoryPicks.takeUnless { project },
                 choice = state.requests.turnChoice(conversation.thread),
+                setupApproval = if (conversation.thread == null) {
+                    LocalSharedSetupSteps.current?.visible(source, SystemClock.elapsedRealtime())?.questionApproval
+                } else null,
             )
         }
     }
@@ -1934,7 +2062,7 @@ private fun submitPersonalUiaMessage(
 ) {
     val route = source ?: return
     val selectedEntry = connection.personalUiaSelections.value.selected ?: return
-    if (!state.conversationIdle() || state.selection.access !== expected ||
+    if (!state.conversationIdle() || !state.writable() || state.selection.access !== expected ||
         connection.personalUiaReceipts.value[selectedEntry.slot] != null || !connection.personalUiaSourceCurrent(route) ||
         lifecycle.currentState != Lifecycle.State.RESUMED
     ) return

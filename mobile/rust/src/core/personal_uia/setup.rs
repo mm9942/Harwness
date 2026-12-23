@@ -227,7 +227,17 @@ pub struct MobilePersonalUiaSetupSteps {
     /// Leads to a usable plan where there is none. Also only text.
     #[uniffi(default = None)]
     pub command: Option<String>,
+    /// How the operator lets the model see these results. Its presence means
+    /// that the host answers a question that starts with /setup. Only text.
+    #[uniffi(default = None)]
+    pub question_approval: Option<String>,
 }
+
+/// Approves the setup results for the model, for one device. The operator
+/// replaces the placeholder. The app never knows whether this was done.
+#[cfg(feature = "onion")]
+const QUESTION_APPROVAL: &str =
+    "harw uia memory --device DEVICE setup-disclosure --allow-canonical-readership";
 
 #[cfg(feature = "onion")]
 fn mobile_proposal(
@@ -341,6 +351,7 @@ fn mobile_steps(value: &harw_protocol::uia::AssistantSetupSteps) -> MobilePerson
             })
             .collect(),
         command: value.plan_command().map(str::to_owned),
+        question_approval: Some(QUESTION_APPROVAL.to_owned()),
     }
 }
 
@@ -501,6 +512,7 @@ mod tests {
             let view = mobile_steps(&plan(state, Vec::new()));
             assert_eq!((view.required_done, view.required_total), (None, None));
             assert!(view.topology.is_none() && view.steps.is_empty());
+            assert_eq!(view.question_approval.as_deref(), Some(QUESTION_APPROVAL));
         }
         let row = |id, state, reason| AssistantSetupStep {
             id,
@@ -533,11 +545,16 @@ mod tests {
             ]
         );
         assert!(view.command.is_none());
+        assert_eq!(
+            view.question_approval.as_deref(),
+            Some("harw uia memory --device DEVICE setup-disclosure --allow-canonical-readership")
+        );
         let stale = mobile_steps(&plan(
             PlanState::Stale,
             vec![row(Step::ProtectHome, State::Ready, None)],
         ));
         assert_eq!(stale.command.as_deref(), Some("harw setup cancel"));
+        assert_eq!(stale.question_approval, view.question_approval);
         assert_eq!(
             stale.steps[0].action,
             MobilePersonalUiaSetupStepAction::Wait

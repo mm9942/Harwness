@@ -288,4 +288,50 @@ fn a_calendar_rule_is_complete_and_never_mixed_with_another_repetition() {
     assert!(health(&[&quiet[..], &["--notify-changes"]].concat()));
     assert!(!health(&quiet));
     assert!(!health(&weekly));
+    assert!(health(&["--extended"]));
+    assert!(health(&["--extended", "--online-update-check"]));
+    assert!(!health(&["--online-update-check"]));
+}
+
+#[test]
+fn only_the_extended_setup_preview_names_the_further_checks() {
+    let older = setup_budget(None);
+    assert_eq!(
+        older,
+        json!({
+            "role": "local_setup_status", "network": false, "resolves_credentials": false,
+            "remote_setup_read": "five_status_flags_and_observation_time_for_this_enrollment_only",
+            "changes_configuration": false, "starts_services": false, "automatic_repair": false,
+            "checks": ["local_configuration", "private_auth_metadata", "local_storage",
+                "provider_and_uia_configuration"],
+            "missed": "coalesce_one",
+            "change_rule": "local_status_or_configuration_revision_changed",
+        })
+    );
+    for online_update_check in [false, true] {
+        let preview = setup_budget(Some(&SetupScope {
+            baseline: ContentDigest::of(b"approved"),
+            online_update_check,
+        }));
+        assert_eq!(preview["network"], online_update_check);
+        assert_eq!(preview["update_request"].is_object(), online_update_check);
+        for effect in [
+            "resolves_credentials",
+            "changes_configuration",
+            "starts_services",
+            "automatic_repair",
+        ] {
+            assert_eq!(preview[effect], false);
+        }
+        let checks = preview["checks"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(checks.len(), 11);
+        // One next step for each further check.
+        for check in &checks[4..] {
+            assert!(
+                check
+                    .as_str()
+                    .is_some_and(|check| preview["next_steps"][check].is_string())
+            );
+        }
+    }
 }

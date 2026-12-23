@@ -241,6 +241,7 @@ fn a_full_calendar_drops_only_the_oldest_settled_rows_and_their_grant_references
     health.plan.expires_at = plan.expires_at;
     health.plan.action = Action::SetupHealth {
         receipt: ContentDigest::of(b"receipt"),
+        scope: None,
         interval_seconds: 3600,
         max_runs: 2,
         notify_changes: false,

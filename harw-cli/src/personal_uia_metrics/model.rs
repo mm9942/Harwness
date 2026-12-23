@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// The newest days with a value.
 pub(super) const MAX_DAYS: usize = 14;
 /// Every purpose and the unknown one.
-const MAX_PURPOSES: usize = 12;
+const MAX_PURPOSES: usize = 13;
 /// Also holds everything above its lower bound.
 const LAST_BUCKET: u8 = 40;
 

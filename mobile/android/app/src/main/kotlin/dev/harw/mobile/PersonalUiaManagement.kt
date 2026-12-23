@@ -100,7 +100,7 @@ private class ManagementRead(val page: ManagementPage) {
 internal fun PersonalUiaManagement(
     access: PersonalUiaAccess, entry: PersonalUiaEntry, name: String, coordinator: String,
     current: () -> Boolean, idle: () -> Boolean, canChange: () -> Boolean,
-    onProtect: () -> Unit, onRetire: (Int) -> Unit,
+    onProtect: () -> Unit, onRetire: (Int) -> Unit, onAskSetup: (() -> Boolean)? = null,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val jobs = rememberCoroutineScope()
@@ -220,6 +220,7 @@ internal fun PersonalUiaManagement(
                         PersonalUiaSetup(
                             it, pending.started,
                             onRecheck = { step -> open(ManagementPage.Setup, step) }, source = entry.source,
+                            onAsk = onAskSetup?.let { ask -> { ask().also { if (it) close() } } },
                         )
                     }
                     pending.page == ManagementPage.Lifecycle && control != null && pause != null -> {

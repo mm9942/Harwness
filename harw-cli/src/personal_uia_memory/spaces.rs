@@ -62,7 +62,10 @@ use crate::{
 use super::{MemoryRecord, observation_processor, valid_fact_name, with_term};
 use model::{Identity, Namespace, State, digest, unavailable};
 
-pub(crate) use recall::{OutreachFact, SpaceSelection, outreach_fact_stands, with_outreach_fact};
+pub(crate) use recall::{
+    OutreachFact, SetupMemory, SpaceSelection, outreach_fact_stands, setup_memory,
+    with_outreach_fact,
+};
 
 #[derive(Args, Debug)]
 pub(super) struct SpaceArgs {

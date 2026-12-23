@@ -17,7 +17,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -359,10 +361,20 @@ internal fun SetupStepCards(
     }
 }
 
+/** How the operator lets the model see the check results. Whether that was done is not known here. */
+@Composable
+internal fun SetupApprovalNote(command: String) {
+    Text(stringResource(R.string.uia_setup_ask_approval), style = MaterialTheme.typography.bodySmall)
+    SelectionContainer {
+        Text(command, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
 /** Foreground single-use view. The enclosing dialog releases the whole
  * projection on pause or selection change. No continuous health assumption.
  * [onRecheck] starts one new read of the whole setup. With [source], the setup
- * page of this phone can show the same steps until the grant ends. */
+ * page of this phone can show the same steps until the grant ends. [onAsk]
+ * prepares a setup question in the open composer and returns false if it could not. */
 @Composable
 internal fun PersonalUiaSetup(
     value: MobilePersonalUiaSetup,
@@ -370,6 +382,7 @@ internal fun PersonalUiaSetup(
     onRecheck: ((MobilePersonalUiaSetupStepId) -> Unit)? = null,
     onOpen: ((SettingsRoute) -> Unit)? = null,
     source: PersonalUiaSource? = null,
+    onAsk: (() -> Boolean)? = null,
 ) {
     val expires = value.expiresAt ?: return
     val checked = value.checkedAt ?: return
@@ -407,6 +420,22 @@ internal fun PersonalUiaSetup(
     }
     // An older host or a device without this share adds nothing.
     value.steps?.let { SetupStepCards(it, onRecheck, onOpen) }
+    value.steps?.questionApproval?.let { approval ->
+        if (onAsk != null) {
+            var blocked by remember(value) { mutableStateOf(false) }
+            OutlinedButton(onClick = { blocked = !onAsk() }, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.uia_setup_ask))
+            }
+            if (blocked) {
+                Text(
+                    stringResource(R.string.uia_setup_ask_blocked),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+        }
+        SetupApprovalNote(approval)
+    }
     val health = value.health
     if (health == null) {
         Text(stringResource(R.string.uia_setup_no_health))
