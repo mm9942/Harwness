@@ -209,6 +209,14 @@ fn report(
                     .unwrap_or_default()
             )?;
         }
+        for entry in skipped {
+            let selector = match (entry.pid, entry.name.as_deref()) {
+                (Some(pid), Some(name)) => format!("{pid} ({})", visible(name)),
+                (Some(pid), None) => pid.to_string(),
+                (None, name) => visible(name.unwrap_or_default()).into_owned(),
+            };
+            writeln!(out, "{selector}: skipped, {:?}", entry.reason)?;
+        }
     }
     out.flush()?;
     Ok(())
