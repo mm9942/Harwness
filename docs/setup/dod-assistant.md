@@ -117,7 +117,7 @@ harw dod assistant --owner-device "$DEVICE" --instance "$ASSISTANT" share --acce
 
 Choose `read`, `manage` or `off`. For `read` and `manage` the device must be an Owner device with the right to approve and hold a current grant to send messages to this assistant. If that grant lasts until revoked, the access also survives a restart of Harw. If the grant has an end, the access is tied to the current start of Harw as well. A changed grant, assistant record or enrollment ends it, and you then confirm it again. `off` always works, also for an assistant that is not active.
 
-A device with `manage` also sees the available models for security assessments and can choose one with its own confirmation.
+A device with `manage` also sees the available models for security assessments and can choose one with its own confirmation. It can also choose the sources of automatic checks within the diagnostic permission and manage what was learned. The diagnostic permission itself is still given only on the server.
 
 ## Inspect one occurrence
 

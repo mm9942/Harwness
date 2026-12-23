@@ -3,7 +3,9 @@
 //! handles. Assignment ids, the sharing revision and the review token stay in
 //! this bridge. A change is previewed against a fresh read and sent once.
 //! Work on a current finding goes the same way, and after a lost answer only
-//! its state is asked for.
+//! its state is asked for. Automatic checks and learned content are read for
+//! one assignment. Each change of them is proposed and then sent once, and
+//! after a lost answer the page only reads again.
 
 use std::{
     num::NonZeroU64,
@@ -14,13 +16,22 @@ use std::{
 use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     AssignedIncident, AssistantDefenseAction as Call, AssistantDefenseAssignment as Assignment,
-    AssistantDefenseChange as Change, AssistantDefenseChoices as Choices,
+    AssistantDefenseChange as Change, AssistantDefenseCheckLimits as CheckLimits,
+    AssistantDefenseCheckSource as CheckSource, AssistantDefenseChecks as Checks,
+    AssistantDefenseChecksState as ChecksState, AssistantDefenseChoices as Choices,
+    AssistantDefenseControl as HostControl, AssistantDefenseControlKind as ControlKind,
+    AssistantDefenseDecision as Decision, AssistantDefenseDecisionUse as Use,
     AssistantDefenseDuty as Duty, AssistantDefenseEvidence as Evidence,
-    AssistantDefensePolicy as Policy, AssistantDefenseProcessor as Processor,
-    AssistantDefenseReply as Reply, AssistantDefenseResult as Outcome,
-    AssistantDefenseScope as Scope, AssistantDefenseView, AssistantDefenseWork,
-    AssistantDefenseWorkKind as Kind, AssistantInstanceId, DodError, RemoteCallErrorKind,
-    RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
+    AssistantDefenseField as Field, AssistantDefenseFieldValue as FieldValue,
+    AssistantDefenseLearnedField as Learned, AssistantDefenseLearning as Learning,
+    AssistantDefenseLesson as Lesson, AssistantDefenseMissing as Reason,
+    AssistantDefensePermittedChecks as Permitted, AssistantDefensePolicy as Policy,
+    AssistantDefenseProcessor as Processor, AssistantDefenseReply as Reply,
+    AssistantDefenseResult as Outcome, AssistantDefenseScope as Scope,
+    AssistantDefenseSuggestion as Suggestion, AssistantDefenseSuggestionState as Standing,
+    AssistantDefenseView, AssistantDefenseWork, AssistantDefenseWorkKind as Kind,
+    AssistantInstanceId, DodError, EndpointKind, RemoteCallErrorKind, RemoteConnectErrorKind,
+    RemoteConnectStage, RolloverFailure, SdkError,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -50,6 +61,9 @@ pub(in super::super) struct State {
     board: Option<Board>,
     order: Option<Order>,
     asked: Option<Asked>,
+    place: Option<Place>,
+    desk: Option<Desk>,
+    motion: Option<Motion>,
 }
 
 /// A refused function explains itself once and is hidden afterwards, until the
@@ -70,6 +84,9 @@ impl State {
         self.board = None;
         self.order = None;
         self.asked = None;
+        self.place = None;
+        self.desk = None;
+        self.motion = None;
         if self.refused == Refusal::Explained {
             self.refused = Refusal::Hidden;
         }
@@ -154,6 +171,51 @@ struct Asked {
     share: NonZeroU64,
 }
 
+/// The assignment whose checks or learned content are on display. It stays
+/// after a change, so that the same part can be read again.
+struct Place {
+    handle: String,
+    id: String,
+}
+
+/// Checks or learned content of one assignment, as they were read.
+struct Desk {
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    until: Instant,
+    /// Revision of the state. A change of what was learned moves it.
+    revision: NonZeroU64,
+    sheet: Sheet,
+}
+
+enum Sheet {
+    Checks(Box<Checks>),
+    Learning(Box<Learning>, Handles),
+}
+
+/// Random names for what the learned content lists, in the same order.
+#[derive(Default)]
+struct Handles {
+    decisions: Vec<String>,
+    answers: Vec<String>,
+    suggestions: Vec<String>,
+    /// One list for each listed field.
+    lessons: Vec<Vec<String>>,
+}
+
+/// One host preview of a control. It is sent at most once.
+struct Motion {
+    handle: String,
+    digest: blake3::Hash,
+    control: HostControl,
+    review: String,
+    review_until: Timestamp,
+    until: Instant,
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    device: bool,
+}
+
 /// Work that the effective duties allow, in the words of the browser.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,6 +253,137 @@ enum Operation {
     },
     /// How far the last sent work is. It is never sent again.
     State {},
+    /// The automatic checks of one assignment.
+    Checks {
+        assignment: String,
+    },
+    /// What was learned under one assignment.
+    Learning {
+        assignment: String,
+    },
+    /// Prepares one change of either. Nothing is stored.
+    Propose {
+        control: Control,
+    },
+    Settle {
+        review: String,
+        control: Control,
+    },
+}
+
+/// A change of the checks or of what was learned, in the words of the browser.
+/// Decisions, answers, suggestions and lessons are handles and never ids.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Control {
+    AllowChecks {
+        /// Positions in the shown diagnostic permission.
+        sources: Vec<u8>,
+        session: bool,
+        status: bool,
+        progress: bool,
+        max_queries: u32,
+        max_secs: u16,
+        budget: u16,
+        capture: bool,
+        escalate: bool,
+    },
+    WithdrawChecks {},
+    EnableField {
+        field: Field,
+    },
+    DisableField {
+        field: Field,
+    },
+    PinField {
+        field: Field,
+    },
+    UnpinField {
+        field: Field,
+    },
+    ClearField {
+        field: Field,
+    },
+    Observe {
+        decision: String,
+        field: Field,
+        value: FieldValue,
+    },
+    UseDecision {
+        decision: String,
+        usage: Use,
+    },
+    LearnAnswer {
+        answer: String,
+    },
+    AcceptLesson {
+        suggestion: String,
+        wording: Option<String>,
+    },
+    DeclineLesson {
+        suggestion: String,
+    },
+    RewordLesson {
+        lesson: String,
+        wording: Option<String>,
+    },
+    RemoveLesson {
+        lesson: String,
+    },
+}
+
+impl Control {
+    /// Only a change that takes something back works without the enrolled
+    /// device. Always the opposite of [`ControlKind::shrinks`].
+    fn needs_device(&self) -> bool {
+        match self {
+            Self::WithdrawChecks {}
+            | Self::DisableField { .. }
+            | Self::ClearField { .. }
+            | Self::RemoveLesson { .. }
+            | Self::UseDecision {
+                usage: Use::Forget, ..
+            } => false,
+            Self::AllowChecks { .. }
+            | Self::EnableField { .. }
+            | Self::PinField { .. }
+            | Self::UnpinField { .. }
+            | Self::Observe { .. }
+            | Self::UseDecision { .. }
+            | Self::LearnAnswer { .. }
+            | Self::AcceptLesson { .. }
+            | Self::DeclineLesson { .. }
+            | Self::RewordLesson { .. } => true,
+        }
+    }
+
+    /// Shown on the enrolled device next to the checksum. Names and an own
+    /// wording stay in the page.
+    fn summary(&self, end: Option<Timestamp>) -> String {
+        let end = end.map_or_else(|| "bis zum Widerruf".to_owned(), |end| format!("bis {end}"));
+        let text = match self {
+            Self::AllowChecks {
+                sources, budget, ..
+            } => format!(
+                "automatische Prüfungen erlauben: Quellen {}, höchstens {budget} in 24 Stunden · {end}",
+                sources.len()
+            ),
+            Self::WithdrawChecks {} => "automatische Prüfungen zurücknehmen".to_owned(),
+            Self::EnableField { .. } => format!("Feld für Gelerntes einschalten · {end}"),
+            Self::DisableField { .. } => "Feld für Gelerntes ausschalten".to_owned(),
+            Self::PinField { .. } => "Feld für Gelerntes festhalten".to_owned(),
+            Self::UnpinField { .. } => "Feld für Gelerntes lösen".to_owned(),
+            Self::ClearField { .. } => "Feld für Gelerntes leeren".to_owned(),
+            Self::Observe { .. } => format!("Merkmal für eine Antwort festlegen · {end}"),
+            Self::UseDecision { .. } => "Verwendung einer Entscheidung ändern".to_owned(),
+            Self::LearnAnswer { .. } => format!("aus einer eigenen Antwort lernen · {end}"),
+            Self::AcceptLesson { .. } => format!("Lehre annehmen · {end}"),
+            Self::DeclineLesson { .. } => "Vorschlag ablehnen".to_owned(),
+            Self::RewordLesson { .. } => "eigene Worte zu einer Lehre ändern".to_owned(),
+            Self::RemoveLesson { .. } => "Lehre entfernen".to_owned(),
+        };
+        format!("Serverschutz, {text}")
+    }
 }
 
 /// Work in the words of the browser. `reviewer` is a handle and never an id.
@@ -306,12 +499,16 @@ fn needs_device(operation: &Value) -> bool {
     match Operation::deserialize(operation) {
         Ok(Operation::Apply { change, .. }) => change.needs_device(),
         Ok(Operation::Start { .. }) => true,
+        Ok(Operation::Settle { control, .. }) => control.needs_device(),
         Ok(
             Operation::Open {}
             | Operation::Preview { .. }
             | Operation::Findings {}
             | Operation::Ask { .. }
-            | Operation::State {},
+            | Operation::State {}
+            | Operation::Checks { .. }
+            | Operation::Learning { .. }
+            | Operation::Propose { .. },
         )
         | Err(_) => false,
     }
@@ -335,6 +532,7 @@ async fn handle(
     // Any further step ends an earlier preview, even an unreadable one.
     let proposal = session.defense.proposal.take();
     let order = session.defense.order.take();
+    let motion = session.defense.motion.take();
     let operation: Operation = serde_json::from_value(operation).map_err(|_| Failure::Invalid)?;
     if session.chat.pending() {
         return Err(Failure::Unknown);
@@ -357,6 +555,13 @@ async fn handle(
             start_work(session, home, access, order, &review, (&finding, &work)).await
         }
         Operation::State {} => work_state(session, home).await,
+        Operation::Checks { assignment } => read(session, home, assignment, Part::Checks).await,
+        Operation::Learning { assignment } => read(session, home, assignment, Part::Learning).await,
+        Operation::Propose { control } => propose(session, home, &control).await,
+        Operation::Settle { review, control } => {
+            let motion = motion.ok_or(Failure::Review)?;
+            settle(session, home, access, motion, &review, &control).await
+        }
     }
 }
 
@@ -395,10 +600,24 @@ fn missing(error: &SdkError) -> Option<Missing> {
     }
 }
 
-/// An older host cannot read `Ask` and answers with a plain protocol error. The
-/// same error on any other call says nothing of that kind.
-fn unsupported(error: &SdkError, asking: bool) -> bool {
-    asking && matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+/// An older host cannot read these calls and answers with a plain protocol
+/// error. The same error on any other call says nothing of that kind.
+fn newer(action: &Call) -> Option<&'static str> {
+    match action {
+        Call::Ask { .. } => Some("work_unsupported"),
+        Call::Checks { .. } | Call::Learning { .. } | Call::Propose { .. } => {
+            Some("control_unsupported")
+        }
+        Call::Inspect {}
+        | Call::Preview { .. }
+        | Call::Apply { .. }
+        | Call::Start { .. }
+        | Call::Settle { .. } => None,
+    }
+}
+
+fn unsupported(error: &SdkError, newer: Option<&'static str>) -> Option<&'static str> {
+    newer.filter(|_| matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol)))
 }
 
 fn uncertain() -> Value {
@@ -433,7 +652,7 @@ async fn exchange(
         .min(start + LEASE);
     let until = limit.map_or(lease, |limit| limit.min(lease));
     let writing = action.writes();
-    let asking = matches!(action, Call::Ask { .. });
+    let newer = newer(&action);
     let current = || {
         session.source.verify().is_ok()
             && session.binding.current(home)
@@ -453,10 +672,12 @@ async fn exchange(
     let reply = match result {
         Ok(reply) => reply,
         Err(_) if writing => return Ok(Answer::Status(uncertain())),
-        Err(error) if unsupported(&error, asking) => {
-            return Ok(Answer::Status(json!({"status":"work_unsupported"})));
+        Err(error) => {
+            if let Some(status) = unsupported(&error, newer) {
+                return Ok(Answer::Status(json!({"status":status})));
+            }
+            return refused(session, error).await.map(Answer::Status);
         }
-        Err(error) => return refused(session, error).await.map(Answer::Status),
     };
     if reply.grant_revision != grant || share.is_some_and(|share| share != reply.sharing_revision) {
         return Ok(Answer::Status(if writing {
@@ -523,6 +744,8 @@ async fn open(session: &mut Session, home: &Path) -> Result<Value> {
     session.defense.visit = None;
     session.defense.board = None;
     session.defense.asked = None;
+    session.defense.place = None;
+    session.defense.desk = None;
     let (reply, start) = match exchange(session, home, None, Call::Inspect {}, None).await? {
         Answer::Reply(reply, start) => (*reply, start),
         Answer::Status(status) => return Ok(status),
@@ -870,6 +1093,8 @@ async fn findings(session: &mut Session, home: &Path) -> Result<Value> {
     session.defense.visit = None;
     session.defense.board = None;
     session.defense.asked = None;
+    session.defense.place = None;
+    session.defense.desk = None;
     let (reply, start) = match exchange(session, home, None, Call::Inspect {}, None).await? {
         Answer::Reply(reply, start) => (*reply, start),
         Answer::Status(status) => return Ok(status),
@@ -1129,6 +1354,683 @@ fn work_lost() -> Value {
     json!({"status":"work_lost"})
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Part {
+    Checks,
+    Learning,
+}
+
+/// Reads the assignment and then one part of it. Every settled change of what
+/// was learned moves the revision, so none from before is used.
+async fn read(session: &mut Session, home: &Path, assignment: String, part: Part) -> Result<Value> {
+    let grant = grant_revision(session)?;
+    let place = session.defense.place.take();
+    let visit = session.defense.visit.take();
+    session.defense.board = None;
+    session.defense.asked = None;
+    session.defense.desk = None;
+    let id = visit
+        .filter(|visit| visit.grant == grant)
+        .and_then(|visit| visit.row(&assignment).map(|row| row.id.clone()))
+        .or_else(|| {
+            place
+                .filter(|place| place.handle == assignment)
+                .map(|place| place.id)
+        });
+    let Some(id) = id else {
+        return Ok(changed());
+    };
+    session.defense.place = Some(Place {
+        handle: assignment.clone(),
+        id: id.clone(),
+    });
+    let fresh = match exchange(session, home, None, Call::Inspect {}, None).await? {
+        Answer::Reply(reply, _) => *reply,
+        Answer::Status(status) => return Ok(status),
+    };
+    let Outcome::View { view } = fresh.result else {
+        return Err(Failure::Changed);
+    };
+    if !fresh.writable {
+        return Ok(json!({"status":"control_read_only"}));
+    }
+    let Some(row) = view.assignments.iter().find(|row| row.id == id) else {
+        return Ok(changed());
+    };
+    let (share, revision) = (fresh.sharing_revision, row.revision);
+    let expected = revision;
+    let action = match part {
+        Part::Checks => Call::Checks { id, expected },
+        Part::Learning => Call::Learning { id, expected },
+    };
+    let (reply, start) = match exchange(session, home, Some(share), action, None).await? {
+        Answer::Reply(reply, start) => (*reply, start),
+        Answer::Status(status) => return Ok(status),
+    };
+    let until = deadline(session, &reply, reply.expires_at, start)?;
+    let sheet = match (part, reply.result) {
+        (Part::Checks, Outcome::Checks { checks }) => Sheet::Checks(checks),
+        (Part::Learning, Outcome::Learning { learning }) => {
+            let handles = Handles::new(&learning)?;
+            Sheet::Learning(learning, handles)
+        }
+        (_, result) => return outcome(&result),
+    };
+    let mut data = sheet.show();
+    data["assignment"] = json!(assignment);
+    data["valid_ms"] = json!(millis(until));
+    session.defense.desk = Some(Desk {
+        grant,
+        share,
+        until,
+        revision,
+        sheet,
+    });
+    Ok(data)
+}
+
+/// The host preview of exactly one change. It writes nothing.
+async fn propose(session: &mut Session, home: &Path, control: &Control) -> Result<Value> {
+    let grant = grant_revision(session)?;
+    let desk = session.defense.desk.take();
+    let place = session.defense.place.as_ref();
+    let (Some(desk), Some(place)) = (
+        desk.filter(|desk| desk.grant == grant && desk.until > Instant::now()),
+        place,
+    ) else {
+        return Ok(changed());
+    };
+    let handle = place.handle.clone();
+    let kind = desk.sheet.kind(control).ok_or(Failure::Invalid)?;
+    let host = HostControl {
+        id: place.id.clone(),
+        expected: desk.revision,
+        kind,
+    };
+    if !host.valid() {
+        return Err(Failure::Invalid);
+    }
+    let action = Call::Propose {
+        control: host.clone(),
+    };
+    let (reply, start) = match exchange(session, home, Some(desk.share), action, None).await? {
+        Answer::Reply(reply, start) => (*reply, start),
+        Answer::Status(status) => return Ok(status),
+    };
+    let (review, review_until, ends, replaces, removed) = match &reply.result {
+        Outcome::Proposed {
+            review,
+            review_until,
+            until,
+            replaces,
+            removed,
+        } => (review.clone(), *review_until, *until, *replaces, *removed),
+        Outcome::Missing { reasons } => return Ok(control_missing(reasons)),
+        result => return outcome(result),
+    };
+    let until = deadline(session, &reply, reply.expires_at.min(review_until), start)?;
+    let digest = control_proof(
+        session,
+        grant,
+        desk.share,
+        (&handle, desk.revision),
+        control,
+    )?;
+    let token = token()?;
+    let device = control.needs_device();
+    if device {
+        let label = session.selection.presentation().ok_or(Failure::Changed)?;
+        session
+            .binding
+            .reviews(
+                home,
+                vec![pairing::Review {
+                    id: token.clone(),
+                    summary: format!(
+                        "UIA {} · {} · Prüfsumme {}",
+                        label.instance.key.instance_id.as_str(),
+                        control.summary(ends),
+                        digest.to_hex()
+                    ),
+                }],
+            )
+            .map_err(|_| Failure::Review)?;
+    }
+    let data = json!({
+        "status":"control_review", "review":token, "device":device, "assignment":handle,
+        "control":control, "about":desk.sheet.about(control),
+        "until":show_ending(ends),
+        "replaces":replaces, "removed":removed,
+        "fingerprint":digest.to_hex().to_string(), "valid_ms":millis(until),
+    });
+    session.defense.motion = Some(Motion {
+        handle: token,
+        digest,
+        control: host,
+        review,
+        review_until,
+        until,
+        grant,
+        share: desk.share,
+        device,
+    });
+    session.defense.desk = Some(desk);
+    Ok(data)
+}
+
+/// Sends the proposed change once. Whatever becomes of the answer, only a new
+/// read follows.
+async fn settle(
+    session: &mut Session,
+    home: &Path,
+    access: &BrowserAccess,
+    motion: Motion,
+    review: &str,
+    control: &Control,
+) -> Result<Value> {
+    session.defense.desk = None;
+    let grant = grant_revision(session)?;
+    let place = session.defense.place.as_ref().ok_or(Failure::Review)?;
+    let shown = (place.handle.as_str(), motion.control.expected);
+    if motion.handle != review
+        || motion.grant != grant
+        || motion.device != control.needs_device()
+        || motion.digest != control_proof(session, grant, motion.share, shown, control)?
+    {
+        return Err(Failure::Review);
+    }
+    if motion.until <= Instant::now() {
+        return Err(Failure::Page);
+    }
+    if motion.device {
+        session
+            .binding
+            .authorize(home, review, access.code.as_deref().ok_or(Failure::Review)?)
+            .map_err(|_| Failure::Review)?;
+    }
+    let (share, until) = (motion.share, motion.until);
+    let answer = exchange(session, home, Some(share), motion.settle(), Some(until)).await?;
+    Ok(settled(&answer))
+}
+
+impl Motion {
+    /// Exactly the proposed control with its review. Nothing is left to send it
+    /// a second time.
+    fn settle(self) -> Call {
+        Call::Settle {
+            control: self.control,
+            review: self.review,
+            review_until: self.review_until,
+        }
+    }
+}
+
+/// Every answer that does not name the result may hide a stored change.
+fn settled(answer: &Answer) -> Value {
+    let lost = || json!({"status":"control_lost"});
+    match answer {
+        Answer::Reply(reply, _) => match &reply.result {
+            Outcome::Settled { replay } => json!({"status":"settled", "replay":replay}),
+            Outcome::Missing { reasons } => control_missing(reasons),
+            result @ (Outcome::Conflict {} | Outcome::Protected {}) => {
+                outcome(result).unwrap_or_else(|_| lost())
+            }
+            _ => lost(),
+        },
+        // A failed write has no other answer than an uncertain one.
+        Answer::Status(_) => lost(),
+    }
+}
+
+fn control_missing(reasons: &[Reason]) -> Value {
+    json!({"status":"control_missing", "reasons":reasons})
+}
+
+/// Like [`proof`], for a change of one shown assignment.
+fn control_proof(
+    session: &Session,
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    (assignment, revision): (&str, NonZeroU64),
+    control: &Control,
+) -> Result<blake3::Hash> {
+    let bytes = serde_json::to_vec(&(
+        "web/defense-control/v1",
+        &session.binding,
+        &session.selected,
+        grant,
+        share,
+        assignment,
+        revision,
+        control,
+    ))
+    .map_err(|_| Failure::Invalid)?;
+    Ok(blake3::hash(&Zeroizing::new(bytes)))
+}
+
+fn handles<T>(rows: Option<&Vec<T>>) -> Result<Vec<String>> {
+    rows.into_iter().flatten().map(|_| token()).collect()
+}
+
+/// The row behind a handle of the same list.
+fn named<'r, T>(handles: &[String], rows: Option<&'r Vec<T>>, handle: &str) -> Option<&'r T> {
+    let at = handles.iter().position(|known| known == handle)?;
+    rows?.get(at)
+}
+
+impl Handles {
+    fn new(learning: &Learning) -> Result<Self> {
+        Ok(Self {
+            decisions: handles(learning.decisions.as_ref())?,
+            answers: handles(learning.answers.as_ref())?,
+            suggestions: handles(learning.suggestions.as_ref())?,
+            lessons: learning
+                .fields
+                .iter()
+                .map(|field| handles(field.lessons.as_ref()))
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    fn decision<'l>(&self, learning: &'l Learning, handle: &str) -> Option<&'l Decision> {
+        named(&self.decisions, learning.decisions.as_ref(), handle)
+    }
+
+    fn suggestion<'l>(&self, learning: &'l Learning, handle: &str) -> Option<&'l Suggestion> {
+        named(&self.suggestions, learning.suggestions.as_ref(), handle)
+    }
+
+    fn lesson<'l>(
+        &self,
+        learning: &'l Learning,
+        handle: &str,
+    ) -> Option<(&'l Learned, &'l Lesson)> {
+        learning
+            .fields
+            .iter()
+            .zip(&self.lessons)
+            .find_map(|(field, handles)| {
+                named(handles, field.lessons.as_ref(), handle).map(|lesson| (field, lesson))
+            })
+    }
+}
+
+/// Whether the host could accept anything beside taking something back.
+fn may_add(learning: &Learning) -> bool {
+    !learning.missing.iter().any(|reason| {
+        matches!(
+            reason,
+            Reason::OtherDevice | Reason::LearnDuty | Reason::LeadingRuleOnly
+        )
+    })
+}
+
+/// A phone shares no chat state.
+fn reads_sessions(permitted: &Permitted) -> bool {
+    permitted.session
+        && permitted
+            .sources
+            .iter()
+            .any(|row| row.kind == EndpointKind::Server)
+}
+
+fn listed(learning: &Learning, field: Field) -> Option<&Learned> {
+    learning.fields.iter().find(|row| row.field == field)
+}
+
+/// A field that can take something new.
+fn open_field(learning: &Learning, field: Field) -> Option<&Learned> {
+    listed(learning, field).filter(|row| row.active && !row.pinned)
+}
+
+/// The host change for one offered control. None if the page never offered it.
+/// The host decides about it again.
+fn check_kind(checks: &Checks, control: &Control) -> Option<ControlKind> {
+    match control {
+        Control::WithdrawChecks {} => {
+            (checks.state != ChecksState::NotAllowed).then_some(ControlKind::WithdrawChecks {})
+        }
+        Control::AllowChecks {
+            sources,
+            session,
+            status,
+            progress,
+            max_queries,
+            max_secs,
+            budget,
+            capture,
+            escalate,
+        } => {
+            let permitted = checks.permitted.as_ref()?;
+            let open = checks
+                .missing
+                .iter()
+                .all(|reason| *reason == Reason::PermissionChanged);
+            let known = |position: &u8| {
+                permitted
+                    .sources
+                    .iter()
+                    .any(|row| row.position == *position)
+            };
+            let offered = open
+                && sources.iter().all(known)
+                && (!session || reads_sessions(permitted))
+                && (!status || permitted.status)
+                && (!progress || permitted.progress)
+                && (!capture || permitted.capture);
+            offered.then(|| ControlKind::AllowChecks {
+                limits: CheckLimits {
+                    permission: permitted.revision,
+                    sources: sources.clone(),
+                    session: *session,
+                    status: *status,
+                    progress: *progress,
+                    max_queries: *max_queries,
+                    max_secs: *max_secs,
+                    budget: *budget,
+                    capture: *capture,
+                    escalate: *escalate,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+fn learning_kind(learning: &Learning, handles: &Handles, control: &Control) -> Option<ControlKind> {
+    let kind =
+        match control {
+            Control::AllowChecks { .. } | Control::WithdrawChecks {} => return None,
+            Control::EnableField { field } => listed(learning, *field)
+                .is_none()
+                .then_some(ControlKind::EnableField { field: *field })?,
+            Control::DisableField { field } => listed(learning, *field)
+                .map(|row| ControlKind::DisableField { field: row.field })?,
+            Control::ClearField { field } => {
+                listed(learning, *field).map(|row| ControlKind::ClearField { field: row.field })?
+            }
+            Control::PinField { field } => open_field(learning, *field)
+                .map(|row| ControlKind::PinField { field: row.field })?,
+            Control::UnpinField { field } => listed(learning, *field)
+                .filter(|row| row.active && row.pinned)
+                .map(|row| ControlKind::UnpinField { field: row.field })?,
+            Control::Observe {
+                decision,
+                field,
+                value,
+            } => {
+                let decision = handles
+                    .decision(learning, decision)
+                    .filter(|row| row.usage != Use::Ignore)?;
+                // Without the current observations nobody knows what a new one
+                // would replace.
+                let shown = open_field(learning, *field)
+                    .filter(|row| field.accepts(*value) && !row.field.holds_lessons())?
+                    .observations
+                    .as_ref()?;
+                let current = shown.iter().find(|row| row.receipt == decision.receipt);
+                if current.is_some_and(|row| row.value == *value) {
+                    return None;
+                }
+                ControlKind::Observe {
+                    receipt: decision.receipt.clone(),
+                    field: *field,
+                    value: *value,
+                    replaces: current.map(|row| row.id.clone()),
+                }
+            }
+            Control::UseDecision { decision, usage } => handles
+                .decision(learning, decision)
+                .filter(|row| row.usage != *usage)
+                .map(|row| ControlKind::UseDecision {
+                    receipt: row.receipt.clone(),
+                    usage: *usage,
+                })?,
+            Control::LearnAnswer { answer } => {
+                named(&handles.answers, learning.answers.as_ref(), answer).map(|row| {
+                    ControlKind::LearnAnswer {
+                        receipt: row.receipt.clone(),
+                    }
+                })?
+            }
+            Control::AcceptLesson {
+                suggestion,
+                wording,
+            } => handles
+                .suggestion(learning, suggestion)
+                .filter(|row| wording.is_none() || row.state != Standing::UpdatesAccepted)
+                .map(|row| ControlKind::AcceptLesson {
+                    incident: row.lesson.incident.clone(),
+                    candidate: row.lesson.id.clone(),
+                    wording: wording.clone(),
+                })?,
+            Control::DeclineLesson { suggestion } => handles
+                .suggestion(learning, suggestion)
+                .filter(|row| row.state == Standing::Open)
+                .map(|row| ControlKind::DeclineLesson {
+                    incident: row.lesson.incident.clone(),
+                    candidate: row.lesson.id.clone(),
+                })?,
+            Control::RewordLesson { lesson, wording } => handles
+                .lesson(learning, lesson)
+                .filter(|(field, row)| {
+                    field.active && !field.pinned && (wording.is_some() || row.own_text)
+                })
+                .map(|(_, row)| ControlKind::RewordLesson {
+                    lesson: row.id.clone(),
+                    wording: wording.clone(),
+                })?,
+            Control::RemoveLesson { lesson } => {
+                handles
+                    .lesson(learning, lesson)
+                    .map(|(_, row)| ControlKind::RemoveLesson {
+                        lesson: row.id.clone(),
+                    })?
+            }
+        };
+    (kind.shrinks() || may_add(learning)).then_some(kind)
+}
+
+fn show_source(row: &CheckSource) -> Value {
+    json!({"position":row.position, "kind":row.kind, "display_name":row.display_name})
+}
+
+fn show_ending(end: Option<Timestamp>) -> Value {
+    show_end(json!({}), end.unwrap_or(Timestamp::MAX))
+}
+
+/// What a lesson says and on what it rests. Own words only as a fact.
+fn show_lesson(row: &Lesson) -> Value {
+    json!({
+        "lesson":row.lesson, "sources":row.sources, "conflicts":row.conflicts,
+        "incomplete":row.incomplete, "confidence":row.confidence, "own_text":row.own_text,
+    })
+}
+
+fn show_checks(checks: &Checks) -> Value {
+    let permitted = checks.permitted.as_ref();
+    let current = checks.current.as_ref().map(|row| {
+        let limits = &row.limits;
+        json!({
+            "limits":{
+                "sources":limits.sources, "session":limits.session, "status":limits.status,
+                "progress":limits.progress, "max_queries":limits.max_queries,
+                "max_secs":limits.max_secs, "budget":limits.budget,
+                "capture":limits.capture, "escalate":limits.escalate,
+            },
+            "end":show_ending(row.until),
+        })
+    });
+    // Positions name a source only under exactly the same permission.
+    let same = checks
+        .current
+        .as_ref()
+        .zip(permitted)
+        .is_some_and(|(row, permitted)| row.limits.permission == permitted.revision);
+    json!({
+        "status":"checks", "state":checks.state, "current":current, "same_permission":same,
+        "permitted":permitted.map(|row| json!({
+            "sources":row.sources.iter().map(show_source).collect::<Vec<_>>(),
+            "session":row.session, "status":row.status, "progress":row.progress,
+            "capture":row.capture, "end":show_ending(row.until),
+        })),
+        "started_24h":checks.started_24h, "missing":checks.missing,
+    })
+}
+
+/// `null` is unknown or not shown and never an empty list.
+fn show_learning(learning: &Learning, handles: &Handles) -> Value {
+    let decided = |receipt: &str| {
+        learning
+            .decisions
+            .iter()
+            .flatten()
+            .zip(&handles.decisions)
+            .find(|(row, _)| row.receipt == receipt)
+            .map(|(_, handle)| handle)
+    };
+    let fields: Vec<_> = learning
+        .fields
+        .iter()
+        .zip(&handles.lessons)
+        .map(|(row, lessons)| {
+            let observations = row.observations.as_ref().map(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        json!({
+                            "decision":decided(&row.receipt), "value":row.value,
+                            "decided_unix":row.decided_unix,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let lessons = row.lessons.as_ref().map(|rows| {
+                rows.iter()
+                    .zip(lessons)
+                    .map(|(row, handle)| {
+                        let mut value = show_lesson(row);
+                        value["handle"] = json!(handle);
+                        value
+                    })
+                    .collect::<Vec<_>>()
+            });
+            json!({
+                "field":row.field, "active":row.active, "pinned":row.pinned,
+                "end":show_ending(row.until), "observations":observations, "lessons":lessons,
+            })
+        })
+        .collect();
+    let decisions = learning.decisions.as_ref().map(|rows| {
+        rows.iter()
+            .zip(&handles.decisions)
+            .map(|(row, handle)| {
+                json!({
+                    "decision":handle, "answer":row.answer, "decided_unix":row.decided_unix,
+                    "usage":row.usage, "own_text":row.own_text,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let answers = learning.answers.as_ref().map(|rows| {
+        rows.iter()
+            .zip(&handles.answers)
+            .map(|(row, handle)| {
+                json!({"answer":handle, "choice":row.answer, "decided_unix":row.decided_unix})
+            })
+            .collect::<Vec<_>>()
+    });
+    let suggestions = learning.suggestions.as_ref().map(|rows| {
+        rows.iter()
+            .zip(&handles.suggestions)
+            .map(|(row, handle)| {
+                let mut value = show_lesson(&row.lesson);
+                value["suggestion"] = json!(handle);
+                value["state"] = json!(row.state);
+                value
+            })
+            .collect::<Vec<_>>()
+    });
+    json!({
+        "status":"learning", "fields":fields, "decisions":decisions, "answers":answers,
+        "suggestions":suggestions, "omitted":learning.omitted,
+        "others_hidden":learning.others_hidden, "missing":learning.missing,
+    })
+}
+
+impl Sheet {
+    fn show(&self) -> Value {
+        match self {
+            Self::Checks(checks) => show_checks(checks),
+            Self::Learning(learning, handles) => show_learning(learning, handles),
+        }
+    }
+
+    fn kind(&self, control: &Control) -> Option<ControlKind> {
+        match self {
+            Self::Checks(checks) => check_kind(checks, control),
+            Self::Learning(learning, handles) => learning_kind(learning, handles, control),
+        }
+    }
+
+    /// What the change concerns, as it was read. The page shows only this and
+    /// never its own memory.
+    fn about(&self, control: &Control) -> Value {
+        let (learning, handles) = match self {
+            Self::Learning(learning, handles) => (learning, handles),
+            Self::Checks(checks) => {
+                let Control::AllowChecks { sources, .. } = control else {
+                    return json!({});
+                };
+                let rows: Vec<_> = checks
+                    .permitted
+                    .iter()
+                    .flat_map(|permitted| &permitted.sources)
+                    .filter(|row| sources.contains(&row.position))
+                    .map(show_source)
+                    .collect();
+                return json!({"sources":rows});
+            }
+        };
+        let decided =
+            |row: &Decision| json!({"choice":row.answer, "decided_unix":row.decided_unix});
+        let about = match control {
+            Control::Observe {
+                decision, field, ..
+            } => handles.decision(learning, decision).map(|row| {
+                let previous = listed(learning, *field)
+                    .and_then(|field| field.observations.as_ref())
+                    .and_then(|rows| rows.iter().find(|shown| shown.receipt == row.receipt))
+                    .map(|shown| shown.value);
+                json!({"answer":decided(row), "previous":previous})
+            }),
+            Control::UseDecision { decision, .. } => handles
+                .decision(learning, decision)
+                .map(|row| json!({"answer":decided(row), "previous":row.usage})),
+            Control::LearnAnswer { answer } => {
+                named(&handles.answers, learning.answers.as_ref(), answer).map(
+                    |row| json!({"answer":{"choice":row.answer, "decided_unix":row.decided_unix}}),
+                )
+            }
+            Control::AcceptLesson { suggestion, .. } | Control::DeclineLesson { suggestion } => {
+                handles
+                    .suggestion(learning, suggestion)
+                    .map(|row| json!({"lesson":show_lesson(&row.lesson)}))
+            }
+            Control::RewordLesson { lesson, .. } | Control::RemoveLesson { lesson } => handles
+                .lesson(learning, lesson)
+                .map(|(_, row)| json!({"lesson":show_lesson(row)})),
+            Control::AllowChecks { .. }
+            | Control::WithdrawChecks {}
+            | Control::EnableField { .. }
+            | Control::DisableField { .. }
+            | Control::PinField { .. }
+            | Control::UnpinField { .. }
+            | Control::ClearField { .. } => None,
+        };
+        about.unwrap_or_else(|| json!({}))
+    }
+}
+
 /// Like [`proof`], for work on one shown finding.
 fn work_proof(
     session: &Session,
@@ -1225,7 +2127,7 @@ fn outcome(result: &Outcome) -> Result<Value> {
         Outcome::Conflict {} => json!({"status":"conflict"}),
         Outcome::Protected {} => json!({"status":"protected"}),
         Outcome::Work { state } => json!({"status":"work", "state":state}),
-        // Answers to requests that this page never sends.
+        // Answers that are shown elsewhere, or to requests never sent here.
         Outcome::View { .. }
         | Outcome::Review { .. }
         | Outcome::Checks { .. }
@@ -1779,17 +2681,47 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unreadable_question_means_an_older_host() {
+    fn only_an_unreadable_question_means_an_older_host() -> TestResult {
         let protocol = SdkError::RemoteCall(RemoteCallErrorKind::Protocol);
-        assert!(unsupported(&protocol, true));
-        assert!(!unsupported(&protocol, false));
+        let (id, expected) = ("cd".repeat(32), NonZeroU64::MIN);
+        let control = HostControl {
+            id: id.clone(),
+            expected,
+            kind: ControlKind::WithdrawChecks {},
+        };
+        for action in [
+            Call::Checks {
+                id: id.clone(),
+                expected,
+            },
+            Call::Learning { id, expected },
+            Call::Propose {
+                control: control.clone(),
+            },
+        ] {
+            let status = unsupported(&protocol, newer(&action));
+            assert_eq!(status, Some("control_unsupported"));
+        }
+        for action in [
+            Call::Inspect {},
+            Call::Settle {
+                control,
+                review: "cd".repeat(32),
+                review_until: Timestamp::from_second(7_060)?,
+            },
+        ] {
+            assert_eq!(unsupported(&protocol, newer(&action)), None);
+        }
+        let ask = Some("work_unsupported");
+        assert_eq!(unsupported(&protocol, ask), ask);
         for kind in [
             RemoteCallErrorKind::Transport,
             RemoteCallErrorKind::AuthorityRevoked,
             RemoteCallErrorKind::Busy,
         ] {
-            assert!(!unsupported(&SdkError::RemoteCall(kind), true));
+            assert_eq!(unsupported(&SdkError::RemoteCall(kind), ask), None);
         }
+        Ok(())
     }
 
     #[test]
@@ -1898,5 +2830,305 @@ mod tests {
         }
         let error = SdkError::RemoteCall(RemoteCallErrorKind::Transport);
         assert_eq!(missing(&error), None);
+    }
+
+    const RECEIPT: &str = "00000000-0000-4000-8000-000000000007";
+
+    fn controls() -> Vec<Value> {
+        let field = "working_style";
+        vec![
+            json!({
+                "kind":"allow_checks", "sources":[3], "session":false, "status":true,
+                "progress":false, "max_queries":4, "max_secs":45, "budget":4,
+                "capture":false, "escalate":true,
+            }),
+            json!({"kind":"withdraw_checks"}),
+            json!({"kind":"enable_field", "field":"review_focus"}),
+            json!({"kind":"disable_field", "field":field}),
+            json!({"kind":"pin_field", "field":field}),
+            json!({"kind":"unpin_field", "field":"limitation"}),
+            json!({"kind":"clear_field", "field":field}),
+            json!({
+                "kind":"observe", "decision":"decision", "field":field, "value":"evidence_first",
+            }),
+            json!({"kind":"use_decision", "decision":"decision", "usage":"pin"}),
+            json!({"kind":"use_decision", "decision":"decision", "usage":"ignore"}),
+            json!({"kind":"use_decision", "decision":"decision", "usage":"forget"}),
+            json!({"kind":"learn_answer", "answer":"answer"}),
+            json!({"kind":"accept_lesson", "suggestion":"suggestion", "wording":"Eigener Text"}),
+            json!({"kind":"accept_lesson", "suggestion":"updates", "wording":null}),
+            json!({"kind":"decline_lesson", "suggestion":"suggestion"}),
+            json!({"kind":"reword_lesson", "lesson":"lesson", "wording":null}),
+            json!({"kind":"remove_lesson", "lesson":"lesson"}),
+        ]
+    }
+
+    fn checks_sheet() -> std::result::Result<Sheet, serde_json::Error> {
+        let limits = json!({
+            "permission":11, "sources":[1], "session":true, "status":true, "progress":false,
+            "max_queries":4, "max_secs":45, "budget":4, "capture":false, "escalate":true,
+        });
+        serde_json::from_value(json!({
+            "state":"allowed", "current":{"limits":limits},
+            "permitted":{
+                "revision":7_340_021, "sources":[
+                    {"position":3, "kind":"android", "display_name":"Phone"},
+                ],
+                "session":true, "status":true, "progress":false, "capture":false,
+            },
+            "missing":["permission_changed"],
+        }))
+        .map(Sheet::Checks)
+    }
+
+    fn learning_sheet() -> std::result::Result<Sheet, serde_json::Error> {
+        let lesson = |id: &str| {
+            json!({
+                "id":id.repeat(32), "incident":"ab".repeat(32), "lesson":{"kind":"false_alarm"},
+                "sources":[{"origin":"assessment"}], "conflicts":[], "incomplete":false,
+                "confidence":"single_incident", "own_text":true,
+            })
+        };
+        let learning = serde_json::from_value(json!({
+            "fields":[
+                {
+                    "field":"working_style", "active":true, "pinned":false,
+                    "observations":[{
+                        "id":"0a".repeat(32), "value":"summary_first", "receipt":RECEIPT,
+                        "decided_unix":7_000,
+                    }],
+                },
+                {
+                    "field":"incident_lesson", "active":true, "pinned":false,
+                    "lessons":[lesson("0b")],
+                },
+                {"field":"limitation", "active":true, "pinned":true, "lessons":[]},
+            ],
+            "decisions":[{
+                "receipt":RECEIPT, "answer":"treat_normally", "decided_unix":7_000,
+                "usage":"normal", "own_text":false,
+            }],
+            "answers":[{
+                "receipt":"00000000-0000-4000-8000-000000000008", "answer":"allow_current",
+                "decided_unix":7_000,
+            }],
+            "suggestions":[
+                {"state":"open", "lesson":lesson("0c")},
+                {"state":"updates_accepted", "lesson":lesson("0d")},
+            ],
+            "omitted":0, "others_hidden":false,
+        }))?;
+        let handles = Handles {
+            decisions: vec!["decision".into()],
+            answers: vec!["answer".into()],
+            suggestions: vec!["suggestion".into(), "updates".into()],
+            lessons: vec![Vec::new(), vec!["lesson".into()], Vec::new()],
+        };
+        Ok(Sheet::Learning(learning, handles))
+    }
+
+    #[test]
+    fn controls_are_strict_and_name_no_revision() {
+        for control in controls() {
+            for operation in [
+                json!({"op":"propose", "control":control}),
+                json!({"op":"settle", "review":"r", "control":control}),
+            ] {
+                assert!(serde_json::from_value::<Operation>(operation).is_ok());
+            }
+            for (name, value) in [("permission", 1), ("expected", 1), ("replaces", 1)] {
+                let mut unknown = control.clone();
+                unknown[name] = json!(value);
+                let operation = json!({"op":"propose", "control":unknown});
+                assert!(serde_json::from_value::<Operation>(operation).is_err());
+            }
+        }
+        for operation in [
+            json!({"op":"checks"}),
+            json!({"op":"checks", "assignment":"h", "expected":1}),
+            json!({"op":"learning", "assignment":"h", "id":"x"}),
+            json!({"op":"settle", "control":{"kind":"withdraw_checks"}}),
+            json!({"op":"propose", "control":{"kind":"isolate"}}),
+            json!({"op":"propose", "control":{"kind":"enable_field", "field":"answers"}}),
+        ] {
+            assert!(serde_json::from_value::<Operation>(operation).is_err());
+        }
+        for part in ["checks", "learning"] {
+            let operation = json!({"op":part, "assignment":"h"});
+            assert!(serde_json::from_value::<Operation>(operation).is_ok());
+        }
+    }
+
+    #[test]
+    fn only_a_change_that_takes_back_works_without_the_device() -> TestResult {
+        let (checks, learning) = (checks_sheet()?, learning_sheet()?);
+        for value in controls() {
+            let control: Control = serde_json::from_value(value.clone())?;
+            let kind = checks
+                .kind(&control)
+                .or_else(|| learning.kind(&control))
+                .ok_or_else(|| format!("not offered: {value}"))?;
+            assert_eq!(control.needs_device(), !kind.shrinks(), "{value}");
+            let settle = json!({"op":"settle", "review":"r", "control":value});
+            assert_eq!(needs_device(&settle), control.needs_device());
+            assert!(!needs_device(&json!({"op":"propose", "control":value})));
+            let host = HostControl {
+                id: "cd".repeat(32),
+                expected: NonZeroU64::MIN,
+                kind,
+            };
+            assert!(host.valid(), "{value}");
+            assert!(!control.summary(None).contains("Eigener Text"));
+        }
+        for part in ["checks", "learning"] {
+            assert!(!needs_device(&json!({"op":part, "assignment":"h"})));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_id_receipt_or_revision_of_the_host_is_shown() -> TestResult {
+        for sheet in [checks_sheet()?, learning_sheet()?] {
+            let mut texts = vec![sheet.show().to_string()];
+            for value in controls() {
+                texts.push(sheet.about(&serde_json::from_value(value)?).to_string());
+            }
+            for text in texts {
+                for hidden in [
+                    RECEIPT,
+                    "00000000-0000-4000-8000-000000000008",
+                    &"ab".repeat(32),
+                    &"0a".repeat(32),
+                    &"0b".repeat(32),
+                    &"0c".repeat(32),
+                    &"0d".repeat(32),
+                    "7340021",
+                    "revision",
+                    "receipt",
+                    "incident\":",
+                ] {
+                    assert!(!text.contains(hidden), "{hidden}");
+                }
+            }
+        }
+        let shown = checks_sheet()?.show();
+        assert_eq!(shown["same_permission"], json!(false));
+        assert_eq!(shown["started_24h"], Value::Null);
+        // A list the host did not show is not an empty one.
+        let shown = learning_sheet()?.show();
+        assert_eq!(shown["fields"][0]["lessons"], Value::Null);
+        assert_eq!(shown["fields"][2]["lessons"], json!([]));
+        assert_eq!(
+            shown["fields"][0]["observations"][0]["decision"],
+            "decision"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_what_the_page_offered_can_be_proposed() -> TestResult {
+        let (checks, learning) = (checks_sheet()?, learning_sheet()?);
+        let mut refused = vec![
+            json!({"kind":"use_decision", "decision":"answer", "usage":"forget"}),
+            json!({"kind":"learn_answer", "answer":"decision"}),
+            json!({"kind":"decline_lesson", "suggestion":"lesson"}),
+            json!({"kind":"decline_lesson", "suggestion":"updates"}),
+            json!({"kind":"accept_lesson", "suggestion":"updates", "wording":"Text"}),
+            json!({"kind":"remove_lesson", "lesson":"suggestion"}),
+            json!({"kind":"remove_lesson", "lesson":"0b".repeat(32)}),
+            json!({"kind":"enable_field", "field":"working_style"}),
+            json!({"kind":"pin_field", "field":"limitation"}),
+            json!({
+                "kind":"observe", "decision":"decision", "field":"working_style",
+                "value":"summary_first",
+            }),
+        ];
+        for (name, value) in [
+            ("sources", json!([1])),
+            ("session", json!(true)),
+            ("progress", json!(true)),
+            ("capture", json!(true)),
+        ] {
+            let mut wider = controls().remove(0);
+            wider[name] = value;
+            refused.push(wider);
+        }
+        for value in refused {
+            let control: Control = serde_json::from_value(value.clone())?;
+            let found = checks.kind(&control).or_else(|| learning.kind(&control));
+            assert!(found.is_none(), "{value}");
+        }
+        let observe = json!({
+            "kind":"observe", "decision":"decision", "field":"working_style",
+            "value":"evidence_first",
+        });
+        let observe: Control = serde_json::from_value(observe)?;
+        assert!(matches!(
+            learning.kind(&observe),
+            Some(ControlKind::Observe { replaces: Some(id), .. }) if id == "0a".repeat(32)
+        ));
+        // Unknown observations cannot name what would be replaced.
+        let Sheet::Learning(mut rows, handles) = learning else {
+            return Err("sheet".into());
+        };
+        rows.fields[0].observations = None;
+        assert!(learning_kind(&rows, &handles, &observe).is_none());
+        rows.missing = vec![Reason::LearnDuty];
+        for value in controls() {
+            let control: Control = serde_json::from_value(value)?;
+            if let Some(kind) = learning_kind(&rows, &handles, &control) {
+                assert!(kind.shrinks());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_settle_repeats_the_proposal_and_leaving_the_page_forgets_it() -> TestResult {
+        let control = HostControl {
+            id: "cd".repeat(32),
+            expected: NonZeroU64::MIN.saturating_add(8),
+            kind: ControlKind::WithdrawChecks {},
+        };
+        let review_until = Timestamp::from_second(7_060)?;
+        let motion = || Motion {
+            handle: "motion-handle".into(),
+            digest: blake3::hash(b"motion"),
+            control: control.clone(),
+            review: "ef".repeat(32),
+            review_until,
+            until: Instant::now() + LEASE,
+            grant: NonZeroU64::MIN,
+            share: NonZeroU64::MIN,
+            device: false,
+        };
+        let expected = Call::Settle {
+            control: control.clone(),
+            review: "ef".repeat(32),
+            review_until,
+        };
+        assert!(motion().settle() == expected);
+        assert_eq!(
+            settled(&Answer::Status(uncertain())),
+            json!({"status":"control_lost"})
+        );
+        let mut state = State {
+            place: Some(Place {
+                handle: "handle".into(),
+                id: "cd".repeat(32),
+            }),
+            desk: Some(Desk {
+                grant: NonZeroU64::MIN,
+                share: NonZeroU64::MIN,
+                until: Instant::now() + LEASE,
+                revision: NonZeroU64::MIN,
+                sheet: checks_sheet()?,
+            }),
+            motion: Some(motion()),
+            ..State::default()
+        };
+        state.withdraw();
+        assert!(state.place.is_none() && state.desk.is_none() && state.motion.is_none());
+        Ok(())
     }
 }

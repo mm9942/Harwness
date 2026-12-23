@@ -2,25 +2,46 @@
 //! duties are two changes, and only a fresh read followed by a host preview
 //! makes one of them confirmable. Work on a finding is asked for the same way:
 //! a fresh list, a host preview and one start. After a lost answer only the
-//! state is asked for. Nothing is sent twice.
+//! state is asked for. The automatic checks and what was learned are read for
+//! one assignment, and each change of them is proposed first and then settled
+//! once with the same values. Nothing is sent twice.
 
 use std::{num::NonZeroU64, time::Instant};
 
-use harw_tui::hosted::personal::slots::{
-    Domain,
-    defense::{Action, Step, Work, duty, human, severity, title, work, work_effect, work_state},
+use harw_config::UiLanguage;
+use harw_protocol::dod::TriageAnswer;
+use harw_tui::{
+    hosted::personal::{
+        NoteEditor, OwnerEditor,
+        slots::{
+            Domain,
+            defense::{
+                self as words, Action, Entry, Input, Step, Work, duty, human, severity, title,
+                work, work_effect, work_state,
+            },
+        },
+    },
+    i18n::{tr_args_for, tr_for},
 };
 use harw_types::ImpactSeverity as Severity;
 use harwness_sdk::{
     ASSISTANT_DEFENSE_ASSIGNMENTS, AssignedIncident, AssistantDefenseAction as Call,
     AssistantDefenseAssignment as Assignment, AssistantDefenseChange as Change,
-    AssistantDefenseContact, AssistantDefenseDuty as Duty, AssistantDefenseEvidence as Evidence,
+    AssistantDefenseCheckLimits as CheckLimits, AssistantDefenseCheckSource as CheckSource,
+    AssistantDefenseChecks as Checks, AssistantDefenseChecksState as ChecksState,
+    AssistantDefenseContact, AssistantDefenseControl as Control,
+    AssistantDefenseControlKind as Motion, AssistantDefenseDecisionUse as Use,
+    AssistantDefenseDuty as Duty, AssistantDefenseEvidence as Evidence,
+    AssistantDefenseField as Field, AssistantDefenseFieldValue as Value,
+    AssistantDefenseLearnedField as Learned, AssistantDefenseLearning as Learning,
+    AssistantDefenseLesson as Lesson, AssistantDefenseLessonSource as LessonSource,
+    AssistantDefenseMissing as Reason, AssistantDefensePermittedChecks as Permitted,
     AssistantDefensePolicy as Policy, AssistantDefenseProcessor as Processor,
     AssistantDefenseReply as Reply, AssistantDefenseRequest, AssistantDefenseResult as Outcome,
-    AssistantDefenseScope as Scope, AssistantDefenseView, AssistantDefenseWork,
-    AssistantDefenseWorkKind as Kind, AssistantDefenseWorkState as Progress, AssistantInstanceId,
-    AssistantQuietHours, RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage,
-    RolloverFailure, SdkError,
+    AssistantDefenseScope as Scope, AssistantDefenseSuggestionState as Standing,
+    AssistantDefenseView, AssistantDefenseWork, AssistantDefenseWorkKind as Kind,
+    AssistantDefenseWorkState as Progress, AssistantInstanceId, AssistantQuietHours, EndpointKind,
+    RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
 };
 use jiff::Timestamp;
 use serde_json::json;
@@ -51,6 +72,19 @@ const SPANS: [Option<u32>; 4] = [None, Some(7 * DAY), Some(30 * DAY), Some(90 * 
 /// Limits of one second review.
 const REVIEW_TOKENS: [u32; 3] = [16_000, 32_000, 100_000];
 const REVIEW_SECS: [u32; 3] = [300, 900, HOUR];
+/// Limits of automatic checks.
+const CHECK_QUERIES: [u32; 6] = [1, 2, 4, 6, 8, 12];
+const CHECK_SECS: [u16; 5] = [20, 30, 45, 60, 90];
+const CHECK_BUDGETS: [u16; 6] = [1, 2, 4, 8, 12, 24];
+const VALUES: [Value; 6] = [
+    Value::Observed,
+    Value::OneOff,
+    Value::SummaryFirst,
+    Value::EvidenceFirst,
+    Value::ExplainUncertainty,
+    Value::ExplainImpact,
+];
+const USES: [Use; 4] = [Use::Normal, Use::Pin, Use::Ignore, Use::Forget];
 const DUTIES: [Duty; 10] = [
     Duty::Orient,
     Duty::Recommend,
@@ -82,8 +116,10 @@ pub(in super::super) struct State {
     /// The host has refused the function for this selection.
     refused: bool,
     page: Option<Page>,
-    /// The findings with the work on them. Only one of the two is on display.
+    /// The findings with the work on them. Only one of the three is on display.
     board: Option<Board>,
+    /// Checks or learned content of one assignment.
+    desk: Option<Desk>,
     /// Separates two pages with otherwise equal content.
     rendered: u64,
 }
@@ -206,6 +242,72 @@ enum Heard {
     NotOpen,
 }
 
+/// Checks or learned content of one assignment. Like [`Page`].
+struct Desk {
+    token: String,
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    checked: Timestamp,
+    /// None after an answer to a change. From there on it is only read again.
+    until: Option<Instant>,
+    /// Position of the assignment in the read before.
+    index: usize,
+    id: String,
+    /// Revision of the state. A change of what was learned moves it.
+    revision: NonZeroU64,
+    part: Part,
+    /// None after a sent change, because it may be outdated.
+    sheet: Option<Sheet>,
+    scene: Scene,
+    /// Exactly the changes that this page offered.
+    offers: Vec<Offered>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Part {
+    Checks,
+    Learning,
+}
+
+enum Sheet {
+    Checks(Box<Checks>),
+    Learning(Box<Learning>),
+}
+
+enum Scene {
+    Sheet,
+    Form(CheckLimits),
+    Entry(Entry),
+    Review(Box<Proposal>),
+    Told(Told),
+}
+
+/// One offered change. An own one still needs the wording of the owner.
+struct Offered {
+    motion: Motion,
+    own: bool,
+}
+
+/// One host preview of a change. It is sent at most once and with these values.
+struct Proposal {
+    control: Control,
+    /// Everything the owner confirms, as shown.
+    summary: String,
+    review: String,
+    review_until: Timestamp,
+    until: Instant,
+}
+
+/// What became of a proposed or sent change.
+enum Told {
+    Saved,
+    Before,
+    /// The change may have been stored. It is never sent again.
+    Lost,
+    /// Nothing was changed.
+    Missing(Vec<Reason>),
+}
+
 enum Refusal {
     /// The function is not installed for this device.
     NotOffered,
@@ -213,12 +315,14 @@ enum Refusal {
     NotShared,
     /// An older host does not know requested work. The rest still works.
     NoWork,
+    /// The same for automatic checks and learned content.
+    NoControl,
 }
 
 enum Answer {
     Reply(Box<Reply>, Instant),
     Refused(Refusal),
-    /// Only for a start that was already on its way.
+    /// Only for a start or a settled change that was already on its way.
     Lost,
 }
 
@@ -244,11 +348,393 @@ fn refusal(error: &SdkError) -> Option<Refusal> {
     }
 }
 
-/// An older host cannot read `Ask` and answers with a plain protocol error. The
-/// same error on any other call says nothing of that kind.
+/// An older host cannot read these calls and answers with a plain protocol
+/// error. The same error on any other call says nothing of that kind.
 fn unsupported(error: &SdkError, action: &Call) -> bool {
-    matches!(action, Call::Ask { .. })
-        && matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+    let newer = match action {
+        Call::Ask { .. } | Call::Checks { .. } | Call::Learning { .. } | Call::Propose { .. } => {
+            true
+        }
+        Call::Inspect {}
+        | Call::Preview { .. }
+        | Call::Apply { .. }
+        | Call::Start { .. }
+        | Call::Settle { .. } => false,
+    };
+    newer && matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+}
+
+/// Whether the host could accept anything beside taking something back. It
+/// decides about every other reason itself and names it.
+fn may_add(learning: &Learning) -> bool {
+    !learning.missing.iter().any(|reason| {
+        matches!(
+            reason,
+            Reason::OtherDevice | Reason::LearnDuty | Reason::LeadingRuleOnly
+        )
+    })
+}
+
+/// Entries of a field. None is unknown or not shown, never zero.
+fn held(row: &Learned) -> Option<usize> {
+    if row.field.holds_lessons() {
+        row.lessons.as_ref().map(Vec::len)
+    } else {
+        row.observations.as_ref().map(Vec::len)
+    }
+}
+
+/// The own answer behind a receipt and its time, as the server listed it.
+fn decided(learning: &Learning, receipt: &str) -> Option<(TriageAnswer, i64)> {
+    let decisions = learning
+        .decisions
+        .iter()
+        .flatten()
+        .map(|row| (row.receipt.as_str(), row.answer, row.decided_unix));
+    let answers = learning
+        .answers
+        .iter()
+        .flatten()
+        .map(|row| (row.receipt.as_str(), row.answer, row.decided_unix));
+    decisions
+        .chain(answers)
+        .find(|(known, ..)| *known == receipt)
+        .map(|(_, answer, time)| (answer, time))
+}
+
+/// The host takes no observation about an ignored decision.
+fn ignored(learning: &Learning, receipt: &str) -> bool {
+    learning
+        .decisions
+        .iter()
+        .flatten()
+        .any(|row| row.receipt == receipt && row.usage == Use::Ignore)
+}
+
+/// The shown lesson that a change names, with its position in its field.
+fn concerned<'l>(learning: &'l Learning, motion: &Motion) -> Option<(usize, &'l Lesson)> {
+    match motion {
+        Motion::AcceptLesson {
+            incident,
+            candidate,
+            ..
+        }
+        | Motion::DeclineLesson {
+            incident,
+            candidate,
+        } => learning
+            .suggestions
+            .iter()
+            .flatten()
+            .map(|row| &row.lesson)
+            .enumerate()
+            .find(|(_, row)| row.id == *candidate && row.incident == *incident),
+        Motion::RewordLesson { lesson, .. } | Motion::RemoveLesson { lesson } => learning
+            .fields
+            .iter()
+            .filter_map(|row| row.lessons.as_ref())
+            .find_map(|rows| rows.iter().enumerate().find(|(_, row)| row.id == *lesson)),
+        Motion::AllowChecks { .. }
+        | Motion::WithdrawChecks {}
+        | Motion::EnableField { .. }
+        | Motion::DisableField { .. }
+        | Motion::PinField { .. }
+        | Motion::UnpinField { .. }
+        | Motion::ClearField { .. }
+        | Motion::Observe { .. }
+        | Motion::UseDecision { .. }
+        | Motion::LearnAnswer { .. } => None,
+    }
+}
+
+/// The changes that one part of what was learned allows. The host decides
+/// about each of them again.
+fn motions(learning: &Learning, entry: Entry) -> Vec<Offered> {
+    let mut rows = Vec::new();
+    let mut add = |motion: Motion, own: bool| rows.push(Offered { motion, own });
+    match entry {
+        Entry::Field(field) => {
+            if let Some(row) = learning.fields.iter().find(|row| row.field == field) {
+                let open = row.active && !row.pinned;
+                for shown in row.observations.iter().flatten() {
+                    if !open || ignored(learning, &shown.receipt) {
+                        continue;
+                    }
+                    for value in VALUES {
+                        if field.accepts(value) && value != shown.value {
+                            let motion = Motion::Observe {
+                                receipt: shown.receipt.clone(),
+                                field,
+                                value,
+                                replaces: Some(shown.id.clone()),
+                            };
+                            add(motion, false);
+                        }
+                    }
+                }
+                for shown in row.lessons.iter().flatten() {
+                    let lesson = || shown.id.clone();
+                    let reword = || Motion::RewordLesson {
+                        lesson: lesson(),
+                        wording: None,
+                    };
+                    if open {
+                        add(reword(), true);
+                    }
+                    if open && shown.own_text {
+                        add(reword(), false);
+                    }
+                    add(Motion::RemoveLesson { lesson: lesson() }, false);
+                }
+                if row.active {
+                    let motion = if row.pinned {
+                        Motion::UnpinField { field }
+                    } else {
+                        Motion::PinField { field }
+                    };
+                    add(motion, false);
+                }
+                add(Motion::ClearField { field }, false);
+                add(Motion::DisableField { field }, false);
+            } else {
+                add(Motion::EnableField { field }, false);
+            }
+        }
+        Entry::Decision(at) => {
+            if let Some(row) = learning.decisions.iter().flatten().nth(at) {
+                for usage in USES {
+                    if usage != row.usage {
+                        let receipt = row.receipt.clone();
+                        add(Motion::UseDecision { receipt, usage }, false);
+                    }
+                }
+                let fields = learning.fields.iter().filter(|field| {
+                    row.usage != Use::Ignore
+                        && field.active
+                        && !field.pinned
+                        && !field.field.holds_lessons()
+                });
+                for field in fields {
+                    // Without the current observation nobody knows what a new
+                    // one would replace.
+                    let Some(shown) = &field.observations else {
+                        continue;
+                    };
+                    let current = shown.iter().find(|shown| shown.receipt == row.receipt);
+                    for value in VALUES {
+                        if field.field.accepts(value)
+                            && current.is_none_or(|shown| shown.value != value)
+                        {
+                            let motion = Motion::Observe {
+                                receipt: row.receipt.clone(),
+                                field: field.field,
+                                value,
+                                replaces: current.map(|shown| shown.id.clone()),
+                            };
+                            add(motion, false);
+                        }
+                    }
+                }
+            }
+        }
+        Entry::Answer(at) => {
+            if let Some(row) = learning.answers.iter().flatten().nth(at) {
+                let receipt = row.receipt.clone();
+                add(Motion::LearnAnswer { receipt }, false);
+            }
+        }
+        Entry::Suggestion(at) => {
+            if let Some(row) = learning.suggestions.iter().flatten().nth(at) {
+                let incident = || row.lesson.incident.clone();
+                let candidate = || row.lesson.id.clone();
+                let accept = || Motion::AcceptLesson {
+                    incident: incident(),
+                    candidate: candidate(),
+                    wording: None,
+                };
+                add(accept(), false);
+                if row.state != Standing::UpdatesAccepted {
+                    add(accept(), true);
+                }
+                if row.state == Standing::Open {
+                    let motion = Motion::DeclineLesson {
+                        incident: incident(),
+                        candidate: candidate(),
+                    };
+                    add(motion, false);
+                }
+            }
+        }
+    }
+    if !may_add(learning) {
+        rows.retain(|row| row.motion.shrinks());
+    }
+    rows
+}
+
+/// A phone shares no chat state.
+fn reads_sessions(permitted: &Permitted) -> bool {
+    permitted.session
+        && permitted
+            .sources
+            .iter()
+            .any(|row| row.kind == EndpointKind::Server)
+}
+
+fn permits(permitted: &Permitted, position: u8) -> bool {
+    permitted.sources.iter().any(|row| row.position == position)
+}
+
+/// The first form for a permission of automatic checks. None while something
+/// stands against it. The present limits count only for exactly the same
+/// diagnostic permission, because its positions name other sources otherwise.
+fn check_form(checks: &Checks) -> Option<CheckLimits> {
+    let permitted = checks.permitted.as_ref().filter(|_| {
+        checks
+            .missing
+            .iter()
+            .all(|reason| *reason == Reason::PermissionChanged)
+    })?;
+    let current = checks
+        .current
+        .as_ref()
+        .map(|current| &current.limits)
+        .filter(|limits| limits.permission == permitted.revision);
+    Some(match current {
+        Some(limits) => CheckLimits {
+            permission: permitted.revision,
+            sources: limits
+                .sources
+                .iter()
+                .copied()
+                .filter(|position| permits(permitted, *position))
+                .collect(),
+            session: limits.session && reads_sessions(permitted),
+            status: limits.status && permitted.status,
+            progress: limits.progress && permitted.progress,
+            max_queries: limits.max_queries,
+            max_secs: limits.max_secs,
+            budget: limits.budget,
+            capture: limits.capture && permitted.capture,
+            escalate: limits.escalate,
+        },
+        None => CheckLimits {
+            permission: permitted.revision,
+            sources: Vec::new(),
+            session: false,
+            status: false,
+            progress: false,
+            max_queries: 12,
+            max_secs: 45,
+            budget: 4,
+            capture: false,
+            escalate: true,
+        },
+    })
+}
+
+/// Applies one local step. False if the diagnostic permission does not offer it.
+fn check_step(limits: &mut CheckLimits, permitted: &Permitted, step: &Step) -> bool {
+    match step {
+        Step::CheckSource(position) if permits(permitted, *position) => {
+            toggle(&mut limits.sources, *position);
+            limits.sources.sort_unstable();
+        }
+        Step::CheckSession if reads_sessions(permitted) => limits.session = !limits.session,
+        Step::CheckStatus if permitted.status => limits.status = !limits.status,
+        Step::CheckProgress if permitted.progress => limits.progress = !limits.progress,
+        Step::CheckQueries => limits.max_queries = next(limits.max_queries, &CHECK_QUERIES),
+        Step::CheckSecs => limits.max_secs = next(limits.max_secs, &CHECK_SECS),
+        Step::CheckBudget => limits.budget = next(limits.budget, &CHECK_BUDGETS),
+        Step::CheckCapture if permitted.capture => limits.capture = !limits.capture,
+        Step::CheckEscalate => limits.escalate = !limits.escalate,
+        _ => return false,
+    }
+    true
+}
+
+impl Desk {
+    fn checks(&self) -> Option<&Checks> {
+        match &self.sheet {
+            Some(Sheet::Checks(checks)) => Some(checks),
+            Some(Sheet::Learning(_)) | None => None,
+        }
+    }
+
+    fn learning(&self) -> Option<&Learning> {
+        match &self.sheet {
+            Some(Sheet::Learning(learning)) => Some(learning),
+            Some(Sheet::Checks(_)) | None => None,
+        }
+    }
+
+    /// Whether the list on display contains this entry.
+    fn lists(&self, entry: Entry) -> bool {
+        self.learning().is_some_and(|learning| match entry {
+            Entry::Field(_) => true,
+            Entry::Decision(at) => learning.decisions.iter().flatten().nth(at).is_some(),
+            Entry::Answer(at) => learning.answers.iter().flatten().nth(at).is_some(),
+            Entry::Suggestion(at) => learning.suggestions.iter().flatten().nth(at).is_some(),
+        })
+    }
+
+    /// The offered change. An own wording belongs to exactly those that ask
+    /// for one.
+    fn offered(&self, at: usize, wording: Option<String>) -> Option<Motion> {
+        let offered = self.offers.get(at)?;
+        let mut motion = offered.motion.clone();
+        if offered.own != wording.is_some() {
+            return None;
+        }
+        if wording.is_some() {
+            match &mut motion {
+                Motion::AcceptLesson { wording: own, .. }
+                | Motion::RewordLesson { wording: own, .. } => *own = wording,
+                _ => return None,
+            }
+        }
+        Some(motion)
+    }
+
+    /// States and counts only. No name, id, receipt or wording.
+    fn status(&self) -> serde_json::Value {
+        match (&self.scene, &self.sheet) {
+            (Scene::Sheet, Some(Sheet::Checks(checks))) => json!({
+                "status": "checks", "state": checks.state,
+                "started_24h": checks.started_24h, "missing": checks.missing.len(),
+            }),
+            (Scene::Sheet, Some(Sheet::Learning(learning))) => json!({
+                "status": "learning", "fields": learning.fields.len(),
+                "decisions": learning.decisions.as_ref().map(Vec::len),
+                "answers": learning.answers.as_ref().map(Vec::len),
+                "suggestions": learning.suggestions.as_ref().map(Vec::len),
+                "missing": learning.missing.len(),
+            }),
+            (Scene::Sheet, None) => json!({ "status": "control_lost" }),
+            (Scene::Form(_), _) => json!({ "status": "checks_draft" }),
+            (Scene::Entry(_), _) => json!({ "status": "learning_entry" }),
+            (Scene::Review(_), _) => json!({ "status": "control_review" }),
+            (Scene::Told(Told::Saved), _) => json!({ "status": "settled", "replay": false }),
+            (Scene::Told(Told::Before), _) => json!({ "status": "settled", "replay": true }),
+            (Scene::Told(Told::Lost), _) => json!({ "status": "control_lost" }),
+            (Scene::Told(Told::Missing(reasons)), _) => {
+                json!({ "status": "control_missing", "missing": reasons.len() })
+            }
+        }
+    }
+}
+
+impl Proposal {
+    /// Exactly the proposed change with its review. Nothing is left to send it
+    /// a second time.
+    fn settle(self) -> (Call, Instant) {
+        let action = Call::Settle {
+            control: self.control,
+            review: self.review,
+            review_until: self.review_until,
+        };
+        (action, self.until)
+    }
 }
 
 /// Work that the effective duties of one assignment allow. The host decides
@@ -802,6 +1288,89 @@ fn offer(report: &mut Report, token: &str, label: String, step: Step) {
     });
 }
 
+/// Whether the change allows or stores something with an end. The host names
+/// no end for the others.
+fn lasting(kind: &Motion) -> bool {
+    match kind {
+        Motion::AllowChecks { .. }
+        | Motion::EnableField { .. }
+        | Motion::Observe { .. }
+        | Motion::AcceptLesson { .. }
+        | Motion::LearnAnswer { .. } => true,
+        Motion::WithdrawChecks {}
+        | Motion::DisableField { .. }
+        | Motion::PinField { .. }
+        | Motion::UnpinField { .. }
+        | Motion::ClearField { .. }
+        | Motion::DeclineLesson { .. }
+        | Motion::RewordLesson { .. }
+        | Motion::RemoveLesson { .. }
+        | Motion::UseDecision { .. } => false,
+    }
+}
+
+fn hidden(language: UiLanguage) -> &'static str {
+    tr_for(language, "uia_defense.ctl_unknown", "Unknown or not shown")
+}
+
+/// None is unknown or not shown, and an empty list is none.
+fn counted(language: UiLanguage, label: &str, count: Option<usize>) -> String {
+    let value = match count {
+        None => hidden(language).to_owned(),
+        Some(0) => tr_for(language, "uia_defense.learn_none", "none").to_owned(),
+        Some(count) => count.to_string(),
+    };
+    format!("{label}: {value}")
+}
+
+/// Checks of the last day. Unknown is not zero.
+fn started(language: UiLanguage, count: Option<u32>) -> String {
+    count.map_or_else(
+        || {
+            tr_for(
+                language,
+                "uia_defense.checks_started_unknown",
+                "Checks in the last 24 hours: unknown",
+            )
+            .to_owned()
+        },
+        |count| {
+            tr_args_for(
+                language,
+                "uia_defense.checks_started",
+                "Checks in the last 24 hours: {count}",
+                &[("count", &count.to_string())],
+            )
+        },
+    )
+}
+
+/// Offers one change and names it only by its position on this page.
+fn offer_change(
+    report: &mut Report,
+    token: &str,
+    offers: &mut Vec<Offered>,
+    label: String,
+    offered: Offered,
+) {
+    let at = offers.len();
+    if offered.own {
+        // Opens a local editor, which only leads to the host preview.
+        let review = token.to_owned();
+        report.view.options.push(OptionRow {
+            label,
+            command: Command::EditNote(NoteEditor::Owner(OwnerEditor::Defense(Input {
+                at,
+                review,
+            }))),
+            confirmation: None,
+        });
+    } else {
+        offer(report, token, label, Step::Propose(at));
+    }
+    offers.push(offered);
+}
+
 fn check(chosen: bool, label: &str) -> String {
     format!("[{}] {label}", if chosen { 'x' } else { ' ' })
 }
@@ -835,6 +1404,7 @@ impl Chat {
         self.require(Capability::ReadConversation)?;
         let page = self.defense.page.take();
         let board = self.defense.board.take();
+        let desk = self.defense.desk.take();
         let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         let (review, step) = match action {
             Action::Open => return self.defense_open().await,
@@ -843,6 +1413,9 @@ impl Chat {
         };
         if let Some(board) = board.filter(|board| board.token == review && board.grant == grant) {
             return self.defense_board_step(board, step).await;
+        }
+        if let Some(desk) = desk.filter(|desk| desk.token == review && desk.grant == grant) {
+            return self.defense_desk_step(desk, step).await;
         }
         let mut page = page
             .filter(|page| page.token == review && page.grant == grant)
@@ -855,6 +1428,8 @@ impl Chat {
             Step::Check => page.draft.take().ok_or(CHANGED)?,
             Step::Withdraw(at) => Draft::Withdraw(at),
             Step::End(at) => Draft::End(at),
+            Step::Checks(at) => return self.defense_part(&page, at, Part::Checks).await,
+            Step::Learning(at) => return self.defense_part(&page, at, Part::Learning).await,
             step => {
                 let zone = jiff::tz::TimeZone::system();
                 if !page.step(&step, zone.iana_name()) {
@@ -870,7 +1445,8 @@ impl Chat {
     }
 
     /// One exchange. After a sent confirmation every failure is unconfirmed.
-    /// For a start that is an answer of its own, so that the order is kept.
+    /// For a start or a settled change that is an answer of its own, because an
+    /// error would drop the selection together with the way to look again.
     async fn defense_call(
         &self,
         share: Option<NonZeroU64>,
@@ -889,7 +1465,7 @@ impl Chat {
         };
         request.validate().map_err(|_| CHANGED)?;
         let writes = request.action.writes();
-        let starts = matches!(request.action, Call::Start { .. });
+        let kept = matches!(request.action, Call::Start { .. } | Call::Settle { .. });
         let failure = if writes {
             self.label(
                 "personal.review_lost",
@@ -915,20 +1491,22 @@ impl Chat {
         let reply = match tokio::time::timeout_at(deadline.into(), call).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) if !writes => {
-                let refused = if unsupported(&error, &request.action) {
+                let refused = if !unsupported(&error, &request.action) {
+                    refusal(&error).ok_or(failure)?
+                } else if matches!(request.action, Call::Ask { .. }) {
                     Refusal::NoWork
                 } else {
-                    refusal(&error).ok_or(failure)?
+                    Refusal::NoControl
                 };
                 self.verify().await?;
                 return Ok(Answer::Refused(refused));
             }
-            _ if starts => return Ok(Answer::Lost),
+            _ if kept => return Ok(Answer::Lost),
             _ => return Err(failure.into()),
         };
         match self.defense_checked(&request, &reply, start).await {
             Ok(()) => Ok(Answer::Reply(Box::new(reply), start)),
-            Err(_) if starts => Ok(Answer::Lost),
+            Err(_) if kept => Ok(Answer::Lost),
             Err(_) => Err(failure.into()),
         }
     }
@@ -1276,6 +1854,207 @@ impl Chat {
         self.defense_board(board)
     }
 
+    /// Opens one part of a shown assignment.
+    async fn defense_part(&mut self, page: &Page, at: usize, part: Part) -> Result<Report, String> {
+        let row = page.row(at).filter(|_| page.writable).ok_or(CHANGED)?;
+        self.defense_read(row.id.clone(), part).await
+    }
+
+    /// Reads the assignment and then one part of it. Every settled change of
+    /// what was learned moves the revision, so none from before is used.
+    async fn defense_read(&mut self, id: String, part: Part) -> Result<Report, String> {
+        let fresh = match self.defense_call(None, Call::Inspect {}, None).await? {
+            Answer::Reply(reply, _) => *reply,
+            Answer::Refused(refusal) => return self.defense_refused(&refusal),
+            Answer::Lost => return Err(UNAVAILABLE.into()),
+        };
+        let Outcome::View { view } = fresh.result else {
+            return Err(UNAVAILABLE.into());
+        };
+        if !fresh.writable {
+            return self.defense_notice("read_only", self.defense_read_only()?);
+        }
+        let row = view
+            .assignments
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.id == id)
+            .map(|(index, row)| (index, row.revision));
+        let Some((index, revision)) = row else {
+            return self.defense_notice("changed", self.defense_changed().into());
+        };
+        let (expected, asked) = (revision, id.clone());
+        let action = match part {
+            Part::Checks => Call::Checks {
+                id: asked,
+                expected,
+            },
+            Part::Learning => Call::Learning {
+                id: asked,
+                expected,
+            },
+        };
+        let (reply, start) = match self
+            .defense_call(Some(fresh.sharing_revision), action, None)
+            .await?
+        {
+            Answer::Reply(reply, start) => (*reply, start),
+            Answer::Refused(refusal) => return self.defense_refused(&refusal),
+            Answer::Lost => return Err(UNAVAILABLE.into()),
+        };
+        let until = projection_deadline(start, reply.checked_at, reply.expires_at)?;
+        let sheet = match (part, reply.result) {
+            (Part::Checks, Outcome::Checks { checks }) => Sheet::Checks(checks),
+            (Part::Learning, Outcome::Learning { learning }) => Sheet::Learning(learning),
+            (_, result) => return self.defense_outcome(result),
+        };
+        self.defense_desk(Desk {
+            token: String::new(),
+            grant: reply.grant_revision,
+            share: reply.sharing_revision,
+            checked: reply.checked_at,
+            until: Some(until),
+            index,
+            id,
+            revision,
+            part,
+            sheet: Some(sheet),
+            scene: Scene::Sheet,
+            offers: Vec::new(),
+        })
+    }
+
+    async fn defense_desk_step(&mut self, mut desk: Desk, step: Step) -> Result<Report, String> {
+        // A read changes nothing, so it stays possible from every page.
+        if matches!(step, Step::Again) {
+            return self.defense_read(desk.id, desk.part).await;
+        }
+        if desk.until.is_some_and(|until| Instant::now() >= until) {
+            return Err(CHANGED.into());
+        }
+        let step = match step {
+            Step::Propose(at) => {
+                let kind = desk.offered(at, None).ok_or(CHANGED)?;
+                return self.defense_propose(desk, kind).await;
+            }
+            Step::Wording { at, text } => {
+                let kind = desk.offered(at, Some(text)).ok_or(CHANGED)?;
+                return self.defense_propose(desk, kind).await;
+            }
+            step => step,
+        };
+        let scene = std::mem::replace(&mut desk.scene, Scene::Sheet);
+        desk.scene = match (scene, step) {
+            (Scene::Review(proposal), Step::Confirm) => {
+                return self.defense_settle(desk, *proposal).await;
+            }
+            (Scene::Form(limits), Step::Check) => {
+                return self
+                    .defense_propose(desk, Motion::AllowChecks { limits })
+                    .await;
+            }
+            (Scene::Form(mut limits), step) => {
+                let permitted = desk
+                    .checks()
+                    .and_then(|checks| checks.permitted.as_ref())
+                    .ok_or(CHANGED)?;
+                if !check_step(&mut limits, permitted, &step) {
+                    return Err(CHANGED.into());
+                }
+                Scene::Form(limits)
+            }
+            (Scene::Sheet, Step::AllowChecks) => {
+                Scene::Form(desk.checks().and_then(check_form).ok_or(CHANGED)?)
+            }
+            (Scene::Sheet, Step::Entry(entry)) if desk.lists(entry) => Scene::Entry(entry),
+            _ => return Err(CHANGED.into()),
+        };
+        self.defense_desk(desk)
+    }
+
+    /// The host preview of exactly one change. It writes nothing.
+    async fn defense_propose(&mut self, mut desk: Desk, kind: Motion) -> Result<Report, String> {
+        let mut lines = vec![
+            self.defense_number(desk.index),
+            words::control(self.language, &kind).to_owned(),
+        ];
+        lines.extend(self.defense_object(&desk, &kind).ok_or(CHANGED)?);
+        lines.push(words::control_effect(self.language, &kind).to_owned());
+        let control = Control {
+            id: desk.id.clone(),
+            expected: desk.revision,
+            kind,
+        };
+        if !control.valid() {
+            return Err(CHANGED.into());
+        }
+        let action = Call::Propose {
+            control: control.clone(),
+        };
+        let (reply, start) = match self.defense_call(Some(desk.share), action, None).await? {
+            Answer::Reply(reply, start) => (*reply, start),
+            Answer::Refused(refusal) => return self.defense_refused(&refusal),
+            Answer::Lost => return Err(UNAVAILABLE.into()),
+        };
+        desk.checked = reply.checked_at;
+        match reply.result {
+            Outcome::Proposed {
+                review,
+                review_until,
+                until: ends,
+                replaces,
+                removed,
+            } => {
+                let end = reply.expires_at.min(review_until);
+                let until = projection_deadline(start, reply.checked_at, end)?;
+                let until = self.valid_until.map_or(until, |lease| lease.min(until));
+                self.valid_until = Some(until);
+                lines.extend(self.defense_consequences(&control.kind, ends, replaces, removed));
+                desk.until = Some(until);
+                desk.scene = Scene::Review(Box::new(Proposal {
+                    control,
+                    summary: lines.join("\n"),
+                    review,
+                    review_until,
+                    until,
+                }));
+            }
+            Outcome::Missing { reasons } => {
+                desk.until = None;
+                desk.scene = Scene::Told(Told::Missing(reasons));
+            }
+            result => return self.defense_outcome(result),
+        }
+        self.defense_desk(desk)
+    }
+
+    /// Sends the proposed change once. Whatever becomes of the answer, only a
+    /// new read follows.
+    async fn defense_settle(
+        &mut self,
+        mut desk: Desk,
+        proposal: Proposal,
+    ) -> Result<Report, String> {
+        let (action, until) = proposal.settle();
+        desk.until = None;
+        desk.sheet = None;
+        let told = match self
+            .defense_call(Some(desk.share), action, Some(until))
+            .await?
+        {
+            Answer::Reply(reply, _) => match reply.result {
+                Outcome::Settled { replay: false } => Told::Saved,
+                Outcome::Settled { replay: true } => Told::Before,
+                Outcome::Missing { reasons } => Told::Missing(reasons),
+                result => return self.defense_outcome(result),
+            },
+            Answer::Lost => Told::Lost,
+            Answer::Refused(_) => return Err(UNAVAILABLE.into()),
+        };
+        desk.scene = Scene::Told(told);
+        self.defense_desk(desk)
+    }
+
     fn defense_changed(&self) -> &'static str {
         self.label(
             "uia_defense.changed",
@@ -1336,7 +2115,7 @@ impl Chat {
             Outcome::Work { state } => {
                 self.defense_notice("work", work_state(self.language, state).into())
             }
-            // Answers to requests that this page never sends.
+            // Answers with a page of their own, or to requests never sent here.
             Outcome::View { .. }
             | Outcome::Review { .. }
             | Outcome::Checks { .. }
@@ -1387,6 +2166,14 @@ impl Chat {
                 self.label(
                     "uia_defense.work_unsupported",
                     "Asking for work is not available on this server.",
+                )
+                .into(),
+            ),
+            Refusal::NoControl => self.defense_notice(
+                "control_unsupported",
+                self.label(
+                    "uia_defense.ctl_unsupported",
+                    "Automatic checks and learned preferences are not available on this server.",
                 )
                 .into(),
             ),
@@ -1818,6 +2605,11 @@ impl Chat {
             add(
                 self.label("uia_defense.unassign", "End assignment"),
                 Step::End(index),
+            );
+            add(self.defense_part_name(Part::Checks), Step::Checks(index));
+            add(
+                self.defense_part_name(Part::Learning),
+                Step::Learning(index),
             );
         }
         if page
@@ -2264,12 +3056,874 @@ impl Chat {
             confirmation: Some(format!("{summary}\n\n{apply}?")),
         });
     }
+
+    fn defense_part_name(&self, part: Part) -> &'static str {
+        match part {
+            Part::Checks => self.label("uia_defense.ctl_checks", "Automatic checks"),
+            Part::Learning => self.label("uia_defense.ctl_learning", "What was learned"),
+        }
+    }
+
+    /// Renders one part under a new token, like [`Self::defense_page`].
+    fn defense_desk(&mut self, mut desk: Desk) -> Result<Report, String> {
+        self.defense.rendered = self.defense.rendered.checked_add(1).ok_or(CHANGED)?;
+        desk.token = digest(&(
+            "harw.cli.defense.control/v1",
+            self.store.binding(),
+            selection_review(self.selected()?)?,
+            desk.grant,
+            desk.share,
+            desk.checked,
+            self.defense.rendered,
+        ))?;
+        let mut report = self.report(title(self.language), desk.status())?;
+        if let Some(until) = desk.until {
+            report.view.valid_until =
+                Some(report.view.valid_until.map_or(until, |end| end.min(until)));
+        }
+        let mut offers = Vec::new();
+        if !matches!(desk.scene, Scene::Review(_)) {
+            report.view.rows.push(format!(
+                "{} · {}",
+                self.defense_number(desk.index),
+                self.defense_part_name(desk.part)
+            ));
+        }
+        match (&desk.scene, &desk.sheet) {
+            (Scene::Sheet, Some(Sheet::Checks(checks))) => {
+                self.defense_checks(&mut report, &desk.token, checks, &mut offers)?;
+            }
+            (Scene::Form(limits), Some(Sheet::Checks(checks))) => {
+                let permitted = checks.permitted.as_ref().ok_or(CHANGED)?;
+                self.defense_checks_form(&mut report, &desk.token, permitted, limits);
+            }
+            (Scene::Sheet, Some(Sheet::Learning(learning))) => {
+                self.defense_learning(&mut report, &desk.token, learning);
+            }
+            (Scene::Entry(entry), Some(Sheet::Learning(learning))) => {
+                let rows = self.defense_entry(learning, *entry).ok_or(CHANGED)?;
+                report.view.rows.extend(rows);
+                report.view.rows.push(self.defense_never_answers().into());
+                for offered in motions(learning, *entry) {
+                    let label = self.defense_motion(learning, &offered);
+                    offer_change(&mut report, &desk.token, &mut offers, label, offered);
+                }
+            }
+            (Scene::Review(proposal), _) => {
+                self.defense_proposal(&mut report, &desk.token, proposal);
+            }
+            (Scene::Told(told), _) => self.defense_told(&mut report, told)?,
+            _ => return Err(CHANGED.into()),
+        }
+        let again = self.label("uia_defense.ctl_again", "Read this again");
+        offer(&mut report, &desk.token, again.into(), Step::Again);
+        report.view.options.push(OptionRow {
+            label: self
+                .label("uia_defense.ctl_overview", "Back to the assignments")
+                .into(),
+            command: Command::Domain(Domain::Defense(Action::Open)),
+            confirmation: None,
+        });
+        desk.offers = offers;
+        self.defense.desk = Some(desk);
+        Ok(report)
+    }
+
+    fn defense_told(&self, report: &mut Report, told: &Told) -> Result<(), String> {
+        let text = match told {
+            Told::Saved => self.label("personal.review_done", "Change saved"),
+            Told::Before => self.label(
+                "uia_defense.applied_before",
+                "This change was already saved.",
+            ),
+            Told::Lost => self.label(
+                "uia_defense.ctl_lost",
+                "The answer was lost. The change may have been saved. It is not sent again. Read the current state first.",
+            ),
+            Told::Missing(reasons) => {
+                report.view.rows.push(
+                    self.label(
+                        "uia_defense.ctl_nothing_changed",
+                        "Nothing was changed. This is missing:",
+                    )
+                    .into(),
+                );
+                return self.defense_missing(report, reasons);
+            }
+        };
+        report.view.rows.push(text.into());
+        Ok(())
+    }
+
+    /// One sentence for each reason, and the command that only the server runs.
+    fn defense_missing(&self, report: &mut Report, reasons: &[Reason]) -> Result<(), String> {
+        for reason in reasons {
+            let text = words::missing(self.language, *reason);
+            report.view.rows.push(text.into());
+        }
+        if reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                Reason::DiagnosticPermission | Reason::PermissionEnded
+            )
+        }) {
+            report.view.rows.push(format!(
+                "{}\n{}",
+                self.label(
+                    "uia_defense.checks_command",
+                    "Only the server can give the diagnostic permission. Run this there:",
+                ),
+                self.defense_diagnostic_command()?
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs on the server only. It is shown and never executed here.
+    fn defense_diagnostic_command(&self) -> Result<String, String> {
+        Ok(format!(
+            "harw uia notebook --device {} --instance {} diagnose requester allow --source NAME=ENDPOINT",
+            self.source.enrollment.local.node_id().as_str(),
+            self.selected()?.instance.key.instance_id.as_str(),
+        ))
+    }
+
+    fn defense_checks(
+        &self,
+        report: &mut Report,
+        token: &str,
+        checks: &Checks,
+        offers: &mut Vec<Offered>,
+    ) -> Result<(), String> {
+        report.view.rows.push(self.defense_checks_intro().into());
+        let state = match checks.state {
+            ChecksState::NotAllowed => self.label(
+                "uia_defense.checks_none",
+                "No automatic checks are allowed.",
+            ),
+            ChecksState::Allowed => self.label(
+                "uia_defense.checks_allowed",
+                "Automatic checks are allowed.",
+            ),
+            ChecksState::Ended => self.label(
+                "uia_defense.checks_ended",
+                "The permission has ended. No check starts.",
+            ),
+            ChecksState::Unknown => self.label(
+                "uia_defense.checks_unknown",
+                "It is unknown whether checks are allowed.",
+            ),
+        };
+        let mut lines = vec![state.to_owned()];
+        if let Some(current) = &checks.current {
+            lines.extend(self.defense_check_limits(&current.limits, checks.permitted.as_ref()));
+            lines.push(self.defense_ends(current.until));
+        }
+        report.view.rows.push(lines.join("\n"));
+        report
+            .view
+            .rows
+            .push(started(self.language, checks.started_24h));
+        self.defense_missing(report, &checks.missing)?;
+        if check_form(checks).is_some() {
+            let label = self.label("uia_defense.checks_allow", "Allow automatic checks");
+            offer(report, token, label.into(), Step::AllowChecks);
+        }
+        // Taking it back never depends on what is missing.
+        if checks.state != ChecksState::NotAllowed {
+            let motion = Motion::WithdrawChecks {};
+            let label = words::control(self.language, &motion).into();
+            let offered = Offered { motion, own: false };
+            offer_change(report, token, offers, label, offered);
+        }
+        Ok(())
+    }
+
+    fn defense_checks_intro(&self) -> &'static str {
+        self.label(
+            "uia_defense.checks_intro",
+            "For a new finding the assistant may read these sources once by itself. It changes nothing there.",
+        )
+    }
+
+    fn defense_ends(&self, end: Option<Timestamp>) -> String {
+        format!(
+            "{}: {}",
+            self.label("uia_defense.end", "Ends"),
+            self.defense_until(end.unwrap_or(Timestamp::MAX))
+        )
+    }
+
+    fn defense_source_number(&self, position: u8) -> String {
+        self.translated(
+            "uia_defense.checks_source",
+            "Source {number}",
+            &[("number", &position.to_string())],
+        )
+    }
+
+    fn defense_source(&self, row: &CheckSource) -> String {
+        let kind = match row.kind {
+            EndpointKind::Android => self.label("uia_defense.checks_kind_phone", "Phone"),
+            EndpointKind::Server => self.label("uia_defense.checks_kind_server", "Server"),
+        };
+        let name = row.display_name.as_ref().map_or_else(
+            || self.defense_source_number(row.position),
+            ToString::to_string,
+        );
+        format!("{name} · {kind}")
+    }
+
+    /// A position has a name only under exactly the same diagnostic permission.
+    fn defense_position(
+        &self,
+        position: u8,
+        permission: NonZeroU64,
+        permitted: Option<&Permitted>,
+    ) -> String {
+        match permitted {
+            Some(permitted) if permitted.revision == permission => permitted
+                .sources
+                .iter()
+                .find(|row| row.position == position)
+                .map_or_else(
+                    || self.defense_source_number(position),
+                    |row| self.defense_source(row),
+                ),
+            Some(_) => self.translated(
+                "uia_defense.checks_source_old",
+                "Source {number} of an earlier permission",
+                &[("number", &position.to_string())],
+            ),
+            None => self.defense_source_number(position),
+        }
+    }
+
+    fn defense_reads(&self) -> [&'static str; 3] {
+        [
+            self.label(
+                "uia_defense.checks_read_session",
+                "State of the released chat",
+            ),
+            self.label("uia_defense.checks_read_status", "Age of the last event"),
+            self.label("uia_defense.checks_read_progress", "Progress marks"),
+        ]
+    }
+
+    /// The bounds of one check and of a day, with the step that moves each on.
+    fn defense_check_bounds(&self, limits: &CheckLimits) -> [(Step, String); 3] {
+        let queries = limits.max_queries.to_string();
+        let secs = limits.max_secs.to_string();
+        let budget = limits.budget.to_string();
+        [
+            (
+                Step::CheckQueries,
+                self.translated(
+                    "uia_defense.checks_queries",
+                    "Reads per check at most: {count}",
+                    &[("count", &queries)],
+                ),
+            ),
+            (
+                Step::CheckSecs,
+                self.translated(
+                    "uia_defense.checks_secs",
+                    "Seconds per check at most: {count}",
+                    &[("count", &secs)],
+                ),
+            ),
+            (
+                Step::CheckBudget,
+                self.translated(
+                    "uia_defense.checks_budget",
+                    "Checks within 24 hours at most: {count}",
+                    &[("count", &budget)],
+                ),
+            ),
+        ]
+    }
+
+    fn defense_check_capture(&self, chosen: bool) -> String {
+        let label = self.label(
+            "uia_defense.checks_capture",
+            "Use the one approved recording",
+        );
+        check(chosen, label)
+    }
+
+    fn defense_check_escalate(&self, chosen: bool) -> String {
+        let label = self.label(
+            "uia_defense.checks_escalate",
+            "Leave a proposal if a check would need more",
+        );
+        check(chosen, label)
+    }
+
+    fn defense_check_limits(
+        &self,
+        limits: &CheckLimits,
+        permitted: Option<&Permitted>,
+    ) -> Vec<String> {
+        let sources: Vec<_> = limits
+            .sources
+            .iter()
+            .map(|position| self.defense_position(*position, limits.permission, permitted))
+            .collect();
+        let reads: Vec<_> = self
+            .defense_reads()
+            .into_iter()
+            .zip([limits.session, limits.status, limits.progress])
+            .filter_map(|(label, chosen)| chosen.then_some(label))
+            .collect();
+        let mut lines = vec![
+            format!(
+                "{}: {}",
+                self.label("uia_defense.sources", "Sources"),
+                sources.join(", ")
+            ),
+            format!(
+                "{}: {}",
+                self.label("uia_defense.checks_reads", "What is read"),
+                reads.join(", ")
+            ),
+        ];
+        lines.extend(self.defense_check_bounds(limits).map(|(_, text)| text));
+        lines.push(self.defense_check_capture(limits.capture));
+        lines.push(self.defense_check_escalate(limits.escalate));
+        lines
+    }
+
+    /// Only what the diagnostic permission contains can be chosen.
+    fn defense_checks_form(
+        &self,
+        report: &mut Report,
+        token: &str,
+        permitted: &Permitted,
+        limits: &CheckLimits,
+    ) {
+        report.view.rows.push(self.defense_checks_intro().into());
+        let sources = self.label("uia_defense.sources", "Sources");
+        for row in &permitted.sources {
+            let text = format!("{sources} · {}", self.defense_source(row));
+            let text = check(limits.sources.contains(&row.position), &text);
+            offer(report, token, text, Step::CheckSource(row.position));
+        }
+        let [session, status, progress] = self.defense_reads();
+        for (offered, chosen, label, step) in [
+            (
+                reads_sessions(permitted),
+                limits.session,
+                session,
+                Step::CheckSession,
+            ),
+            (permitted.status, limits.status, status, Step::CheckStatus),
+            (
+                permitted.progress,
+                limits.progress,
+                progress,
+                Step::CheckProgress,
+            ),
+        ] {
+            if offered {
+                offer(report, token, check(chosen, label), step);
+            }
+        }
+        for (step, text) in self.defense_check_bounds(limits) {
+            offer(report, token, text, step);
+        }
+        if permitted.capture {
+            let text = self.defense_check_capture(limits.capture);
+            offer(report, token, text, Step::CheckCapture);
+        }
+        let text = self.defense_check_escalate(limits.escalate);
+        offer(report, token, text, Step::CheckEscalate);
+        if limits.valid() {
+            self.defense_check_row(report, token);
+        } else {
+            report.view.rows.push(
+                self.label(
+                    "uia_defense.checks_incomplete",
+                    "Choose at least one source and one thing to read.",
+                )
+                .into(),
+            );
+        }
+    }
+
+    fn defense_never_answers(&self) -> &'static str {
+        self.label(
+            "uia_defense.learn_never_answers",
+            "Nothing learned ever answers a security question. You always answer yourself.",
+        )
+    }
+
+    fn defense_numbered(&self, key: &str, english: &str, at: usize) -> String {
+        self.translated(key, english, &[("number", &(at + 1).to_string())])
+    }
+
+    fn defense_time(&self, unix: Option<i64>) -> String {
+        unix.and_then(|second| Timestamp::from_second(second).ok())
+            .map_or_else(
+                || {
+                    self.label("uia_defense.advice_time_unknown", "time unknown")
+                        .to_owned()
+                },
+                |time| time.to_string(),
+            )
+    }
+
+    fn defense_field_state(&self, row: Option<&Learned>) -> String {
+        let off = || self.label("uia_defense.learn_off", "Off").to_owned();
+        let Some(row) = row else {
+            return off();
+        };
+        let state = if row.active {
+            self.label("uia_defense.learn_on", "On")
+        } else {
+            self.label("uia_defense.learn_ended", "Ended")
+        };
+        if row.pinned {
+            let pinned = self.label("uia_defense.learn_pinned", "Pinned");
+            format!("{state} · {pinned}")
+        } else {
+            state.to_owned()
+        }
+    }
+
+    fn defense_entries(&self, row: &Learned) -> String {
+        let label = self.label("uia_defense.learn_entries", "Entries");
+        counted(self.language, label, held(row))
+    }
+
+    fn defense_learning(&self, report: &mut Report, token: &str, learning: &Learning) {
+        report.view.rows.push(self.defense_never_answers().into());
+        for reason in &learning.missing {
+            let text = words::missing(self.language, *reason);
+            report.view.rows.push(text.into());
+        }
+        for field in Field::ALL {
+            let row = learning.fields.iter().find(|row| row.field == field);
+            let mut label = format!(
+                "{} · {}",
+                words::field(self.language, field),
+                self.defense_field_state(row)
+            );
+            if let Some(row) = row {
+                label = format!("{label} · {}", self.defense_entries(row));
+            }
+            offer(report, token, label, Step::Entry(Entry::Field(field)));
+        }
+        let decisions = self.label("uia_defense.learn_decisions", "Your stored decisions");
+        let count = learning.decisions.as_ref().map(Vec::len);
+        report
+            .view
+            .rows
+            .push(counted(self.language, decisions, count));
+        if learning.others_hidden {
+            report.view.rows.push(
+                self.label(
+                    "uia_defense.learn_others_hidden",
+                    "The server stores decisions that are not proved to be yours. They are not shown.",
+                )
+                .into(),
+            );
+        }
+        for (at, row) in learning.decisions.iter().flatten().enumerate() {
+            let label = format!(
+                "{} · {} · {} · {}",
+                self.defense_numbered("uia_defense.learn_decision", "Decision {number}", at),
+                words::answer(self.language, row.answer),
+                self.defense_time(Some(row.decided_unix)),
+                words::usage(self.language, row.usage)
+            );
+            offer(report, token, label, Step::Entry(Entry::Decision(at)));
+        }
+        let answers = self.label(
+            "uia_defense.learn_answers",
+            "Your answers from which nothing was learned",
+        );
+        let count = learning.answers.as_ref().map(Vec::len);
+        report
+            .view
+            .rows
+            .push(counted(self.language, answers, count));
+        for (at, row) in learning.answers.iter().flatten().enumerate() {
+            let label = format!(
+                "{} · {} · {}",
+                self.defense_numbered("uia_defense.learn_answer", "Answer {number}", at),
+                words::answer(self.language, row.answer),
+                self.defense_time(Some(row.decided_unix))
+            );
+            offer(report, token, label, Step::Entry(Entry::Answer(at)));
+        }
+        let suggestions = self.label("uia_defense.learn_suggestions", "Suggestions");
+        let count = learning.suggestions.as_ref().map(Vec::len);
+        report
+            .view
+            .rows
+            .push(counted(self.language, suggestions, count));
+        for (at, row) in learning.suggestions.iter().flatten().enumerate() {
+            let label = format!(
+                "{} · {} · {}",
+                self.defense_numbered("uia_defense.learn_suggestion", "Suggestion {number}", at),
+                words::standing(self.language, row.state),
+                words::lesson(self.language, row.lesson.lesson)
+            );
+            offer(report, token, label, Step::Entry(Entry::Suggestion(at)));
+        }
+        if learning.omitted > 0 {
+            report.view.rows.push(self.translated(
+                "uia_defense.learn_omitted",
+                "Suggestions not shown: {count}",
+                &[("count", &learning.omitted.to_string())],
+            ));
+        }
+    }
+
+    /// Text, support and conflicts of a lesson.
+    fn defense_lesson(&self, lesson: &Lesson) -> Vec<String> {
+        let sources = |rows: &[LessonSource]| {
+            rows.iter()
+                .map(|row| {
+                    format!(
+                        "{} ({})",
+                        words::origin(self.language, row.origin),
+                        self.defense_time(row.observed_unix)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut lines = vec![
+            words::lesson(self.language, lesson.lesson),
+            format!(
+                "{}: {}",
+                self.label("uia_defense.learn_confidence", "Confidence"),
+                words::confidence(self.language, lesson.confidence)
+            ),
+            format!(
+                "{}: {}",
+                self.label("uia_defense.learn_rests_on", "Rests on"),
+                sources(&lesson.sources)
+            ),
+        ];
+        if !lesson.conflicts.is_empty() {
+            lines.push(format!(
+                "{}: {}",
+                self.label("uia_defense.learn_conflicts", "Speaks against it"),
+                sources(&lesson.conflicts)
+            ));
+        }
+        if lesson.incomplete {
+            lines.push(
+                self.label(
+                    "uia_defense.learn_incomplete",
+                    "More sources exist than are shown here.",
+                )
+                .into(),
+            );
+        }
+        if lesson.own_text {
+            lines.push(self.defense_own_text().into());
+        }
+        lines
+    }
+
+    fn defense_own_text(&self) -> &'static str {
+        self.label(
+            "uia_defense.learn_own_text",
+            "An own text of yours is stored on the server. It is not shown here.",
+        )
+    }
+
+    /// The own answer with its time. Unknown if the server did not list it.
+    fn defense_answered(&self, learning: &Learning, receipt: &str) -> String {
+        decided(learning, receipt).map_or_else(
+            || hidden(self.language).to_owned(),
+            |(answer, time)| {
+                format!(
+                    "{} · {}",
+                    words::answer(self.language, answer),
+                    self.defense_time(Some(time))
+                )
+            },
+        )
+    }
+
+    /// One part of what was learned with its source and reason. None if the
+    /// page does not list it.
+    fn defense_entry(&self, learning: &Learning, entry: Entry) -> Option<Vec<String>> {
+        let mut rows = Vec::new();
+        match entry {
+            Entry::Field(field) => {
+                let row = learning.fields.iter().find(|row| row.field == field);
+                let mut lines = vec![
+                    words::field(self.language, field).to_owned(),
+                    words::field_detail(self.language, field).to_owned(),
+                    self.defense_field_state(row),
+                ];
+                if let Some(row) = row {
+                    lines.push(self.defense_ends(row.until));
+                    lines.push(self.defense_entries(row));
+                }
+                rows.push(lines.join("\n"));
+                for shown in row.iter().flat_map(|row| row.observations.iter().flatten()) {
+                    let time = self.defense_time(Some(shown.decided_unix));
+                    rows.push(
+                        [
+                            words::value(self.language, shown.value).to_owned(),
+                            self.translated(
+                                "uia_defense.learn_source",
+                                "Source: your own answer from {time}",
+                                &[("time", &time)],
+                            ),
+                            self.defense_answered(learning, &shown.receipt),
+                            self.label(
+                                "uia_defense.learn_reason",
+                                "Reason: you set this for that answer",
+                            )
+                            .to_owned(),
+                        ]
+                        .join("\n"),
+                    );
+                }
+                let lessons = row.iter().flat_map(|row| row.lessons.iter().flatten());
+                for (at, shown) in lessons.enumerate() {
+                    let number = self.defense_lesson_number(at);
+                    let text = self.defense_lesson(shown).join("\n");
+                    rows.push(format!("{number}\n{text}"));
+                }
+            }
+            Entry::Decision(at) => {
+                let row = learning.decisions.iter().flatten().nth(at)?;
+                let mut lines = vec![
+                    self.defense_numbered("uia_defense.learn_decision", "Decision {number}", at),
+                    self.defense_answered(learning, &row.receipt),
+                    self.defense_usage(row.usage),
+                ];
+                if row.own_text {
+                    lines.push(self.defense_own_text().into());
+                }
+                rows.push(lines.join("\n"));
+            }
+            Entry::Answer(at) => {
+                let row = learning.answers.iter().flatten().nth(at)?;
+                let not_yet = self.label(
+                    "uia_defense.learn_not_yet",
+                    "Nothing was learned from this answer yet.",
+                );
+                let explicit = self.label(
+                    "uia_defense.learn_explicit",
+                    "Nothing is learned from an answer by itself. Only this step does it.",
+                );
+                rows.push(
+                    [
+                        self.defense_numbered("uia_defense.learn_answer", "Answer {number}", at),
+                        self.defense_answered(learning, &row.receipt),
+                        not_yet.to_owned(),
+                        explicit.to_owned(),
+                    ]
+                    .join("\n"),
+                );
+            }
+            Entry::Suggestion(at) => {
+                let row = learning.suggestions.iter().flatten().nth(at)?;
+                let mut lines = vec![
+                    self.defense_numbered(
+                        "uia_defense.learn_suggestion",
+                        "Suggestion {number}",
+                        at,
+                    ),
+                    words::standing(self.language, row.state).to_owned(),
+                    words::field(self.language, row.lesson.lesson.field()).to_owned(),
+                ];
+                lines.extend(self.defense_lesson(&row.lesson));
+                rows.push(lines.join("\n"));
+            }
+        }
+        Some(rows)
+    }
+
+    fn defense_lesson_number(&self, at: usize) -> String {
+        self.defense_numbered("uia_defense.learn_lesson", "Lesson {number}", at)
+    }
+
+    fn defense_usage(&self, usage: Use) -> String {
+        format!(
+            "{}: {}",
+            self.label("uia_defense.learn_usage", "Use"),
+            words::usage(self.language, usage)
+        )
+    }
+
+    /// Name of an offered change, with what tells it apart on its page.
+    fn defense_motion(&self, learning: &Learning, offered: &Offered) -> String {
+        let motion = &offered.motion;
+        let name = match motion {
+            Motion::AcceptLesson { .. } if offered.own => {
+                self.label("uia_defense.ctl_accept_own", "Accept with your own words")
+            }
+            Motion::RewordLesson { .. } if offered.own => self.label(
+                "uia_defense.ctl_reword",
+                "Write this lesson in your own words",
+            ),
+            motion => words::control(self.language, motion),
+        };
+        match motion {
+            Motion::Observe {
+                receipt,
+                field,
+                value,
+                ..
+            } => format!(
+                "{name}: {} · {} · {}",
+                words::field(self.language, *field),
+                words::value(self.language, *value),
+                self.defense_time(decided(learning, receipt).map(|(_, time)| time))
+            ),
+            Motion::UseDecision { usage, .. } => {
+                format!("{name}: {}", words::usage(self.language, *usage))
+            }
+            Motion::RewordLesson { .. } | Motion::RemoveLesson { .. } => {
+                concerned(learning, motion).map_or_else(
+                    || name.to_owned(),
+                    |(at, _)| format!("{} · {name}", self.defense_lesson_number(at)),
+                )
+            }
+            Motion::AllowChecks { .. }
+            | Motion::WithdrawChecks {}
+            | Motion::EnableField { .. }
+            | Motion::DisableField { .. }
+            | Motion::PinField { .. }
+            | Motion::UnpinField { .. }
+            | Motion::ClearField { .. }
+            | Motion::AcceptLesson { .. }
+            | Motion::DeclineLesson { .. }
+            | Motion::LearnAnswer { .. } => name.to_owned(),
+        }
+    }
+
+    /// Exactly what a change concerns, never the draft. None if the page does
+    /// not show it.
+    fn defense_object(&self, desk: &Desk, kind: &Motion) -> Option<Vec<String>> {
+        let own = |wording: &Option<String>| {
+            wording.as_ref().map(|text| {
+                format!(
+                    "{}: “{text}”",
+                    self.label("uia_defense.learn_wording", "Your own words")
+                )
+            })
+        };
+        Some(match kind {
+            Motion::AllowChecks { limits } => {
+                self.defense_check_limits(limits, desk.checks()?.permitted.as_ref())
+            }
+            Motion::WithdrawChecks {} => Vec::new(),
+            Motion::EnableField { field }
+            | Motion::DisableField { field }
+            | Motion::PinField { field }
+            | Motion::UnpinField { field }
+            | Motion::ClearField { field } => vec![
+                words::field(self.language, *field).to_owned(),
+                words::field_detail(self.language, *field).to_owned(),
+            ],
+            Motion::Observe {
+                receipt,
+                field,
+                value,
+                ..
+            } => vec![
+                format!(
+                    "{}: {}",
+                    words::field(self.language, *field),
+                    words::value(self.language, *value)
+                ),
+                self.defense_answered(desk.learning()?, receipt),
+            ],
+            Motion::AcceptLesson { wording, .. } | Motion::RewordLesson { wording, .. } => {
+                let (_, lesson) = concerned(desk.learning()?, kind)?;
+                let mut lines = self.defense_lesson(lesson);
+                lines.extend(own(wording));
+                lines
+            }
+            Motion::DeclineLesson { .. } | Motion::RemoveLesson { .. } => {
+                let (_, lesson) = concerned(desk.learning()?, kind)?;
+                self.defense_lesson(lesson)
+            }
+            Motion::UseDecision { receipt, usage } => vec![
+                self.defense_answered(desk.learning()?, receipt),
+                self.defense_usage(*usage),
+            ],
+            Motion::LearnAnswer { receipt } => {
+                vec![self.defense_answered(desk.learning()?, receipt)]
+            }
+        })
+    }
+
+    /// What the host said about the change.
+    fn defense_consequences(
+        &self,
+        kind: &Motion,
+        ends: Option<Timestamp>,
+        replaces: bool,
+        removed: u16,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        if replaces {
+            lines.push(
+                self.label(
+                    "uia_defense.ctl_replaces",
+                    "This replaces something already stored.",
+                )
+                .into(),
+            );
+        }
+        if removed > 0 {
+            lines.push(self.translated(
+                "uia_defense.ctl_removed",
+                "Stored entries that go away: {count}",
+                &[("count", &removed.to_string())],
+            ));
+        }
+        if lasting(kind) {
+            lines.push(self.defense_ends(ends));
+        }
+        if !matches!(kind, Motion::AllowChecks { .. } | Motion::WithdrawChecks {}) {
+            lines.push(self.defense_never_answers().into());
+        }
+        lines
+    }
+
+    /// Exactly the proposed change, first as text and then as the one control.
+    fn defense_proposal(&self, report: &mut Report, token: &str, proposal: &Proposal) {
+        let summary = &proposal.summary;
+        let apply = self.label("personal.review_apply", "Apply");
+        report.view.rows.push(summary.clone());
+        report.view.rows.push(self.translated(
+            "uia_defense.confirm_until",
+            "Confirm by {time}",
+            &[("time", &proposal.review_until.to_string())],
+        ));
+        report.view.options.push(OptionRow {
+            label: apply.into(),
+            command: Command::Domain(Domain::Defense(Action::Step {
+                review: token.to_owned(),
+                step: Step::Confirm,
+            })),
+            confirmation: Some(format!("{summary}\n\n{apply}?")),
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harwness_sdk::{AssistantDefenseChoices, AssistantDefenseGrant, AssistantHumanAction};
+    use harwness_sdk::{
+        AssistantDefenseAnswer, AssistantDefenseChoices, AssistantDefenseConfidence,
+        AssistantDefenseCurrentChecks, AssistantDefenseDecision, AssistantDefenseGrant,
+        AssistantDefenseLessonKind, AssistantDefenseLessonOrigin, AssistantDefenseObservation,
+        AssistantDefenseSuggestion, AssistantHumanAction,
+    };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -2640,9 +4294,35 @@ mod tests {
         ] {
             assert!(!unsupported(&SdkError::RemoteCall(kind), &ask));
         }
+        // The newer calls that only read say the same about the host.
+        let (id, expected) = ("ab".repeat(32), NonZeroU64::MIN);
+        let control = Control {
+            id: id.clone(),
+            expected,
+            kind: Motion::WithdrawChecks {},
+        };
+        for newer in [
+            Call::Checks {
+                id: id.clone(),
+                expected,
+            },
+            Call::Learning { id, expected },
+            Call::Propose {
+                control: control.clone(),
+            },
+        ] {
+            assert!(unsupported(&protocol, &newer));
+            let busy = SdkError::RemoteCall(RemoteCallErrorKind::Busy);
+            assert!(!unsupported(&busy, &newer));
+        }
         let review_until = Timestamp::from_second(5_060)?;
         for other in [
             Call::Inspect {},
+            Call::Settle {
+                control,
+                review: "ab".repeat(32),
+                review_until,
+            },
             Call::Start {
                 work,
                 review: "ab".repeat(32),
@@ -2660,5 +4340,355 @@ mod tests {
             assert!(!unsupported(&protocol, &other));
         }
         Ok(())
+    }
+
+    const FIRST: &str = "00000000-0000-4000-8000-000000000001";
+    const SECOND: &str = "00000000-0000-4000-8000-000000000002";
+
+    fn position(at: u8, kind: EndpointKind) -> CheckSource {
+        CheckSource {
+            position: at,
+            kind,
+            display_name: None,
+        }
+    }
+
+    fn checks(permission: u64, missing: Vec<Reason>) -> Result<Checks, Box<dyn std::error::Error>> {
+        let limits = CheckLimits {
+            permission: NonZeroU64::new(permission).ok_or("revision")?,
+            sources: vec![1, 2],
+            session: true,
+            status: true,
+            progress: true,
+            max_queries: 6,
+            max_secs: 30,
+            budget: 2,
+            capture: true,
+            escalate: false,
+        };
+        Ok(Checks {
+            state: ChecksState::Allowed,
+            current: Some(AssistantDefenseCurrentChecks {
+                limits,
+                until: None,
+            }),
+            permitted: Some(Permitted {
+                revision: NonZeroU64::MIN.saturating_add(6),
+                sources: vec![
+                    position(1, EndpointKind::Android),
+                    position(3, EndpointKind::Android),
+                ],
+                session: true,
+                status: true,
+                progress: false,
+                capture: false,
+                until: None,
+            }),
+            started_24h: None,
+            missing,
+        })
+    }
+
+    #[test]
+    fn a_checks_form_never_leaves_the_diagnostic_permission() -> TestResult {
+        // Under another permission the old positions name other sources.
+        let changed = checks(6, vec![Reason::PermissionChanged])?;
+        let permitted = changed.permitted.as_ref().ok_or("permitted")?;
+        let mut form = check_form(&changed).ok_or("form")?;
+        assert_eq!(form.permission, permitted.revision);
+        assert!(form.sources.is_empty() && !form.session && !form.status && !form.progress);
+        assert_eq!((form.max_queries, form.max_secs, form.budget), (12, 45, 4));
+        assert!(!form.capture && form.escalate && !form.valid());
+        for refused in [
+            Step::CheckSource(2),
+            Step::CheckSession,
+            Step::CheckProgress,
+            Step::CheckCapture,
+            Step::New,
+        ] {
+            assert!(!check_step(&mut form, permitted, &refused));
+        }
+        assert!(check_step(&mut form, permitted, &Step::CheckSource(3)));
+        assert!(!form.valid(), "nothing to read");
+        assert!(check_step(&mut form, permitted, &Step::CheckStatus));
+        assert!(form.valid() && form.sources == [3]);
+
+        // The same permission keeps the present limits, as far as it allows them.
+        let same = check_form(&checks(7, Vec::new())?).ok_or("form")?;
+        assert!(same.sources == [1] && same.status);
+        assert!(!same.session && !same.progress && !same.capture && !same.escalate);
+        assert_eq!((same.max_queries, same.max_secs, same.budget), (6, 30, 2));
+
+        assert!(check_form(&checks(7, vec![Reason::DiagnoseDuty])?).is_none());
+        let mut none = checks(7, Vec::new())?;
+        none.permitted = None;
+        assert!(check_form(&none).is_none());
+        Ok(())
+    }
+
+    fn lesson(byte: &str, kind: AssistantDefenseLessonKind) -> Lesson {
+        Lesson {
+            id: byte.repeat(32),
+            incident: "ab".repeat(32),
+            lesson: kind,
+            sources: vec![LessonSource {
+                origin: AssistantDefenseLessonOrigin::SensorCoverage,
+                observed_unix: None,
+            }],
+            conflicts: Vec::new(),
+            incomplete: false,
+            confidence: AssistantDefenseConfidence::SingleIncident,
+            own_text: true,
+        }
+    }
+
+    fn learned(field: Field) -> Learned {
+        Learned {
+            field,
+            active: true,
+            pinned: false,
+            until: None,
+            observations: (!field.holds_lessons()).then(Vec::new),
+            lessons: field.holds_lessons().then(Vec::new),
+        }
+    }
+
+    fn learning() -> Learning {
+        let mut style = learned(Field::WorkingStyle);
+        style.observations = Some(vec![AssistantDefenseObservation {
+            id: "0a".repeat(32),
+            value: Value::SummaryFirst,
+            receipt: FIRST.into(),
+            decided_unix: 5_000,
+        }]);
+        let mut focus = learned(Field::ReviewFocus);
+        focus.observations = None;
+        let mut lessons = learned(Field::IncidentLesson);
+        lessons.lessons = Some(vec![lesson(
+            "0b",
+            AssistantDefenseLessonKind::FalseAlarm {},
+        )]);
+        let decision = |receipt: &str, usage| AssistantDefenseDecision {
+            receipt: receipt.into(),
+            answer: TriageAnswer::TreatNormally,
+            decided_unix: 5_000,
+            usage,
+            own_text: false,
+        };
+        let suggestion = |byte: &str, state| AssistantDefenseSuggestion {
+            state,
+            lesson: lesson(byte, AssistantDefenseLessonKind::ReviewRule {}),
+        };
+        Learning {
+            fields: vec![style, focus, lessons],
+            decisions: Some(vec![
+                decision(FIRST, Use::Normal),
+                decision(SECOND, Use::Ignore),
+            ]),
+            answers: Some(vec![AssistantDefenseAnswer {
+                receipt: "00000000-0000-4000-8000-000000000003".into(),
+                answer: TriageAnswer::AllowCurrent,
+                decided_unix: 5_000,
+            }]),
+            suggestions: Some(vec![
+                suggestion("0c", Standing::Open),
+                suggestion("0d", Standing::UpdatesAccepted),
+                suggestion("0e", Standing::Declined),
+            ]),
+            omitted: 0,
+            others_hidden: false,
+            missing: Vec::new(),
+        }
+    }
+
+    fn entries(learning: &Learning) -> Vec<Entry> {
+        let mut rows: Vec<_> = Field::ALL.into_iter().map(Entry::Field).collect();
+        rows.extend((0..learning.decisions.iter().flatten().count()).map(Entry::Decision));
+        rows.extend((0..learning.answers.iter().flatten().count()).map(Entry::Answer));
+        rows.extend((0..learning.suggestions.iter().flatten().count()).map(Entry::Suggestion));
+        rows
+    }
+
+    #[test]
+    fn without_the_duty_or_from_another_device_only_less_is_offered() {
+        for reason in [
+            Reason::LearnDuty,
+            Reason::OtherDevice,
+            Reason::LeadingRuleOnly,
+        ] {
+            let mut learning = learning();
+            learning.missing = vec![reason];
+            let offered: Vec<_> = entries(&learning)
+                .into_iter()
+                .flat_map(|entry| motions(&learning, entry))
+                .collect();
+            assert!(offered.iter().all(|row| row.motion.shrinks() && !row.own));
+            for expected in [
+                Motion::DisableField {
+                    field: Field::WorkingStyle,
+                },
+                Motion::ClearField {
+                    field: Field::WorkingStyle,
+                },
+                Motion::RemoveLesson {
+                    lesson: "0b".repeat(32),
+                },
+                Motion::UseDecision {
+                    receipt: SECOND.into(),
+                    usage: Use::Forget,
+                },
+            ] {
+                assert!(offered.iter().any(|row| row.motion == expected));
+            }
+        }
+        // The host decides about every other reason itself.
+        let mut full = learning();
+        full.missing = vec![Reason::StoreFull];
+        assert!(may_add(&full));
+    }
+
+    #[test]
+    fn an_observation_names_exactly_the_shown_one() {
+        let mut learning = learning();
+        let observed = |learning: &Learning, entry| {
+            motions(learning, entry)
+                .into_iter()
+                .filter_map(|row| match row.motion {
+                    Motion::Observe {
+                        receipt,
+                        field,
+                        value,
+                        replaces,
+                    } => Some((receipt, field, value, replaces)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let corrected = (
+            FIRST.to_owned(),
+            Field::WorkingStyle,
+            Value::EvidenceFirst,
+            Some("0a".repeat(32)),
+        );
+        let entry = Entry::Field(Field::WorkingStyle);
+        assert!(observed(&learning, entry).contains(&corrected));
+        let rows = observed(&learning, Entry::Decision(0));
+        assert!(rows.contains(&corrected));
+        // The observations of the second field are not known.
+        assert!(rows.iter().all(|row| row.1 == Field::WorkingStyle));
+        assert!(
+            observed(&learning, Entry::Decision(1)).is_empty(),
+            "ignored"
+        );
+        // Without an observation of this decision there is nothing to replace.
+        learning.fields[0].observations = Some(Vec::new());
+        let rows = observed(&learning, Entry::Decision(0));
+        assert!(!rows.is_empty() && rows.iter().all(|row| row.3.is_none()));
+        // A pinned or ended field takes nothing new, but can still be emptied.
+        for (active, pinned) in [(true, true), (false, false)] {
+            learning.fields[0].active = active;
+            learning.fields[0].pinned = pinned;
+            assert!(observed(&learning, Entry::Decision(0)).is_empty());
+            let rows = motions(&learning, entry);
+            let field = Field::WorkingStyle;
+            for kept in [Motion::ClearField { field }, Motion::DisableField { field }] {
+                assert!(rows.iter().any(|row| row.motion == kept));
+            }
+            let unpin = Motion::UnpinField { field };
+            assert_eq!(rows.iter().any(|row| row.motion == unpin), pinned);
+        }
+    }
+
+    #[test]
+    fn new_support_for_an_accepted_lesson_cannot_be_declined() {
+        let learning = learning();
+        let offered = |at| {
+            let rows = motions(&learning, Entry::Suggestion(at));
+            let declines = rows
+                .iter()
+                .any(|row| matches!(row.motion, Motion::DeclineLesson { .. }));
+            (rows.len(), declines)
+        };
+        assert_eq!(offered(0), (3, true));
+        assert_eq!(offered(1), (1, false));
+        assert_eq!(offered(2), (2, false));
+    }
+
+    #[test]
+    fn a_settle_repeats_exactly_what_was_proposed() -> TestResult {
+        let control = Control {
+            id: "ab".repeat(32),
+            expected: NonZeroU64::MIN.saturating_add(4),
+            kind: Motion::EnableField {
+                field: Field::ReviewFocus,
+            },
+        };
+        let (review, review_until) = ("cd".repeat(32), Timestamp::from_second(5_060)?);
+        let until = Instant::now();
+        let proposal = Proposal {
+            control: control.clone(),
+            summary: "summary".into(),
+            review: review.clone(),
+            review_until,
+            until,
+        };
+        let (action, end) = proposal.settle();
+        let expected = Call::Settle {
+            control,
+            review,
+            review_until,
+        };
+        assert!(action == expected);
+        assert_eq!(end, until);
+        Ok(())
+    }
+
+    #[test]
+    fn an_own_wording_belongs_to_the_offer_that_asks_for_it() -> TestResult {
+        let learning = learning();
+        let offers = motions(&learning, Entry::Suggestion(0));
+        let desk = Desk {
+            token: "current".into(),
+            grant: NonZeroU64::MIN,
+            share: NonZeroU64::MIN,
+            checked: Timestamp::from_second(5_000)?,
+            until: None,
+            index: 0,
+            id: "ab".repeat(32),
+            revision: NonZeroU64::MIN,
+            part: Part::Learning,
+            sheet: Some(Sheet::Learning(Box::new(learning))),
+            scene: Scene::Entry(Entry::Suggestion(0)),
+            offers,
+        };
+        assert!(matches!(
+            desk.offered(0, None),
+            Some(Motion::AcceptLesson { wording: None, .. })
+        ));
+        assert!(desk.offered(0, Some("own".into())).is_none());
+        assert!(desk.offered(1, None).is_none());
+        assert!(matches!(
+            desk.offered(1, Some("own".into())),
+            Some(Motion::AcceptLesson { wording: Some(text), .. }) if text == "own"
+        ));
+        assert!(desk.offered(9, None).is_none());
+        let status = desk.status().to_string();
+        assert!(!status.contains("ab") && !status.contains(FIRST));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_reads_differently_from_nothing() {
+        for language in UiLanguage::ALL {
+            let count = |count| counted(language, "Entries", count);
+            assert_ne!(count(None), count(Some(0)));
+            assert_ne!(count(Some(0)), count(Some(1)));
+            assert_ne!(started(language, None), started(language, Some(0)));
+            assert!(started(language, Some(0)).contains('0'));
+        }
+        let mut row = learned(Field::ReviewFocus);
+        assert_eq!(held(&row), Some(0));
+        row.observations = None;
+        assert_eq!(held(&row), None);
     }
 }

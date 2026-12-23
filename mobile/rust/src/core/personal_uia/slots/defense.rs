@@ -7,23 +7,39 @@
 //! The owner can also ask for work on one finding of an assignment. That has
 //! its own preview and confirmation. After a lost answer only the owner asks
 //! again, with exactly the confirmed values, which never begins the work twice.
-//! Nothing here isolates, freezes, answers or signs.
+//!
+//! One assignment has two more pages: the checks that may begin by themselves
+//! and what was learned. A page allows several previews one after the other,
+//! because a preview writes nothing. Every change is proposed first and then
+//! settled with exactly the same values, and it follows the same rule after a
+//! lost answer. Nothing here isolates, freezes, answers or signs.
 
 use super::super::MobilePersonalUiaSettingsStatus as Status;
 use super::MobilePersonalUiaVisit;
+use crate::{MobileDodAnswer, MobileDodUncertainty};
 use std::sync::Arc;
 
 #[cfg(feature = "onion")]
 use {
     super::super::{PersonalUiaReader, valid_interval},
-    harw_protocol::uia::{
-        AssistantDefenseAction, AssistantDefenseAssignment, AssistantDefenseChange,
-        AssistantDefenseChoices, AssistantDefenseContact, AssistantDefenseDuty,
-        AssistantDefenseEvidence, AssistantDefensePolicy, AssistantDefenseProcessor,
-        AssistantDefenseReply, AssistantDefenseRequest, AssistantDefenseResult,
-        AssistantDefenseScope, AssistantDefenseView, AssistantDefenseWork,
-        AssistantDefenseWorkKind, AssistantDefenseWorkState, AssistantHumanAction,
-        AssistantInstanceId, AssistantPermissionsRequest, AssistantQuietHours,
+    harw_protocol::{
+        endpoint::EndpointKind,
+        uia::{
+            AssistantDefenseAction, AssistantDefenseAnswer, AssistantDefenseAssignment,
+            AssistantDefenseChange, AssistantDefenseCheckLimits, AssistantDefenseCheckSource,
+            AssistantDefenseChecks, AssistantDefenseChecksState, AssistantDefenseChoices,
+            AssistantDefenseConfidence, AssistantDefenseContact, AssistantDefenseControl,
+            AssistantDefenseControlKind, AssistantDefenseDecision, AssistantDefenseDecisionUse,
+            AssistantDefenseDuty, AssistantDefenseEvidence, AssistantDefenseField,
+            AssistantDefenseFieldValue, AssistantDefenseLearning, AssistantDefenseLesson,
+            AssistantDefenseLessonKind, AssistantDefenseLessonOrigin, AssistantDefenseLessonSource,
+            AssistantDefenseMissing, AssistantDefensePolicy, AssistantDefenseProcessor,
+            AssistantDefenseReply, AssistantDefenseRequest, AssistantDefenseResult,
+            AssistantDefenseScope, AssistantDefenseSuggestionState, AssistantDefenseView,
+            AssistantDefenseWork, AssistantDefenseWorkKind, AssistantDefenseWorkState,
+            AssistantHumanAction, AssistantInstanceId, AssistantPermissionsRequest,
+            AssistantQuietHours,
+        },
     },
     harw_types::ImpactSeverity,
     jiff::Timestamp,
@@ -38,9 +54,13 @@ use {
 #[cfg(feature = "onion")]
 const LEASE_MILLIS: u64 = 90_000;
 /// How long the state of confirmed work can be asked for, like the host's wait
-/// for the limits of the assignment.
+/// for the limits of the assignment. A confirmed control uses the same time.
 #[cfg(feature = "onion")]
 const WORK_CHECK_MILLIS: u64 = 15 * 60 * 1_000;
+/// How long changes can be prepared from one page about checks or learning. The
+/// host compares every one of them with its current state again.
+#[cfg(feature = "onion")]
+const DETAIL_MILLIS: u64 = 15 * 60 * 1_000;
 
 /// Always false. This page lives under Settings and DoD, opens its own visit
 /// and has to explain a missing function. The visit holds no local proof that
@@ -224,6 +244,362 @@ pub struct MobileDefenseAssignment {
     pub grant: Option<MobileDefenseGrant>,
 }
 
+/// What the owner can let the assistant learn. Each field is off at first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseField {
+    DecisionPattern,
+    WorkingStyle,
+    ReviewFocus,
+    Limitation,
+    IncidentLesson,
+    PolicyImprovement,
+}
+
+/// An observation about one own decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseFieldValue {
+    Observed,
+    /// The decision is no example for others.
+    OneOff,
+    SummaryFirst,
+    EvidenceFirst,
+    ExplainUncertainty,
+    ExplainImpact,
+}
+
+/// How a stored decision may be shown again. It is never an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseDecisionUse {
+    Normal,
+    Pin,
+    Ignore,
+    Forget,
+}
+
+/// Why something is not possible now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseMissing {
+    Limits,
+    DiagnoseDuty,
+    LearnDuty,
+    /// Only the server command gives this permission.
+    DiagnosticPermission,
+    PermissionChanged,
+    PermissionEnded,
+    SourceNotPermitted,
+    ReadNotPermitted,
+    CaptureNotPermitted,
+    QueryLimit,
+    OtherDevice,
+    FieldNotEnabled,
+    FieldAlreadyEnabled,
+    FieldPinned,
+    FieldFull,
+    LeadingRuleOnly,
+    SingleSensors,
+    AnswerRight,
+    /// It cannot be verified as an own answer.
+    AnswerUnknown,
+    /// The protection data cannot be verified now.
+    ProtectionSource,
+    /// Unknown, not empty.
+    StoreUnreadable,
+    StoreFull,
+    Unchanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseChecksState {
+    NotAllowed,
+    Allowed,
+    /// Given once, but a later change or its end took it away.
+    Ended,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseLessonOrigin {
+    OperatorDecision,
+    SensorCoverage,
+    Proposal,
+    DefenseReceipt,
+    Assessment,
+    SecondOpinion,
+    RecoveryPlan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseConfidence {
+    ConflictingEvidence,
+    SingleIncident,
+    RepeatedObservation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseSuggestionState {
+    Open,
+    /// It supports an accepted lesson with other sources.
+    UpdatesAccepted,
+    Declined,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseFieldAction {
+    Enable,
+    /// Also removes what the field holds.
+    Disable,
+    Pin,
+    Unpin,
+    Clear,
+}
+
+/// What checks may begin by themselves.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseCheckLimits {
+    /// Positions as the host names them, starting with 1.
+    pub sources: Vec<u32>,
+    pub session: bool,
+    pub status: bool,
+    pub progress: bool,
+    /// Single reads of one check.
+    pub max_queries: u32,
+    pub max_secs: u16,
+    /// Checks within 24 hours.
+    pub budget: u16,
+    /// Every recording still needs its own unused approval.
+    pub capture: bool,
+    /// Leave a proposal when a check would go beyond this.
+    pub escalate: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseCheckSource {
+    pub position: u32,
+    /// Otherwise a server.
+    pub phone: bool,
+    /// None if the stored name cannot be shown safely.
+    pub display_name: Option<String>,
+}
+
+/// The diagnostic permission from which the owner can choose.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefensePermittedChecks {
+    pub sources: Vec<MobileDefenseCheckSource>,
+    pub session: bool,
+    pub status: bool,
+    pub progress: bool,
+    /// Whether an unused approval for one recording exists.
+    pub capture: bool,
+    /// None is until revoked.
+    pub until: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseCurrentChecks {
+    pub limits: MobileDefenseCheckLimits,
+    /// None is until revoked.
+    pub until: Option<String>,
+    /// Whether the positions name the sources of the shown permission. They
+    /// belong to an earlier one otherwise, where they name others.
+    pub names_shown_sources: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseChecks {
+    pub state: MobileDefenseChecksState,
+    pub current: Option<MobileDefenseCurrentChecks>,
+    /// None if there is none or it is unknown. `missing` tells which.
+    pub permitted: Option<MobileDefensePermittedChecks>,
+    /// None is unknown, never zero.
+    pub started_24h: Option<u32>,
+    pub missing: Vec<MobileDefenseMissing>,
+}
+
+/// The reason behind a lesson, from a closed set.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseLessonKind {
+    KnownGap { gap: MobileDodUncertainty },
+    FalseAlarm,
+    LateCoverage,
+    RecoveryHeld,
+    RecoveryReopened,
+    ReviewRule,
+    ImproveCoverage,
+    CheckRecovery,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseLessonSource {
+    pub origin: MobileDefenseLessonOrigin,
+    /// None when the entry names no time.
+    pub observed_unix: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseLesson {
+    /// Start of the id of its incident, for display only.
+    pub incident: String,
+    pub kind: MobileDefenseLessonKind,
+    pub sources: Vec<MobileDefenseLessonSource>,
+    pub conflicts: Vec<MobileDefenseLessonSource>,
+    /// More sources or conflicts exist than are listed.
+    pub incomplete: bool,
+    pub confidence: MobileDefenseConfidence,
+    /// An own wording exists. Its text stays on the host.
+    pub own_text: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseObservation {
+    pub value: MobileDefenseFieldValue,
+    pub decided_unix: i64,
+    /// Position in the shown decisions, if its decision is among them.
+    pub decision: Option<u32>,
+}
+
+/// One enabled field. A field which is not listed is off.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseLearnedField {
+    pub field: MobileDefenseField,
+    /// False after its end.
+    pub active: bool,
+    pub pinned: bool,
+    /// None is until revoked.
+    pub until: Option<String>,
+    /// None while they cannot be shown, never an empty list.
+    pub observations: Option<Vec<MobileDefenseObservation>>,
+    /// None while they cannot be shown, never an empty list.
+    pub lessons: Option<Vec<MobileDefenseLesson>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseDecision {
+    pub answer: MobileDodAnswer,
+    pub decided_unix: i64,
+    pub usage: MobileDefenseDecisionUse,
+    /// An own note exists. Its text stays on the host.
+    pub own_text: bool,
+}
+
+/// An own answer from which nothing was learned.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseAnswer {
+    pub answer: MobileDodAnswer,
+    pub decided_unix: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseSuggestion {
+    pub state: MobileDefenseSuggestionState,
+    pub lesson: MobileDefenseLesson,
+}
+
+/// Everything learned under one assignment. Each list is None while it is
+/// unknown or not shown, never empty instead.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseLearning {
+    pub fields: Vec<MobileDefenseLearnedField>,
+    pub decisions: Option<Vec<MobileDefenseDecision>>,
+    pub answers: Option<Vec<MobileDefenseAnswer>>,
+    pub suggestions: Option<Vec<MobileDefenseSuggestion>>,
+    /// Suggestions which found no room.
+    pub omitted: u32,
+    /// Decisions exist which are not proved to be own ones.
+    pub others_hidden: bool,
+    pub missing: Vec<MobileDefenseMissing>,
+}
+
+/// A wanted change of the checks or of what was learned. Every position refers
+/// to the page of the passed review.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseControl {
+    AllowChecks {
+        limits: MobileDefenseCheckLimits,
+    },
+    WithdrawChecks,
+    Field {
+        field: MobileDefenseField,
+        action: MobileDefenseFieldAction,
+    },
+    /// Sets or corrects one observation about a stored decision.
+    Observe {
+        decision: u32,
+        field: MobileDefenseField,
+        value: MobileDefenseFieldValue,
+    },
+    AcceptLesson {
+        suggestion: u32,
+        /// None keeps an own wording that already exists.
+        wording: Option<String>,
+    },
+    DeclineLesson {
+        suggestion: u32,
+    },
+    RewordLesson {
+        field: MobileDefenseField,
+        lesson: u32,
+        /// None takes the own wording back.
+        wording: Option<String>,
+    },
+    RemoveLesson {
+        field: MobileDefenseField,
+        lesson: u32,
+    },
+    UseDecision {
+        decision: u32,
+        usage: MobileDefenseDecisionUse,
+    },
+    /// Learns from one own answer. Answering never does this by itself.
+    LearnAnswer {
+        answer: u32,
+    },
+}
+
+/// Exactly what was proposed, with everything that a position named.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseControlChange {
+    AllowChecks {
+        limits: MobileDefenseCheckLimits,
+        /// The chosen ones only.
+        sources: Vec<MobileDefenseCheckSource>,
+    },
+    WithdrawChecks,
+    Field {
+        field: MobileDefenseField,
+        action: MobileDefenseFieldAction,
+    },
+    Observe {
+        decision: MobileDefenseDecision,
+        field: MobileDefenseField,
+        value: MobileDefenseFieldValue,
+        /// The shown observation that this one replaces.
+        earlier: Option<MobileDefenseFieldValue>,
+    },
+    AcceptLesson {
+        lesson: MobileDefenseLesson,
+        wording: Option<String>,
+    },
+    DeclineLesson {
+        lesson: MobileDefenseLesson,
+    },
+    RewordLesson {
+        field: MobileDefenseField,
+        lesson: MobileDefenseLesson,
+        wording: Option<String>,
+    },
+    RemoveLesson {
+        field: MobileDefenseField,
+        lesson: MobileDefenseLesson,
+    },
+    UseDecision {
+        decision: MobileDefenseDecision,
+        usage: MobileDefenseDecisionUse,
+    },
+    LearnAnswer {
+        answer: MobileDefenseAnswer,
+    },
+}
+
 /// Every position refers to the page of the passed review.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileDefenseCommand {
@@ -252,11 +628,26 @@ pub enum MobileDefenseCommand {
         finding: MobileDefenseFinding,
         kind: MobileDefenseWorkKind,
     },
-    /// Sends exactly the previewed change or work once.
+    /// The checks of one assignment that may begin by themselves.
+    OpenChecks {
+        index: u32,
+    },
+    /// What was learned under one assignment.
+    OpenLearning {
+        index: u32,
+    },
+    /// Prepares one change from an opened page. It writes nothing.
+    PreviewControl {
+        control: MobileDefenseControl,
+    },
+    /// Sends exactly the previewed change, work or control once.
     Confirm,
     /// Asks for the state of work that was already confirmed. It repeats the
     /// exact confirmation, which can never begin the work a second time.
     CheckWork,
+    /// Only after a lost answer and only for a tap of the owner. It repeats
+    /// exactly the confirmed control, which is never applied a second time.
+    RepeatControl,
 }
 
 /// Exactly what the host has reviewed.
@@ -319,11 +710,37 @@ pub enum MobileDefenseResult {
         work: MobileDefenseWork,
         state: MobileDefenseWorkState,
     },
+    Checks {
+        checks: MobileDefenseChecks,
+    },
+    Learning {
+        learning: MobileDefenseLearning,
+    },
+    /// The control exactly as it would be confirmed.
+    ControlReview {
+        change: MobileDefenseControlChange,
+        /// End of what it would allow. None has no end of its own.
+        until: Option<String>,
+        /// Something stored would be replaced.
+        replaces: bool,
+        /// Stored observations and lessons that would go away.
+        removed: u32,
+    },
+    Settled {
+        change: MobileDefenseControlChange,
+        /// The same confirmation had already been stored.
+        replay: bool,
+    },
+    /// What stands against the control. This answer changed nothing.
+    Missing {
+        reasons: Vec<MobileDefenseMissing>,
+    },
     Conflict,
     Protected,
 }
 
-/// Single-use permission for the next step on one page.
+/// Single-use permission for the next step on one page. Only a page about
+/// checks or learning allows several previews, because these write nothing.
 #[derive(uniffi::Object)]
 pub struct MobileDefenseReview {
     #[cfg(feature = "onion")]
@@ -338,8 +755,8 @@ pub struct MobileDefensePage {
     pub valid_for_millis: u64,
     pub result: Option<MobileDefenseResult>,
     /// Absent if nothing can follow, for example on a read-only page. Without a
-    /// result the answer to confirmed work was lost, and only `CheckWork` can
-    /// follow.
+    /// result the answer to a confirmation was lost. Only `CheckWork` can follow
+    /// for work and only `RepeatControl` for a control.
     pub review: Option<Arc<MobileDefenseReview>>,
     /// Device grant behind this answer. For comparison only, never for display.
     #[uniffi(default = None)]
@@ -352,7 +769,9 @@ pub struct MobileDefensePage {
 #[uniffi::export]
 impl MobilePersonalUiaVisit {
     /// Only `Inspect` starts without a review. Any other command, `CheckWork`
-    /// included, consumes the review of the page before, even if it fails.
+    /// and `RepeatControl` included, consumes the review of the page before,
+    /// even if it fails. Only `PreviewControl` leaves the review of its page
+    /// usable for the next preview.
     pub async fn defense_assignment(
         &self,
         command: MobileDefenseCommand,
@@ -392,6 +811,9 @@ enum Bound {
     View(Box<Shown>),
     Reviewed(Box<Reviewed>),
     Work(Box<Order>),
+    /// The only state that stays after a preview.
+    Detail(Arc<Detail>),
+    Control(Box<ControlOrder>),
 }
 
 #[cfg(feature = "onion")]
@@ -420,6 +842,32 @@ struct Order {
     sent: bool,
 }
 
+/// The checks or the learning of one assignment at one revision.
+#[cfg(feature = "onion")]
+struct Detail {
+    id: String,
+    expected: NonZeroU64,
+    rows: Rows,
+}
+
+#[cfg(feature = "onion")]
+enum Rows {
+    Checks(Box<AssistantDefenseChecks>),
+    Learning(Box<AssistantDefenseLearning>),
+}
+
+/// A proposed control. Everything sent for it repeats these exact values.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct ControlOrder {
+    control: AssistantDefenseControl,
+    shown: MobileDefenseControlChange,
+    review: String,
+    review_until: Timestamp,
+    /// Confirmed at least once, whatever became of the answer.
+    sent: bool,
+}
+
 #[cfg(feature = "onion")]
 type Preview = (AssistantDefenseChange, MobileDefenseChange);
 
@@ -433,6 +881,38 @@ enum Prepared {
         /// It was already sent before.
         again: bool,
     },
+    /// The id and revision of the assignment whose page was asked for.
+    Open(Box<(String, NonZeroU64)>),
+    Control(Box<(AssistantDefenseControl, MobileDefenseControlChange)>),
+    Settle {
+        order: Box<ControlOrder>,
+        /// It was already sent before.
+        again: bool,
+    },
+}
+
+#[cfg(feature = "onion")]
+impl MobileDefenseReview {
+    /// Single use, except that a page about checks or learning stays for its
+    /// next preview. The guard ends here, before any suspension.
+    fn take(&self, now: Instant, command: &MobileDefenseCommand) -> Result<Authority, Status> {
+        let mut page = self.page.lock().map_err(|_| Status::RefreshRequired)?;
+        let saved = page
+            .take()
+            .filter(|saved| now < saved.until)
+            .ok_or(Status::RefreshRequired)?;
+        if let Bound::Detail(detail) = &saved.state
+            && matches!(command, MobileDefenseCommand::PreviewControl { .. })
+        {
+            *page = Some(Authority {
+                grant: saved.grant,
+                sharing: saved.sharing,
+                until: saved.until,
+                state: Bound::Detail(Arc::clone(detail)),
+            });
+        }
+        Ok(saved)
+    }
 }
 
 #[cfg(feature = "onion")]
@@ -443,27 +923,50 @@ impl Bound {
         command: MobileDefenseCommand,
     ) -> Result<(AssistantDefenseAction, Option<Prepared>), Status> {
         match self {
-            Self::View(shown) => {
-                if let MobileDefenseCommand::PreviewWork {
+            Self::View(shown) => match command {
+                MobileDefenseCommand::PreviewWork {
                     index,
                     finding,
                     kind,
-                } = command
-                {
+                } => {
                     let prepared = shown.work(index, finding, kind)?;
                     let work = prepared.0.clone();
-                    return Ok((
+                    Ok((
                         AssistantDefenseAction::Ask { work },
                         Some(Prepared::Work(Box::new(prepared))),
-                    ));
+                    ))
                 }
-                let preview = shown.change(command)?;
-                let change = preview.0.clone();
-                Ok((
-                    AssistantDefenseAction::Preview { change },
-                    Some(Prepared::Change(Box::new(preview))),
-                ))
-            }
+                MobileDefenseCommand::OpenChecks { index } => {
+                    let row = shown.row(index)?;
+                    let (id, expected) = (row.id.clone(), row.revision);
+                    Ok((
+                        AssistantDefenseAction::Checks {
+                            id: id.clone(),
+                            expected,
+                        },
+                        Some(Prepared::Open(Box::new((id, expected)))),
+                    ))
+                }
+                MobileDefenseCommand::OpenLearning { index } => {
+                    let row = shown.row(index)?;
+                    let (id, expected) = (row.id.clone(), row.revision);
+                    Ok((
+                        AssistantDefenseAction::Learning {
+                            id: id.clone(),
+                            expected,
+                        },
+                        Some(Prepared::Open(Box::new((id, expected)))),
+                    ))
+                }
+                command => {
+                    let preview = shown.change(command)?;
+                    let change = preview.0.clone();
+                    Ok((
+                        AssistantDefenseAction::Preview { change },
+                        Some(Prepared::Change(Box::new(preview))),
+                    ))
+                }
+            },
             Self::Reviewed(reviewed) if command == MobileDefenseCommand::Confirm => {
                 let Reviewed {
                     change,
@@ -495,6 +998,35 @@ impl Bound {
                     review_until: order.review_until,
                 };
                 Ok((action, Some(Prepared::Order { order, again })))
+            }
+            Self::Detail(detail) => {
+                let MobileDefenseCommand::PreviewControl { control } = command else {
+                    return Err(Status::RefreshRequired);
+                };
+                let prepared = detail.control(control)?;
+                let control = prepared.0.clone();
+                Ok((
+                    AssistantDefenseAction::Propose { control },
+                    Some(Prepared::Control(Box::new(prepared))),
+                ))
+            }
+            Self::Control(mut order) => {
+                let again = order.sent;
+                let expected = if again {
+                    MobileDefenseCommand::RepeatControl
+                } else {
+                    MobileDefenseCommand::Confirm
+                };
+                if command != expected {
+                    return Err(Status::RefreshRequired);
+                }
+                order.sent = true;
+                let action = AssistantDefenseAction::Settle {
+                    control: order.control.clone(),
+                    review: order.review.clone(),
+                    review_until: order.review_until,
+                };
+                Ok((action, Some(Prepared::Settle { order, again })))
             }
         }
     }
@@ -610,8 +1142,12 @@ impl Shown {
             }
             MobileDefenseCommand::Inspect
             | MobileDefenseCommand::PreviewWork { .. }
+            | MobileDefenseCommand::OpenChecks { .. }
+            | MobileDefenseCommand::OpenLearning { .. }
+            | MobileDefenseCommand::PreviewControl { .. }
             | MobileDefenseCommand::Confirm
-            | MobileDefenseCommand::CheckWork => Err(Status::RefreshRequired),
+            | MobileDefenseCommand::CheckWork
+            | MobileDefenseCommand::RepeatControl => Err(Status::RefreshRequired),
         }
     }
 
@@ -769,6 +1305,256 @@ impl Shown {
     }
 }
 
+/// One row of a shown list. A list that is not shown offers nothing.
+#[cfg(feature = "onion")]
+fn listed<T>(rows: Option<&Vec<T>>, position: u32) -> Result<&T, Status> {
+    let rows = rows.ok_or(Status::Denied)?;
+    usize::try_from(position)
+        .ok()
+        .and_then(|index| rows.get(index))
+        .ok_or(Status::RefreshRequired)
+}
+
+#[cfg(feature = "onion")]
+impl Detail {
+    /// The exact control behind the shown positions. The host checks all of
+    /// this again and decides.
+    fn control(
+        &self,
+        wanted: MobileDefenseControl,
+    ) -> Result<(AssistantDefenseControl, MobileDefenseControlChange), Status> {
+        let (kind, shown) = match &self.rows {
+            Rows::Checks(checks) => checks_control(checks, wanted)?,
+            Rows::Learning(learning) => learning_control(learning, wanted)?,
+        };
+        let control = AssistantDefenseControl {
+            id: self.id.clone(),
+            expected: self.expected,
+            kind,
+        };
+        if !control.valid() {
+            return Err(Status::Denied);
+        }
+        Ok((control, shown))
+    }
+}
+
+/// Only sources and reads of the shown permission, at exactly its revision.
+#[cfg(feature = "onion")]
+fn checks_control(
+    page: &AssistantDefenseChecks,
+    wanted: MobileDefenseControl,
+) -> Result<(AssistantDefenseControlKind, MobileDefenseControlChange), Status> {
+    match wanted {
+        MobileDefenseControl::AllowChecks { limits } => {
+            let permitted = page.permitted.as_ref().ok_or(Status::Denied)?;
+            if (limits.session && !permitted.session)
+                || (limits.status && !permitted.status)
+                || (limits.progress && !permitted.progress)
+                || (limits.capture && !permitted.capture)
+            {
+                return Err(Status::Denied);
+            }
+            let chosen = limits
+                .sources
+                .iter()
+                .map(|position| {
+                    let position = u8::try_from(*position).ok()?;
+                    permitted
+                        .sources
+                        .iter()
+                        .find(|row| row.position == position)
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or(Status::Denied)?;
+            let kind = AssistantDefenseControlKind::AllowChecks {
+                limits: AssistantDefenseCheckLimits {
+                    permission: permitted.revision,
+                    sources: chosen.iter().map(|row| row.position).collect(),
+                    session: limits.session,
+                    status: limits.status,
+                    progress: limits.progress,
+                    max_queries: limits.max_queries,
+                    max_secs: limits.max_secs,
+                    budget: limits.budget,
+                    capture: limits.capture,
+                    escalate: limits.escalate,
+                },
+            };
+            let sources = chosen.into_iter().map(Into::into).collect();
+            let shown = MobileDefenseControlChange::AllowChecks { limits, sources };
+            Ok((kind, shown))
+        }
+        MobileDefenseControl::WithdrawChecks if page.current.is_some() => Ok((
+            AssistantDefenseControlKind::WithdrawChecks {},
+            MobileDefenseControlChange::WithdrawChecks,
+        )),
+        MobileDefenseControl::WithdrawChecks
+        | MobileDefenseControl::Field { .. }
+        | MobileDefenseControl::Observe { .. }
+        | MobileDefenseControl::AcceptLesson { .. }
+        | MobileDefenseControl::DeclineLesson { .. }
+        | MobileDefenseControl::RewordLesson { .. }
+        | MobileDefenseControl::RemoveLesson { .. }
+        | MobileDefenseControl::UseDecision { .. }
+        | MobileDefenseControl::LearnAnswer { .. } => Err(Status::Denied),
+    }
+}
+
+/// Only what the page lists. Every stored id comes from the page itself.
+#[cfg(feature = "onion")]
+fn learning_control(
+    page: &AssistantDefenseLearning,
+    wanted: MobileDefenseControl,
+) -> Result<(AssistantDefenseControlKind, MobileDefenseControlChange), Status> {
+    use AssistantDefenseControlKind as Kind;
+    use MobileDefenseControl as Wanted;
+    use MobileDefenseControlChange as Change;
+    let enabled = |field: MobileDefenseField| {
+        let field = AssistantDefenseField::from(field);
+        page.fields.iter().find(|row| row.field == field)
+    };
+    Ok(match wanted {
+        Wanted::Field { field, action } => {
+            use MobileDefenseFieldAction as Action;
+            let row = enabled(field);
+            let offered = match action {
+                Action::Enable => row.is_none(),
+                Action::Disable | Action::Clear => row.is_some(),
+                Action::Pin | Action::Unpin => row.is_some_and(|row| row.active),
+            };
+            if !offered {
+                return Err(Status::Denied);
+            }
+            let shown = Change::Field { field, action };
+            let field = field.into();
+            let kind = match action {
+                Action::Enable => Kind::EnableField { field },
+                Action::Disable => Kind::DisableField { field },
+                Action::Pin => Kind::PinField { field },
+                Action::Unpin => Kind::UnpinField { field },
+                Action::Clear => Kind::ClearField { field },
+            };
+            (kind, shown)
+        }
+        Wanted::Observe {
+            decision,
+            field,
+            value,
+        } => {
+            let decision = listed(page.decisions.as_ref(), decision)?;
+            let row = enabled(field)
+                .filter(|row| row.active && !row.pinned)
+                .filter(|row| row.field.accepts(value.into()))
+                .ok_or(Status::Denied)?;
+            if decision.usage == AssistantDefenseDecisionUse::Ignore {
+                return Err(Status::Denied);
+            }
+            let earlier = row
+                .observations
+                .as_ref()
+                .ok_or(Status::Denied)?
+                .iter()
+                .find(|row| row.receipt == decision.receipt);
+            let kind = Kind::Observe {
+                receipt: decision.receipt.clone(),
+                field: field.into(),
+                value: value.into(),
+                replaces: earlier.map(|row| row.id.clone()),
+            };
+            let shown = Change::Observe {
+                decision: decision.into(),
+                field,
+                value,
+                earlier: earlier.map(|row| row.value.into()),
+            };
+            (kind, shown)
+        }
+        Wanted::AcceptLesson {
+            suggestion,
+            wording,
+        } => {
+            let row = listed(page.suggestions.as_ref(), suggestion)?;
+            let kind = Kind::AcceptLesson {
+                incident: row.lesson.incident.clone(),
+                candidate: row.lesson.id.clone(),
+                wording: wording.clone(),
+            };
+            let lesson = (&row.lesson).into();
+            (kind, Change::AcceptLesson { lesson, wording })
+        }
+        Wanted::DeclineLesson { suggestion } => {
+            let row = listed(page.suggestions.as_ref(), suggestion)?;
+            if row.state != AssistantDefenseSuggestionState::Open {
+                return Err(Status::Denied);
+            }
+            let kind = Kind::DeclineLesson {
+                incident: row.lesson.incident.clone(),
+                candidate: row.lesson.id.clone(),
+            };
+            let lesson = (&row.lesson).into();
+            (kind, Change::DeclineLesson { lesson })
+        }
+        Wanted::RewordLesson {
+            field,
+            lesson,
+            wording,
+        } => {
+            let row = enabled(field).ok_or(Status::Denied)?;
+            let row = listed(row.lessons.as_ref(), lesson)?;
+            if wording.is_none() && !row.own_text {
+                return Err(Status::Denied);
+            }
+            let kind = Kind::RewordLesson {
+                lesson: row.id.clone(),
+                wording: wording.clone(),
+            };
+            let shown = Change::RewordLesson {
+                field,
+                lesson: row.into(),
+                wording,
+            };
+            (kind, shown)
+        }
+        Wanted::RemoveLesson { field, lesson } => {
+            let row = enabled(field).ok_or(Status::Denied)?;
+            let row = listed(row.lessons.as_ref(), lesson)?;
+            let kind = Kind::RemoveLesson {
+                lesson: row.id.clone(),
+            };
+            let lesson = row.into();
+            (kind, Change::RemoveLesson { field, lesson })
+        }
+        Wanted::UseDecision { decision, usage } => {
+            let row = listed(page.decisions.as_ref(), decision)?;
+            if row.usage == AssistantDefenseDecisionUse::from(usage) {
+                return Err(Status::Denied);
+            }
+            let kind = Kind::UseDecision {
+                receipt: row.receipt.clone(),
+                usage: usage.into(),
+            };
+            let decision = row.into();
+            (kind, Change::UseDecision { decision, usage })
+        }
+        Wanted::LearnAnswer { answer } => {
+            let row = listed(page.answers.as_ref(), answer)?;
+            let kind = Kind::LearnAnswer {
+                receipt: row.receipt.clone(),
+            };
+            let answer = row.into();
+            (kind, Change::LearnAnswer { answer })
+        }
+        Wanted::AllowChecks { .. } | Wanted::WithdrawChecks => return Err(Status::Denied),
+    })
+}
+
+/// The page of one assignment that can be changed from here.
+#[cfg(feature = "onion")]
+fn opened((id, expected): (String, NonZeroU64), rows: Rows) -> Bound {
+    Bound::Detail(Arc::new(Detail { id, expected, rows }))
+}
+
 /// What the page shows, what may follow it and the earliest end of both.
 #[cfg(feature = "onion")]
 fn project(
@@ -828,7 +1614,13 @@ fn project(
                     }));
                     (MobileDefenseResult::WorkReview { work: shown }, next)
                 }
-                Some(Prepared::Order { .. }) | None => return Err(Status::Unavailable),
+                Some(
+                    Prepared::Order { .. }
+                    | Prepared::Open(_)
+                    | Prepared::Control(_)
+                    | Prepared::Settle { .. },
+                )
+                | None => return Err(Status::Unavailable),
             };
             (shown, Some(next), expires.min(review_until))
         }
@@ -860,7 +1652,13 @@ fn project(
                     let shown = order.shown.clone();
                     (shown, open.then(|| Bound::Work(order)))
                 }
-                Some(Prepared::Change(_)) | None => return Err(Status::Unavailable),
+                Some(
+                    Prepared::Change(_)
+                    | Prepared::Open(_)
+                    | Prepared::Control(_)
+                    | Prepared::Settle { .. },
+                )
+                | None => return Err(Status::Unavailable),
             };
             let shown = MobileDefenseResult::Work {
                 work,
@@ -868,17 +1666,76 @@ fn project(
             };
             (shown, next, expires)
         }
-        // This page never asks for these, so such an answer belongs to nothing.
-        AssistantDefenseResult::Checks { .. }
-        | AssistantDefenseResult::Learning { .. }
-        | AssistantDefenseResult::Proposed { .. }
-        | AssistantDefenseResult::Settled { .. }
-        | AssistantDefenseResult::Missing { .. } => return Err(Status::Unavailable),
+        AssistantDefenseResult::Checks { checks } => {
+            let Some(Prepared::Open(page)) = preview else {
+                return Err(Status::Unavailable);
+            };
+            let shown = MobileDefenseResult::Checks {
+                checks: (&*checks).into(),
+            };
+            let next = writable.then(|| opened(*page, Rows::Checks(checks)));
+            (shown, next, expires)
+        }
+        AssistantDefenseResult::Learning { learning } => {
+            let Some(Prepared::Open(page)) = preview else {
+                return Err(Status::Unavailable);
+            };
+            let shown = MobileDefenseResult::Learning {
+                learning: (&*learning).into(),
+            };
+            let next = writable.then(|| opened(*page, Rows::Learning(learning)));
+            (shown, next, expires)
+        }
+        AssistantDefenseResult::Proposed {
+            review,
+            review_until,
+            until,
+            replaces,
+            removed,
+        } => {
+            let Some(Prepared::Control(prepared)) = preview else {
+                return Err(Status::Unavailable);
+            };
+            let (control, change) = *prepared;
+            let next = Bound::Control(Box::new(ControlOrder {
+                control,
+                shown: change.clone(),
+                review,
+                review_until,
+                sent: false,
+            }));
+            let shown = MobileDefenseResult::ControlReview {
+                change,
+                until: until.and_then(shown_end),
+                replaces,
+                removed: removed.into(),
+            };
+            (shown, Some(next), expires.min(review_until))
+        }
+        AssistantDefenseResult::Settled { replay } => {
+            let Some(Prepared::Settle { order, .. }) = preview else {
+                return Err(Status::Unavailable);
+            };
+            let ControlOrder { shown: change, .. } = *order;
+            (
+                MobileDefenseResult::Settled { change, replay },
+                None,
+                expires,
+            )
+        }
+        AssistantDefenseResult::Missing { reasons } => {
+            let Some(Prepared::Control(_) | Prepared::Settle { .. }) = preview else {
+                return Err(Status::Unavailable);
+            };
+            let reasons = reasons.into_iter().map(Into::into).collect();
+            (MobileDefenseResult::Missing { reasons }, None, expires)
+        }
     })
 }
 
-/// Whether the answer to confirmed work may be lost, so that its state can be
-/// asked for. A first confirmation that certainly was not sent leaves nothing.
+/// Whether the answer to confirmed work or a confirmed control may be lost, so
+/// that the owner can ask again. A first confirmation that certainly was not
+/// sent leaves nothing.
 #[cfg(feature = "onion")]
 fn may_have_started(status: Status, again: bool) -> bool {
     again || status == Status::Unconfirmed
@@ -937,14 +1794,8 @@ impl MobilePersonalUiaVisit {
                 )
             }
             Some(review) if review.reader.ptr_eq(&Arc::downgrade(&self.reader)) => {
-                // Single use. Taken before any suspension.
-                let saved = review
-                    .page
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take())
-                    .filter(|saved| started < saved.until)
-                    .ok_or(Status::RefreshRequired)?;
+                // Taken before any suspension.
+                let saved = review.take(started, &command)?;
                 let (action, preview) = saved.state.action(command)?;
                 (
                     saved.grant,
@@ -957,21 +1808,31 @@ impl MobilePersonalUiaVisit {
             _ => return Err(Status::RefreshRequired),
         };
         let writing = action.writes();
-        let asking = matches!(action, AssistantDefenseAction::Ask { .. });
-        // A lost answer to confirmed work keeps its handle for the next
+        // A proposal only follows an answer to one of the others, so its host
+        // knows it.
+        let asking = matches!(
+            action,
+            AssistantDefenseAction::Ask { .. }
+                | AssistantDefenseAction::Checks { .. }
+                | AssistantDefenseAction::Learning { .. }
+        );
+        // A lost answer to a confirmation keeps its handle for the next
         // question of the owner. Nothing is repeated here.
         let sent = match &preview {
-            Some(Prepared::Order { order, again }) => Some((order.clone(), *again)),
+            Some(Prepared::Order { order, again }) => Some((Bound::Work(order.clone()), *again)),
+            Some(Prepared::Settle { order, again }) => {
+                Some((Bound::Control(order.clone()), *again))
+            }
             _ => None,
         };
         let lost = |status: Status| {
-            let (order, again) = sent?;
+            let (state, again) = sent?;
             let sharing = sharing_revision?;
             if !may_have_started(status, again) || !self.reader.current() {
                 return None;
             }
             let until = started + Duration::from_millis(WORK_CHECK_MILLIS);
-            let review = self.defense_review(grant_revision, sharing, until, Bound::Work(order));
+            let review = self.defense_review(grant_revision, sharing, until, state);
             Some(MobileDefensePage {
                 status,
                 valid_for_millis: WORK_CHECK_MILLIS,
@@ -997,9 +1858,10 @@ impl MobilePersonalUiaVisit {
         let reply = match self.exchange_defense(request, (writing, Some(until))).await {
             Ok(reply) => reply,
             Err(status) => {
-                // An older host refuses to prepare work, which is visible here
-                // only as unavailable. One more read tells it from a lost
-                // connection. Neither of the two stores anything.
+                // An older host refuses to prepare work or to open these pages,
+                // which is visible here only as unavailable. One more read
+                // tells it from a lost connection. None of them stores
+                // anything.
                 if status == Status::Unavailable
                     && let Some(read) = read
                     && self
@@ -1040,9 +1902,10 @@ impl MobilePersonalUiaVisit {
             return lost(status).ok_or(status);
         }
         // The state of confirmed work can be asked for longer than one answer
-        // lasts.
+        // lasts, and an opened page stays for its next previews.
         let valid_for_millis = match &next {
             Some(Bound::Work(order)) if order.sent => WORK_CHECK_MILLIS,
+            Some(Bound::Detail(_)) => DETAIL_MILLIS,
             _ => valid_for_millis,
         };
         let until = started + Duration::from_millis(valid_for_millis);
@@ -1127,6 +1990,278 @@ mirrored!(
     High,
     Critical
 );
+
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantDefenseField,
+    MobileDefenseField,
+    DecisionPattern,
+    WorkingStyle,
+    ReviewFocus,
+    Limitation,
+    IncidentLesson,
+    PolicyImprovement
+);
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantDefenseFieldValue,
+    MobileDefenseFieldValue,
+    Observed,
+    OneOff,
+    SummaryFirst,
+    EvidenceFirst,
+    ExplainUncertainty,
+    ExplainImpact
+);
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantDefenseDecisionUse,
+    MobileDefenseDecisionUse,
+    Normal,
+    Pin,
+    Ignore,
+    Forget
+);
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantDefenseMissing,
+    MobileDefenseMissing,
+    Limits,
+    DiagnoseDuty,
+    LearnDuty,
+    DiagnosticPermission,
+    PermissionChanged,
+    PermissionEnded,
+    SourceNotPermitted,
+    ReadNotPermitted,
+    CaptureNotPermitted,
+    QueryLimit,
+    OtherDevice,
+    FieldNotEnabled,
+    FieldAlreadyEnabled,
+    FieldPinned,
+    FieldFull,
+    LeadingRuleOnly,
+    SingleSensors,
+    AnswerRight,
+    AnswerUnknown,
+    ProtectionSource,
+    StoreUnreadable,
+    StoreFull,
+    Unchanged
+);
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantDefenseChecksState,
+    MobileDefenseChecksState,
+    NotAllowed,
+    Allowed,
+    Ended,
+    Unknown
+);
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantDefenseLessonOrigin,
+    MobileDefenseLessonOrigin,
+    OperatorDecision,
+    SensorCoverage,
+    Proposal,
+    DefenseReceipt,
+    Assessment,
+    SecondOpinion,
+    RecoveryPlan
+);
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantDefenseConfidence,
+    MobileDefenseConfidence,
+    ConflictingEvidence,
+    SingleIncident,
+    RepeatedObservation
+);
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantDefenseSuggestionState,
+    MobileDefenseSuggestionState,
+    Open,
+    UpdatesAccepted,
+    Declined
+);
+
+#[cfg(feature = "onion")]
+impl From<&AssistantDefenseCheckLimits> for MobileDefenseCheckLimits {
+    fn from(item: &AssistantDefenseCheckLimits) -> Self {
+        Self {
+            sources: item.sources.iter().copied().map(u32::from).collect(),
+            session: item.session,
+            status: item.status,
+            progress: item.progress,
+            max_queries: item.max_queries,
+            max_secs: item.max_secs,
+            budget: item.budget,
+            capture: item.capture,
+            escalate: item.escalate,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<&AssistantDefenseCheckSource> for MobileDefenseCheckSource {
+    fn from(item: &AssistantDefenseCheckSource) -> Self {
+        Self {
+            position: item.position.into(),
+            phone: item.kind == EndpointKind::Android,
+            display_name: item.display_name.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<&AssistantDefenseChecks> for MobileDefenseChecks {
+    fn from(item: &AssistantDefenseChecks) -> Self {
+        let permitted = item.permitted.as_ref();
+        Self {
+            state: item.state.into(),
+            current: item.current.as_ref().map(|row| MobileDefenseCurrentChecks {
+                limits: (&row.limits).into(),
+                until: row.until.and_then(shown_end),
+                names_shown_sources: permitted
+                    .is_some_and(|shown| shown.revision == row.limits.permission),
+            }),
+            permitted: permitted.map(|row| MobileDefensePermittedChecks {
+                sources: row.sources.iter().map(Into::into).collect(),
+                session: row.session,
+                status: row.status,
+                progress: row.progress,
+                capture: row.capture,
+                until: row.until.and_then(shown_end),
+            }),
+            started_24h: item.started_24h,
+            missing: item.missing.iter().copied().map(Into::into).collect(),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantDefenseLessonKind> for MobileDefenseLessonKind {
+    fn from(item: AssistantDefenseLessonKind) -> Self {
+        use AssistantDefenseLessonKind as Wire;
+        match item {
+            Wire::KnownGap { gap } => Self::KnownGap { gap: gap.into() },
+            Wire::FalseAlarm {} => Self::FalseAlarm,
+            Wire::LateCoverage {} => Self::LateCoverage,
+            Wire::RecoveryHeld {} => Self::RecoveryHeld,
+            Wire::RecoveryReopened {} => Self::RecoveryReopened,
+            Wire::ReviewRule {} => Self::ReviewRule,
+            Wire::ImproveCoverage {} => Self::ImproveCoverage,
+            Wire::CheckRecovery {} => Self::CheckRecovery,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<&AssistantDefenseLessonSource> for MobileDefenseLessonSource {
+    fn from(item: &AssistantDefenseLessonSource) -> Self {
+        Self {
+            origin: item.origin.into(),
+            observed_unix: item.observed_unix,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<&AssistantDefenseLesson> for MobileDefenseLesson {
+    fn from(item: &AssistantDefenseLesson) -> Self {
+        Self {
+            incident: reference(&item.incident),
+            kind: item.lesson.into(),
+            sources: item.sources.iter().map(Into::into).collect(),
+            conflicts: item.conflicts.iter().map(Into::into).collect(),
+            incomplete: item.incomplete,
+            confidence: item.confidence.into(),
+            own_text: item.own_text,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<&AssistantDefenseDecision> for MobileDefenseDecision {
+    fn from(item: &AssistantDefenseDecision) -> Self {
+        Self {
+            answer: item.answer.into(),
+            decided_unix: item.decided_unix,
+            usage: item.usage.into(),
+            own_text: item.own_text,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<&AssistantDefenseAnswer> for MobileDefenseAnswer {
+    fn from(item: &AssistantDefenseAnswer) -> Self {
+        Self {
+            answer: item.answer.into(),
+            decided_unix: item.decided_unix,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<&AssistantDefenseLearning> for MobileDefenseLearning {
+    fn from(item: &AssistantDefenseLearning) -> Self {
+        let decision = |receipt: &str| {
+            item.decisions
+                .as_ref()?
+                .iter()
+                .position(|row| row.receipt == receipt)
+                .and_then(|index| u32::try_from(index).ok())
+        };
+        Self {
+            fields: item
+                .fields
+                .iter()
+                .map(|row| MobileDefenseLearnedField {
+                    field: row.field.into(),
+                    active: row.active,
+                    pinned: row.pinned,
+                    until: row.until.and_then(shown_end),
+                    observations: row.observations.as_ref().map(|rows| {
+                        rows.iter()
+                            .map(|row| MobileDefenseObservation {
+                                value: row.value.into(),
+                                decided_unix: row.decided_unix,
+                                decision: decision(&row.receipt),
+                            })
+                            .collect()
+                    }),
+                    lessons: row
+                        .lessons
+                        .as_ref()
+                        .map(|rows| rows.iter().map(Into::into).collect()),
+                })
+                .collect(),
+            decisions: item
+                .decisions
+                .as_ref()
+                .map(|rows| rows.iter().map(Into::into).collect()),
+            answers: item
+                .answers
+                .as_ref()
+                .map(|rows| rows.iter().map(Into::into).collect()),
+            suggestions: item.suggestions.as_ref().map(|rows| {
+                rows.iter()
+                    .map(|row| MobileDefenseSuggestion {
+                        state: row.state.into(),
+                        lesson: (&row.lesson).into(),
+                    })
+                    .collect()
+            }),
+            omitted: item.omitted,
+            others_hidden: item.others_hidden,
+            missing: item.missing.iter().copied().map(Into::into).collect(),
+        }
+    }
+}
 
 #[cfg(feature = "onion")]
 impl From<&AssistantDefenseScope> for MobileDefenseScope {
@@ -1225,7 +2360,14 @@ impl From<&AssistantDefenseAssignment> for MobileDefenseAssignment {
 #[cfg(all(test, feature = "onion"))]
 mod tests {
     use super::*;
-    use harw_protocol::uia::AssistantDefenseGrant;
+    use harw_protocol::{
+        dod::{TriageAnswer, incident::Uncertainty},
+        uia::{
+            AssistantDefenseCurrentChecks, AssistantDefenseGrant, AssistantDefenseLearnedField,
+            AssistantDefenseObservation, AssistantDefensePermittedChecks,
+            AssistantDefenseSuggestion,
+        },
+    };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1812,6 +2954,946 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    /// The revision of the shown diagnostic permission.
+    const PERMISSION: NonZeroU64 = NonZeroU64::MIN.saturating_add(4);
+    const FIRST: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+    const SECOND: &str = "7a2b8c1e-9d4a-4b7e-9a6f-1c2d3e4f5a6b";
+    const OPEN: &str = "1b2b8c1e-9d4a-4b7e-9a6f-1c2d3e4f5a6b";
+
+    /// Two sources without an approved recording, and an earlier choice.
+    fn checks(earlier: Option<NonZeroU64>) -> AssistantDefenseChecks {
+        AssistantDefenseChecks {
+            state: match earlier {
+                Some(_) => AssistantDefenseChecksState::Allowed,
+                None => AssistantDefenseChecksState::NotAllowed,
+            },
+            current: earlier.map(|permission| AssistantDefenseCurrentChecks {
+                limits: AssistantDefenseCheckLimits {
+                    permission,
+                    sources: vec![2],
+                    session: false,
+                    status: true,
+                    progress: false,
+                    max_queries: 3,
+                    max_secs: 45,
+                    budget: 4,
+                    capture: false,
+                    escalate: true,
+                },
+                until: None,
+            }),
+            permitted: Some(AssistantDefensePermittedChecks {
+                revision: PERMISSION,
+                sources: vec![
+                    AssistantDefenseCheckSource {
+                        position: 1,
+                        kind: EndpointKind::Server,
+                        display_name: Some("Server".into()),
+                    },
+                    AssistantDefenseCheckSource {
+                        position: 2,
+                        kind: EndpointKind::Android,
+                        display_name: None,
+                    },
+                ],
+                session: true,
+                status: true,
+                progress: false,
+                capture: false,
+                until: None,
+            }),
+            started_24h: None,
+            missing: Vec::new(),
+        }
+    }
+
+    fn check_limits(sources: &[u32]) -> MobileDefenseCheckLimits {
+        MobileDefenseCheckLimits {
+            sources: sources.to_vec(),
+            session: true,
+            status: true,
+            progress: false,
+            max_queries: 12,
+            max_secs: 45,
+            budget: 4,
+            capture: false,
+            escalate: true,
+        }
+    }
+
+    fn allow(limits: MobileDefenseCheckLimits) -> MobileDefenseControl {
+        MobileDefenseControl::AllowChecks { limits }
+    }
+
+    fn lesson(
+        id: &str,
+        lesson: AssistantDefenseLessonKind,
+        own_text: bool,
+    ) -> AssistantDefenseLesson {
+        AssistantDefenseLesson {
+            id: id.repeat(32),
+            incident: "0c".repeat(32),
+            lesson,
+            sources: vec![AssistantDefenseLessonSource {
+                origin: AssistantDefenseLessonOrigin::OperatorDecision,
+                observed_unix: None,
+            }],
+            conflicts: Vec::new(),
+            incomplete: true,
+            confidence: AssistantDefenseConfidence::SingleIncident,
+            own_text,
+        }
+    }
+
+    fn enabled(
+        field: AssistantDefenseField,
+        active: bool,
+        pinned: bool,
+    ) -> AssistantDefenseLearnedField {
+        AssistantDefenseLearnedField {
+            field,
+            active,
+            pinned,
+            until: None,
+            observations: Some(Vec::new()),
+            lessons: Some(Vec::new()),
+        }
+    }
+
+    /// One observed decision, one ignored decision, one open answer, one
+    /// lesson with an own wording, one suggestion of each state. The working
+    /// style is protected, the improvements have ended and the review focus
+    /// and the limitations are off.
+    fn learned() -> AssistantDefenseLearning {
+        use AssistantDefenseField as Field;
+        use AssistantDefenseLessonKind as Lesson;
+        use AssistantDefenseSuggestionState as State;
+        let decision = |receipt: &str, usage| AssistantDefenseDecision {
+            receipt: receipt.into(),
+            answer: TriageAnswer::TreatAsLow,
+            decided_unix: 900,
+            usage,
+            own_text: false,
+        };
+        let mut pattern = enabled(Field::DecisionPattern, true, false);
+        pattern.observations = Some(vec![AssistantDefenseObservation {
+            id: "0a".repeat(32),
+            value: AssistantDefenseFieldValue::Observed,
+            receipt: FIRST.into(),
+            decided_unix: 900,
+        }]);
+        let mut lessons = enabled(Field::IncidentLesson, true, false);
+        lessons.lessons = Some(vec![
+            lesson("1a", Lesson::FalseAlarm {}, true),
+            lesson("1b", Lesson::LateCoverage {}, false),
+        ]);
+        let suggestion = |id, state| AssistantDefenseSuggestion {
+            state,
+            lesson: lesson(id, Lesson::RecoveryHeld {}, false),
+        };
+        AssistantDefenseLearning {
+            fields: vec![
+                pattern,
+                enabled(Field::WorkingStyle, true, true),
+                lessons,
+                enabled(Field::PolicyImprovement, false, false),
+            ],
+            decisions: Some(vec![
+                decision(SECOND, AssistantDefenseDecisionUse::Ignore),
+                decision(FIRST, AssistantDefenseDecisionUse::Normal),
+            ]),
+            answers: Some(vec![AssistantDefenseAnswer {
+                receipt: OPEN.into(),
+                answer: TriageAnswer::AllowCurrent,
+                decided_unix: 950,
+            }]),
+            suggestions: Some(vec![
+                suggestion("2a", State::Open),
+                suggestion("2b", State::UpdatesAccepted),
+                suggestion("2c", State::Declined),
+            ]),
+            omitted: 0,
+            others_hidden: false,
+            missing: Vec::new(),
+        }
+    }
+
+    fn detail(rows: Rows) -> Arc<Detail> {
+        Arc::new(Detail {
+            id: "ef".repeat(32),
+            expected: NonZeroU64::MIN.saturating_add(6),
+            rows,
+        })
+    }
+
+    fn checks_page() -> Arc<Detail> {
+        detail(Rows::Checks(Box::new(checks(Some(PERMISSION)))))
+    }
+
+    fn learning_page() -> Arc<Detail> {
+        detail(Rows::Learning(Box::new(learned())))
+    }
+
+    /// The control behind [`MobileDefenseControl::WithdrawChecks`] as the page
+    /// keeps it before its confirmation.
+    fn proposed() -> Result<Bound, Box<dyn std::error::Error>> {
+        let (action, prepared) = Bound::Detail(checks_page())
+            .action(MobileDefenseCommand::PreviewControl {
+                control: MobileDefenseControl::WithdrawChecks,
+            })
+            .map_err(|_| "propose")?;
+        assert!(!action.writes());
+        assert!(matches!(action, AssistantDefenseAction::Propose { .. }));
+        let result = AssistantDefenseResult::Proposed {
+            review: "ab".repeat(32),
+            review_until: Timestamp::from_second(1_050)?,
+            until: None,
+            replaces: true,
+            removed: 2,
+        };
+        let (shown, next, until) = project(
+            result,
+            Timestamp::from_second(1_000)?,
+            Timestamp::from_second(1_060)?,
+            true,
+            prepared,
+        )
+        .map_err(|_| "proposed")?;
+        assert_eq!(
+            shown,
+            MobileDefenseResult::ControlReview {
+                change: MobileDefenseControlChange::WithdrawChecks,
+                until: None,
+                replaces: true,
+                removed: 2,
+            }
+        );
+        assert_eq!(until, Timestamp::from_second(1_050)?);
+        next.ok_or_else(|| "nothing to confirm".into())
+    }
+
+    fn handle(state: Bound, until: Instant) -> MobileDefenseReview {
+        MobileDefenseReview {
+            reader: Weak::new(),
+            page: Mutex::new(Some(Authority {
+                grant: NonZeroU64::MIN,
+                sharing: NonZeroU64::MIN,
+                until,
+                state,
+            })),
+        }
+    }
+
+    #[test]
+    fn a_page_opens_for_the_exact_row_of_a_writable_view() -> TestResult {
+        let view = || -> Result<Bound, Box<dyn std::error::Error>> {
+            Ok(Bound::View(Box::new(shown(vec![granted(&[])])?)))
+        };
+        let revision = NonZeroU64::MIN.saturating_add(6);
+        let (action, prepared) = view()?
+            .action(MobileDefenseCommand::OpenChecks { index: 0 })
+            .map_err(|_| "checks")?;
+        assert!(matches!(
+            action,
+            AssistantDefenseAction::Checks { id, expected }
+                if id == "ef".repeat(32) && expected == revision
+        ));
+        assert!(matches!(
+            prepared,
+            Some(Prepared::Open(page)) if *page == ("ef".repeat(32), revision)
+        ));
+        let (action, _) = view()?
+            .action(MobileDefenseCommand::OpenLearning { index: 0 })
+            .map_err(|_| "learning")?;
+        assert!(matches!(
+            action,
+            AssistantDefenseAction::Learning { id, expected }
+                if id == "ef".repeat(32) && expected == revision
+        ));
+        for command in [
+            MobileDefenseCommand::OpenChecks { index: 1 },
+            MobileDefenseCommand::OpenLearning { index: u32::MAX },
+            MobileDefenseCommand::PreviewControl {
+                control: MobileDefenseControl::WithdrawChecks,
+            },
+            MobileDefenseCommand::RepeatControl,
+        ] {
+            assert!(matches!(
+                view()?.action(command),
+                Err(Status::RefreshRequired)
+            ));
+        }
+        // A page that may only be read brings no handle for a change.
+        for writable in [false, true] {
+            let page = Some(Prepared::Open(Box::new(("ef".repeat(32), revision))));
+            let result = AssistantDefenseResult::Checks {
+                checks: Box::new(checks(None)),
+            };
+            let (_, next, _) = project(
+                result,
+                Timestamp::UNIX_EPOCH,
+                Timestamp::MAX,
+                writable,
+                page,
+            )
+            .map_err(|_| "checks")?;
+            assert_eq!(matches!(next, Some(Bound::Detail(_))), writable);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checks_stay_inside_the_shown_permission() -> TestResult {
+        let page = checks_page();
+        let (control, shown) = page
+            .control(allow(check_limits(&[2, 1])))
+            .map_err(|_| "allow")?;
+        assert_eq!(control.id, "ef".repeat(32));
+        assert_eq!(control.expected.get(), 7);
+        assert!(matches!(
+            control.kind,
+            AssistantDefenseControlKind::AllowChecks { limits }
+                if limits.permission == PERMISSION
+                    && limits.sources == [2, 1]
+                    && limits.max_queries == 12
+        ));
+        let MobileDefenseControlChange::AllowChecks { limits, sources } = shown else {
+            return Err("no checks".into());
+        };
+        assert_eq!(limits, check_limits(&[2, 1]));
+        assert_eq!(
+            sources
+                .iter()
+                .map(|row| (row.position, row.phone))
+                .collect::<Vec<_>>(),
+            [(2, true), (1, false)]
+        );
+
+        let refused = |limits| matches!(page.control(allow(limits)), Err(Status::Denied));
+        for sources in [&[][..], &[3], &[0], &[256], &[257], &[1, 1]] {
+            assert!(refused(check_limits(sources)), "{sources:?}");
+        }
+        assert!(refused(MobileDefenseCheckLimits {
+            progress: true,
+            ..check_limits(&[1])
+        }));
+        assert!(refused(MobileDefenseCheckLimits {
+            capture: true,
+            ..check_limits(&[1])
+        }));
+        assert!(refused(MobileDefenseCheckLimits {
+            session: false,
+            status: false,
+            ..check_limits(&[1])
+        }));
+        assert!(refused(MobileDefenseCheckLimits {
+            max_queries: 13,
+            ..check_limits(&[1])
+        }));
+        let mut without = checks(None);
+        without.permitted = None;
+        let without = detail(Rows::Checks(Box::new(without)));
+        for control in [
+            allow(check_limits(&[1])),
+            // Nothing was allowed, so nothing can be withdrawn.
+            MobileDefenseControl::WithdrawChecks,
+            MobileDefenseControl::LearnAnswer { answer: 0 },
+        ] {
+            assert!(matches!(without.control(control), Err(Status::Denied)));
+        }
+        assert!(matches!(
+            learning_page().control(allow(check_limits(&[1]))),
+            Err(Status::Denied)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn positions_of_an_earlier_permission_name_no_shown_source() {
+        for (revision, named) in [
+            (PERMISSION, true),
+            (PERMISSION.saturating_add(1), false),
+            (NonZeroU64::MIN, false),
+        ] {
+            let shown = MobileDefenseChecks::from(&checks(Some(revision)));
+            let current = shown.current.map(|row| row.names_shown_sources);
+            assert_eq!(current, Some(named), "{revision}");
+        }
+        let mut page = checks(Some(PERMISSION));
+        page.permitted = None;
+        let shown = MobileDefenseChecks::from(&page);
+        assert!(shown.current.is_some_and(|row| !row.names_shown_sources));
+        // Unknown never turns into zero.
+        assert_eq!(shown.started_24h, None);
+        page.started_24h = Some(0);
+        assert_eq!(MobileDefenseChecks::from(&page).started_24h, Some(0));
+    }
+
+    #[test]
+    fn a_page_of_learning_keeps_unknown_apart_from_nothing() {
+        let mut page = learned();
+        let shown = MobileDefenseLearning::from(&page);
+        let observed = shown.fields[0].observations.as_deref();
+        // Its decision is the second one shown.
+        assert_eq!(
+            observed.map(|rows| rows.iter().map(|row| row.decision).collect::<Vec<_>>()),
+            Some(vec![Some(1)])
+        );
+        assert_eq!(shown.fields[1].observations.as_deref(), Some(&[][..]));
+        assert!(shown.suggestions.is_some_and(|rows| {
+            rows.iter()
+                .all(|row| row.lesson.incident == "0c0c0c0c0c0c" && row.lesson.incomplete)
+        }));
+        page.decisions = None;
+        page.answers = None;
+        page.suggestions = None;
+        page.fields[0].observations = None;
+        page.fields[2].lessons = None;
+        let shown = MobileDefenseLearning::from(&page);
+        assert_eq!(
+            (shown.decisions, shown.answers, shown.suggestions),
+            (None, None, None)
+        );
+        assert_eq!(shown.fields[0].observations, None);
+        assert_eq!(shown.fields[2].lessons, None);
+        // What is not shown can carry no change.
+        let page = detail(Rows::Learning(Box::new(page)));
+        for control in [
+            MobileDefenseControl::LearnAnswer { answer: 0 },
+            MobileDefenseControl::UseDecision {
+                decision: 0,
+                usage: MobileDefenseDecisionUse::Forget,
+            },
+            MobileDefenseControl::DeclineLesson { suggestion: 0 },
+            MobileDefenseControl::RemoveLesson {
+                field: MobileDefenseField::IncidentLesson,
+                lesson: 0,
+            },
+        ] {
+            assert!(matches!(page.control(control), Err(Status::Denied)));
+        }
+    }
+
+    #[test]
+    fn every_learning_control_names_exactly_the_shown_entry() -> TestResult {
+        use AssistantDefenseControlKind as Kind;
+        use MobileDefenseControl as Wanted;
+        use MobileDefenseField as Field;
+        use MobileDefenseFieldAction as Action;
+        let field = |field, action| Wanted::Field { field, action };
+        let pattern = AssistantDefenseField::DecisionPattern;
+        for (wanted, expected) in [
+            (
+                field(Field::Limitation, Action::Enable),
+                Kind::EnableField {
+                    field: AssistantDefenseField::Limitation,
+                },
+            ),
+            (
+                field(Field::DecisionPattern, Action::Disable),
+                Kind::DisableField { field: pattern },
+            ),
+            (
+                field(Field::DecisionPattern, Action::Pin),
+                Kind::PinField { field: pattern },
+            ),
+            (
+                field(Field::WorkingStyle, Action::Unpin),
+                Kind::UnpinField {
+                    field: AssistantDefenseField::WorkingStyle,
+                },
+            ),
+            (
+                field(Field::DecisionPattern, Action::Clear),
+                Kind::ClearField { field: pattern },
+            ),
+            (
+                Wanted::AcceptLesson {
+                    suggestion: 1,
+                    wording: Some("Ask first.".into()),
+                },
+                Kind::AcceptLesson {
+                    incident: "0c".repeat(32),
+                    candidate: "2b".repeat(32),
+                    wording: Some("Ask first.".into()),
+                },
+            ),
+            (
+                // A declined suggestion can still be accepted.
+                Wanted::AcceptLesson {
+                    suggestion: 2,
+                    wording: None,
+                },
+                Kind::AcceptLesson {
+                    incident: "0c".repeat(32),
+                    candidate: "2c".repeat(32),
+                    wording: None,
+                },
+            ),
+            (
+                Wanted::DeclineLesson { suggestion: 0 },
+                Kind::DeclineLesson {
+                    incident: "0c".repeat(32),
+                    candidate: "2a".repeat(32),
+                },
+            ),
+            (
+                Wanted::RewordLesson {
+                    field: Field::IncidentLesson,
+                    lesson: 0,
+                    wording: None,
+                },
+                Kind::RewordLesson {
+                    lesson: "1a".repeat(32),
+                    wording: None,
+                },
+            ),
+            (
+                Wanted::RemoveLesson {
+                    field: Field::IncidentLesson,
+                    lesson: 1,
+                },
+                Kind::RemoveLesson {
+                    lesson: "1b".repeat(32),
+                },
+            ),
+            (
+                Wanted::UseDecision {
+                    decision: 0,
+                    usage: MobileDefenseDecisionUse::Forget,
+                },
+                Kind::UseDecision {
+                    receipt: SECOND.into(),
+                    usage: AssistantDefenseDecisionUse::Forget,
+                },
+            ),
+            (
+                Wanted::LearnAnswer { answer: 0 },
+                Kind::LearnAnswer {
+                    receipt: OPEN.into(),
+                },
+            ),
+        ] {
+            let name = format!("{wanted:?}");
+            let (control, _) = learning_page()
+                .control(wanted)
+                .map_err(|_| format!("refused {name}"))?;
+            assert!(control.kind == expected, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn learning_offers_only_what_its_page_allows() {
+        use MobileDefenseControl as Wanted;
+        use MobileDefenseField as Field;
+        use MobileDefenseFieldAction as Action;
+        let field = |field, action| Wanted::Field { field, action };
+        let refused = |wanted: Wanted| {
+            let name = format!("{wanted:?}");
+            let answer = learning_page().control(wanted);
+            assert!(matches!(answer, Err(Status::Denied)), "{name}");
+        };
+        refused(field(Field::DecisionPattern, Action::Enable));
+        // Ended, but still listed.
+        refused(field(Field::PolicyImprovement, Action::Enable));
+        refused(field(Field::PolicyImprovement, Action::Pin));
+        refused(field(Field::ReviewFocus, Action::Clear));
+        refused(field(Field::ReviewFocus, Action::Disable));
+        for suggestion in [1, 2] {
+            refused(Wanted::DeclineLesson { suggestion });
+        }
+        refused(Wanted::UseDecision {
+            decision: 0,
+            usage: MobileDefenseDecisionUse::Ignore,
+        });
+        refused(Wanted::WithdrawChecks);
+        let reword = |lesson, wording: Option<String>| Wanted::RewordLesson {
+            field: Field::IncidentLesson,
+            lesson,
+            wording,
+        };
+        // There is no own wording to take back.
+        refused(reword(1, None));
+        let long = "a".repeat(241);
+        for wording in ["", " edge", "edge ", "two\nlines", long.as_str()] {
+            refused(reword(0, Some(wording.into())));
+            refused(Wanted::AcceptLesson {
+                suggestion: 0,
+                wording: Some(wording.into()),
+            });
+        }
+        let longest = reword(0, Some("a".repeat(240)));
+        assert!(learning_page().control(longest).is_ok());
+        for beyond in [
+            reword(2, Some("Ask first.".into())),
+            Wanted::AcceptLesson {
+                suggestion: 3,
+                wording: None,
+            },
+            Wanted::UseDecision {
+                decision: u32::MAX,
+                usage: MobileDefenseDecisionUse::Pin,
+            },
+            Wanted::LearnAnswer { answer: 1 },
+        ] {
+            assert!(matches!(
+                learning_page().control(beyond),
+                Err(Status::RefreshRequired)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_correction_names_the_shown_observation_it_replaces() -> TestResult {
+        use MobileDefenseField as Field;
+        use MobileDefenseFieldValue as Value;
+        let observe = |decision, field, value| MobileDefenseControl::Observe {
+            decision,
+            field,
+            value,
+        };
+        let (control, shown) = learning_page()
+            .control(observe(1, Field::DecisionPattern, Value::OneOff))
+            .map_err(|_| "correct")?;
+        assert!(
+            control.kind
+                == AssistantDefenseControlKind::Observe {
+                    receipt: FIRST.into(),
+                    field: AssistantDefenseField::DecisionPattern,
+                    value: AssistantDefenseFieldValue::OneOff,
+                    replaces: Some("0a".repeat(32)),
+                }
+        );
+        assert!(matches!(
+            shown,
+            MobileDefenseControlChange::Observe {
+                earlier: Some(Value::Observed),
+                decision,
+                ..
+            } if decision.decided_unix == 900
+        ));
+        let mut page = learned();
+        page.fields[0].observations = Some(Vec::new());
+        let (control, shown) = detail(Rows::Learning(Box::new(page.clone())))
+            .control(observe(1, Field::DecisionPattern, Value::OneOff))
+            .map_err(|_| "observe")?;
+        assert!(matches!(
+            control.kind,
+            AssistantDefenseControlKind::Observe { replaces: None, .. }
+        ));
+        assert!(matches!(
+            shown,
+            MobileDefenseControlChange::Observe { earlier: None, .. }
+        ));
+        page.fields[0].observations = None;
+        let unknown = detail(Rows::Learning(Box::new(page.clone())));
+        page.fields[0] = enabled(AssistantDefenseField::DecisionPattern, false, false);
+        let ended = detail(Rows::Learning(Box::new(page)));
+        for (page, control) in [
+            // This decision is ignored.
+            (
+                learning_page(),
+                observe(0, Field::DecisionPattern, Value::OneOff),
+            ),
+            // Protected against changes.
+            (
+                learning_page(),
+                observe(1, Field::WorkingStyle, Value::SummaryFirst),
+            ),
+            // Off.
+            (
+                learning_page(),
+                observe(1, Field::ReviewFocus, Value::ExplainImpact),
+            ),
+            // A value of another field.
+            (
+                learning_page(),
+                observe(1, Field::DecisionPattern, Value::ExplainImpact),
+            ),
+            (unknown, observe(1, Field::DecisionPattern, Value::OneOff)),
+            (ended, observe(1, Field::DecisionPattern, Value::OneOff)),
+        ] {
+            let name = format!("{control:?}");
+            assert!(
+                matches!(page.control(control), Err(Status::Denied)),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_page_of_checks_or_learning_stays_for_the_next_preview() -> TestResult {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(60);
+        let preview = MobileDefenseCommand::PreviewControl {
+            control: MobileDefenseControl::WithdrawChecks,
+        };
+        let page = handle(Bound::Detail(checks_page()), until);
+        for _ in 0..2 {
+            assert!(matches!(
+                page.take(now, &preview),
+                Ok(Authority {
+                    state: Bound::Detail(_),
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            page.take(until, &preview),
+            Err(Status::RefreshRequired)
+        ));
+        // An ended page does not come back.
+        assert!(page.take(now, &preview).is_err());
+        let page = handle(Bound::Detail(checks_page()), until);
+        assert!(page.take(now, &MobileDefenseCommand::Confirm).is_ok());
+        assert!(page.take(now, &preview).is_err());
+        for state in [
+            Bound::View(Box::new(shown(Vec::new())?)),
+            ordered()?,
+            proposed()?,
+        ] {
+            let page = handle(state, until);
+            assert!(page.take(now, &preview).is_ok());
+            assert!(page.take(now, &preview).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_confirmed_control_is_only_ever_repeated_exactly() -> TestResult {
+        for command in [
+            MobileDefenseCommand::RepeatControl,
+            MobileDefenseCommand::CheckWork,
+            MobileDefenseCommand::Inspect,
+        ] {
+            assert!(proposed()?.action(command).is_err());
+        }
+        let (first, prepared) = proposed()?
+            .action(MobileDefenseCommand::Confirm)
+            .map_err(|_| "confirm")?;
+        assert!(first.writes());
+        assert!(matches!(
+            &first,
+            AssistantDefenseAction::Settle { control, review, review_until }
+                if control.kind == AssistantDefenseControlKind::WithdrawChecks {}
+                    && *review == "ab".repeat(32)
+                    && review_until.as_second() == 1_050
+        ));
+        let Some(Prepared::Settle { order, again }) = prepared else {
+            return Err("no order".into());
+        };
+        assert!(!again && order.sent);
+        assert!(
+            Bound::Control(order.clone())
+                .action(MobileDefenseCommand::Confirm)
+                .is_err()
+        );
+        let (repeated, prepared) = Bound::Control(order)
+            .action(MobileDefenseCommand::RepeatControl)
+            .map_err(|_| "repeat")?;
+        assert!(repeated == first);
+        assert!(matches!(
+            prepared,
+            Some(Prepared::Settle { again: true, .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_about_a_control_needs_its_question() -> TestResult {
+        let answer = |result, prepared| {
+            project(
+                result,
+                Timestamp::UNIX_EPOCH,
+                Timestamp::MAX,
+                true,
+                prepared,
+            )
+        };
+        let opened = || Some(Prepared::Open(Box::new(("ef".repeat(32), PERMISSION))));
+        let asked = || -> Result<Option<Prepared>, Box<dyn std::error::Error>> {
+            let control = checks_page()
+                .control(MobileDefenseControl::WithdrawChecks)
+                .map_err(|_| "control")?;
+            Ok(Some(Prepared::Control(Box::new(control))))
+        };
+        let confirmed = || -> Result<Option<Prepared>, Box<dyn std::error::Error>> {
+            let (_, prepared) = proposed()?
+                .action(MobileDefenseCommand::Confirm)
+                .map_err(|_| "confirm")?;
+            Ok(prepared)
+        };
+        let page = || AssistantDefenseResult::Checks {
+            checks: Box::new(checks(None)),
+        };
+        let learning = || AssistantDefenseResult::Learning {
+            learning: Box::new(learned()),
+        };
+        let proposal = || AssistantDefenseResult::Proposed {
+            review: "ab".repeat(32),
+            review_until: Timestamp::MAX,
+            until: None,
+            replaces: false,
+            removed: 0,
+        };
+        let settled = || AssistantDefenseResult::Settled { replay: true };
+        let missing = || AssistantDefenseResult::Missing {
+            reasons: vec![AssistantDefenseMissing::Unchanged],
+        };
+        for result in [page(), learning(), proposal(), settled(), missing()] {
+            assert!(answer(result, None).is_err());
+        }
+        for result in [proposal(), settled(), missing()] {
+            assert!(answer(result, opened()).is_err());
+        }
+        for result in [page(), learning(), settled()] {
+            assert!(answer(result, asked()?).is_err());
+        }
+        for result in [page(), learning(), proposal()] {
+            assert!(answer(result, confirmed()?).is_err());
+        }
+        for prepared in [opened(), asked()?, confirmed()?] {
+            let review = AssistantDefenseResult::Review {
+                review: "ab".repeat(32),
+                review_until: Timestamp::MAX,
+            };
+            assert!(answer(review, prepared).is_err());
+        }
+        assert!(matches!(
+            answer(learning(), opened()),
+            Ok((
+                MobileDefenseResult::Learning { .. },
+                Some(Bound::Detail(_)),
+                _
+            ))
+        ));
+        assert!(matches!(
+            answer(settled(), confirmed()?),
+            Ok((
+                MobileDefenseResult::Settled {
+                    change: MobileDefenseControlChange::WithdrawChecks,
+                    replay: true,
+                },
+                None,
+                _,
+            ))
+        ));
+        for prepared in [asked()?, confirmed()?] {
+            assert!(matches!(
+                answer(missing(), prepared),
+                Ok((MobileDefenseResult::Missing { reasons }, None, _))
+                    if reasons == [MobileDefenseMissing::Unchanged]
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_name_of_checks_and_learning_keeps_its_meaning_both_ways() {
+        macro_rules! both_ways {
+            ($host:ident, $mobile:ident, $($variant:ident),+) => {
+                for item in [$($host::$variant),+] {
+                    let mobile = $mobile::from(item);
+                    assert_eq!(format!("{mobile:?}"), format!("{item:?}"));
+                    assert_eq!($host::from(mobile), item);
+                }
+            };
+        }
+        for field in AssistantDefenseField::ALL {
+            let mobile = MobileDefenseField::from(field);
+            assert_eq!(format!("{mobile:?}"), format!("{field:?}"));
+            assert_eq!(AssistantDefenseField::from(mobile), field);
+        }
+        both_ways!(
+            AssistantDefenseFieldValue,
+            MobileDefenseFieldValue,
+            Observed,
+            OneOff,
+            SummaryFirst,
+            EvidenceFirst,
+            ExplainUncertainty,
+            ExplainImpact
+        );
+        both_ways!(
+            AssistantDefenseDecisionUse,
+            MobileDefenseDecisionUse,
+            Normal,
+            Pin,
+            Ignore,
+            Forget
+        );
+        both_ways!(
+            AssistantDefenseMissing,
+            MobileDefenseMissing,
+            Limits,
+            DiagnoseDuty,
+            LearnDuty,
+            DiagnosticPermission,
+            PermissionChanged,
+            PermissionEnded,
+            SourceNotPermitted,
+            ReadNotPermitted,
+            CaptureNotPermitted,
+            QueryLimit,
+            OtherDevice,
+            FieldNotEnabled,
+            FieldAlreadyEnabled,
+            FieldPinned,
+            FieldFull,
+            LeadingRuleOnly,
+            SingleSensors,
+            AnswerRight,
+            AnswerUnknown,
+            ProtectionSource,
+            StoreUnreadable,
+            StoreFull,
+            Unchanged
+        );
+        both_ways!(
+            AssistantDefenseChecksState,
+            MobileDefenseChecksState,
+            NotAllowed,
+            Allowed,
+            Ended,
+            Unknown
+        );
+        both_ways!(
+            AssistantDefenseLessonOrigin,
+            MobileDefenseLessonOrigin,
+            OperatorDecision,
+            SensorCoverage,
+            Proposal,
+            DefenseReceipt,
+            Assessment,
+            SecondOpinion,
+            RecoveryPlan
+        );
+        both_ways!(
+            AssistantDefenseConfidence,
+            MobileDefenseConfidence,
+            ConflictingEvidence,
+            SingleIncident,
+            RepeatedObservation
+        );
+        both_ways!(
+            AssistantDefenseSuggestionState,
+            MobileDefenseSuggestionState,
+            Open,
+            UpdatesAccepted,
+            Declined
+        );
+        assert_eq!(
+            MobileDefenseLessonKind::from(AssistantDefenseLessonKind::KnownGap {
+                gap: Uncertainty::TargetUnknown,
+            }),
+            MobileDefenseLessonKind::KnownGap {
+                gap: MobileDodUncertainty::TargetUnknown,
+            }
+        );
     }
 
     #[test]

@@ -7,8 +7,10 @@ import type { Slot, SlotProps } from "./slot";
 // accompanies and with which duties. New terms and new duties are two separate
 // changes. The bridge previews each one against a fresh read. Work on a current
 // finding is previewed the same way and started once. After a lost answer only
-// its state is asked for. Names, models and destinations are foreign text and
-// only ever rendered as text.
+// its state is asked for. Automatic checks and learned content belong to one
+// assignment. Each change of them is proposed, shown and sent once with the same
+// values, and after a lost answer the page only reads again. Names, models and
+// destinations are foreign text and only ever rendered as text.
 
 const duties = [
   "orient", "recommend", "analyze", "recover", "learn",
@@ -32,6 +34,56 @@ type WorkState = (typeof workStates)[number];
 const suited: readonly Duty[] = ["orient", "recommend", "analyze", "custody"];
 const reviewTokens = [16_000, 32_000, 100_000] as const;
 const reviewSecs = [300, 900, 3_600] as const;
+
+// Automatic checks and learned content.
+const checkStates = ["not_allowed", "allowed", "ended", "unknown"] as const;
+type CheckState = (typeof checkStates)[number];
+const endpoints = ["android", "server"] as const;
+type Endpoint = (typeof endpoints)[number];
+const learnFields = [
+  "decision_pattern", "working_style", "review_focus", "limitation", "incident_lesson", "policy_improvement",
+] as const;
+type LearnField = (typeof learnFields)[number];
+const fieldValues = [
+  "observed", "one_off", "summary_first", "evidence_first", "explain_uncertainty", "explain_impact",
+] as const;
+type FieldValue = (typeof fieldValues)[number];
+// The fields without values hold lessons.
+const accepted: Record<LearnField, readonly FieldValue[]> = {
+  decision_pattern: ["observed", "one_off"], working_style: ["summary_first", "evidence_first"],
+  review_focus: ["explain_uncertainty", "explain_impact"], limitation: [], incident_lesson: [], policy_improvement: [],
+};
+const usages = ["normal", "pin", "ignore", "forget"] as const;
+type Usage = (typeof usages)[number];
+const triage = ["allow_current", "treat_as_low", "treat_normally"] as const;
+type Triage = (typeof triage)[number];
+const gaps = [
+  "source_gap", "sensor_unbound", "coverage_incomplete", "indirect_basis", "target_unknown", "receipt_unresolved",
+] as const;
+type Gap = (typeof gaps)[number];
+const lessonKinds = [
+  "false_alarm", "late_coverage", "recovery_held", "recovery_reopened", "review_rule", "improve_coverage", "check_recovery",
+] as const;
+type LessonKind = (typeof lessonKinds)[number];
+const origins = [
+  "operator_decision", "sensor_coverage", "proposal", "defense_receipt", "assessment", "second_opinion", "recovery_plan",
+] as const;
+type Origin = (typeof origins)[number];
+const confidences = ["conflicting_evidence", "single_incident", "repeated_observation"] as const;
+type Confidence = (typeof confidences)[number];
+const standings = ["open", "updates_accepted", "declined"] as const;
+type Standing = (typeof standings)[number];
+const reasons = [
+  "limits", "diagnose_duty", "learn_duty", "diagnostic_permission", "permission_changed", "permission_ended",
+  "source_not_permitted", "read_not_permitted", "capture_not_permitted", "query_limit", "other_device",
+  "field_not_enabled", "field_already_enabled", "field_pinned", "field_full", "leading_rule_only", "single_sensors",
+  "answer_right", "answer_unknown", "protection_source", "store_unreadable", "store_full", "unchanged",
+] as const;
+type Reason = (typeof reasons)[number];
+const checkQueries = [1, 2, 4, 6, 8, 12] as const;
+const checkSecs = [20, 30, 45, 60, 90] as const;
+const checkBudgets = [1, 2, 4, 8, 12, 24] as const;
+const WORDING_BYTES = 240;
 
 type Scope = { rules: string[]; classes: string[]; sources: string[] };
 type Quiet = { time_zone: string; from_minute: number; until_minute: number };
@@ -72,8 +124,67 @@ type WorkReview = {
   status: "work_review"; review: string; finding: string; rule: string; work: Task;
   processor: Processor | null; reviewer: string | null; fingerprint: string; valid_ms: number;
 };
+type CheckLimits = {
+  // Positions in one diagnostic permission. Under another one they name other sources.
+  sources: number[]; session: boolean; status: boolean; progress: boolean;
+  max_queries: number; max_secs: number; budget: number; capture: boolean; escalate: boolean;
+};
+type CheckSource = { position: number; kind: Endpoint; display_name: string | null };
+type Permitted = {
+  sources: CheckSource[]; session: boolean; status: boolean; progress: boolean; capture: boolean; end: End;
+};
+type Checks = {
+  // Null is unknown and never zero or empty.
+  status: "checks"; assignment: string; valid_ms: number; state: CheckState;
+  current: { limits: CheckLimits; end: End } | null; same_permission: boolean;
+  permitted: Permitted | null; started_24h: number | null; missing: Reason[];
+};
+type LessonText = { kind: "known_gap"; gap: Gap } | { kind: LessonKind };
+type LessonSource = { origin: Origin; observed_unix: number | null };
+type Lesson = {
+  lesson: LessonText; sources: LessonSource[]; conflicts: LessonSource[]; incomplete: boolean;
+  confidence: Confidence; own_text: boolean;
+};
+type Observation = { decision: string | null; value: FieldValue; decided_unix: number };
+type Learned = {
+  field: LearnField; active: boolean; pinned: boolean; end: End;
+  observations: Observation[] | null; lessons: (Lesson & { handle: string })[] | null;
+};
+type Decision = { decision: string; answer: Triage; decided_unix: number; usage: Usage; own_text: boolean };
+type OwnAnswer = { answer: string; choice: Triage; decided_unix: number };
+type Suggestion = Lesson & { suggestion: string; state: Standing };
+type Learning = {
+  // Each list is null while it is unknown or not shown.
+  status: "learning"; assignment: string; valid_ms: number; fields: Learned[]; decisions: Decision[] | null;
+  answers: OwnAnswer[] | null; suggestions: Suggestion[] | null; omitted: number; others_hidden: boolean;
+  missing: Reason[];
+};
+type Control =
+  | (CheckLimits & { kind: "allow_checks" })
+  | { kind: "withdraw_checks" }
+  | { kind: "enable_field" | "disable_field" | "pin_field" | "unpin_field" | "clear_field"; field: LearnField }
+  | { kind: "observe"; decision: string; field: LearnField; value: FieldValue }
+  | { kind: "use_decision"; decision: string; usage: Usage }
+  | { kind: "learn_answer"; answer: string }
+  | { kind: "accept_lesson"; suggestion: string; wording: string | null }
+  | { kind: "decline_lesson"; suggestion: string }
+  | { kind: "reword_lesson"; lesson: string; wording: string | null }
+  | { kind: "remove_lesson"; lesson: string };
+type Answered = { choice: Triage; decided_unix: number };
+// What a change concerns, as the bridge read it.
+type About = {
+  sources: CheckSource[]; answer: Answered | null; previous: FieldValue | null; usage: Usage | null; lesson: Lesson | null;
+};
+type ControlReview = {
+  status: "control_review"; review: string; device: boolean; assignment: string; control: Control; about: About;
+  until: End; replaces: boolean; removed: number; fingerprint: string; valid_ms: number;
+};
+type Part = { assignment: string; part: "checks" | "learning" };
 type Defense =
-  | View | Review | Findings | WorkReview
+  | View | Review | Findings | WorkReview | Checks | Learning | ControlReview
+  | { status: "settled"; replay: boolean }
+  | { status: "control_missing"; reasons: Reason[] }
+  | { status: "control_lost" | "control_unsupported" | "control_read_only" }
   | { status: "work"; state: WorkState }
   | { status: "work_lost" | "work_not_open" | "work_unsupported" | "findings_unavailable" }
   | { status: "applied"; replay: boolean; assignment: Assignment | null }
@@ -182,7 +293,7 @@ const de = {
     correlate:
       ["Vorfälle mit eigenen Chats, Aufträgen und Terminals verknüpfen", "Unsichere Verknüpfungen sind gekennzeichnet. Nachrichten, Befehle und Ausgaben sind nie enthalten."],
     diagnose:
-      ["Von Ihnen erlaubte Prüfungen lesend ausführen", "Startet nichts, bevor Sie zusätzlich im Terminal die Quellen wählen."],
+      ["Von dir erlaubte Prüfungen lesend ausführen", "Startet nichts, bevor du zusätzlich die Quellen für automatische Prüfungen wählst."],
     chat_evidence: ["Belege im Chat besprechen", "Darf freigegebene Belege im Gespräch nennen. Ist das gewählte Modell auch das Chatmodell, erhält es Kennungen, Zeiten, Sensor, Dienst, Container und Port der Befunde."],
     custody: ["Beweisprotokoll führen", "Hält fest, wer welchen Beleg gesehen hat."],
   } satisfies Record<Duty, [string, string]> as Record<Duty, readonly [string, string]>,
@@ -326,7 +437,7 @@ const en: Texts = {
     correlate:
       ["Link incidents to your chats, jobs and terminals", "Uncertain links are marked. No message, command or output is included."],
     diagnose:
-      ["Run read-only checks you allowed", "Starts nothing until you also choose the sources in the terminal."],
+      ["Run read-only checks you allowed", "Starts nothing until you also choose the sources for automatic checks."],
     chat_evidence: ["Discuss evidence in the chat", "May mention released evidence in the conversation. If the chosen model is also the chat model, it receives ids, times, sensor, service, container and port of the findings."],
     custody: ["Keep the evidence record", "Records who has seen which evidence."],
   },
@@ -465,7 +576,7 @@ const es: Texts = {
     correlate:
       ["Vincular incidentes con sus chats, tareas y terminales", "Los vínculos inciertos están marcados. No incluye mensajes, comandos ni resultados."],
     diagnose:
-      ["Ejecutar comprobaciones de solo lectura que usted permitió", "No inicia nada hasta que también elija las fuentes en el terminal."],
+      ["Ejecutar comprobaciones de solo lectura que permitiste", "No inicia nada hasta que elijas además las fuentes para las comprobaciones automáticas."],
     chat_evidence: ["Comentar las pruebas en el chat", "Puede mencionar pruebas autorizadas en la conversación. Si el modelo elegido es también el del chat, recibe identificadores, horas, sensor, servicio, contenedor y puerto de los hallazgos."],
     custody: ["Llevar el registro de pruebas", "Anota quién ha visto cada prueba."],
   },
@@ -604,7 +715,7 @@ const fr: Texts = {
     correlate:
       ["Relier les incidents à vos chats, tâches et terminaux", "Les liens incertains sont signalés. Aucun message, commande ou résultat n'est inclus."],
     diagnose:
-      ["Exécuter les vérifications en lecture seule que vous avez autorisées", "Ne démarre rien tant que vous n'avez pas aussi choisi les sources dans le terminal."],
+      ["Exécuter les vérifications en lecture seule que vous avez autorisées", "Ne démarre rien tant que vous n’avez pas aussi choisi les sources des vérifications automatiques."],
     chat_evidence: ["Discuter des preuves dans le chat", "Peut mentionner des preuves autorisées dans la conversation. Si le modèle choisi est aussi celui du chat, il reçoit les identifiants, heures, capteur, service, conteneur et port des constats."],
     custody: ["Tenir le registre des preuves", "Note qui a consulté chaque preuve."],
   },
@@ -663,6 +774,264 @@ function language(): keyof typeof TEXTS {
 }
 function texts(): Texts {
   return TEXTS[language()];
+}
+
+// The page itself is German, like the other pages for learned content. Every
+// text is the same as in the terminal.
+const learned = {
+  checks: "Automatische Prüfungen",
+  learning: "Gelerntes",
+  unsupported: "Automatische Prüfungen und Gelerntes sind auf diesem Server nicht verfügbar.",
+  again: "Diesen Stand neu lesen",
+  overview: "Zurück zu den Zuweisungen",
+  unknown: "Unbekannt oder nicht angezeigt",
+  nothingChanged: "Es wurde nichts geändert. Das fehlt:",
+  lost: "Die Antwort ging verloren. Die Änderung wurde vielleicht gespeichert. Sie wird nicht erneut gesendet. Lies zuerst den aktuellen Stand.",
+  replaces: "Das ersetzt etwas bereits Gespeichertes.",
+  removed: "Gespeicherte Einträge, die wegfallen: {count}",
+  intro: "Bei einem neuen Befund darf der Assistent diese Quellen einmal selbst lesen. Er ändert dort nichts.",
+  started: "Prüfungen in den letzten 24 Stunden: {count}",
+  startedUnknown: "Prüfungen in den letzten 24 Stunden: unbekannt",
+  source: "Quelle {number}",
+  sourceOld: "Quelle {number} einer früheren Erlaubnis",
+  reads: "Was gelesen wird",
+  session: "Stand des freigegebenen Chats",
+  status: "Alter des letzten Ereignisses",
+  progress: "Fortschrittsmarken",
+  queries: "Abfragen je Prüfung höchstens: {count}",
+  secs: "Sekunden je Prüfung höchstens: {count}",
+  budget: "Prüfungen innerhalb von 24 Stunden höchstens: {count}",
+  capture: "Die eine genehmigte Aufzeichnung verwenden",
+  escalate: "Einen Vorschlag hinterlassen, wenn eine Prüfung mehr brauchen würde",
+  incomplete: "Wähle mindestens eine Quelle und etwas, das gelesen werden soll.",
+  command: "Nur der Server kann die Diagnose-Erlaubnis erteilen. Führe das dort aus:",
+  neverAnswers: "Nichts Gelerntes beantwortet jemals eine Sicherheitsfrage. Du antwortest immer selbst.",
+  explicit: "Aus einer Antwort wird nie von selbst gelernt. Das geschieht nur mit diesem Schritt.",
+  notYet: "Aus dieser Antwort wurde noch nichts gelernt.",
+  off: "Aus",
+  on: "An",
+  ended: "Beendet",
+  pinned: "Festgehalten",
+  entries: "Einträge",
+  none: "keine",
+  decisions: "Deine gespeicherten Entscheidungen",
+  answers: "Deine Antworten, aus denen nichts gelernt wurde",
+  suggestions: "Vorschläge",
+  decision: "Entscheidung {number}",
+  answer: "Antwort {number}",
+  suggestion: "Vorschlag {number}",
+  lesson: "Lehre {number}",
+  omitted: "Nicht gezeigte Vorschläge: {count}",
+  othersHidden: "Der Server speichert Entscheidungen, die nicht nachweislich von dir sind. Sie werden nicht gezeigt.",
+  confidenceLabel: "Sicherheit",
+  restsOn: "Beruht auf",
+  conflicts: "Dagegen spricht",
+  moreSources: "Es gibt mehr Quellen, als hier gezeigt werden.",
+  ownText: "Ein eigener Text von dir ist auf dem Server gespeichert. Er wird hier nicht gezeigt.",
+  ownSource: "Quelle: deine eigene Antwort vom {time}",
+  reasonText: "Grund: Du hast das für diese Antwort festgelegt",
+  usageLabel: "Verwendung",
+  wording: "Deine eigenen Worte",
+  acceptOwn: "Mit eigenen Worten annehmen",
+  rewordNone: "Eigene Worte entfernen",
+  rewordNoneEffect: "Deine eigenen Worte werden gelöscht. Die Lehre bleibt.",
+  timeUnknown: "Zeit unbekannt",
+  gapText: "Bei dieser Regel trat wiederholt auf: {gap}.",
+  yes: "ja",
+  no: "nein",
+  previous: "Bisher",
+  back: "Zurück",
+  wordingHint: "Eine Zeile, höchstens 240 Byte. Ein bereits gespeicherter eigener Text bleibt auf dem Server und wird hier nicht gezeigt.",
+  outdated: "Dieser Stand ist nicht mehr ganz aktuell. Lies ihn neu, bevor du etwas änderst.",
+  state: {
+    not_allowed: "Keine automatischen Prüfungen erlaubt.",
+    allowed: "Automatische Prüfungen sind erlaubt.",
+    ended: "Die Erlaubnis ist beendet. Es beginnt keine Prüfung.",
+    unknown: "Es ist unbekannt, ob Prüfungen erlaubt sind.",
+  } satisfies Record<CheckState, string> as Record<CheckState, string>,
+  endpoint: {
+    android: "Telefon",
+    server: "Server",
+  } satisfies Record<Endpoint, string> as Record<Endpoint, string>,
+  field: {
+    decision_pattern: [
+      "Beispiele aus deinen Antworten",
+      "Welche deiner Antworten als Beispiel für ähnliche Befunde dienen dürfen.",
+    ],
+    working_style: [
+      "Darstellung der Befunde",
+      "Ob zuerst die Zusammenfassung oder die Belege kommen.",
+    ],
+    review_focus: [
+      "Was erklärt wird",
+      "Ob Unsicherheiten oder Auswirkungen genauer erklärt werden.",
+    ],
+    limitation: [
+      "Bekannte Lücken",
+      "Was die Beobachtung dieser Regel wiederholt nicht sehen konnte.",
+    ],
+    incident_lesson: [
+      "Lehren aus Vorfällen",
+      "Was gespeicherte Vorfälle dieser Regel gezeigt haben.",
+    ],
+    policy_improvement: [
+      "Vorschläge für Regeln",
+      "Ideen nur als Text. Keine Regel wird geändert.",
+    ],
+  } satisfies Record<LearnField, [string, string]> as Record<LearnField, readonly [string, string]>,
+  value: {
+    observed: "gilt als Beispiel",
+    one_off: "Einzelfall, kein Beispiel",
+    summary_first: "Zusammenfassung zuerst",
+    evidence_first: "Belege zuerst",
+    explain_uncertainty: "Unsicherheit erklären",
+    explain_impact: "Auswirkungen erklären",
+  } satisfies Record<FieldValue, string> as Record<FieldValue, string>,
+  usage: {
+    normal: [
+      "Bei ähnlichen Befunden zeigen",
+      "Die Entscheidung darf bei ähnlichen Befunden wieder gezeigt werden.",
+    ],
+    pin: [
+      "Zuerst zeigen",
+      "Die Entscheidung wird bei ähnlichen Befunden zuerst gezeigt.",
+    ],
+    ignore: [
+      "Nicht verwenden",
+      "Die Entscheidung bleibt gespeichert, wird aber nicht verwendet. Alles daraus Gelernte entfällt.",
+    ],
+    forget: [
+      "Vergessen",
+      "Die Entscheidung und alles daraus Gelernte werden gelöscht. Aus dieser Antwort kann nicht noch einmal gelernt werden.",
+    ],
+  } satisfies Record<Usage, [string, string]> as Record<Usage, readonly [string, string]>,
+  triage: {
+    allow_current: "Erlaubt, Prüfung übersprungen",
+    treat_as_low: "Als niedrig behandelt",
+    treat_normally: "Normal geprüft",
+  } satisfies Record<Triage, string> as Record<Triage, string>,
+  gap: {
+    source_gap: "Lücke in der Quelle",
+    sensor_unbound: "Sensor nicht bestätigt",
+    coverage_incomplete: "Abdeckung unvollständig",
+    indirect_basis: "nicht direkt beobachtet",
+    target_unknown: "Ziel unbekannt",
+    receipt_unresolved: "Beleg ungeklärt",
+  } satisfies Record<Gap, string> as Record<Gap, string>,
+  lessonText: {
+    false_alarm: "Bei dieser Regel wurde im selben geprüften Zusammenhang wiederholt entwarnt. Das gilt nur dort und unterdrückt keine Warnung.",
+    late_coverage: "Bei dieser Regel war die Sensorabdeckung zuerst unvollständig und erst später vollständig.",
+    recovery_held: "Bei dieser Regel hielt die geprüfte Wiederherstellung beim letzten Vergleich noch.",
+    recovery_reopened: "Bei dieser Regel wurde der Vorfall nach der geprüften Wiederherstellung erneut geöffnet.",
+    review_rule: "Vorschlag: Diese Regel überprüfen. Das ändert keine Regel.",
+    improve_coverage: "Vorschlag: Die Sensorabdeckung für diese Regel verbessern. Das ändert keine Regel.",
+    check_recovery: "Vorschlag: Die Schritte zur Wiederherstellung für diese Regel überprüfen. Das ändert keine Regel.",
+  } satisfies Record<LessonKind, string> as Record<LessonKind, string>,
+  origin: {
+    operator_decision: "Entscheidung eines Menschen",
+    sensor_coverage: "Sensorabdeckung",
+    proposal: "Vorschlag des Assistenten",
+    defense_receipt: "Beleg einer Schutzmaßnahme",
+    assessment: "Einschätzung",
+    second_opinion: "Zweite Meinung",
+    recovery_plan: "Plan zur Wiederherstellung",
+  } satisfies Record<Origin, string> as Record<Origin, string>,
+  confidence: {
+    conflicting_evidence: "Belege widersprechen sich",
+    single_incident: "Aus einem Vorfall",
+    repeated_observation: "Mehrfach beobachtet",
+  } satisfies Record<Confidence, string> as Record<Confidence, string>,
+  standing: {
+    open: "Offen",
+    updates_accepted: "Neue Belege für eine angenommene Lehre",
+    declined: "Abgelehnt",
+  } satisfies Record<Standing, string> as Record<Standing, string>,
+  reason: {
+    limits: "Für die Zuweisung sind keine Grenzen gespeichert. Speichere zuerst neue Bedingungen.",
+    diagnose_duty: "Die Aufgabe für lesende Prüfungen ist nicht erlaubt.",
+    learn_duty: "Die Aufgabe, aus Befunden zu lernen, ist nicht erlaubt.",
+    diagnostic_permission: "Der Server hat noch keine Diagnose-Erlaubnis erteilt.",
+    permission_changed: "Die Diagnose-Erlaubnis wurde geändert. Wähle die Quellen neu aus.",
+    permission_ended: "Die Diagnose-Erlaubnis ist beendet.",
+    source_not_permitted: "Eine gewählte Quelle gehört nicht zur Diagnose-Erlaubnis.",
+    read_not_permitted: "Etwas, das gelesen werden soll, ist nicht erlaubt oder passt nicht zur Quelle. Ein Telefon teilt keinen Chat-Stand.",
+    capture_not_permitted: "Es gibt keine unbenutzte genehmigte Aufzeichnung.",
+    query_limit: "Deine Auswahl braucht mehr Abfragen, als eine Prüfung ausführen darf.",
+    other_device: "Die Zuweisung gehört zu einem anderen deiner Geräte.",
+    field_not_enabled: "Dieses Feld ist nicht eingeschaltet.",
+    field_already_enabled: "Dieses Feld ist bereits eingeschaltet. Schalte es zuerst aus.",
+    field_pinned: "Dieses Feld ist festgehalten. Löse es zuerst.",
+    field_full: "Dieses Feld ist voll.",
+    leading_rule_only: "Nur die erste Regel einer Zuweisung kann lernen.",
+    single_sensors: "Eine Zuweisung für einzelne Sensoren liefert keine Lehren.",
+    answer_right: "Dieses Gerät darf keine Sicherheitsfragen beantworten. Deshalb werden deine Antworten nicht gezeigt.",
+    answer_unknown: "Es ist nicht sicher, dass das deine eigene Antwort auf einen aktuellen Befund ist.",
+    protection_source: "Der Server kann seine Schutzdaten gerade nicht prüfen.",
+    store_unreadable: "Gespeicherte Daten lassen sich gerade nicht lesen. Das ist unbekannt, nicht leer.",
+    store_full: "Der Speicher für Gelerntes ist voll.",
+    unchanged: "Es ist bereits so eingestellt.",
+  } satisfies Record<Reason, string> as Record<Reason, string>,
+  // Name and meaning of each change. That of a decision depends on its use.
+  control: {
+    allow_checks: [
+      "Automatische Prüfungen erlauben",
+      "Bei einem neuen Befund darf der Assistent genau diese Quellen einmal selbst lesen. Die Diagnose-Erlaubnis wird nicht erweitert.",
+    ],
+    withdraw_checks: [
+      "Automatische Prüfungen zurücknehmen",
+      "Es beginnt keine weitere Prüfung von selbst. Die Diagnose-Erlaubnis auf dem Server bleibt.",
+    ],
+    enable_field: [
+      "Dieses Feld einschalten",
+      "Dieses Feld darf nun enthalten, was du auswählst. Allein durch diesen Schritt wird nichts gelernt.",
+    ],
+    disable_field: [
+      "Dieses Feld ausschalten",
+      "Das Feld wird ausgeschaltet und sein ganzer Inhalt entfällt. Hier verwendete Antworten lassen sich für dieses Feld nicht noch einmal verwenden.",
+    ],
+    pin_field: [
+      "Dieses Feld festhalten",
+      "Das Feld behält seinen Inhalt und nimmt nichts Neues auf, bis du es löst.",
+    ],
+    unpin_field: [
+      "Dieses Feld lösen",
+      "Das Feld kann wieder neue Einträge aufnehmen.",
+    ],
+    clear_field: [
+      "Dieses Feld leeren",
+      "Der ganze Inhalt dieses Feldes entfällt. Hier verwendete Antworten lassen sich für dieses Feld nicht noch einmal verwenden.",
+    ],
+    observe: [
+      "Das für eine Antwort festlegen",
+      "Das ändert nur, wie ähnliche Befunde verglichen und dargestellt werden.",
+    ],
+    use_decision: ["Verwendung dieser Entscheidung ändern", ""],
+    learn_answer: [
+      "Aus dieser Antwort lernen",
+      "Diese Antwort wird als Entscheidung gespeichert. Sie darf bei ähnlichen Befunden wieder gezeigt werden.",
+    ],
+    accept_lesson: [
+      "Diesen Vorschlag annehmen",
+      "Die Lehre wird gespeichert. Früher gespeicherte eigene Worte bleiben, wenn du keine neuen schreibst.",
+    ],
+    decline_lesson: [
+      "Diesen Vorschlag ablehnen",
+      "Der Vorschlag gilt als abgelehnt. Du kannst ihn später trotzdem annehmen.",
+    ],
+    reword_lesson: [
+      "Diese Lehre in eigenen Worten schreiben",
+      "Deine Worte werden mit der Lehre auf dem Server gespeichert. Die Lehre selbst ändert sich nicht.",
+    ],
+    remove_lesson: [
+      "Diese Lehre entfernen",
+      "Die Lehre entfällt und gilt als abgelehnt.",
+    ],
+  } satisfies Record<Control["kind"], [string, string]> as Record<Control["kind"], readonly [string, string]>,
+};
+
+/** Fills the one placeholder of a text. */
+function filled(template: string, value: string | number): string {
+  return template.replace(/\{\w+\}/, () => String(value));
 }
 
 type Fields = Record<string, unknown>;
@@ -821,6 +1190,228 @@ function readReviewer(value: unknown): Reviewer {
   return { reviewer: readHandle(row.reviewer), name: text(row.name) };
 }
 
+/** Null is unknown or not shown. A list that is absent altogether is unreadable. */
+function unsure<T>(value: unknown, max: number, read: (item: unknown) => T): T[] | null {
+  check(value !== undefined);
+  return value === null ? null : list(value, max, read);
+}
+function readUnix(value: unknown): number {
+  return count(value, 0, 253_402_300_799);
+}
+function readReasons(value: unknown): Reason[] {
+  return distinct(list(value, reasons.length, known(reasons)));
+}
+function readLimits(value: Fields): CheckLimits {
+  return {
+    sources: distinct(list(value.sources, 4, item => count(item, 1, 4))),
+    session: flag(value.session), status: flag(value.status), progress: flag(value.progress),
+    max_queries: count(value.max_queries, 1, 12), max_secs: count(value.max_secs, 20, 90),
+    budget: count(value.budget, 1, 24), capture: flag(value.capture), escalate: flag(value.escalate),
+  };
+}
+function complete(limits: CheckLimits): boolean {
+  return limits.sources.length > 0 && (limits.session || limits.status || limits.progress);
+}
+function readSource(value: unknown): CheckSource {
+  const row = fields(value);
+  check(row.display_name !== undefined);
+  return {
+    position: count(row.position, 1, 4), kind: known(endpoints)(row.kind),
+    display_name: row.display_name === null ? null : text(row.display_name),
+  };
+}
+function readSources(value: unknown): CheckSource[] {
+  const rows = list(value, 4, readSource);
+  distinct(rows.map(row => row.position));
+  return rows;
+}
+function readPermitted(value: unknown): Permitted {
+  const row = fields(value);
+  const sources = readSources(row.sources);
+  check(sources.length > 0);
+  return {
+    sources, session: flag(row.session), status: flag(row.status), progress: flag(row.progress),
+    capture: flag(row.capture), end: readEnd(fields(row.end)),
+  };
+}
+function readChecks(answer: Fields): Checks {
+  check(answer.current !== undefined && answer.permitted !== undefined && answer.started_24h !== undefined);
+  const current = answer.current === null ? null : fields(answer.current);
+  const limits = current && readLimits(fields(current.limits));
+  check(limits === null || complete(limits));
+  return {
+    status: "checks", assignment: readHandle(answer.assignment), valid_ms: count(answer.valid_ms, 0, 90_000),
+    state: known(checkStates)(answer.state),
+    current: current && limits && { limits, end: readEnd(fields(current.end)) },
+    same_permission: flag(answer.same_permission),
+    permitted: answer.permitted === null ? null : readPermitted(answer.permitted),
+    started_24h: answer.started_24h === null ? null : count(answer.started_24h, 0, MAX_U32),
+    missing: readReasons(answer.missing),
+  };
+}
+function readLessonText(value: unknown): LessonText {
+  const row = fields(value);
+  if (row.kind === "known_gap") return { kind: "known_gap", gap: known(gaps)(row.gap) };
+  return { kind: known(lessonKinds)(row.kind) };
+}
+function readLessonSource(value: unknown): LessonSource {
+  const row = fields(value);
+  return {
+    origin: known(origins)(row.origin),
+    observed_unix: missing(row.observed_unix) ? null : readUnix(row.observed_unix),
+  };
+}
+function readLesson(value: unknown): Lesson {
+  const row = fields(value);
+  return {
+    lesson: readLessonText(row.lesson), sources: list(row.sources, 6, readLessonSource),
+    conflicts: list(row.conflicts, 6, readLessonSource), incomplete: flag(row.incomplete),
+    confidence: known(confidences)(row.confidence), own_text: flag(row.own_text),
+  };
+}
+function readLearned(value: unknown): Learned {
+  const row = fields(value);
+  return {
+    field: known(learnFields)(row.field), active: flag(row.active), pinned: flag(row.pinned), end: readEnd(fields(row.end)),
+    observations: unsure(row.observations, 12, item => {
+      const seen = fields(item);
+      check(seen.decision !== undefined);
+      return {
+        decision: seen.decision === null ? null : readHandle(seen.decision),
+        value: known(fieldValues)(seen.value), decided_unix: readUnix(seen.decided_unix),
+      };
+    }),
+    lessons: unsure(row.lessons, 6, item => ({ ...readLesson(item), handle: readHandle(fields(item).handle) })),
+  };
+}
+function readLearning(answer: Fields): Learning {
+  const rows = list(answer.fields, learnFields.length, readLearned);
+  distinct(rows.map(row => row.field));
+  return {
+    status: "learning", assignment: readHandle(answer.assignment), valid_ms: count(answer.valid_ms, 0, 90_000),
+    fields: rows,
+    decisions: unsure(answer.decisions, 32, item => {
+      const row = fields(item);
+      return {
+        decision: readHandle(row.decision), answer: known(triage)(row.answer), decided_unix: readUnix(row.decided_unix),
+        usage: known(usages)(row.usage), own_text: flag(row.own_text),
+      };
+    }),
+    answers: unsure(answer.answers, 16, item => {
+      const row = fields(item);
+      return {
+        answer: readHandle(row.answer), choice: known(triage)(row.choice), decided_unix: readUnix(row.decided_unix),
+      };
+    }),
+    suggestions: unsure(answer.suggestions, 8, item => {
+      const row = fields(item);
+      return { ...readLesson(item), suggestion: readHandle(row.suggestion), state: known(standings)(row.state) };
+    }),
+    omitted: count(answer.omitted, 0, MAX_U32), others_hidden: flag(answer.others_hidden),
+    missing: readReasons(answer.missing),
+  };
+}
+function readWording(value: unknown): string | null {
+  if (missing(value)) return null;
+  const wording = text(value);
+  check(worded(wording));
+  return wording;
+}
+function readControl(value: unknown): Control {
+  const row = fields(value);
+  const { kind } = row;
+  switch (kind) {
+    case "allow_checks": {
+      const limits = readLimits(row);
+      check(complete(limits));
+      return { kind, ...limits };
+    }
+    case "withdraw_checks": return { kind };
+    case "enable_field":
+    case "disable_field":
+    case "pin_field":
+    case "unpin_field":
+    case "clear_field": return { kind, field: known(learnFields)(row.field) };
+    case "observe": {
+      const field = known(learnFields)(row.field);
+      return { kind, decision: readHandle(row.decision), field, value: known(accepted[field])(row.value) };
+    }
+    case "use_decision": return { kind, decision: readHandle(row.decision), usage: known(usages)(row.usage) };
+    case "learn_answer": return { kind, answer: readHandle(row.answer) };
+    case "accept_lesson": return { kind, suggestion: readHandle(row.suggestion), wording: readWording(row.wording) };
+    case "decline_lesson": return { kind, suggestion: readHandle(row.suggestion) };
+    case "reword_lesson": return { kind, lesson: readHandle(row.lesson), wording: readWording(row.wording) };
+    case "remove_lesson": return { kind, lesson: readHandle(row.lesson) };
+    default: throw Error();
+  }
+}
+function readAbout(control: Control, value: unknown): About {
+  const row = fields(value);
+  const none: About = { sources: [], answer: null, previous: null, usage: null, lesson: null };
+  const answered = (): Answered => {
+    const answer = fields(row.answer);
+    return { choice: known(triage)(answer.choice), decided_unix: readUnix(answer.decided_unix) };
+  };
+  switch (control.kind) {
+    case "allow_checks": {
+      const sources = readSources(row.sources);
+      check(sources.length === control.sources.length
+        && sources.every(source => control.sources.includes(source.position)));
+      return { ...none, sources };
+    }
+    case "observe":
+      check(row.previous !== undefined);
+      return {
+        ...none, answer: answered(),
+        previous: row.previous === null ? null : known(accepted[control.field])(row.previous),
+      };
+    case "use_decision": return { ...none, answer: answered(), usage: known(usages)(row.previous) };
+    case "learn_answer": return { ...none, answer: answered() };
+    case "accept_lesson":
+    case "decline_lesson":
+    case "reword_lesson":
+    case "remove_lesson": return { ...none, lesson: readLesson(row.lesson) };
+    case "withdraw_checks":
+    case "enable_field":
+    case "disable_field":
+    case "pin_field":
+    case "unpin_field":
+    case "clear_field": return none;
+  }
+}
+
+/** A change that only takes something back. It needs no code of the device. */
+function shrinks(control: Control): boolean {
+  switch (control.kind) {
+    case "withdraw_checks":
+    case "disable_field":
+    case "clear_field":
+    case "remove_lesson": return true;
+    case "use_decision": return control.usage === "forget";
+    case "allow_checks":
+    case "enable_field":
+    case "pin_field":
+    case "unpin_field":
+    case "observe":
+    case "learn_answer":
+    case "accept_lesson":
+    case "decline_lesson":
+    case "reword_lesson": return false;
+  }
+}
+/** Changes that allow or store something with an end. */
+function lasting(control: Control): boolean {
+  return ["allow_checks", "enable_field", "observe", "accept_lesson", "learn_answer"].includes(control.kind);
+}
+function ofChecks(control: Control): boolean {
+  return control.kind === "allow_checks" || control.kind === "withdraw_checks";
+}
+/** An own wording that the server can store. */
+function worded(value: string): boolean {
+  const { length } = new TextEncoder().encode(value);
+  return length > 0 && length <= WORDING_BYTES && value.trim() === value && !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(value);
+}
+
 /** `undefined` means unreadable. This never throws. */
 export function readDefense(value: unknown): Defense | undefined {
   try {
@@ -876,6 +1467,21 @@ export function readDefense(value: unknown): Defense | undefined {
         };
       }
       case "work": return { status, state: known(workStates)(answer.state) };
+      case "checks": return readChecks(answer);
+      case "learning": return readLearning(answer);
+      case "control_review": {
+        const control = readControl(answer.control);
+        const device = flag(answer.device);
+        check(device === !shrinks(control));
+        return {
+          status, review: readHandle(answer.review), device, assignment: readHandle(answer.assignment), control,
+          about: readAbout(control, answer.about), until: readEnd(fields(answer.until)),
+          replaces: flag(answer.replaces), removed: count(answer.removed, 0, 65_535),
+          fingerprint: readHandle(answer.fingerprint), valid_ms: count(answer.valid_ms, 0, 90_000),
+        };
+      }
+      case "settled": return { status, replay: flag(answer.replay) };
+      case "control_missing": return { status, reasons: readReasons(answer.reasons) };
       case "overlap": return { status, display_name: text(answer.display_name) };
       case "not_shared": return { status, instance: text(answer.instance) };
       case "conflict":
@@ -887,6 +1493,9 @@ export function readDefense(value: unknown): Defense | undefined {
       case "work_not_open":
       case "work_unsupported":
       case "findings_unavailable":
+      case "control_lost":
+      case "control_unsupported":
+      case "control_read_only":
       case "not_offered": return { status };
       default: return undefined;
     }
@@ -1322,6 +1931,361 @@ function WorkFacts({ value }: { value: WorkReview }) {
   </>;
 }
 
+function When({ unix }: { unix: number | null }) {
+  if (unix === null) return <>{learned.timeUnknown}</>;
+  const time = new Date(unix * 1_000);
+  return <time dateTime={time.toISOString()}>{time.toLocaleString("de", { dateStyle: "medium", timeStyle: "medium" })}</time>;
+}
+
+/** Foreign names stay plain text. */
+function SourceName({ row }: { row: CheckSource }) {
+  return <>{row.display_name === null ? filled(learned.source, row.position) : <bdi>{row.display_name}</bdi>}
+    {" · "}{learned.endpoint[row.kind]}</>;
+}
+
+/** One sentence for each reason, and the command that only the server runs. */
+function Missing({ rows, instance }: { rows: Reason[]; instance: string }) {
+  const t = texts();
+  const target = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(instance) ? instance : t.instanceId;
+  return <>
+    {rows.length > 0 && <ul>{rows.map(reason => <li key={reason}>{learned.reason[reason]}</li>)}</ul>}
+    {(rows.includes("diagnostic_permission") || rows.includes("permission_ended")) && <>
+      <p>{learned.command}</p>
+      <code>harw uia notebook --device {t.deviceId} --instance {target} diagnose requester allow --source NAME=ENDPOINT</code>
+    </>}
+  </>;
+}
+
+/** `sources` names positions of exactly the permission to which the limits belong. */
+function LimitFacts({ limits, sources, old }: { limits: CheckLimits; sources: CheckSource[]; old: boolean }) {
+  const t = texts();
+  const reads = (["session", "status", "progress"] as const).filter(read => limits[read]);
+  return <>
+    <dl className="assistant-facts">
+      <div><dt>{t.sources}</dt><dd>{limits.sources.map((position, index) => {
+        const row = old ? undefined : sources.find(source => source.position === position);
+        return <span key={position}>{index > 0 && ", "}{row ? <SourceName row={row} />
+          : filled(old ? learned.sourceOld : learned.source, position)}</span>;
+      })}</dd></div>
+      <div><dt>{learned.reads}</dt><dd>{reads.map(read => learned[read]).join(", ")}</dd></div>
+      <div><dt>{learned.capture}</dt><dd>{limits.capture ? learned.yes : learned.no}</dd></div>
+      <div><dt>{learned.escalate}</dt><dd>{limits.escalate ? learned.yes : learned.no}</dd></div>
+    </dl>
+    <p>{filled(learned.queries, limits.max_queries)}</p>
+    <p>{filled(learned.secs, limits.max_secs)}</p>
+    <p>{filled(learned.budget, limits.budget)}</p>
+  </>;
+}
+
+/** A phone shares no chat state. */
+function readsSessions(permitted: Permitted): boolean {
+  return permitted.session && permitted.sources.some(row => row.kind === "server");
+}
+
+/**
+ * The first form. Undefined while something stands against it. The present
+ * limits count only for exactly the same diagnostic permission.
+ */
+function firstLimits(shown: Checks): CheckLimits | undefined {
+  const { current, permitted } = shown;
+  if (!permitted || shown.missing.some(reason => reason !== "permission_changed")) return undefined;
+  if (!current || !shown.same_permission) {
+    return {
+      sources: [], session: false, status: false, progress: false,
+      max_queries: 12, max_secs: 45, budget: 4, capture: false, escalate: true,
+    };
+  }
+  const { limits } = current;
+  return {
+    ...limits, sources: limits.sources.filter(position => permitted.sources.some(row => row.position === position)),
+    session: limits.session && readsSessions(permitted), status: limits.status && permitted.status,
+    progress: limits.progress && permitted.progress, capture: limits.capture && permitted.capture,
+  };
+}
+
+function Limit({ label, value, rows, onChange }: {
+  label: string; value: number; rows: readonly number[]; onChange: (value: number) => void;
+}) {
+  return <label>{filled(label, "")}
+    <select value={value} onChange={event => onChange(Number(event.currentTarget.value))}>
+      {(rows.includes(value) ? rows : [value, ...rows]).map(row => <option key={row} value={row}>{row}</option>)}
+    </select>
+  </label>;
+}
+
+/** Only what the diagnostic permission contains can be chosen. */
+function ChecksForm({ first, permitted, disabled, onPropose }: {
+  first: CheckLimits; permitted: Permitted; disabled: boolean; onPropose: (control: Control) => void;
+}) {
+  const t = texts();
+  const [limits, setLimits] = useState(first);
+  const box = (name: "session" | "status" | "progress" | "capture" | "escalate") => <label>
+    <input type="checkbox" checked={limits[name]} onChange={() => setLimits({ ...limits, [name]: !limits[name] })} />
+    {learned[name]}
+  </label>;
+  return <>
+    <fieldset disabled={disabled}>
+      <legend>{t.sources}</legend>
+      {permitted.sources.map(row => <label key={row.position}>
+        <input type="checkbox" checked={limits.sources.includes(row.position)}
+          onChange={() => setLimits({ ...limits, sources: toggled(limits.sources, row.position).sort((a, b) => a - b) })} />
+        <span><SourceName row={row} /></span>
+      </label>)}
+    </fieldset>
+    <fieldset disabled={disabled}>
+      <legend>{learned.reads}</legend>
+      {readsSessions(permitted) && box("session")}
+      {permitted.status && box("status")}
+      {permitted.progress && box("progress")}
+      {permitted.capture && box("capture")}
+      {box("escalate")}
+    </fieldset>
+    <fieldset disabled={disabled}>
+      <legend>{t.limits}</legend>
+      <Limit label={learned.queries} rows={checkQueries} value={limits.max_queries}
+        onChange={value => setLimits({ ...limits, max_queries: value })} />
+      <Limit label={learned.secs} rows={checkSecs} value={limits.max_secs}
+        onChange={value => setLimits({ ...limits, max_secs: value })} />
+      <Limit label={learned.budget} rows={checkBudgets} value={limits.budget}
+        onChange={value => setLimits({ ...limits, budget: value })} />
+    </fieldset>
+    {!complete(limits) && <p role="status">{learned.incomplete}</p>}
+    <button className="primary" disabled={disabled || !complete(limits)}
+      onClick={() => onPropose({ kind: "allow_checks", ...limits })}>{t.check}</button>
+  </>;
+}
+
+function ChecksPart({ shown, instance, disabled, onPropose }: {
+  shown: Checks; instance: string; disabled: boolean; onPropose: (control: Control) => void;
+}) {
+  const t = texts();
+  // The form belongs to exactly the answer from which it was opened.
+  const [opened, setOpened] = useState<Checks>();
+  const { current, permitted } = shown;
+  const first = firstLimits(shown);
+  if (opened === shown && first && permitted) {
+    return <>
+      <p>{learned.intro}</p>
+      <ChecksForm first={first} permitted={permitted} disabled={disabled} onPropose={onPropose} />
+      <button disabled={disabled} onClick={() => setOpened(undefined)}>{learned.back}</button>
+    </>;
+  }
+  return <>
+    <p>{learned.intro}</p>
+    <p>{learned.state[shown.state]}</p>
+    {current && <>
+      <LimitFacts limits={current.limits} sources={permitted?.sources ?? []} old={!!permitted && !shown.same_permission} />
+      <p>{t.end}: <Ending value={current.end} /></p>
+    </>}
+    <p>{shown.started_24h === null ? learned.startedUnknown : filled(learned.started, shown.started_24h)}</p>
+    <Missing rows={shown.missing} instance={instance} />
+    {first && <button disabled={disabled} onClick={() => setOpened(shown)}>{learned.control.allow_checks[0]}</button>}
+    {shown.state !== "not_allowed" && <button disabled={disabled}
+      onClick={() => onPropose({ kind: "withdraw_checks" })}>{learned.control.withdraw_checks[0]}</button>}
+  </>;
+}
+
+function lessonText(value: LessonText): string {
+  return value.kind === "known_gap" ? filled(learned.gapText, learned.gap[value.gap]) : learned.lessonText[value.kind];
+}
+
+function LessonSources({ rows }: { rows: LessonSource[] }) {
+  return <>{rows.map((row, index) => <span key={index}>{index > 0 && ", "}
+    {learned.origin[row.origin]} (<When unix={row.observed_unix} />)</span>)}</>;
+}
+
+function LessonFacts({ value }: { value: Lesson }) {
+  return <>
+    <p>{lessonText(value.lesson)}</p>
+    <dl className="assistant-facts">
+      <div><dt>{learned.confidenceLabel}</dt><dd>{learned.confidence[value.confidence]}</dd></div>
+      <div><dt>{learned.restsOn}</dt><dd><LessonSources rows={value.sources} /></dd></div>
+      {value.conflicts.length > 0
+        && <div><dt>{learned.conflicts}</dt><dd><LessonSources rows={value.conflicts} /></dd></div>}
+    </dl>
+    {value.incomplete && <p>{learned.moreSources}</p>}
+    {value.own_text && <p>{learned.ownText}</p>}
+  </>;
+}
+
+/** Null is unknown or not shown, and an empty list is none. */
+function counted(label: string, rows: unknown[] | null): string {
+  return `${label}: ${rows === null ? learned.unknown : rows.length || learned.none}`;
+}
+
+/** The stored wording never comes back, so this always starts empty. */
+function WordingForm({ label, disabled, onPropose }: {
+  label: string; disabled: boolean; onPropose: (wording: string) => void;
+}) {
+  const [draft, setDraft] = useState("");
+  const wording = draft.trim();
+  return <fieldset disabled={disabled}>
+    <label>{learned.wording}
+      <input type="text" value={draft} onChange={event => setDraft(event.currentTarget.value)} />
+    </label>
+    <small>{learned.wordingHint}</small>
+    <button disabled={disabled || !worded(wording)} onClick={() => onPropose(wording)}>{label}</button>
+  </fieldset>;
+}
+
+/** Whether the server could accept anything beside taking something back. */
+function mayAdd(shown: Learning): boolean {
+  return !shown.missing.some(reason =>
+    reason === "other_device" || reason === "learn_duty" || reason === "leading_rule_only");
+}
+
+function LearningPart({ shown, instance, disabled, onPropose }: {
+  shown: Learning; instance: string; disabled: boolean; onPropose: (control: Control) => void;
+}) {
+  const t = texts();
+  const add = mayAdd(shown);
+  const offer = (control: Control, detail?: string) => (add || shrinks(control))
+    && <button key={JSON.stringify(control)} disabled={disabled} onClick={() => onPropose(control)}>
+      {control.kind === "reword_lesson" && control.wording === null ? learned.rewordNone : learned.control[control.kind][0]}
+      {detail && `: ${detail}`}
+    </button>;
+  const answered = (choice: Triage, unix: number) => <>{learned.triage[choice]} · <When unix={unix} /></>;
+  const field = (name: LearnField) => {
+    const row = shown.fields.find(item => item.field === name);
+    const [label, detail] = learned.field[name];
+    if (!row) {
+      return <article key={name}>
+        <h5>{label}</h5>
+        <p>{detail}</p>
+        <p>{learned.off}</p>
+        {offer({ kind: "enable_field", field: name })}
+      </article>;
+    }
+    const open = row.active && !row.pinned;
+    const holds = accepted[name].length === 0;
+    return <article key={name}>
+      <h5>{label}</h5>
+      <p>{detail}</p>
+      <p>{row.active ? learned.on : learned.ended}{row.pinned && ` · ${learned.pinned}`}</p>
+      <p>{t.end}: <Ending value={row.end} /></p>
+      <p>{counted(learned.entries, holds ? row.lessons : row.observations)}</p>
+      {row.observations?.map((seen, index) => {
+        const { decision } = seen;
+        const source = shown.decisions?.find(item => item.decision === decision);
+        return <section key={index}>
+          <p>{learned.value[seen.value]}</p>
+          <p>{learned.ownSource.split("{time}")[0]}<When unix={seen.decided_unix} /></p>
+          <p>{source ? learned.triage[source.answer] : learned.unknown}</p>
+          <p>{learned.reasonText}</p>
+          {open && decision !== null && source?.usage !== "ignore" && accepted[name]
+            .filter(value => value !== seen.value)
+            .map(value => offer({ kind: "observe", decision, field: name, value }, learned.value[value]))}
+        </section>;
+      })}
+      {row.lessons?.map((lesson, index) => <section key={lesson.handle}>
+        <h6>{filled(learned.lesson, index + 1)}</h6>
+        <LessonFacts value={lesson} />
+        {add && open && <WordingForm label={learned.control.reword_lesson[0]} disabled={disabled}
+          onPropose={wording => onPropose({ kind: "reword_lesson", lesson: lesson.handle, wording })} />}
+        {open && lesson.own_text && offer({ kind: "reword_lesson", lesson: lesson.handle, wording: null })}
+        {offer({ kind: "remove_lesson", lesson: lesson.handle })}
+      </section>)}
+      <div className="assistant-bar">
+        {row.active && offer({ kind: row.pinned ? "unpin_field" : "pin_field", field: name })}
+        {offer({ kind: "clear_field", field: name })}
+        {offer({ kind: "disable_field", field: name })}
+      </div>
+    </article>;
+  };
+  return <>
+    <p>{learned.neverAnswers}</p>
+    <Missing rows={shown.missing} instance={instance} />
+    {learnFields.map(field)}
+    <h5>{counted(learned.decisions, shown.decisions)}</h5>
+    {shown.others_hidden && <p>{learned.othersHidden}</p>}
+    {shown.decisions?.map((row, index) => <article key={row.decision}>
+      <h6>{filled(learned.decision, index + 1)}</h6>
+      <p>{answered(row.answer, row.decided_unix)}</p>
+      <p>{learned.usageLabel}: {learned.usage[row.usage][0]}</p>
+      {row.own_text && <p>{learned.ownText}</p>}
+      {usages.filter(usage => usage !== row.usage)
+        .map(usage => offer({ kind: "use_decision", decision: row.decision, usage }, learned.usage[usage][0]))}
+      {row.usage !== "ignore" && shown.fields.map(item => {
+        // Without the current observations nobody knows what a new one would replace.
+        if (!item.active || item.pinned || item.observations === null) return null;
+        const current = item.observations.find(seen => seen.decision === row.decision);
+        return accepted[item.field].filter(value => value !== current?.value).map(value => offer(
+          { kind: "observe", decision: row.decision, field: item.field, value },
+          `${learned.field[item.field][0]} · ${learned.value[value]}`,
+        ));
+      })}
+    </article>)}
+    <h5>{counted(learned.answers, shown.answers)}</h5>
+    {shown.answers?.map((row, index) => <article key={row.answer}>
+      <h6>{filled(learned.answer, index + 1)}</h6>
+      <p>{answered(row.choice, row.decided_unix)}</p>
+      <p>{learned.notYet} {learned.explicit}</p>
+      {offer({ kind: "learn_answer", answer: row.answer })}
+    </article>)}
+    <h5>{counted(learned.suggestions, shown.suggestions)}</h5>
+    {shown.suggestions?.map((row, index) => <article key={row.suggestion}>
+      <h6>{filled(learned.suggestion, index + 1)} · {learned.standing[row.state]}</h6>
+      <LessonFacts value={row} />
+      {offer({ kind: "accept_lesson", suggestion: row.suggestion, wording: null })}
+      {row.state === "open" && offer({ kind: "decline_lesson", suggestion: row.suggestion })}
+      {add && row.state !== "updates_accepted" && <WordingForm label={learned.acceptOwn} disabled={disabled}
+        onPropose={wording => onPropose({ kind: "accept_lesson", suggestion: row.suggestion, wording })} />}
+    </article>)}
+    {shown.omitted > 0 && <p>{filled(learned.omitted, shown.omitted)}</p>}
+  </>;
+}
+
+/** What the change concerns, only from the answer of the bridge. */
+function ControlObject({ control, about }: { control: Control; about: About }): JSX.Element | null {
+  const answer = about.answer && <p>{learned.triage[about.answer.choice]} · <When unix={about.answer.decided_unix} /></p>;
+  switch (control.kind) {
+    case "allow_checks": return <LimitFacts limits={control} sources={about.sources} old={false} />;
+    case "withdraw_checks": return null;
+    case "enable_field":
+    case "disable_field":
+    case "pin_field":
+    case "unpin_field":
+    case "clear_field":
+      return <><p>{learned.field[control.field][0]}</p><p>{learned.field[control.field][1]}</p></>;
+    case "observe": return <>
+      <p>{learned.field[control.field][0]}: {learned.value[control.value]}</p>
+      {about.previous !== null && <p>{learned.previous}: {learned.value[about.previous]}</p>}
+      {answer}
+    </>;
+    case "use_decision": return <>
+      {answer}
+      <p>{learned.usageLabel}: {learned.usage[control.usage][0]}</p>
+      {about.usage !== null && <p>{learned.previous}: {learned.usage[about.usage][0]}</p>}
+    </>;
+    case "learn_answer": return answer;
+    case "accept_lesson":
+    case "decline_lesson":
+    case "reword_lesson":
+    case "remove_lesson": return <>
+      {about.lesson && <LessonFacts value={about.lesson} />}
+      {"wording" in control && control.wording !== null
+        && <p>{learned.wording}: „<bdi>{control.wording}</bdi>“</p>}
+    </>;
+  }
+}
+
+/** Exactly the proposed change and what the server said about it. */
+function ControlFacts({ value }: { value: ControlReview }) {
+  const t = texts();
+  const { control } = value;
+  const bare = control.kind === "reword_lesson" && control.wording === null;
+  const [name, effect] = learned.control[control.kind];
+  return <>
+    <h5>{bare ? learned.rewordNone : name}</h5>
+    <ControlObject control={control} about={value.about} />
+    <p>{bare ? learned.rewordNoneEffect : control.kind === "use_decision" ? learned.usage[control.usage][1] : effect}</p>
+    {value.replaces && <p>{learned.replaces}</p>}
+    {value.removed > 0 && <p>{filled(learned.removed, value.removed)}</p>}
+    {lasting(control) && <p>{t.end}: <Ending value={value.until} /></p>}
+    {!ofChecks(control) && <p>{learned.neverAnswers}</p>}
+  </>;
+}
+
 type Form = { kind: "assign"; row?: Assignment } | { kind: "grant"; row: Assignment & { assignment: string } };
 
 function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
@@ -1339,6 +2303,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   // The work that was asked for last, and whether only its state was read.
   const [order, setOrder] = useState<{ finding: string; work: Task }>();
   const [stateOnly, setStateOnly] = useState(false);
+  // The checks or learned content that were read last.
+  const [part, setPart] = useState<Part>();
   const disabled = busy || session.pending;
   const instance = session.view?.instance ?? "";
 
@@ -1347,6 +2313,7 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
     setWish(undefined);
     setOrder(undefined);
     setStateOnly(false);
+    setPart(undefined);
     void run({ action: "domain", domain: "defense", operation: { op: "open" } });
   }
   function preview(change: Wish) {
@@ -1366,6 +2333,7 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
     setWish(undefined);
     setOrder(undefined);
     setStateOnly(false);
+    setPart(undefined);
     void run({ action: "domain", domain: "defense", operation: { op: "findings" } });
   }
   function ask(finding: string, work: Task) {
@@ -1385,6 +2353,31 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
     setStateOnly(true);
     void run({ action: "domain", domain: "defense", operation: { op: "state" } });
   }
+  function read(next: Part) {
+    setForm(undefined);
+    setWish(undefined);
+    setOrder(undefined);
+    setStateOnly(false);
+    setPart(next);
+    void run({ action: "domain", domain: "defense", operation: { op: next.part, assignment: next.assignment } });
+  }
+  function propose(control: Control) {
+    void run({ action: "domain", domain: "defense", operation: { op: "propose", control } });
+  }
+  function settle(review: ControlReview, code?: string) {
+    // Exactly the shown change, and only once. Afterwards it is only read again.
+    setSent(data);
+    void run({
+      action: "domain", domain: "defense",
+      operation: { op: "settle", review: review.review, control: review.control },
+    }, code);
+  }
+  const place: Part | undefined = answer?.status === "control_review"
+    ? { assignment: answer.assignment, part: ofChecks(answer.control) ? "checks" : "learning" }
+    : answer?.status === "checks" || answer?.status === "learning"
+      ? { assignment: answer.assignment, part: answer.status } : part;
+  const readPart = place && <button disabled={disabled} onClick={() => read(place)}>{learned.again}</button>;
+  const overview = <button disabled={disabled} onClick={open}>{learned.overview}</button>;
   const toFindings = <button disabled={disabled} onClick={findings}>{t.findings}</button>;
   const stateButton = <button disabled={disabled} onClick={askState}>{t.askState}</button>;
   const again = <button disabled={disabled} onClick={open}>{t.again}</button>;
@@ -1396,6 +2389,9 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   if (sent === data && answer.status === "work_review") {
     return <>{!busy && <><p role="alert">{t.workLost}</p>{stateButton}</>}{toFindings}</>;
   }
+  if (sent === data && answer.status === "control_review") {
+    return <>{!busy && <p role="alert">{learned.lost}</p>}{readPart}</>;
+  }
   if (sent === data) return <>{!busy && <p role="alert">{t.uncertain}</p>}{again}</>;
 
   const live = answer.status === "review" && fresh && closed !== data && wish?.kind === answer.change.kind;
@@ -1404,6 +2400,13 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const editing = !!form && !!view && (answer.status === "view" || answer.status === "overlap"
     || answer.status === "protected" || (answer.status === "review" && !live));
   const next = editing ? null : again;
+
+  /** Number of the assignment in the view behind this part. */
+  function heading(shown: Checks | Learning | ControlReview): ReactNode {
+    const at = view?.assignments.findIndex(row => row.assignment === shown.assignment) ?? -1;
+    const name = place?.part === "learning" ? learned.learning : learned.checks;
+    return <h4>{at >= 0 && `${t.assignment} ${at + 1} · `}{name}</h4>;
+  }
 
   function body(shown: Defense): ReactNode {
     switch (shown.status) {
@@ -1420,6 +2423,10 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
               onClick={() => preview({ kind: "revoke", assignment: row.assignment! })}>{t.revoke}</button>}
             <button disabled={disabled}
               onClick={() => preview({ kind: "unassign", assignment: row.assignment! })}>{t.unassign}</button>
+            <button disabled={disabled}
+              onClick={() => read({ assignment: row.assignment!, part: "checks" })}>{learned.checks}</button>
+            <button disabled={disabled}
+              onClick={() => read({ assignment: row.assignment!, part: "learning" })}>{learned.learning}</button>
           </div>}
         </article>)}
         <p>{t.humanOnly}</p>
@@ -1461,6 +2468,38 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
       case "work_not_open": return <><p role="status">{t.workNotOpen}</p>{toFindings}</>;
       case "work_unsupported": return <><p>{t.workUnsupported}</p>{again}</>;
       case "findings_unavailable": return <><p role="alert">{t.findingsUnavailable}</p>{toFindings}{again}</>;
+      case "checks": return <>
+        {heading(shown)}
+        {!fresh && <p role="status">{learned.outdated}</p>}
+        <ChecksPart shown={shown} instance={instance} disabled={disabled || !fresh} onPropose={propose} />
+        {readPart}{overview}
+      </>;
+      case "learning": return <>
+        {heading(shown)}
+        {!fresh && <p role="status">{learned.outdated}</p>}
+        <LearningPart shown={shown} instance={instance} disabled={disabled || !fresh} onPropose={propose} />
+        {readPart}{overview}
+      </>;
+      case "control_review": return !fresh ? <><p role="status">{t.expired}</p>{readPart}</> : <>
+        {heading(shown)}
+        <p>{session.view?.name}</p>
+        <ControlFacts value={shown} />
+        <p>{t.fingerprint} <code>{shown.fingerprint}</code></p>
+        {shown.device
+          ? <CodeForm review={shown.review} host={session.host} label={t.confirm} disabled={disabled}
+            onCode={code => settle(shown, code)} />
+          : <button className="primary" disabled={disabled} onClick={() => settle(shown)}>{t.confirm}</button>}
+        {readPart}{overview}
+      </>;
+      case "settled": return <><p role="status">{shown.replay ? t.replay : t.applied}</p>{readPart}{overview}</>;
+      case "control_missing": return <>
+        <p role="alert">{learned.nothingChanged}</p>
+        <Missing rows={shown.reasons} instance={instance} />
+        {readPart}{overview}
+      </>;
+      case "control_lost": return <><p role="alert">{learned.lost}</p>{readPart}{overview}</>;
+      case "control_unsupported": return <><p>{learned.unsupported}</p>{overview}</>;
+      case "control_read_only": return <><p>{t.readOnly}</p><Command instance={instance} />{overview}</>;
       case "review": return !live ? <>{!fresh && <p role="status">{t.expired}</p>}{next}</> : <>
         <h4>{t.review}</h4>
         <p>{session.view?.name}</p>

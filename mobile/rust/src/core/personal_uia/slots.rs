@@ -64,11 +64,18 @@ pub use contact::{
     MobileContactRule, MobileContactSource, MobileContactTopic,
 };
 pub use defense::{
-    MobileDefenseAssignment, MobileDefenseChange, MobileDefenseCommand, MobileDefenseDuty,
-    MobileDefenseEvidence, MobileDefenseFinding, MobileDefenseGrant, MobileDefenseHumanAction,
-    MobileDefenseLimits, MobileDefensePage, MobileDefenseProcessor, MobileDefenseQuiet,
+    MobileDefenseAnswer, MobileDefenseAssignment, MobileDefenseChange, MobileDefenseCheckLimits,
+    MobileDefenseCheckSource, MobileDefenseChecks, MobileDefenseChecksState, MobileDefenseCommand,
+    MobileDefenseConfidence, MobileDefenseControl, MobileDefenseControlChange,
+    MobileDefenseCurrentChecks, MobileDefenseDecision, MobileDefenseDecisionUse, MobileDefenseDuty,
+    MobileDefenseEvidence, MobileDefenseField, MobileDefenseFieldAction, MobileDefenseFieldValue,
+    MobileDefenseFinding, MobileDefenseGrant, MobileDefenseHumanAction, MobileDefenseLearnedField,
+    MobileDefenseLearning, MobileDefenseLesson, MobileDefenseLessonKind, MobileDefenseLessonOrigin,
+    MobileDefenseLessonSource, MobileDefenseLimits, MobileDefenseMissing, MobileDefenseObservation,
+    MobileDefensePage, MobileDefensePermittedChecks, MobileDefenseProcessor, MobileDefenseQuiet,
     MobileDefenseResult, MobileDefenseReview, MobileDefenseScope, MobileDefenseSeverity,
-    MobileDefenseTerms, MobileDefenseWork, MobileDefenseWorkKind, MobileDefenseWorkState,
+    MobileDefenseSuggestion, MobileDefenseSuggestionState, MobileDefenseTerms, MobileDefenseWork,
+    MobileDefenseWorkKind, MobileDefenseWorkState,
 };
 pub use devices::{
     MobilePersonalUiaDevice, MobilePersonalUiaDeviceRight, MobilePersonalUiaDeviceState,

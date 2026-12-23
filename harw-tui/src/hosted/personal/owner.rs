@@ -41,6 +41,7 @@ pub enum OwnerEditor {
     Teams(super::slots::teams::Input),
     Persona(super::slots::persona_editor::Input),
     Topics(super::slots::topics::Input),
+    Defense(super::slots::defense::Input),
     Threads(super::slots::threads::Input),
     Watches(super::slots::watches::Input),
     Policy(super::slots::policy::Input),
@@ -81,6 +82,7 @@ impl OwnerEditor {
             Self::Teams(input) => input.prompt(),
             Self::Persona(input) => input.prompt(),
             Self::Topics(input) => input.prompt(),
+            Self::Defense(input) => input.prompt(),
             Self::Threads(input) => input.prompt(),
             Self::Watches(input) => input.prompt(),
             Self::Policy(input) => input.prompt(),
@@ -107,6 +109,7 @@ impl OwnerEditor {
             Self::Teams(input) => input.limit(),
             Self::Persona(input) => input.limit(),
             Self::Topics(input) => input.limit(),
+            Self::Defense(input) => input.limit(),
             Self::Threads(input) => input.limit(),
             Self::Watches(input) => input.limit(),
             Self::Policy(input) => input.limit(),
@@ -125,6 +128,7 @@ impl OwnerEditor {
             Self::Teams(input) => input.open(draft),
             Self::Persona(input) => input.open(draft),
             Self::Topics(input) => input.open(draft),
+            Self::Defense(input) => input.open(draft),
             Self::Threads(input) => input.open(draft),
             Self::Watches(input) => input.open(draft),
             Self::Policy(input) => input.open(draft),
@@ -179,6 +183,12 @@ impl OwnerEditor {
                     .ok_or(invalid);
             }
             Self::Persona(input) => {
+                return input
+                    .finish(draft)
+                    .map(|command| (command, None))
+                    .ok_or(invalid);
+            }
+            Self::Defense(input) => {
                 return input
                     .finish(draft)
                     .map(|command| (command, None))

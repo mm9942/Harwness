@@ -65,6 +65,8 @@ import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileDefenseAssignment as Assignment
 import uniffi.harw_mobile_ffi.MobileDefenseChange as Change
 import uniffi.harw_mobile_ffi.MobileDefenseCommand as Command
+import uniffi.harw_mobile_ffi.MobileDefenseControl as Control
+import uniffi.harw_mobile_ffi.MobileDefenseControlChange as ControlChange
 import uniffi.harw_mobile_ffi.MobileDefenseDuty as Duty
 import uniffi.harw_mobile_ffi.MobileDefenseEvidence as Evidence
 import uniffi.harw_mobile_ffi.MobileDefenseFinding
@@ -398,7 +400,7 @@ private fun defenseBasis(page: Response?): DefenseBasis? {
     return DefenseBasis(page?.grantRevision ?: return null, page?.sharingRevision ?: return null)
 }
 
-/** One preview with its own end. [shown] is a change or requested work. */
+/** One preview with its own end. [shown] is a change, requested work or a control. */
 private class DefensePreview(val shown: Outcome, val row: Assignment?, private val response: Response, private val started: Long) {
     val review: MobileDefenseReview? get() = response.review
     fun remaining() = remainingPersonalUiaGrant(started, response.validForMillis, SystemClock.elapsedRealtime())
@@ -410,6 +412,22 @@ private class WorkProgress(val work: MobileDefenseWork, val state: WorkState?, p
     val review: MobileDefenseReview? get() = response.review
     fun close() { response.review?.close() }
 }
+
+/** The opened checks or learning of the assignment [reference]. One [review] serves several previews. */
+private class DefenseDetail(val reference: String, val shown: Outcome, private val response: Response) {
+    val learning get() = shown is Outcome.Learning
+    val review: MobileDefenseReview? get() = response.review
+    fun close() { response.review?.close() }
+}
+
+/** A confirmed control whose answer was lost. With a [review] the owner can ask again. */
+private class ControlProgress(val change: ControlChange, private val response: Response) {
+    val review: MobileDefenseReview? get() = response.review
+    fun close() { response.review?.close() }
+}
+
+/** The page behind the last confirmed control. */
+private class Reopen(val reference: String, val learning: Boolean)
 
 /** A visit opened only for this dialog. It never joins the saved selections or recovery. */
 private class DefenseVisit(val access: PersonalUiaAccess, val entry: PersonalUiaEntry, val name: String) {
@@ -437,8 +455,18 @@ private class DefenseSession {
         private set
     var progress by mutableStateOf<WorkProgress?>(null)
         private set
-    /** Confirmed work whose answer was lost and whose state is still unknown here. */
-    val lost get() = progress?.let { it.state == null } == true
+    var detail by mutableStateOf<DefenseDetail?>(null)
+        private set
+    var checks by mutableStateOf<ChecksDraft?>(null)
+    var wording by mutableStateOf<WordingDraft?>(null)
+    /** Position of the decision whose use or observations are being changed. */
+    var decision by mutableStateOf<UInt?>(null)
+    var repeat by mutableStateOf<ControlProgress?>(null)
+        private set
+    var reopen by mutableStateOf<Reopen?>(null)
+        private set
+    /** Something confirmed whose answer was lost and whose state is still unknown here. */
+    val lost get() = repeat != null || progress?.let { it.state == null } == true
     /** Answer of a confirmation, or a refusal without any change. */
     var outcome by mutableStateOf<Outcome?>(null)
         private set
@@ -467,22 +495,47 @@ private class DefenseSession {
         closing?.close()
     }
 
+    private fun closeRepeat() {
+        val closing = repeat
+        repeat = null
+        closing?.close()
+    }
+
     fun closeForms() {
         terms = null
         duties = null
         second = null
+        checks = null
+        wording = null
+        decision = null
         discard = false
+    }
+
+    /** Ends the opened page together with everything entered for it. */
+    fun closeDetail() {
+        closeForms()
+        val closing = detail
+        detail = null
+        closing?.close()
+    }
+
+    /** Removes the last answer before the next step on an opened page. */
+    fun clearAnswer() {
+        notice = null
+        outcome = null
     }
 
     /** Back to the list of assistants. */
     fun closeVisit() {
         closePreview()
         closeProgress()
-        closeForms()
+        closeRepeat()
+        closeDetail()
         view = null
         basis = null
         outcome = null
         assigned = null
+        reopen = null
         val closing = visit
         visit = null
         closing?.close()
@@ -596,11 +649,13 @@ private class DefenseSession {
         val owner = visit ?: return
         closePreview()
         closeProgress()
-        closeForms()
+        closeRepeat()
+        closeDetail()
         view = null
         basis = null
         outcome = null
         assigned = null
+        reopen = null
         val reply = call(owner, Command.Inspect, null)
         reply?.review?.close()
         val shown = reply?.result as? Outcome.View
@@ -620,6 +675,9 @@ private class DefenseSession {
         val changed = if (work) R.string.uia_defense_work_conflict else R.string.uia_defense_conflict
         closePreview()
         closeProgress()
+        closeRepeat()
+        // The drafts of the overview are still needed here, and no opened page has one of them.
+        if (detail != null) closeDetail()
         outcome = null
         val fresh = call(owner, Command.Inspect, null)
         val review = fresh?.review
@@ -679,19 +737,111 @@ private class DefenseSession {
         }
     }
 
+    /** Fresh read of the assignments, then the checks or the learning of the one named [reference]. */
+    suspend fun openDetail(reference: String, learning: Boolean) {
+        val owner = visit ?: return
+        closePreview()
+        closeProgress()
+        closeRepeat()
+        closeDetail()
+        outcome = null
+        assigned = null
+        reopen = null
+        val fresh = call(owner, Command.Inspect, null)
+        val review = fresh?.review
+        try {
+            val shown = fresh?.result as? Outcome.View
+            if (fresh?.status != Status.READY || shown == null) {
+                val status = fresh?.status?.takeIf { it != Status.READY } ?: Status.UNAVAILABLE
+                closeVisit()
+                notice = defenseNotice(status, false)
+                return
+            }
+            // Only a read, and no open draft depends on the state before.
+            basis = defenseBasis(fresh)
+            view = shown
+            val index = shown.assignments.withIndex().filter { it.value.reference == reference }.singleOrNull()?.index?.toUInt()
+            if (index == null || !shown.writable || review == null) {
+                notice = R.string.uia_defense_conflict
+                return
+            }
+            val reply = call(owner, if (learning) Command.OpenLearning(index) else Command.OpenChecks(index), review)
+            if (reply == null) {
+                notice = R.string.uia_management_unavailable
+                return
+            }
+            val result = reply.result
+            val ready = reply.status == Status.READY
+            if (ready && reply.review != null && (result is Outcome.Checks || result is Outcome.Learning)) {
+                detail = DefenseDetail(reference, result, reply)
+                return
+            }
+            reply.review?.close()
+            if (ready && result != null) {
+                outcome = result
+            } else {
+                notice = defenseControlNotice(reply.status.takeIf { !ready } ?: Status.UNAVAILABLE)
+            }
+        } finally {
+            review?.close()
+        }
+    }
+
+    /** The preview of one change of the opened page. It writes nothing, so the page stays for the next one. */
+    suspend fun checkControl(control: Control) {
+        val owner = visit ?: return
+        val review = detail?.review ?: return
+        closePreview()
+        outcome = null
+        val started = SystemClock.elapsedRealtime()
+        val reply = call(owner, Command.PreviewControl(control), review)
+        if (reply == null) {
+            notice = R.string.uia_management_unavailable
+            return
+        }
+        val result = reply.result
+        val ready = reply.status == Status.READY
+        if (ready && reply.review != null && result is Outcome.ControlReview) {
+            val next = DefensePreview(result, null, reply, started)
+            if (next.remaining() > 0L) {
+                preview = next
+            } else {
+                next.close()
+                notice = R.string.uia_defense_expired
+            }
+            return
+        }
+        reply.review?.close()
+        val status = reply.status.takeIf { !ready } ?: Status.UNAVAILABLE
+        // The page no longer is what the server has.
+        if ((ready && result == Outcome.Conflict) || status == Status.REVOKED || status == Status.REFRESH_REQUIRED) {
+            closeDetail()
+            view = null
+            basis = null
+        }
+        if (ready && result != null) outcome = result else notice = defenseControlNotice(status)
+    }
+
     /** Sent once. The review is consumed even if the answer is lost. */
     suspend fun confirm(expected: DefensePreview) {
         val owner = visit ?: return
         val review = expected.review ?: return
         val shown = expected.shown
+        val page = detail?.takeIf { shown is Outcome.ControlReview }
         preview = null
         closeProgress()
-        closeForms()
+        closeRepeat()
+        closeDetail()
         view = null
         basis = null
         outcome = null
         assigned = null
+        reopen = page?.let { Reopen(it.reference, it.learning) }
         try {
+            if (shown is Outcome.ControlReview) {
+                sendControl(owner, shown.change, Command.Confirm, review)
+                return
+            }
             if (shown is Outcome.WorkReview) {
                 sendWork(owner, shown.work, Command.Confirm, review)
                 return
@@ -749,6 +899,41 @@ private class DefenseSession {
             // Without a handle the state cannot be asked for here.
             status == Status.UNCONFIRMED -> notice = R.string.uia_defense_work_interrupted
             else -> notice = defenseWorkNotice(status, true)
+        }
+    }
+
+    /** Only for a tap of the owner. The same confirmation is never applied twice. */
+    suspend fun repeatControl(expected: ControlProgress) {
+        val owner = visit ?: return
+        val review = expected.review ?: return
+        if (repeat !== expected) return
+        repeat = null
+        outcome = null
+        try {
+            sendControl(owner, expected.change, Command.RepeatControl, review)
+        } finally {
+            expected.close()
+        }
+    }
+
+    /** One exchange for a confirmed [change]. Its review is consumed, and only a lost answer brings a new one. */
+    private suspend fun sendControl(
+        owner: DefenseVisit, change: ControlChange, command: Command, review: MobileDefenseReview,
+    ) {
+        val reply = call(owner, command, review)
+        val ready = reply?.status == Status.READY
+        val result = reply?.result
+        if (reply != null && result == null && reply.review != null) {
+            repeat = ControlProgress(change, reply)
+            return
+        }
+        reply?.review?.close()
+        when {
+            ready && result is Outcome.Settled -> outcome = result
+            // The first confirmation may be stored although the server does not recognise it any more.
+            command == Command.RepeatControl -> notice = R.string.uia_defense_control_gone
+            ready && (result == Outcome.Conflict || result == Outcome.Protected || result is Outcome.Missing) -> outcome = result
+            else -> notice = defenseNotice(reply?.status?.takeIf { !ready } ?: Status.UNCONFIRMED, true)
         }
     }
 }
@@ -824,7 +1009,16 @@ internal fun DodAssistantAssignmentDialog(
             session.busy -> session.cancel()
             session.discard -> session.discard = false
             session.preview != null -> session.closePreview()
-            session.terms != null || session.duties != null -> session.discard = true
+            session.terms != null || session.duties != null || session.checks != null || session.wording != null ->
+                session.discard = true
+            session.decision != null -> {
+                session.clearAnswer()
+                session.decision = null
+            }
+            session.detail != null -> {
+                session.clearAnswer()
+                session.closeDetail()
+            }
             session.second != null -> {
                 session.closeForms()
                 session.notice = null
@@ -842,7 +1036,13 @@ internal fun DodAssistantAssignmentDialog(
     val terms = session.terms
     val duties = session.duties
     val second = session.second
+    val detail = session.detail
+    val checks = session.checks
+    val wording = session.wording
+    val decision = session.decision
     val progress = session.progress
+    val repeat = session.repeat
+    val reopen = session.reopen
     val view = session.view
     val outcome = session.outcome
     // Compose dialogs install their own saveable registry. No entry of this form is ever saved.
@@ -855,7 +1055,7 @@ internal fun DodAssistantAssignmentDialog(
             },
             text = {
                 CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-                    key(preview, progress, terms, duties, second, session.visit) {
+                    key(preview, progress, repeat, terms, duties, second, detail, checks, wording, decision, session.visit) {
                         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (interrupted) {
                                 Text(stringResource(
@@ -883,6 +1083,9 @@ internal fun DodAssistantAssignmentDialog(
                                     when (val shown = preview.shown) {
                                         is Outcome.Review -> ChangeFacts(shown.change, preview.row)
                                         is Outcome.WorkReview -> WorkFacts(shown.work, preview.row, rows)
+                                        is Outcome.ControlReview -> DefenseControlFacts(
+                                            shown.change, shown.until, shown.replaces, shown.removed, preview = true,
+                                        )
                                         else -> Text(stringResource(R.string.uia_management_unavailable))
                                     }
                                     Text(stringResource(R.string.uia_notes_lifetime, ((remaining + 999L) / 1_000L).toString()))
@@ -894,6 +1097,10 @@ internal fun DodAssistantAssignmentDialog(
                                         val told = it.state
                                         if (told == null) Text(stringResource(R.string.uia_defense_work_lost))
                                         else Fact(R.string.uia_defense_work_state, stringResource(defenseWorkStateLabel(told)))
+                                    }
+                                    repeat?.let {
+                                        DefenseControlFacts(it.change)
+                                        Text(stringResource(R.string.uia_defense_control_lost))
                                     }
                                     when {
                                         finding != null -> when {
@@ -920,6 +1127,10 @@ internal fun DodAssistantAssignmentDialog(
                                             }
                                             else -> Unit
                                         }
+                                        // It stays below a refusal, so that no entry is lost.
+                                        view != null && detail != null -> DetailPage(detail.shown, session) { control ->
+                                            act { session.checkControl(control) }
+                                        }
                                         view != null && terms != null -> TermsForm(terms, view)
                                         view != null && duties != null -> DutiesForm(duties)
                                         view != null && outcome == null -> Overview(
@@ -938,6 +1149,7 @@ internal fun DodAssistantAssignmentDialog(
                                             onEnd = { row ->
                                                 act { session.check(row) { _, index -> index?.let { Command.PreviewUnassign(it) } } }
                                             },
+                                            onDetail = { row, learning -> act { session.openDetail(row.reference, learning) } },
                                         )
                                         session.visit == null -> AssistantChoices(rows) { list, choice ->
                                             act {
@@ -957,7 +1169,7 @@ internal fun DodAssistantAssignmentDialog(
                     source == null || session.busy -> Unit
                     session.discard -> TextButton(onClick = {
                         session.closeForms()
-                        session.notice = null
+                        if (session.detail != null) session.clearAnswer() else session.notice = null
                     }) { Text(stringResource(R.string.uia_notes_discard)) }
                     preview != null -> Button(enabled = remaining > 0L, onClick = {
                         if (session.preview === preview && preview.remaining() > 0L) {
@@ -967,6 +1179,9 @@ internal fun DodAssistantAssignmentDialog(
                     progress != null && progress.review != null -> Button(onClick = {
                         if (session.progress === progress) act(write = true) { session.checkWork(progress) }
                     }) { Text(stringResource(R.string.uia_defense_work_check_state)) }
+                    repeat != null && repeat.review != null -> Button(onClick = {
+                        if (session.repeat === repeat) act(write = true) { session.repeatControl(repeat) }
+                    }) { Text(stringResource(R.string.uia_defense_control_ask_again)) }
                     finding != null && second != null && view != null -> {
                         val kind = second.kind()
                         val row = defenseWorkRow(view, finding)
@@ -986,6 +1201,18 @@ internal fun DodAssistantAssignmentDialog(
                     duties != null && view != null -> Button(enabled = duties.ready(), onClick = {
                         act { session.check(duties.row) { _, index -> index?.let(duties::command) } }
                     }) { Text(stringResource(R.string.uia_defense_check)) }
+                    detail != null && (checks != null || wording != null) -> {
+                        val control = checks?.control() ?: wording?.control()
+                        Button(enabled = control != null, onClick = {
+                            if (control != null) act { session.checkControl(control) }
+                        }) { Text(stringResource(R.string.uia_defense_check)) }
+                    }
+                    detail != null -> TextButton(onClick = {
+                        act { session.openDetail(detail.reference, detail.learning) }
+                    }) { Text(stringResource(R.string.owner_refresh)) }
+                    session.visit != null && reopen != null -> TextButton(onClick = {
+                        act { session.openDetail(reopen.reference, reopen.learning) }
+                    }) { Text(stringResource(R.string.uia_defense_control_show_state)) }
                     session.visit != null -> {
                         val assigned = session.assigned
                         TextButton(onClick = {
@@ -1169,12 +1396,12 @@ private fun ShareCommand(source: PersonalUiaSource, instance: String) {
 }
 
 @Composable
-private fun Fact(label: Int, value: String) {
+internal fun Fact(label: Int, value: String) {
     DodFactRow(stringResource(label), value)
 }
 
 @Composable
-private fun SectionHeading(text: String) {
+internal fun SectionHeading(text: String) {
     Text(text, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
 }
 
@@ -1186,7 +1413,7 @@ private fun ruleText(name: String): String {
 }
 
 @Composable
-private fun endText(expiresAt: String?): String {
+internal fun endText(expiresAt: String?): String {
     if (expiresAt == null) return stringResource(R.string.uia_defense_until_revoked)
     return try {
         Instant.parse(expiresAt).atZone(ZoneId.systemDefault())
@@ -1272,7 +1499,7 @@ private fun AssignmentFacts(row: Assignment) {
 private fun Overview(
     view: Outcome.View, source: PersonalUiaSource, instance: String?,
     onTerms: (Assignment?) -> Unit, onDuties: (Assignment) -> Unit,
-    onWithdraw: (Assignment) -> Unit, onEnd: (Assignment) -> Unit,
+    onWithdraw: (Assignment) -> Unit, onEnd: (Assignment) -> Unit, onDetail: (Assignment, Boolean) -> Unit,
 ) {
     if (view.assignments.isEmpty()) Text(stringResource(R.string.uia_defense_none_assigned))
     view.assignments.forEachIndexed { index, row ->
@@ -1284,6 +1511,13 @@ private fun Overview(
             }
             OutlinedButton(onClick = { onDuties(row) }, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.uia_defense_change_duties))
+            }
+            // Also without the duty: the page names what is missing, and taking back stays possible.
+            OutlinedButton(onClick = { onDetail(row, false) }, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.uia_defense_checks_title))
+            }
+            OutlinedButton(onClick = { onDetail(row, true) }, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.uia_defense_learned_title))
             }
             if (row.grant != null) {
                 OutlinedButton(onClick = { onWithdraw(row) }, modifier = Modifier.fillMaxWidth()) {
@@ -1311,6 +1545,43 @@ private fun Overview(
             Button(onClick = { onTerms(null) }, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.uia_defense_new))
             }
+    }
+}
+
+/** The opened checks or learning, or the one form that belongs to it. */
+@Composable
+private fun DetailPage(shown: Outcome, session: DefenseSession, onControl: (Control) -> Unit) {
+    val checks = session.checks
+    val wording = session.wording
+    val decision = session.decision
+    when (shown) {
+        is Outcome.Checks -> if (checks != null) DefenseChecksForm(checks) else DefenseChecksPage(
+            shown.checks,
+            onChoose = {
+                session.clearAnswer()
+                session.checks = ChecksDraft(shown.checks)
+            },
+            onControl = onControl,
+        )
+        is Outcome.Learning -> when {
+            wording != null -> DefenseWordingForm(wording)
+            decision != null -> DefenseDecisionPage(shown.learning, decision, onControl)
+            else -> DefenseLearningPage(
+                shown.learning, onControl,
+                onDecision = {
+                    session.clearAnswer()
+                    session.decision = it
+                },
+                onWording = {
+                    session.clearAnswer()
+                    session.wording = it
+                },
+            )
+        }
+        // Never opened as a page.
+        is Outcome.View, is Outcome.Review, is Outcome.Applied, is Outcome.Overlap, is Outcome.WorkReview,
+        is Outcome.Work, is Outcome.ControlReview, is Outcome.Settled, is Outcome.Missing,
+        Outcome.Conflict, Outcome.Protected -> Unit
     }
 }
 
@@ -1362,13 +1633,21 @@ private fun OutcomeText(outcome: Outcome, work: Boolean) {
             Text(stringResource(if (work) R.string.uia_defense_work_conflict else R.string.uia_defense_conflict))
         Outcome.Protected ->
             Text(stringResource(if (work) R.string.uia_defense_work_protected else R.string.uia_defense_protected))
-        is Outcome.View, is Outcome.Review, is Outcome.WorkReview, is Outcome.Work ->
-            Text(stringResource(R.string.uia_management_unavailable))
+        is Outcome.Settled -> {
+            Text(stringResource(if (outcome.replay) R.string.uia_defense_applied_before else R.string.uia_defense_applied))
+            DefenseControlFacts(outcome.change)
+        }
+        is Outcome.Missing -> {
+            DefenseMissingText(outcome.reasons)
+            Text(stringResource(R.string.uia_defense_control_nothing_changed))
+        }
+        is Outcome.View, is Outcome.Review, is Outcome.WorkReview, is Outcome.Work, is Outcome.Checks, is Outcome.Learning,
+        is Outcome.ControlReview -> Text(stringResource(R.string.uia_management_unavailable))
     }
 }
 
 @Composable
-private fun CheckRow(checked: Boolean, text: String, detail: String? = null, onChange: (Boolean) -> Unit) {
+internal fun CheckRow(checked: Boolean, text: String, detail: String? = null, onChange: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox, onValueChange = onChange),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
@@ -1382,7 +1661,7 @@ private fun CheckRow(checked: Boolean, text: String, detail: String? = null, onC
 }
 
 @Composable
-private fun RadioRow(selected: Boolean, text: String, onSelect: () -> Unit) {
+internal fun RadioRow(selected: Boolean, text: String, onSelect: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onSelect),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
@@ -1406,7 +1685,7 @@ private fun NameChoices(
 }
 
 @Composable
-private fun NumberField(label: String, text: String, unit: UInt, allowed: UIntRange, onChange: (String) -> Unit) {
+internal fun NumberField(label: String, text: String, unit: UInt, allowed: UIntRange, onChange: (String) -> Unit) {
     // A stored value outside of whole units is edited in seconds, so the limits follow the unit.
     val least = (allowed.first.toULong() + unit.toULong() - 1uL) / unit.toULong()
     val most = allowed.last.toULong() / unit.toULong()
