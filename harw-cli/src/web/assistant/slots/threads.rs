@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     AssistantThreadChange, AssistantThreadId, AssistantThreadRefusal, AssistantThreadRow,
     AssistantThreadsAction as Call, AssistantThreadsReply as Reply,

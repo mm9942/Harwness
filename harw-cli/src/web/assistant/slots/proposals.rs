@@ -10,6 +10,7 @@ use std::{
 };
 
 use harw_protocol::uia::AssistantInstanceKey;
+use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     ASSISTANT_REVIEW_SECS, AssistantIntentBlock as Block, AssistantIntentBody as Body,
     AssistantIntentDecision as Decision, AssistantIntentRow as Row, AssistantIntentState as Phase,
