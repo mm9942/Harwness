@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  type Change, type Facts, type GoalDraft, type GoalText, type Learning, type Management, type Memory, type Planning,
-  readManagement, safeText,
+  type Change, type Facts, type GoalDraft, type GoalText, type Learning, type Management, type ManagementCommand, type Memory,
+  type Planning, readManagement, safeText,
 } from "../assistantManagement";
 
 const first = "a".repeat(64), second = "b".repeat(64), third = "c".repeat(64);
@@ -155,6 +155,35 @@ describe("one-use owner management visits", () => {
     expect(() => readManagement(open, { op: "planning" })).toThrow();
     expect(readManagement({ status: "not_offered" }, ask)).toMatchObject({ status: "not_offered" });
     expect(() => readManagement({ status: "not_offered" }, { op: "planning" })).toThrow();
+  });
+
+  it("takes a missing function only from the draft goal and the review of an extra run", () => {
+    const missing = { status: "not_offered" };
+    const run: Change = { kind: "run_automation", handle: first };
+    expect(readManagement(missing, ask)).toEqual(missing);
+    expect(readManagement(missing, { op: "preview", change: run })).toEqual(missing);
+    const pages = ["learning", "memory", "planning", "outreach", "shared", "rights", "space_settings", "automation"] as const;
+    const others: ManagementCommand[] = [
+      ...pages.map(op => ({ op })),
+      { op: "scheduling", note: null }, { op: "search", query: "" }, { op: "fact", handle: first },
+      { op: "shared_space", handle: first }, { op: "more", cursor: first },
+      { op: "preview", change: { kind: "decide_website", handle: first, host: "example.org", allow: true } },
+      { op: "preview", change: { kind: "resume_automation", handle: first, expires_at: null } },
+      { op: "preview", change: { kind: "activate_goal", handle: first } },
+    ];
+    for (const command of others) {
+      expect(() => readManagement(missing, command)).toThrow();
+      // Another failure is a valid answer to the same command.
+      expect(readManagement({ status: "unavailable" }, command)).toEqual({ status: "unavailable" });
+    }
+    const prepared: Management = {
+      status: "automation", ...lease, checked_at: "2026-04-04T08:45:00Z", expires_at: "2026-04-07T08:00:00Z", rows: [],
+      note: null, more: null, rights: { reminders: true, research: true, save_results: false },
+      review: { handle: second, change: run, device: true, fingerprint: third },
+    };
+    const apply = { op: "apply", review: second, change: run } as const;
+    expect(() => readManagement(missing, apply, prepared)).toThrow();
+    expect(readManagement({ status: "uncertain" }, apply, prepared)).toEqual({ status: "uncertain" });
   });
 
   it("shows exactly both goals before an activation", () => {
