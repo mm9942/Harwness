@@ -60,4 +60,6 @@
     <string name="uia_work_control_denied">Cet appareil ne peut ni consulter ni modifier les tâches, ou l’UIA est en pause.</string>
     <string name="uia_work_control_unsupported">Le coordinateur ne propose pas cela à cet appareil.</string>
     <string name="uia_work_control_open_short">Demande en cours</string>
+    <string name="uia_work_control_project">Vous êtes dans un projet avec sa propre mémoire. Aucune tâche ne peut être démarrée à partir de ses messages. Utilisez pour cela une autre conversation.</string>
+    <string name="uia_work_control_named_refused">Aucune tâche n’a été démarrée, pas non plus dans la conversation principale. Le serveur n’a pas accepté de tâche depuis cette conversation. Sa version est peut-être plus ancienne, ou la conversation est archivée.</string>
 </resources>

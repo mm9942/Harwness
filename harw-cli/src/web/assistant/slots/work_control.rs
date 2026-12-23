@@ -4,7 +4,7 @@
 //! sent once. Afterwards only its receipt is read.
 
 use std::{
-    num::NonZeroU64,
+    num::{NonZeroU16, NonZeroU64},
     path::Path,
     time::{Duration, Instant},
 };
@@ -13,18 +13,23 @@ use harw_protocol::uia::AssistantInstanceKey;
 use harw_tui::hosted::HostedConnector as _;
 use harw_types::{ContentDigest, ItemId};
 use harwness_sdk::{
-    ASSISTANT_WORK_INSTRUCTION_BYTES, ASSISTANT_WORK_PAGE, AssistantHistoryRole,
-    AssistantWorkChange as Change, AssistantWorkControlAction as Call,
-    AssistantWorkControlReply as Reply, AssistantWorkControlResult as Outcome,
-    AssistantWorkControlTarget as Target, AssistantWorkFilter as Filter, AssistantWorkKind as Kind,
-    AssistantWorkListAction, AssistantWorkListResult, AssistantWorkOperation as Step,
-    AssistantWorkOutcome as Done, AssistantWorkReceipt as Receipt, AssistantWorkRights as Rights,
+    ASSISTANT_WORK_INSTRUCTION_BYTES, ASSISTANT_WORK_PAGE, AssistantHistoryMessage,
+    AssistantHistoryRole, AssistantThreadId, AssistantWorkChange as Change,
+    AssistantWorkControlAction as Call, AssistantWorkControlReply as Reply,
+    AssistantWorkControlResult as Outcome, AssistantWorkControlTarget as Target,
+    AssistantWorkFilter as Filter, AssistantWorkKind as Kind, AssistantWorkListAction,
+    AssistantWorkListResult, AssistantWorkOperation as Step, AssistantWorkOutcome as Done,
+    AssistantWorkReceipt as Receipt, AssistantWorkRights as Rights,
+    MAX_ASSISTANT_HISTORY_PAGE_MESSAGES, RemoteCallErrorKind, SdkError, ThreadId,
 };
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::super::{BrowserAccess, Capability, Failure, Result, Session, grant_deadline, token};
+use super::super::{
+    BrowserAccess, Capability, Connect, Failure, Result, RolloverFailure, Session, grant_deadline,
+    token,
+};
 use super::{Handled, Slot};
 
 pub(super) const SLOT: Slot = Slot {
@@ -34,10 +39,14 @@ pub(super) const SLOT: Slot = Slot {
 };
 
 const LEASE: Duration = Duration::from_secs(90);
+/// Pages of a named conversation that one request may walk.
+const MAX_PAGES: usize = 64;
 
 /// Belongs to one selection. Only a sent request outlives it.
 #[derive(Default)]
 pub(in super::super) struct State {
+    /// The conversation of the last request. None is the main one.
+    thread: Option<AssistantThreadId>,
     /// Rights from the last answer. None means not asked.
     rights: Option<Rights>,
     rows: Option<Rows>,
@@ -54,6 +63,35 @@ impl State {
             ..Self::default()
         };
     }
+
+    /// A preview and an opened message belong to their conversation. The jobs
+    /// and a sent change belong to the assistant and stay.
+    fn enter(&mut self, thread: Option<AssistantThreadId>) {
+        if self.thread == thread {
+            return;
+        }
+        self.thread = thread;
+        self.proposal = None;
+        self.opened = self
+            .opened
+            .take()
+            .filter(|opened| matches!(opened.subject, Subject::Job(_)));
+    }
+}
+
+/// The conversation on display. None is the main one. An unreadable ID never
+/// means the main one.
+pub(super) fn conversation(session: &Session) -> Result<Option<AssistantThreadId>> {
+    session
+        .chat
+        .thread()
+        .map(|thread| AssistantThreadId::parse(thread.as_str()).map_err(|_| Failure::Unsupported))
+        .transpose()
+}
+
+/// A project keeps its own memory. Nothing starts or is learned from there.
+pub(super) fn in_project(thread: Option<&AssistantThreadId>) -> bool {
+    thread.is_some_and(|thread| thread.project_part().is_some())
 }
 
 struct Rows {
@@ -74,6 +112,8 @@ enum Subject {
         source: ItemId,
         digest: ContentDigest,
         workspaces: Vec<String>,
+        /// The conversation it was read from.
+        thread: Option<AssistantThreadId>,
     },
 }
 
@@ -143,7 +183,22 @@ fn run<'a>(
     Box::pin(handle(session, home, operation))
 }
 
+/// Every answer names its conversation, so the page never shows it in another.
 async fn handle(session: &mut Session, home: &Path, operation: Value) -> Result<Value> {
+    // This comes first: a preview of another conversation is never sent here.
+    let thread = conversation(session)?;
+    session.work_control.enter(thread.clone());
+    let mut answer = perform(session, home, thread.clone(), operation).await?;
+    answer["thread"] = json!(thread);
+    Ok(answer)
+}
+
+async fn perform(
+    session: &mut Session,
+    home: &Path,
+    thread: Option<AssistantThreadId>,
+    operation: Value,
+) -> Result<Value> {
     // Any further step ends an earlier preview, even an unreadable one.
     let proposal = session.work_control.proposal.take();
     let operation: Operation = serde_json::from_value(operation).map_err(|_| Failure::Invalid)?;
@@ -151,7 +206,7 @@ async fn handle(session: &mut Session, home: &Path, operation: Value) -> Result<
         Operation::Rights {} => rights(session, home).await,
         Operation::List {} => list(session, home).await,
         Operation::Open { item } => open(session, home, &item).await,
-        Operation::Start { head, message } => start(session, home, &head, &message).await,
+        Operation::Start { head, message } => start(session, home, thread, &head, &message).await,
         Operation::Preview {
             operation,
             text,
@@ -357,11 +412,10 @@ async fn jobs(
     state: Filter,
     until: Instant,
 ) -> Result<Option<AssistantWorkListResult>> {
-    let observes = session.permissions.as_ref().is_some_and(|grant| {
-        grant
-            .capabilities
-            .contains(&Capability::ObserveActivity)
-    });
+    let observes = session
+        .permissions
+        .as_ref()
+        .is_some_and(|grant| grant.capabilities.contains(&Capability::ObserveActivity));
     if !observes {
         return Ok(None);
     }
@@ -430,34 +484,48 @@ async fn open(session: &mut Session, home: &Path, item: &str) -> Result<Value> {
 }
 
 /// Prepares new work from one displayed own message. Nothing starts here.
-async fn start(session: &mut Session, home: &Path, head: &str, message: &str) -> Result<Value> {
+async fn start(
+    session: &mut Session,
+    home: &Path,
+    thread: Option<AssistantThreadId>,
+    head: &str,
+    message: &str,
+) -> Result<Value> {
     session.work_control.opened = None;
+    if in_project(thread.as_ref()) {
+        return Ok(status("project"));
+    }
     let grant = grant_revision(session)?;
     let begun = Instant::now();
     let limit = lease(session, begun)?;
     if !current(session, home, limit) {
         return Err(Failure::Expired);
     }
-    let page = session
-        .chat
-        .displayed_page(&session.client, &session.selection, head, message, || {
-            current(session, home, limit)
-        })
-        .await?;
-    let own = page
-        .messages
-        .iter()
-        .find(|row| row.id.as_str() == message)
-        .filter(|row| row.role == AssistantHistoryRole::User)
-        .ok_or(Failure::Invalid)?;
+    let own = if let Some(thread) = &thread {
+        thread_message(session, home, limit, thread, message).await?
+    } else {
+        let page = session
+            .chat
+            .displayed_page(&session.client, &session.selection, head, message, || {
+                current(session, home, limit)
+            })
+            .await?;
+        page.messages
+            .into_iter()
+            .find(|row| row.id.as_str() == message)
+            .ok_or(Failure::Invalid)?
+    };
+    if own.role != AssistantHistoryRole::User {
+        return Err(Failure::Invalid);
+    }
     // The first part of a long message never counts as its whole text.
     if own.truncated {
         return Ok(status("too_long"));
     }
-    let source = own.id.clone();
+    let source = own.id;
     let digest = ContentDigest::of(own.text.as_bytes());
     // A longer message leaves the task empty. It is never cut.
-    let task = (own.text.len() <= ASSISTANT_WORK_INSTRUCTION_BYTES).then(|| own.text.clone());
+    let task = Some(own.text).filter(|text| text.len() <= ASSISTANT_WORK_INSTRUCTION_BYTES);
     let action = Call::Inspect { work: None };
     let (reply, started) = match exchange(session, home, action, None).await? {
         Answer::Reply(reply, started) => (*reply, started),
@@ -480,9 +548,78 @@ async fn start(session: &mut Session, home: &Path, head: &str, message: &str) ->
             source,
             digest,
             workspaces,
+            thread,
         },
     });
     Ok(data)
+}
+
+/// One message of the named conversation on display, read again on a fresh
+/// visit. The head of the page cannot be compared here. The ID is looked up
+/// only in this conversation, so nothing of another one can be found.
+async fn thread_message(
+    session: &Session,
+    home: &Path,
+    limit: Instant,
+    thread: &AssistantThreadId,
+    message: &str,
+) -> Result<AssistantHistoryMessage> {
+    if session.chat.pending_here() {
+        return Err(Failure::Refresh);
+    }
+    let id = ThreadId::try_from_str(thread.as_str()).map_err(|_| Failure::Unsupported)?;
+    let size = NonZeroU16::new(MAX_ASSISTANT_HISTORY_PAGE_MESSAGES).ok_or(Failure::Unsupported)?;
+    let mut visit = session
+        .client
+        .open_conversation_v2(&session.selection)
+        .await
+        .map_err(thread_error)?;
+    let mut cursor = None;
+    for _ in 0..MAX_PAGES {
+        if !current(session, home, limit) {
+            return Err(Failure::Expired);
+        }
+        let mut page = visit
+            .page(Some(&id), cursor.as_ref(), size)
+            .await
+            .map_err(thread_error)?;
+        if page.messages.len() != page.continuations.len() {
+            return Err(Failure::Page);
+        }
+        let found = page
+            .messages
+            .iter()
+            .position(|row| row.id.as_str() == message);
+        if let Some(at) = found {
+            let row = page.messages.swap_remove(at);
+            return Ok(AssistantHistoryMessage {
+                id: row.id,
+                role: row.role,
+                text: row.text,
+                truncated: row.truncated || page.continuations[at].is_some(),
+            });
+        }
+        cursor = Some(page.next.ok_or(Failure::Page)?);
+    }
+    Err(Failure::Page)
+}
+
+/// A missing conversation is no withdrawn access and must not end the login.
+/// Neither is a host that no longer opens named conversations.
+fn thread_error(error: SdkError) -> Failure {
+    if matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::NotFound))
+        || matches!(
+            &error,
+            SdkError::RemoteConnect(error) | SdkError::Rollover(RolloverFailure::Connect(error))
+                if error.kind() == Connect::AuthorityDenied
+        )
+    {
+        return Failure::Page;
+    }
+    match Failure::from(error) {
+        Failure::Offline | Failure::Invalid | Failure::Unsupported => Failure::Page,
+        failure => failure,
+    }
 }
 
 /// The exact change for what is open. A text belongs only to new work and to
@@ -499,6 +636,7 @@ fn change(
                 source,
                 digest,
                 workspaces,
+                thread,
             },
             Step::Admit,
             Some(objective),
@@ -506,7 +644,7 @@ fn change(
         ) if workspaces.contains(&workspace) => Change::Admit {
             source: source.clone(),
             source_digest: *digest,
-            thread: None,
+            thread: thread.as_ref().map(|thread| thread.as_str().to_owned()),
             objective,
             workspace: Some(workspace),
         },
@@ -571,7 +709,7 @@ async fn preview(
     else {
         // What was opened is no longer current.
         session.work_control.opened = None;
-        return refused(&reply.result);
+        return refused(&reply.result, named(&change));
     };
     let until = deadline(session, &reply, *review_until, start)?;
     let handle = token()?;
@@ -592,10 +730,23 @@ async fn preview(
     Ok(data)
 }
 
-/// The answer without a receipt. Nothing was changed.
-fn refused(result: &Outcome) -> Result<Value> {
+/// Whether the change starts work from a named conversation.
+fn named(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::Admit {
+            thread: Some(_),
+            ..
+        }
+    )
+}
+
+/// The answer without a receipt. Nothing was changed. An older host refuses
+/// every named conversation in the same way.
+fn refused(result: &Outcome, named: bool) -> Result<Value> {
     match result {
         Outcome::Conflict => Ok(status("conflict")),
+        Outcome::Protected if named => Ok(status("thread_refused")),
         Outcome::Protected => Ok(status("protected")),
         _ => Err(Failure::Changed),
     }
@@ -618,6 +769,7 @@ async fn apply(session: &mut Session, home: &Path, proposal: Proposal) -> Result
         instance,
         request_id: proposal.request_id.clone(),
     });
+    let named = named(&proposal.change);
     let action = Call::Apply {
         request_id: proposal.request_id,
         change: proposal.change,
@@ -635,7 +787,7 @@ async fn apply(session: &mut Session, home: &Path, proposal: Proposal) -> Result
     };
     match &reply.result {
         Outcome::Receipt { receipt } => settled(session, &reply, receipt),
-        result => match refused(result) {
+        result => match refused(result, named) {
             Ok(value) => {
                 session.work_control.sent = None;
                 Ok(value)
@@ -741,6 +893,29 @@ mod tests {
             source: ItemId("private-item".into()),
             digest: ContentDigest::of(b"Compare the offers"),
             workspaces: vec!["notes".into()],
+            thread: None,
+        }
+    }
+
+    fn house() -> std::result::Result<AssistantThreadId, Box<dyn std::error::Error>> {
+        Ok(AssistantThreadId::parse("house")?)
+    }
+
+    fn sent() -> std::result::Result<Sent, serde_json::Error> {
+        let instance = serde_json::from_value(json!({
+            "scope": {"issuer": "issuer", "issuer_key_fingerprint": vec![1u8; 32],
+                "tenant": "t", "user_id": "owner"}, "instance_id": "one",
+        }))?;
+        Ok(Sent {
+            instance,
+            request_id: "request".into(),
+        })
+    }
+
+    fn opened(subject: Subject) -> Opened {
+        Opened {
+            grant: NonZeroU64::MIN,
+            subject,
         }
     }
 
@@ -783,10 +958,7 @@ mod tests {
             Ok(Change::Cancel { work, expected, lease_epoch: 2 })
                 if work == "private-work" && expected == u64::MAX - 1
         ));
-        assert!(matches!(
-            build(Step::Pause, None),
-            Ok(Change::Pause { .. })
-        ));
+        assert!(matches!(build(Step::Pause, None), Ok(Change::Pause { .. })));
         for (operation, text) in [
             (Step::Resume, None),
             (Step::Steer, Some("Be brief")),
@@ -860,36 +1032,114 @@ mod tests {
 
     #[test]
     fn only_a_sent_request_outlives_the_selection() -> TestResult {
-        let instance = serde_json::from_value(json!({
-            "scope": {"issuer": "issuer", "issuer_key_fingerprint": vec![1u8; 32],
-                "tenant": "t", "user_id": "owner"}, "instance_id": "one",
-        }))?;
         let mut state = State {
+            thread: Some(house()?),
             rights: Some(ALL),
             rows: Some(Rows {
                 grant: NonZeroU64::MIN,
                 items: Vec::new(),
             }),
-            opened: Some(Opened {
-                grant: NonZeroU64::MIN,
-                subject: message(),
-            }),
+            opened: Some(opened(message())),
             proposal: None,
-            sent: Some(Sent {
-                instance,
-                request_id: "request".into(),
-            }),
+            sent: Some(sent()?),
         };
         state.retire();
         assert!(state.rights.is_none() && state.rows.is_none() && state.opened.is_none());
-        assert!(state.sent.is_some());
+        assert!(state.sent.is_some() && state.thread.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn work_of_a_named_conversation_names_it() -> TestResult {
+        let mut subject = message();
+        if let Subject::Message { thread, .. } = &mut subject {
+            *thread = Some(house()?);
+        }
+        let Ok(built) = change(
+            &subject,
+            Step::Admit,
+            Some("Compare two offers".into()),
+            Some("notes".into()),
+        ) else {
+            return Err("change".into());
+        };
+        assert!(named(&built));
+        assert!(matches!(built, Change::Admit { thread: Some(id), .. } if id == "house"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_switch_drops_what_belongs_to_the_former_conversation() -> TestResult {
+        let proposal = || Proposal {
+            handle: "handle".into(),
+            request_id: "request".into(),
+            change: Change::Cancel {
+                work: "private-work".into(),
+                expected: 4,
+                lease_epoch: 2,
+            },
+            review: "review".into(),
+            review_until: Timestamp::UNIX_EPOCH,
+            until: Instant::now(),
+            grant: NonZeroU64::MIN,
+        };
+        let mut state = State {
+            opened: Some(opened(message())),
+            proposal: Some(proposal()),
+            sent: Some(sent()?),
+            ..State::default()
+        };
+        state.enter(None);
+        assert!(state.opened.is_some() && state.proposal.is_some());
+        state.enter(Some(house()?));
+        assert!(state.opened.is_none() && state.proposal.is_none() && state.sent.is_some());
+
+        // A job belongs to the assistant.
+        state.opened = Some(opened(Subject::Job(Box::new(job()))));
+        state.proposal = Some(proposal());
+        state.enter(None);
+        assert!(state.opened.is_some() && state.proposal.is_none() && state.sent.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_conversation_closes_the_page_and_not_the_login() {
+        for error in [
+            RemoteCallErrorKind::NotFound,
+            RemoteCallErrorKind::Transport,
+            RemoteCallErrorKind::Protocol,
+        ] {
+            assert!(matches!(
+                thread_error(SdkError::RemoteCall(error)),
+                Failure::Page
+            ));
+        }
+        assert!(matches!(
+            thread_error(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityRevoked)),
+            Failure::Denied
+        ));
+    }
+
+    #[test]
+    fn only_the_exact_form_is_a_project() -> TestResult {
+        let project = AssistantThreadId::parse(&format!("project-{}", "ab".repeat(32)))?;
+        assert!(in_project(Some(&project)));
+        assert!(!in_project(Some(&AssistantThreadId::parse("project-1")?)));
+        assert!(!in_project(Some(&house()?)) && !in_project(None));
         Ok(())
     }
 
     #[test]
     fn a_refusal_is_no_receipt() {
-        assert!(refused(&Outcome::Conflict).is_ok_and(|value| value["status"] == "conflict"));
-        assert!(refused(&Outcome::Protected).is_ok_and(|value| value["status"] == "protected"));
-        assert!(refused(&Outcome::NoReceipt).is_err());
+        for (result, named, expected) in [
+            (Outcome::Conflict, false, "conflict"),
+            (Outcome::Conflict, true, "conflict"),
+            (Outcome::Protected, false, "protected"),
+            (Outcome::Protected, true, "thread_refused"),
+        ] {
+            assert!(refused(&result, named).is_ok_and(|value| value["status"] == expected));
+        }
+        assert!(refused(&Outcome::NoReceipt, false).is_err());
+        assert!(refused(&Outcome::NoReceipt, true).is_err());
     }
 }

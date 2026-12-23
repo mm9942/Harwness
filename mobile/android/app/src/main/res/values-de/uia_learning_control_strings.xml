@@ -189,4 +189,7 @@
     <string name="uia_learning_control_refused_source_excluded">Der Server hat das abgelehnt: Das Gespräch hinter dieser Lehre ist ausgenommen, oder sein Zustand ist unbekannt.</string>
     <string name="uia_learning_control_refused_no_destination">Der Server hat das abgelehnt: Diese UIA darf im Moment keine Lehren in diesen geteilten Speicher schreiben.</string>
     <string name="uia_learning_control_refused_destination_changed">Der Server hat das abgelehnt: Der geteilte Speicher, seine Empfänger oder die Kopie können sich geändert haben. Sieh dir den aktuellen Stand an und prüfe erneut.</string>
+    <string name="uia_learning_control_conversation_project">Dieses Gespräch gehört zu einem Projekt mit eigenem Gedächtnis und folgt dessen Regeln. Es lässt sich hier weder einbeziehen noch ausnehmen.</string>
+    <string name="uia_learning_control_named_unknown">Ein älterer Server kennt diese Wahl nur für die Hauptunterhaltung.</string>
+    <string name="uia_learning_control_named_refused">Es wurde nichts geändert, auch nicht in der Hauptunterhaltung. Der Server bietet diese Wahl für dieses Gespräch nicht an. Vielleicht ist er älter.</string>
 </resources>

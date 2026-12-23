@@ -60,4 +60,6 @@
     <string name="uia_work_control_denied">Dieses Gerät darf Aufträge nicht ansehen oder ändern, oder der UIA ist pausiert.</string>
     <string name="uia_work_control_unsupported">Der Koordinator bietet das diesem Gerät nicht an.</string>
     <string name="uia_work_control_open_short">Anfrage offen</string>
+    <string name="uia_work_control_project">Du bist in einem Projekt mit eigenem Gedächtnis. Aus seinen Nachrichten lassen sich keine Aufträge starten. Nutze dafür eine andere Unterhaltung.</string>
+    <string name="uia_work_control_named_refused">Es wurde kein Auftrag gestartet, auch nicht in der Hauptunterhaltung. Der Server hat keinen Auftrag aus dieser Unterhaltung angenommen. Vielleicht ist er älter, oder die Unterhaltung ist archiviert.</string>
 </resources>

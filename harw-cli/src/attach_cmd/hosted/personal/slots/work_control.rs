@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use clap::{Args, Subcommand};
 use harw_config::UiLanguage;
 use harw_protocol::uia::{
-    ASSISTANT_WORK_PAGE, AssistantHistoryRole, AssistantInstanceKey, AssistantWorkChange as Change,
-    AssistantWorkControlAction as Wire, AssistantWorkControlReply as Reply,
-    AssistantWorkControlRequest as Request, AssistantWorkControlResult as Outcome,
-    AssistantWorkControlTarget as Target, AssistantWorkFilter as Filter, AssistantWorkKind as Kind,
+    ASSISTANT_WORK_PAGE, AssistantHistoryMessage, AssistantHistoryRole, AssistantInstanceKey,
+    AssistantThreadId, AssistantWorkChange as Change, AssistantWorkControlAction as Wire,
+    AssistantWorkControlReply as Reply, AssistantWorkControlRequest as Request,
+    AssistantWorkControlResult as Outcome, AssistantWorkControlTarget as Target,
+    AssistantWorkFilter as Filter, AssistantWorkKind as Kind,
     AssistantWorkListAction as ListAction, AssistantWorkListResult as Listed,
     AssistantWorkOperation as Operation, AssistantWorkOutcome as Done,
     AssistantWorkReceipt as Receipt, AssistantWorkRights as Rights, AssistantWorkRow as Row,
@@ -27,16 +28,16 @@ use harw_tui::{
     i18n::{tr_args_for, tr_for},
 };
 use harw_types::{ContentDigest, ItemId};
-use harwness_sdk::{RemoteCallErrorKind, SdkError};
+use harwness_sdk::{RemoteCallErrorKind, SdkError, ThreadId};
 use jiff::Timestamp;
 use serde_json::json;
 use zeroize::Zeroizing;
 
 use super::super::{
-    CHANGED, Capability, Chat, Command, OptionRow, Report, UNAVAILABLE, digest, optional,
-    projection_deadline, selection_review,
+    CHANGED, Capability, Chat, Command, OptionRow, Report, UNAVAILABLE, digest, history::page_size,
+    optional, projection_deadline, selection_review,
 };
-use super::{Handled, Slot};
+use super::{Handled, Slot, learning_control::shortened};
 
 /// Growing pauses while a stop or pause is only requested. A later look is
 /// up to the owner.
@@ -48,13 +49,14 @@ const WAITS: [Duration; 3] = [
 /// The probe precedes other commands, so it must not hold them up for long.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_INTERVAL: Duration = Duration::from_secs(300);
+/// Pages of a named conversation that are searched for one message at most.
+const MAX_PAGES: usize = 64;
 
 /// Hidden as soon as the host has refused every right. Before that the menu
 /// entry is only a candidate.
 pub(super) const SLOT: Slot<Action> = Slot {
     available: |chat| {
-        chat.enrolled_owner_candidate()
-            && chat.work_control.rights != Some(Rights::default())
+        chat.enrolled_owner_candidate() && chat.work_control.rights != Some(Rights::default())
     },
     menu: true,
     message: start_row,
@@ -207,10 +209,8 @@ impl Confirmation {
 
 impl Selected {
     fn action(self, change: impl FnOnce(String, u64, u64) -> Change) -> Action {
-        self.confirmation.action(
-            change(self.work, self.expected, self.lease),
-            self.review,
-        )
+        self.confirmation
+            .action(change(self.work, self.expected, self.lease), self.review)
     }
 }
 
@@ -244,20 +244,16 @@ impl Arguments {
                 return Err(CHANGED.into());
             }
             Step::Start { item, .. } => Action::Start { item },
-            Step::Stop(selected) => {
-                selected.action(|work, expected, lease_epoch| Change::Cancel {
-                    work,
-                    expected,
-                    lease_epoch,
-                })
-            }
-            Step::Pause(selected) => {
-                selected.action(|work, expected, lease_epoch| Change::Pause {
-                    work,
-                    expected,
-                    lease_epoch,
-                })
-            }
+            Step::Stop(selected) => selected.action(|work, expected, lease_epoch| Change::Cancel {
+                work,
+                expected,
+                lease_epoch,
+            }),
+            Step::Pause(selected) => selected.action(|work, expected, lease_epoch| Change::Pause {
+                work,
+                expected,
+                lease_epoch,
+            }),
             Step::Resume(selected) => {
                 selected.action(|work, expected, lease_epoch| Change::Resume {
                     work,
@@ -312,6 +308,63 @@ struct Message {
     id: ItemId,
     text: Zeroizing<String>,
     digest: ContentDigest,
+    /// The conversation it was read from. `None` is the main one.
+    thread: Option<AssistantThreadId>,
+}
+
+/// The conversation on display. `None` is the main one. An unreadable ID is an
+/// error and never means the main one.
+pub(super) fn conversation(chat: &Chat) -> Result<Option<AssistantThreadId>, String> {
+    let slot = chat.store.state().current()?;
+    slot.thread
+        .as_ref()
+        .map(|thread| AssistantThreadId::parse(thread.as_str()).map_err(|_| CHANGED.to_owned()))
+        .transpose()
+}
+
+/// A project keeps its own memory. Nothing starts or is learned from there.
+pub(super) fn in_project(thread: Option<&AssistantThreadId>) -> bool {
+    thread.is_some_and(|thread| thread.project_part().is_some())
+}
+
+/// New work starts only from the conversation on display. Every other change
+/// concerns a job of the assistant.
+fn starts_from(change: &Change, shown: Option<&AssistantThreadId>) -> bool {
+    match change {
+        Change::Admit { thread, .. } => {
+            !in_project(shown) && thread.as_deref() == shown.map(AssistantThreadId::as_str)
+        }
+        _ => true,
+    }
+}
+
+/// A single command always means the main conversation.
+const fn has_command(change: &Change) -> bool {
+    !matches!(
+        change,
+        Change::Admit {
+            thread: Some(_),
+            ..
+        }
+    )
+}
+
+fn displayed(chat: &Chat) -> &[AssistantHistoryMessage] {
+    if chat.thread().is_some() {
+        let page = chat.threads.page.as_ref();
+        return page.map_or(&[], |page| page.messages.as_slice());
+    }
+    chat.history.as_ref().map_or(&[], |visit| visit.latest())
+}
+
+/// The own and completely visible messages, newest first.
+fn startable(
+    messages: &[AssistantHistoryMessage],
+) -> impl Iterator<Item = &AssistantHistoryMessage> {
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == AssistantHistoryRole::User && !message.truncated)
 }
 
 impl Chat {
@@ -327,17 +380,10 @@ impl Chat {
             return Ok(());
         }
         self.work_control.asked = Some(Instant::now());
-        let grant = self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision;
+        let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         self.verify().await?;
         let start = Instant::now();
-        let deadline = self
-            .valid_until
-            .ok_or(CHANGED)?
-            .min(start + PROBE_TIMEOUT);
+        let deadline = self.valid_until.ok_or(CHANGED)?.min(start + PROBE_TIMEOUT);
         let call = self.client.work_control_if_current(
             &self.selection,
             grant,
@@ -361,11 +407,7 @@ impl Chat {
 
     async fn control(&mut self, action: Wire) -> Result<Reply, Missing> {
         let selected = self.selected()?;
-        let grant = self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision;
+        let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         let request = Request {
             instance: selected.instance.clone(),
             definition: selected.definition.clone(),
@@ -399,19 +441,29 @@ impl Chat {
         Ok(reply)
     }
 
-    /// Binds a page and its options to the exact selection and grant.
+    /// Binds a page and its options to the exact selection, grant and
+    /// conversation.
     fn work_token(&self) -> Result<String, String> {
-        let grant = self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision;
-        digest(&(
+        let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
+        let token = (
             "harw.cli.personal.work-control.v1",
             self.store.binding(),
             selection_review(self.selected()?)?,
             grant,
-        ))
+        );
+        match conversation(self)? {
+            // The digest of the main conversation stays as it is.
+            None => digest(&token),
+            Some(thread) => digest(&(token, thread)),
+        }
+    }
+
+    fn starts_here(&self, change: &Change) -> Result<(), String> {
+        if starts_from(change, conversation(self)?.as_ref()) {
+            Ok(())
+        } else {
+            Err(CHANGED.into())
+        }
     }
 
     async fn work_control(&mut self, action: Action) -> Result<Report, String> {
@@ -436,6 +488,7 @@ impl Chat {
                 if self.work_token()? != review {
                     return Err(CHANGED.into());
                 }
+                self.starts_here(&change)?;
                 let wire = Wire::Apply {
                     request_id: request_id.clone(),
                     change,
@@ -495,14 +548,8 @@ impl Chat {
         }
         let rights = reply.rights;
         if rights.admit {
-            page.text.push(
-                tr_for(
-                    language,
-                    "uia_work_control.start_hint",
-                    "To start a job, use the option on one of your messages in the chat.",
-                )
-                .into(),
-            );
+            let thread = conversation(self)?;
+            page.starts(language, thread.as_ref(), displayed(self));
         }
         if rights == Rights::default() {
             page.text.push(refused(language).into());
@@ -545,11 +592,7 @@ impl Chat {
         if self.require(Capability::ObserveActivity).is_err() {
             return Ok(None);
         }
-        let grant = self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision;
+        let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         self.verify().await?;
         let action = ListAction::Page {
             state: Some(state),
@@ -592,6 +635,11 @@ impl Chat {
         if item.is_empty() || item.len() > 128 {
             return Err(CHANGED.into());
         }
+        match conversation(self)? {
+            Some(thread) if in_project(Some(&thread)) => return Err(CHANGED.into()),
+            Some(thread) => return self.own_thread_message(thread, item).await,
+            None => {}
+        }
         drop(self.history(None, Some(item), None).await?);
         let visit = self.history.take().ok_or(CHANGED)?;
         let [message] = visit.latest() else {
@@ -608,10 +656,69 @@ impl Chat {
             id: message.id.clone(),
             text: Zeroizing::new(message.text.clone()),
             digest: ContentDigest::of(message.text.as_bytes()),
+            thread: None,
         })
     }
 
+    /// The same in a named conversation. It is searched only there, on one
+    /// fresh visit from the newest page on.
+    async fn own_thread_message(
+        &self,
+        thread: AssistantThreadId,
+        item: &str,
+    ) -> Result<Message, String> {
+        let id = ThreadId::try_from_str(thread.as_str()).map_err(|_| CHANGED)?;
+        let limit = page_size()?;
+        self.verify().await?;
+        let mut visit = self
+            .client
+            .open_conversation_v2(&self.selection)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let mut cursor = None;
+        for _ in 0..MAX_PAGES {
+            self.verify().await?;
+            let mut page = visit
+                .page(Some(&id), cursor.as_ref(), limit)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            self.verify().await?;
+            if page.messages.len() != page.continuations.len() {
+                return Err(CHANGED.into());
+            }
+            let found = page
+                .messages
+                .iter()
+                .position(|message| message.id.as_str() == item);
+            if let Some(at) = found {
+                let message = page.messages.swap_remove(at);
+                if message.role != AssistantHistoryRole::User
+                    || message.truncated
+                    || page.continuations[at].is_some()
+                {
+                    return Err(CHANGED.into());
+                }
+                return Ok(Message {
+                    id: message.id,
+                    digest: ContentDigest::of(message.text.as_bytes()),
+                    text: Zeroizing::new(message.text),
+                    thread: Some(thread),
+                });
+            }
+            cursor = Some(page.next.ok_or(CHANGED)?);
+        }
+        Err(CHANGED.into())
+    }
+
     async fn prepare_work(&mut self, item: &str) -> Result<Report, Missing> {
+        if in_project(conversation(self)?.as_ref()) {
+            let reply = self.control(Wire::Inspect { work: None }).await?;
+            let page = Page {
+                text: vec![project(self.language).into()],
+                ..Page::default()
+            };
+            return Ok(self.work_page(page.back(self.language), &reply, json!({}))?);
+        }
         let message = self.own_message(item).await?;
         let reply = self.control(Wire::Inspect { work: None }).await?;
         let Outcome::View { workspaces, .. } = &reply.result else {
@@ -629,6 +736,7 @@ impl Chat {
         if self.work_token()? != review {
             return Err(CHANGED.into());
         }
+        self.starts_here(&change)?;
         if let Change::Admit {
             source,
             source_digest,
@@ -738,11 +846,7 @@ impl Chat {
         last
     }
 
-    fn request_report(
-        &mut self,
-        request_id: &str,
-        reply: Option<Reply>,
-    ) -> Result<Report, String> {
+    fn request_report(&mut self, request_id: &str, reply: Option<Reply>) -> Result<Report, String> {
         let language = self.language;
         let Some(reply) = reply else {
             // A lost selection still names the uncertain change.
@@ -820,14 +924,8 @@ fn start_row(chat: &Chat, id: &str) -> Vec<OptionRow> {
     if !chat.work_control.rights.is_some_and(|rights| rights.admit) {
         return Vec::new();
     }
-    let own = chat.history.as_ref().is_some_and(|visit| {
-        visit.latest().iter().any(|message| {
-            message.id.as_str() == id
-                && message.role == AssistantHistoryRole::User
-                && !message.truncated
-        })
-    });
-    if !own {
+    let possible = conversation(chat).is_ok_and(|thread| !in_project(thread.as_ref()));
+    if !possible || !startable(displayed(chat)).any(|message| message.id.as_str() == id) {
         return Vec::new();
     }
     vec![offer(
@@ -871,6 +969,14 @@ fn refused(language: UiLanguage) -> &'static str {
     )
 }
 
+fn project(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_work_control.project",
+        "No job can be started from the conversation of a project with its own memory. Open another conversation for that.",
+    )
+}
+
 /// One answer as text, options and the exact next CLI commands.
 #[derive(Default)]
 struct Page {
@@ -883,6 +989,53 @@ impl Page {
     fn back(mut self, language: UiLanguage) -> Self {
         self.options.push(list_option(language));
         self
+    }
+
+    /// How new work starts in this conversation. The messages of a named one
+    /// carry no option of their own in the chat, so they are offered here.
+    fn starts(
+        &mut self,
+        language: UiLanguage,
+        thread: Option<&AssistantThreadId>,
+        messages: &[AssistantHistoryMessage],
+    ) {
+        if in_project(thread) {
+            self.text.push(project(language).into());
+            return;
+        }
+        if thread.is_none() {
+            self.text.push(
+                tr_for(
+                    language,
+                    "uia_work_control.start_hint",
+                    "To start a job, use the option on one of your messages in the chat.",
+                )
+                .into(),
+            );
+            return;
+        }
+        self.text.push(
+            tr_for(
+                language,
+                "uia_work_control.start_hint_thread",
+                "To start a job from this conversation, choose one of your messages here. Only complete messages of the page you opened last are listed.",
+            )
+            .into(),
+        );
+        self.options.extend(startable(messages).map(|message| {
+            let words: Vec<_> = message.text.split_whitespace().collect();
+            offer(
+                tr_args_for(
+                    language,
+                    "uia_work_control.start_from",
+                    "Start a job from: {message}",
+                    &[("message", &shortened(&words.join(" ")))],
+                ),
+                Action::Start {
+                    item: message.id.as_str().to_owned(),
+                },
+            )
+        }));
     }
 
     fn look_up(&mut self, language: UiLanguage, request_id: &str) {
@@ -1140,7 +1293,10 @@ fn start_page(
         let task = |objective: String| Change::Admit {
             source: message.id.clone(),
             source_digest: message.digest,
-            thread: None,
+            thread: message
+                .thread
+                .as_ref()
+                .map(|thread| thread.as_str().to_owned()),
             objective,
             workspace: Some(name.clone()),
         };
@@ -1151,7 +1307,9 @@ fn start_page(
         } else {
             task(String::new())
         };
-        page.commands.push(command(&change, review));
+        if has_command(&change) {
+            page.commands.push(command(&change, review));
+        }
         page.options.push(OptionRow {
             label: tr_args_for(
                 language,
@@ -1211,10 +1369,13 @@ fn preview_page(language: UiLanguage, subject: &Subject<'_>, apply: Action) -> O
     }
     exact.push_str("\n\n");
     exact.push_str(effect(language, operation));
-    let commands = vec![format!(
-        "{} --confirm {approval} --until {until} --request {request_id}",
-        command(change, review)
-    )];
+    let mut commands = Vec::new();
+    if has_command(change) {
+        commands.push(format!(
+            "{} --confirm {approval} --until {until} --request {request_id}",
+            command(change, review)
+        ));
+    }
     Some(Page {
         text: vec![exact.clone()],
         options: vec![OptionRow {
@@ -1232,6 +1393,19 @@ fn unchanged_page(language: UiLanguage, conflict: bool, change: &Change) -> Page
             language,
             "uia_work_control.conflict",
             "Nothing was changed. The job is no longer as shown.",
+        )
+    } else if matches!(
+        change,
+        Change::Admit {
+            thread: Some(_),
+            ..
+        }
+    ) {
+        // An older host refuses every named conversation in the same way.
+        tr_for(
+            language,
+            "uia_work_control.thread_refused",
+            "Nothing was started, not in the main conversation either. The host did not accept a job from this conversation. The host may be too old for that, or the conversation, the workspace or the review may have changed.",
         )
     } else {
         tr_for(
@@ -1436,6 +1610,37 @@ mod tests {
             id: ItemId("personal-1".into()),
             text: Zeroizing::new("Compare the offers".into()),
             digest: ContentDigest::of(b"Compare the offers"),
+            thread: None,
+        }
+    }
+
+    fn house() -> TestResult<AssistantThreadId> {
+        Ok(AssistantThreadId::parse("house")?)
+    }
+
+    fn project_thread() -> TestResult<AssistantThreadId> {
+        Ok(AssistantThreadId::parse(&format!(
+            "project-{}",
+            "ab".repeat(32)
+        ))?)
+    }
+
+    fn admit(thread: Option<&str>) -> Change {
+        Change::Admit {
+            source: ItemId("personal-1".into()),
+            source_digest: ContentDigest::of(b"Compare the offers"),
+            thread: thread.map(str::to_owned),
+            objective: "Compare the offers".into(),
+            workspace: Some("notes".into()),
+        }
+    }
+
+    fn row(id: &str, role: AssistantHistoryRole, truncated: bool) -> AssistantHistoryMessage {
+        AssistantHistoryMessage {
+            id: ItemId(id.into()),
+            role,
+            text: format!("Text\n  of {id}"),
+            truncated,
         }
     }
 
@@ -1615,6 +1820,114 @@ mod tests {
     }
 
     #[test]
+    fn work_of_a_named_conversation_names_it_and_has_no_command() -> TestResult {
+        let names = ["notes".to_owned()];
+        let mut own = message();
+        own.thread = Some(house()?);
+        let page = start_page(LANGUAGE, &own, ALL, &names, "page");
+        assert!(matches!(
+            &page.options[0].command,
+            Command::EditNote(NoteEditor::Work(TextInput {
+                change: Change::Admit { thread: Some(thread), .. },
+                ..
+            })) if thread == "house"
+        ));
+        assert!(page.commands.is_empty());
+
+        let subject = Subject {
+            target: None,
+            workspace: Some("notes"),
+        };
+        let apply = |change| Action::Apply {
+            request_id: "work-1".into(),
+            change,
+            approval: "cd".repeat(32),
+            until: Timestamp::UNIX_EPOCH,
+            review: "page".into(),
+        };
+        let named = preview_page(LANGUAGE, &subject, apply(admit(Some("house")))).ok_or("named")?;
+        assert_eq!((named.options.len(), named.commands.len()), (1, 0));
+        let main = preview_page(LANGUAGE, &subject, apply(admit(None))).ok_or("main")?;
+        assert_eq!((main.options.len(), main.commands.len()), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_of_a_named_conversation_is_no_start_in_the_main_one() {
+        let named = unchanged_page(LANGUAGE, false, &admit(Some("house")));
+        assert!(named.text[0].contains("not in the main conversation either"));
+        let main = unchanged_page(LANGUAGE, false, &admit(None));
+        assert!(main.text[0].contains("did not accept this review"));
+        assert!(named.options.is_empty() && main.options.is_empty());
+    }
+
+    #[test]
+    fn work_starts_only_from_the_conversation_on_display() -> TestResult {
+        let (house, project) = (house()?, project_thread()?);
+        assert!(starts_from(&admit(None), None));
+        assert!(starts_from(&admit(Some("house")), Some(&house)));
+        for (change, shown) in [
+            (admit(None), Some(&house)),
+            (admit(Some("house")), None),
+            (admit(Some("other")), Some(&house)),
+            (admit(Some(project.as_str())), Some(&project)),
+        ] {
+            assert!(!starts_from(&change, shown));
+        }
+        // A job can be stopped from everywhere.
+        let stop = Change::Cancel {
+            work: "w-1".into(),
+            expected: 4,
+            lease_epoch: 2,
+        };
+        for shown in [None, Some(&house), Some(&project)] {
+            assert!(starts_from(&stop, shown));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_complete_own_messages_are_offered() -> TestResult {
+        let messages = [
+            row("first", AssistantHistoryRole::User, false),
+            row("reply", AssistantHistoryRole::Assistant, false),
+            row("long", AssistantHistoryRole::User, true),
+            row("last", AssistantHistoryRole::User, false),
+        ];
+        let offered = |thread: Option<&AssistantThreadId>| {
+            let mut page = Page::default();
+            page.starts(LANGUAGE, thread, &messages);
+            page
+        };
+        let page = offered(Some(&house()?));
+        let items: Vec<_> = page
+            .options
+            .iter()
+            .filter_map(|row| match &row.command {
+                Command::Domain(Domain::WorkControl(Action::Start { item })) => Some(item.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items, ["last", "first"]);
+        assert_eq!(page.options[0].label, "Start a job from: Text of last");
+        // The main conversation offers this on the message itself.
+        assert!(offered(None).options.is_empty());
+        let page = offered(Some(&project_thread()?));
+        assert!(page.options.is_empty() && page.text == [project(LANGUAGE)]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_exact_form_is_a_project() -> TestResult {
+        assert!(in_project(Some(&project_thread()?)));
+        for id in ["house", "project-1"] {
+            assert!(!in_project(Some(&AssistantThreadId::parse(id)?)), "{id}");
+        }
+        assert!(!in_project(None));
+        Ok(())
+    }
+
+    #[test]
     fn a_message_alone_starts_nothing() -> TestResult {
         assert!(matches!(
             parsed("work start --item personal-1")?,
@@ -1698,5 +2011,19 @@ mod tests {
             }
         }
         assert_ne!(refused(german), refused(LANGUAGE));
+        assert_ne!(project(german), project(LANGUAGE));
+        let refused = |language| unchanged_page(language, false, &admit(Some("house"))).text;
+        assert_ne!(refused(german), refused(LANGUAGE));
+        let house = AssistantThreadId::parse("house").ok();
+        let messages = [row("own", AssistantHistoryRole::User, false)];
+        let offered = |language| {
+            let mut page = Page::default();
+            page.starts(language, house.as_ref(), &messages);
+            let labels: Vec<_> = page.options.into_iter().map(|row| row.label).collect();
+            (page.text, labels)
+        };
+        let (german, english) = (offered(german), offered(LANGUAGE));
+        assert_ne!(german.0, english.0);
+        assert_ne!(german.1, english.1);
     }
 }

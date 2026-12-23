@@ -27,15 +27,16 @@ use harw_tui::{
 };
 use harw_types::{ContentDigest, SessionId};
 use harwness_sdk::{
-    AssistantLearnedField as Field, AssistantLearnedPreference as Preference,
-    AssistantLearnedValue as Value, AssistantLearningActivityRow as ActivityRow,
-    AssistantLearningActivityState as Progress, AssistantLearningControlAction as Call,
-    AssistantLearningControlChange as Change, AssistantLearningControlReply as Reply,
-    AssistantLearningControlRequest as Request, AssistantLearningControlResult as Outcome,
-    AssistantLearningEvidence as Evidence, AssistantLearningFieldRow as FieldRow,
-    AssistantLearningMode as Mode, AssistantLearningPolicy as Policy,
-    AssistantLearningSlot as Place, AssistantLearningSource as Source, RemoteCallErrorKind,
-    RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
+    AssistantConversationMemory as Memory, AssistantLearnedField as Field,
+    AssistantLearnedPreference as Preference, AssistantLearnedValue as Value,
+    AssistantLearningActivityRow as ActivityRow, AssistantLearningActivityState as Progress,
+    AssistantLearningControlAction as Call, AssistantLearningControlChange as Change,
+    AssistantLearningControlReply as Reply, AssistantLearningControlRequest as Request,
+    AssistantLearningControlResult as Outcome, AssistantLearningEvidence as Evidence,
+    AssistantLearningFieldRow as FieldRow, AssistantLearningMode as Mode,
+    AssistantLearningPolicy as Policy, AssistantLearningRefusal as Refusal,
+    AssistantLearningSlot as Place, AssistantLearningSource as Source, AssistantThreadId,
+    RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
@@ -45,7 +46,7 @@ use super::super::{
     CHANGED, Capability, Chat, Command, OptionRow, Report, UNAVAILABLE, View, digest,
     projection_deadline,
 };
-use super::{Handled, Slot};
+use super::{Handled, Slot, work_control};
 
 /// The menu entry is only a candidate. The host decides about the right.
 pub(super) const SLOT: Slot<Action> = Slot {
@@ -117,6 +118,15 @@ fn owner(
         definition,
         revision,
     ))
+}
+
+/// A step of one conversation never applies in another one. The owner of the
+/// main conversation stays as it is.
+fn owner_in(owner: String, thread: Option<&AssistantThreadId>) -> Result<String, String> {
+    match thread {
+        None => Ok(owner),
+        Some(thread) => digest(&(owner, thread)),
+    }
 }
 
 /// A choice never reaches another assistant or another server.
@@ -219,12 +229,13 @@ impl Chat {
 
     fn learning_owner(&self) -> Result<String, String> {
         let row = self.selected()?;
-        owner(
+        let owner = owner(
             self.store.binding(),
             &row.instance,
             &row.definition,
             row.config_revision,
-        )
+        )?;
+        owner_in(owner, work_control::conversation(self)?.as_ref())
     }
 
     /// One exchange. It is never repeated here.
@@ -355,13 +366,17 @@ impl Chat {
     }
 
     async fn learning_open(&mut self, owner: &str) -> Result<Report, String> {
-        let reply = match self.learning_call(Call::Status { thread: None }).await? {
+        let thread = work_control::conversation(self)?;
+        let call = Call::Status {
+            thread: thread.clone(),
+        };
+        let reply = match self.learning_call(call).await? {
             Answer::Reply(reply, _) => *reply,
             Answer::Missing(missing) => return self.learning_missing(missing).await,
             Answer::Lost => return Err(UNAVAILABLE.into()),
         };
         let mut report = self.learning_report("view")?;
-        overview_page(self.language, owner, &reply)
+        overview_page(self.language, owner, thread.as_ref(), &reply)
             .ok_or(CHANGED)?
             .put(&mut report);
         report.view.rows.extend(self.learning_grant()?);
@@ -415,11 +430,7 @@ impl Chat {
         Ok(report)
     }
 
-    async fn learning_sharing(
-        &mut self,
-        owner: &str,
-        from: Option<u16>,
-    ) -> Result<Report, String> {
+    async fn learning_sharing(&mut self, owner: &str, from: Option<u16>) -> Result<Report, String> {
         let call = Call::Sharing {
             offset: from.unwrap_or(0),
         };
@@ -553,9 +564,7 @@ impl Chat {
                 "Share exactly this text",
             ),
             Change::Unshare { .. } => take_back_label(language),
-            change if change.narrows() => {
-                tr_for(language, "uia_learning_control.apply", "Apply")
-            }
+            change if change.narrows() => tr_for(language, "uia_learning_control.apply", "Apply"),
             _ => tr_for(
                 language,
                 "uia_learning_control.apply_exact",
@@ -636,7 +645,7 @@ impl Chat {
             ),
             Outcome::Protected {} => ("protected", read_only(language)),
             Outcome::Unchanged {} => ("unchanged", unchanged(language, change)),
-            Outcome::Refused { reason } => ("refused", refusal(language, *reason)),
+            Outcome::Refused { reason } => ("refused", refused(language, *reason, change)),
             Outcome::Status { .. }
             | Outcome::Activity { .. }
             | Outcome::Notes { .. }
@@ -647,6 +656,26 @@ impl Chat {
             | Outcome::Shared { .. } => return Err(CHANGED.into()),
         };
         self.learning_notice(status, vec![notice.into()])
+    }
+}
+
+/// An older server knows only the switch of the main conversation.
+fn refused(language: UiLanguage, reason: Refusal, change: Option<&Change>) -> &'static str {
+    let named = matches!(
+        change,
+        Some(Change::Conversation {
+            thread: Some(_),
+            ..
+        })
+    );
+    if named && reason == Refusal::NotSupported {
+        tr_for(
+            language,
+            "uia_learning_control.thread_unsupported",
+            "The server does not support this for this conversation. It may be too old for that. The main conversation is not affected.",
+        )
+    } else {
+        refusal(language, reason)
     }
 }
 
@@ -778,6 +807,13 @@ fn unconfirmed_page(language: UiLanguage, ready: Confirmed, now: Timestamp) -> P
     page
 }
 
+/// The choice of exactly this conversation. Any other answer is unknown.
+fn remembered(memory: Option<&Memory>, thread: Option<&AssistantThreadId>) -> Option<bool> {
+    memory
+        .filter(|memory| memory.thread.as_ref() == thread)
+        .map(|memory| memory.remember)
+}
+
 /// Everything about one place, even if the host sent only a part of it.
 fn choices(owner: &str, reply: &Reply) -> Vec<Choice> {
     let Outcome::Status {
@@ -805,7 +841,8 @@ fn choices(owner: &str, reply: &Reply) -> Vec<Choice> {
             checked_at: reply.checked_at,
             writable: reply.writable,
             paused: *paused,
-            remembered: conversation.as_ref().map(|memory| memory.remember),
+            // The host checks a correction with the main conversation only.
+            remembered: remembered(conversation.as_ref(), None),
             slot,
             field: fields.iter().find(|row| row.field == slot.field).cloned(),
             row: slots.iter().find(|row| row.slot == slot).cloned(),
@@ -825,9 +862,14 @@ fn quiet(choice: &Choice) -> bool {
         })
 }
 
-/// The whole state in the same order as in the other clients. None for
-/// another result.
-fn overview_page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Page> {
+/// The whole state in the same order as in the other clients. `shown` is the
+/// conversation on display. None for another result.
+fn overview_page(
+    language: UiLanguage,
+    owner: &str,
+    shown: Option<&AssistantThreadId>,
+    reply: &Reply,
+) -> Option<Page> {
     let Outcome::Status {
         paused,
         fields,
@@ -849,15 +891,26 @@ fn overview_page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Pag
             },
         )
     };
-    let remembered = conversation.as_ref().map(|memory| memory.remember);
     let mut page = Page::default();
-    page.rows.extend(conversation_rows(language, remembered));
-    if reply.writable {
-        page.options.extend(
-            conversation_changes(language, remembered)
-                .into_iter()
-                .map(|(label, change)| ask(label.into(), change)),
+    if work_control::in_project(shown) {
+        page.rows.push(
+            tr_for(
+                language,
+                "uia_learning_control.project",
+                "This conversation belongs to a project with its own memory. Learning from it cannot be switched here.",
+            )
+            .into(),
         );
+    } else {
+        let remembered = remembered(conversation.as_ref(), shown);
+        page.rows.extend(conversation_rows(language, remembered));
+        if reply.writable {
+            page.options.extend(
+                conversation_changes(language, remembered, shown)
+                    .into_iter()
+                    .map(|(label, change)| ask(label.into(), change)),
+            );
+        }
     }
     let (state, step, change) = if *paused {
         (
@@ -991,9 +1044,10 @@ fn conversation_rows(language: UiLanguage, remembered: Option<bool>) -> [String;
 fn conversation_changes(
     language: UiLanguage,
     remembered: Option<bool>,
+    shown: Option<&AssistantThreadId>,
 ) -> Vec<(&'static str, Change)> {
     let change = |remember| Change::Conversation {
-        thread: None,
+        thread: shown.cloned(),
         remember,
     };
     if remembered == Some(false) {
@@ -1161,9 +1215,7 @@ fn slot_rows(language: UiLanguage, choice: &Choice) -> Vec<String> {
         return vec![format!("  {scope}: {quiet}")];
     }
     let stored = choice.row.as_ref().map_or_else(
-        || {
-            tr_for(language, "uia_learning_control.mode_unknown", "unknown")
-        },
+        || tr_for(language, "uia_learning_control.mode_unknown", "unknown"),
         |row| mode(language, row.mode),
     );
     let mut rows = vec![tr_args_for(
@@ -1491,7 +1543,10 @@ fn limits(language: UiLanguage, choice: &Choice) -> Vec<(String, Change)> {
             "End in {time}",
             &[("time", &duration_text(language, seconds))],
         );
-        Some((label, change(policy.remaining, policy.interval_seconds, end)))
+        Some((
+            label,
+            change(policy.remaining, policy.interval_seconds, end),
+        ))
     });
     checks.chain(intervals).chain(ends).collect()
 }
@@ -1537,7 +1592,7 @@ fn slot_page(language: UiLanguage, choice: &Choice) -> Page {
             tr_for(
                 language,
                 "uia_learning_control.not_correctable",
-                "A correction needs a current permission with remote review for this device, active learning, no pin and an included conversation.",
+                "A correction needs a current permission with remote review for this device, active learning, no pin, and the main conversation open and included.",
             )
             .into(),
         );
@@ -1557,10 +1612,8 @@ fn slot_page(language: UiLanguage, choice: &Choice) -> Page {
         ));
     }
     for (label, change) in limits(language, choice) {
-        page.options.push(ask(
-            format!("{} · {label}", limit_label(language)),
-            change,
-        ));
+        page.options
+            .push(ask(format!("{} · {label}", limit_label(language)), change));
     }
     page.options.push(back(language));
     page
@@ -1993,7 +2046,7 @@ fn share_rows(language: UiLanguage, change: &Change, result: &Outcome) -> Option
 }
 
 /// Enough to tell two menu entries apart.
-fn shortened(text: &str) -> String {
+pub(super) fn shortened(text: &str) -> String {
     let mut chars = text.chars();
     let mut short: String = chars.by_ref().take(LABEL_CHARS).collect();
     if chars.next().is_some() {
@@ -2569,7 +2622,7 @@ mod tests {
                 vec![true, false],
             ),
         ] {
-            let page = overview_page(LANGUAGE, "owner", &reply(state)?).ok_or("view")?;
+            let page = overview_page(LANGUAGE, "owner", None, &reply(state)?).ok_or("view")?;
             assert!(has(&page, line), "{line}");
             let switches: Vec<_> = changes(&page)
                 .into_iter()
@@ -2586,9 +2639,169 @@ mod tests {
         Ok(())
     }
 
+    /// The conversations that the switches on one page name.
+    fn switches(page: &Page) -> Vec<(Option<&str>, bool)> {
+        changes(page)
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::Conversation { thread, remember } => {
+                    Some((thread.as_ref().map(AssistantThreadId::as_str), *remember))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_switch_names_the_conversation_on_display() -> TestResult {
+        let house = AssistantThreadId::parse("house")?;
+        let own = |remember: bool| json!({"thread":"house", "remember":remember});
+        let unknown = "This conversation: unknown whether it is included in learning and memory";
+        for (memory, line, offered) in [
+            (
+                own(true),
+                "This conversation: included in learning and memory",
+                vec![(Some("house"), false)],
+            ),
+            (
+                own(false),
+                "This conversation: excluded from learning and memory",
+                vec![(Some("house"), true), (Some("house"), false)],
+            ),
+            // An older server says nothing, and another answer says nothing here.
+            (
+                serde_json::Value::Null,
+                unknown,
+                vec![(Some("house"), false)],
+            ),
+            (
+                json!({"thread":"other", "remember":false}),
+                unknown,
+                vec![(Some("house"), false)],
+            ),
+            (
+                json!({"remember":true}),
+                unknown,
+                vec![(Some("house"), false)],
+            ),
+        ] {
+            let mut state = status();
+            state["conversation"] = memory;
+            let page =
+                overview_page(LANGUAGE, "owner", Some(&house), &reply(state)?).ok_or("view")?;
+            assert!(has(&page, line), "{line}");
+            assert_eq!(switches(&page), offered, "{line}");
+        }
+        let mut state = status();
+        state["conversation"] = own(true);
+        let page = overview_page(LANGUAGE, "owner", None, &reply(state)?).ok_or("view")?;
+        assert!(has(&page, unknown));
+        assert_eq!(switches(&page), [(None, false)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_offers_no_switch_and_names_the_reason() -> TestResult {
+        let project = AssistantThreadId::parse(&format!("project-{}", "ab".repeat(32)))?;
+        let mut state = status();
+        state["conversation"] = serde_json::Value::Null;
+        let page =
+            overview_page(LANGUAGE, "owner", Some(&project), &reply(state)?).ok_or("view")?;
+        assert!(has(
+            &page,
+            "This conversation belongs to a project with its own memory. Learning from it cannot be switched here."
+        ));
+        assert!(
+            !page
+                .rows
+                .iter()
+                .any(|row| row.contains("This conversation:"))
+        );
+        assert!(switches(&page).is_empty());
+        let offered = changes(&page);
+        assert!(
+            offered
+                .iter()
+                .any(|change| matches!(change, Change::Pause {}))
+        );
+        assert!(
+            offered
+                .iter()
+                .any(|change| matches!(change, Change::Pin { .. }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_conversation_never_decides_about_a_correction() -> TestResult {
+        let corrects = |state: serde_json::Value| -> Result<bool, Box<dyn std::error::Error>> {
+            let choices = choices("owner", &reply(state)?);
+            let [choice] = choices.as_slice() else {
+                return Err("one choice".into());
+            };
+            let page = slot_page(LANGUAGE, choice);
+            let offered = changes(&page)
+                .into_iter()
+                .any(|change| matches!(change, Change::Correct { .. }));
+            assert_eq!(offered, choice.remembered == Some(true));
+            Ok(offered)
+        };
+        assert!(corrects(status())?);
+        let mut named = status();
+        named["conversation"] = json!({"thread":"house", "remember":true});
+        assert!(!corrects(named)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_belongs_to_one_conversation() -> TestResult {
+        let (house, other) = (
+            AssistantThreadId::parse("house")?,
+            AssistantThreadId::parse("other")?,
+        );
+        let main = owner("server", &"assistant-1", &"definition", 5)?;
+        // The owner of the main conversation stays the same.
+        assert_eq!(owner_in(main.clone(), None)?, main);
+        let named = owner_in(main.clone(), Some(&house))?;
+        assert_ne!(named, main);
+        assert_ne!(named, owner_in(main.clone(), Some(&other))?);
+        let preview = |owner: &str| Action::Preview {
+            owner: owner.to_owned(),
+            expected: 4,
+            change: Change::Pause {},
+            before: None,
+        };
+        assert!(belongs(&preview(&named), &named));
+        assert!(!belongs(&preview(&main), &named) && !belongs(&preview(&named), &main));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_switch_of_a_named_conversation_leaves_the_main_one_alone() -> TestResult {
+        let change = |thread| Change::Conversation {
+            thread,
+            remember: false,
+        };
+        let named = change(Some(AssistantThreadId::parse("house")?));
+        let text = refused(LANGUAGE, Refusal::NotSupported, Some(&named));
+        assert!(text.contains("The main conversation is not affected."));
+        assert_ne!(
+            text,
+            refused(UiLanguage::German, Refusal::NotSupported, Some(&named))
+        );
+        for (reason, change) in [
+            (Refusal::NotSupported, Some(&change(None))),
+            (Refusal::NotSupported, None),
+            (Refusal::Paused, Some(&named)),
+        ] {
+            assert_eq!(refused(LANGUAGE, reason, change), refusal(LANGUAGE, reason));
+        }
+        Ok(())
+    }
+
     #[test]
     fn unknown_facts_stay_unknown() -> TestResult {
-        let page = overview_page(LANGUAGE, "owner", &reply(status())?).ok_or("view")?;
+        let page = overview_page(LANGUAGE, "owner", None, &reply(status())?).ok_or("view")?;
         for line in [
             "Waiting messages: 2",
             "Mode: proposals",
@@ -2609,7 +2822,7 @@ mod tests {
         // A value without its slot row is still shown.
         let mut alone = status();
         alone["slots"] = json!([]);
-        let page = overview_page(LANGUAGE, "owner", &reply(alone)?).ok_or("view")?;
+        let page = overview_page(LANGUAGE, "owner", None, &reply(alone)?).ok_or("view")?;
         assert!(has(&page, "Mode: unknown") && has(&page, "Learned: concise"));
         Ok(())
     }
@@ -2703,7 +2916,7 @@ mod tests {
     fn a_reading_device_is_offered_no_change() -> TestResult {
         let mut reply = reply(status())?;
         reply.writable = false;
-        let page = overview_page(LANGUAGE, "owner", &reply).ok_or("view")?;
+        let page = overview_page(LANGUAGE, "owner", None, &reply).ok_or("view")?;
         assert!(changes(&page).is_empty());
         assert!(has(&page, "This device can only read here."));
         for choice in choices("owner", &reply) {

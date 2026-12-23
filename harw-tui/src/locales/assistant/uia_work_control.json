@@ -35,6 +35,18 @@
     "vi": "Để bắt đầu một công việc, hãy dùng tùy chọn ở một tin nhắn của bạn trong cuộc trò chuyện.",
     "hi": "कार्य शुरू करने के लिए चैट में अपने किसी संदेश के विकल्प का उपयोग करें।"
   },
+  "uia_work_control.start_hint_thread": {
+    "en": "To start a job from this conversation, choose one of your messages here. Only complete messages of the page you opened last are listed.",
+    "de": "Um aus diesem Gespräch einen Auftrag zu starten, wähle hier eine deiner Nachrichten. Gezeigt werden nur vollständige Nachrichten der zuletzt geöffneten Seite.",
+    "es": "Para iniciar una tarea desde esta conversación, elige aquí uno de tus mensajes. Solo aparecen mensajes completos de la última página que abriste.",
+    "fr": "Pour démarrer une tâche depuis cette conversation, choisis ici un de tes messages. Seuls les messages complets de la dernière page ouverte sont affichés.",
+    "pt": "Para iniciar uma tarefa a partir desta conversa, escolha aqui uma das suas mensagens. Só aparecem mensagens completas da última página que você abriu.",
+    "ja": "この会話からジョブを開始するには、ここで自分のメッセージを選んでください。最後に開いたページの完全なメッセージだけが表示されます。",
+    "zh-CN": "要从此对话启动任务，请在这里选择你的一条消息。仅列出你最后打开的页面中的完整消息。",
+    "ko": "이 대화에서 작업을 시작하려면 여기에서 내 메시지 하나를 선택하세요. 마지막으로 연 페이지의 완전한 메시지만 표시됩니다.",
+    "vi": "Để bắt đầu công việc từ cuộc trò chuyện này, hãy chọn một tin nhắn của bạn tại đây. Chỉ liệt kê các tin nhắn đầy đủ của trang bạn mở gần nhất.",
+    "hi": "इस बातचीत से कार्य शुरू करने के लिए यहाँ अपना कोई संदेश चुनें। केवल आपके आख़िरी बार खोले गए पृष्ठ के पूरे संदेश दिखाए जाते हैं।"
+  },
   "uia_work_control.start_message": {
     "en": "Start a job from this message",
     "de": "Auftrag aus dieser Nachricht starten",
@@ -46,6 +58,30 @@
     "ko": "이 메시지로 작업 시작",
     "vi": "Bắt đầu công việc từ tin nhắn này",
     "hi": "इस संदेश से कार्य शुरू करें"
+  },
+  "uia_work_control.start_from": {
+    "en": "Start a job from: {message}",
+    "de": "Auftrag starten aus: {message}",
+    "es": "Iniciar una tarea a partir de: {message}",
+    "fr": "Démarrer une tâche à partir de : {message}",
+    "pt": "Iniciar uma tarefa a partir de: {message}",
+    "ja": "次のメッセージからジョブを開始: {message}",
+    "zh-CN": "根据以下消息启动任务：{message}",
+    "ko": "다음 메시지로 작업 시작: {message}",
+    "vi": "Bắt đầu công việc từ: {message}",
+    "hi": "इससे कार्य शुरू करें: {message}"
+  },
+  "uia_work_control.project": {
+    "en": "No job can be started from the conversation of a project with its own memory. Open another conversation for that.",
+    "de": "Aus dem Gespräch eines Projekts mit eigenem Gedächtnis lässt sich kein Auftrag starten. Öffne dafür ein anderes Gespräch.",
+    "es": "No se puede iniciar ninguna tarea desde la conversación de un proyecto con memoria propia. Abre otra conversación para eso.",
+    "fr": "Aucune tâche ne peut être démarrée depuis la conversation d’un projet doté de sa propre mémoire. Ouvre une autre conversation pour cela.",
+    "pt": "Não é possível iniciar uma tarefa a partir da conversa de um projeto com memória própria. Abra outra conversa para isso.",
+    "ja": "独自の記憶を持つプロジェクトの会話からはジョブを開始できません。別の会話を開いてください。",
+    "zh-CN": "无法从拥有独立记忆的项目的对话中启动任务。请为此打开其他对话。",
+    "ko": "자체 기억이 있는 프로젝트의 대화에서는 작업을 시작할 수 없습니다. 다른 대화를 여세요.",
+    "vi": "Không thể bắt đầu công việc từ cuộc trò chuyện của dự án có bộ nhớ riêng. Hãy mở cuộc trò chuyện khác để làm việc đó.",
+    "hi": "अपनी अलग स्मृति वाले प्रोजेक्ट की बातचीत से कोई कार्य शुरू नहीं किया जा सकता। इसके लिए कोई दूसरी बातचीत खोलें।"
   },
   "uia_work_control.refused": {
     "en": "This device may not start, stop or steer jobs.",
@@ -418,6 +454,18 @@
     "ko": "변경된 것은 없습니다. 호스트가 이 검토를 받아들이지 않았습니다.",
     "vi": "Chưa có gì thay đổi. Máy chủ không chấp nhận lần xem lại này.",
     "hi": "कुछ नहीं बदला गया। होस्ट ने यह समीक्षा स्वीकार नहीं की।"
+  },
+  "uia_work_control.thread_refused": {
+    "en": "Nothing was started, not in the main conversation either. The host did not accept a job from this conversation. The host may be too old for that, or the conversation, the workspace or the review may have changed.",
+    "de": "Es wurde nichts gestartet, auch nicht im Hauptgespräch. Der Host hat keinen Auftrag aus diesem Gespräch angenommen. Vielleicht ist er dafür zu alt, oder das Gespräch, der Arbeitsbereich oder die Prüfung hat sich geändert.",
+    "es": "No se inició nada, tampoco en la conversación principal. El host no aceptó una tarea desde esta conversación. Quizá sea demasiado antiguo para eso, o la conversación, el espacio de trabajo o la revisión hayan cambiado.",
+    "fr": "Rien n’a été démarré, pas même dans la conversation principale. L’hôte n’a pas accepté de tâche depuis cette conversation. Il est peut-être trop ancien pour cela, ou la conversation, l’espace de travail ou la vérification a changé.",
+    "pt": "Nada foi iniciado, nem na conversa principal. O host não aceitou uma tarefa desta conversa. Talvez ele seja antigo demais para isso, ou a conversa, o espaço de trabalho ou a revisão tenha mudado.",
+    "ja": "何も開始されていません。メインの会話でも開始されていません。ホストはこの会話からのジョブを受け付けませんでした。ホストが古くて対応していないか、会話、ワークスペース、または確認内容が変わった可能性があります。",
+    "zh-CN": "未启动任何任务，主对话中也没有。主机未接受来自此对话的任务。主机可能过旧而不支持，或者对话、工作区或检查内容可能已更改。",
+    "ko": "아무것도 시작되지 않았고, 기본 대화에서도 시작되지 않았습니다. 호스트가 이 대화의 작업을 받아들이지 않았습니다. 호스트가 너무 오래되어 지원하지 않거나 대화, 작업 공간 또는 검토 내용이 바뀌었을 수 있습니다.",
+    "vi": "Chưa có gì được bắt đầu, kể cả trong cuộc trò chuyện chính. Máy chủ không chấp nhận công việc từ cuộc trò chuyện này. Có thể máy chủ quá cũ, hoặc cuộc trò chuyện, không gian làm việc hay lần xem lại đã thay đổi.",
+    "hi": "कुछ भी शुरू नहीं हुआ, मुख्य बातचीत में भी नहीं। होस्ट ने इस बातचीत से कार्य स्वीकार नहीं किया। हो सकता है होस्ट इसके लिए बहुत पुराना हो, या बातचीत, कार्यक्षेत्र या समीक्षा बदल गई हो।"
   },
   "uia_work_control.show_job": {
     "en": "Show this job",

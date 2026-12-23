@@ -532,16 +532,15 @@ function Effect({ body }: { body: Body }): JSX.Element {
   }
 }
 
-/** Kinds whose entries also have a view of their own. The one for learning
- * changes only the main conversation. */
-function hasEditor(body: Body, named: boolean): boolean {
+/** Kinds whose entries also have a view of their own. */
+function hasEditor(body: Body): boolean {
   return ["persona_patch", "watch", "cancel", "execute"].includes(body.kind)
-    || (!named && body.kind === "learning_wish" && body.wish.kind === "skip_conversation");
+    || (body.kind === "learning_wish" && body.wish.kind === "skip_conversation");
 }
 
-function Change({ body, named }: { body: Body; named: boolean }) {
+function Change({ body }: { body: Body }) {
   return <p>Schreibe es im Chat so, wie du es möchtest, und verwirf dann diesen Vorschlag.
-    {hasEditor(body, named) && " Du kannst den Eintrag auch in seinem eigenen Bereich der Verwaltung ändern."}</p>;
+    {hasEditor(body) && " Du kannst den Eintrag auch in seinem eigenen Bereich der Verwaltung ändern."}</p>;
 }
 
 function outcomeText({ kind, reason }: Outcome): string | undefined {
@@ -606,7 +605,7 @@ function Card({ row, answer, data, busy, run }: {
           {waits && body !== null && <button disabled={busy} aria-expanded={changing}
             onClick={() => setChanging(open => !open)}>Ändern</button>}
         </div>
-        {waits && body !== null && changing && <Change body={body} named={answer.thread !== null} />}
+        {waits && body !== null && changing && <Change body={body} />}
       </>}
   </article>;
 }

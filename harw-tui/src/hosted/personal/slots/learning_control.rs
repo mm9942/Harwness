@@ -61,7 +61,9 @@ pub struct Choice {
     pub checked_at: Timestamp,
     pub writable: bool,
     pub paused: bool,
-    /// None means unknown and never counts as remembered.
+    /// The choice of the main conversation, which a correction needs. None
+    /// means unknown, also while another conversation is open, and never counts
+    /// as remembered.
     pub remembered: Option<bool>,
     pub slot: AssistantLearningSlot,
     pub field: Option<AssistantLearningFieldRow>,
@@ -223,9 +225,7 @@ pub fn note_field(language: UiLanguage, field: &str) -> &str {
         "open_questions" => ("uia_learning_control.field_questions", "Open questions"),
         "current_focus" => ("uia_learning_control.field_focus", "Current focus"),
         "shared_history" => ("uia_learning_control.field_history", "Shared history"),
-        "cooperation_preferences" => {
-            ("uia_learning_control.field_cooperation", "Working together")
-        }
+        "cooperation_preferences" => ("uia_learning_control.field_cooperation", "Working together"),
         own => return own,
     };
     tr_for(language, key, english)

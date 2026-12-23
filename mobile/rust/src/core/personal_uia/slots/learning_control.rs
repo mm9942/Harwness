@@ -28,7 +28,7 @@ use {
         AssistantLearningNoteState, AssistantLearningPolicy, AssistantLearningReader,
         AssistantLearningRefusal, AssistantLearningSharedCopy, AssistantLearningSlot,
         AssistantLearningSlotRow, AssistantLearningSource, AssistantPermissionsRequest,
-        AssistantSensitivity,
+        AssistantSensitivity, AssistantThreadId,
     },
     harw_types::{ContentDigest, SessionId},
     jiff::{SignedDuration, Timestamp},
@@ -354,8 +354,12 @@ pub enum MobileLearningChange {
 /// position in the rows of that page.
 #[derive(Clone, uniffi::Enum)]
 pub enum MobileLearningCommand {
-    /// The current state.
-    Load,
+    /// The current state with the switch of this conversation. None is the main
+    /// one.
+    Load {
+        #[uniffi(default = None)]
+        thread: Option<String>,
+    },
     /// The newest checks.
     Activity,
     /// The checks after those of this activity page.
@@ -579,6 +583,8 @@ enum Bound {
 #[cfg(feature = "onion")]
 #[derive(Clone)]
 struct View {
+    /// The conversation whose switch is shown. None is the main one.
+    thread: Option<AssistantThreadId>,
     expected: u64,
     checked_at: Timestamp,
     writable: bool,
@@ -674,6 +680,8 @@ struct Proposal {
 #[cfg(feature = "onion")]
 enum Before {
     Nothing,
+    /// The conversation whose switch a status shows. None is the main one.
+    Conversation(Option<AssistantThreadId>),
     Proposal(Proposal),
     /// A change whose review the host words itself, or one that is sent.
     Change {
@@ -698,7 +706,10 @@ enum Step {
         expected: u64,
         change: AssistantLearningControlChange,
     },
-    Write { attempt: Attempt, sent: bool },
+    Write {
+        attempt: Attempt,
+        sent: bool,
+    },
 }
 
 #[cfg(feature = "onion")]
@@ -846,13 +857,23 @@ impl View {
                 },
                 Shown::Unpin { field },
             ),
-            Command::Remember { remember } => (
-                Change::Conversation {
-                    thread: None,
-                    remember,
-                },
-                Shown::Remember { remember },
-            ),
+            Command::Remember { remember } => {
+                // The conversation of a project follows the rules of the project.
+                if self
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| thread.project_part().is_some())
+                {
+                    return Err(Status::Denied);
+                }
+                (
+                    Change::Conversation {
+                        thread: self.thread.clone(),
+                        remember,
+                    },
+                    Shown::Remember { remember },
+                )
+            }
             Command::Limit {
                 index,
                 remaining,
@@ -917,7 +938,7 @@ impl View {
                     },
                 )
             }
-            Command::Load
+            Command::Load { .. }
             | Command::Activity
             | Command::More
             | Command::Confirm
@@ -1071,7 +1092,9 @@ struct Source {
 struct Situation {
     writable: bool,
     paused: bool,
-    remembered: Option<bool>,
+    /// Only the main conversation decides about a correction. Its choice is not
+    /// part of the status of a named one, so there the host alone decides.
+    included: bool,
     checked_at: Timestamp,
 }
 
@@ -1120,9 +1143,7 @@ fn rows(
             let limitable = limitable(situation, field, &state);
             Row {
                 slot: state.slot,
-                correctable: limitable
-                    && preference.is_some()
-                    && situation.remembered == Some(true),
+                correctable: limitable && preference.is_some() && situation.included,
                 limitable,
                 state: Some(state),
                 preference,
@@ -1193,11 +1214,14 @@ fn project(
             pending,
             conversation,
         } => {
+            let Before::Conversation(thread) = before else {
+                return Err(Status::Unavailable);
+            };
             let remembered = conversation.map(|memory| memory.remember);
             let situation = Situation {
                 writable: source.writable,
                 paused,
-                remembered,
+                included: thread.is_some() || remembered == Some(true),
                 checked_at: source.checked_at,
             };
             let rows = rows(situation, &fields, slots, preferences);
@@ -1215,6 +1239,7 @@ fn project(
                     .collect(),
             };
             let next = Bound::View(View {
+                thread,
                 expected: source.generation,
                 checked_at: source.checked_at,
                 writable: source.writable,
@@ -1449,8 +1474,8 @@ impl MobilePersonalUiaVisit {
         let started = Instant::now();
         let Some(review) = reviewed else {
             return match command {
-                MobileLearningCommand::Load => self
-                    .load_learning_control(started)
+                MobileLearningCommand::Load { thread } => self
+                    .load_learning_control(started, thread)
                     .await
                     .unwrap_or_else(MobileLearningPage::missing),
                 _ => MobileLearningPage::missing(Status::RefreshRequired),
@@ -1525,10 +1550,19 @@ impl MobilePersonalUiaVisit {
         }
     }
 
-    async fn load_learning_control(&self, started: Instant) -> Result<MobileLearningPage, Status> {
+    async fn load_learning_control(
+        &self,
+        started: Instant,
+        thread: Option<String>,
+    ) -> Result<MobileLearningPage, Status> {
         if !self.reader.current() {
             return Err(Status::RefreshRequired);
         }
+        let thread = thread
+            .as_deref()
+            .map(AssistantThreadId::parse)
+            .transpose()
+            .map_err(|_| Status::Denied)?;
         let permissions = self
             .exchange_permissions(
                 AssistantPermissionsRequest {
@@ -1556,9 +1590,10 @@ impl MobilePersonalUiaVisit {
             started,
             permissions.grant_revision,
             started + Duration::from_millis(budget),
-            // The host answers only for the canonical conversation.
-            AssistantLearningControlAction::Status { thread: None },
-            Before::Nothing,
+            AssistantLearningControlAction::Status {
+                thread: thread.clone(),
+            },
+            Before::Conversation(thread),
         )
         .await
     }
@@ -1993,13 +2028,21 @@ mod tests {
 
     type Projected = (MobileLearningResult, Option<Bound>);
 
-    fn projected(value: Value, writable: bool) -> Result<Projected, Box<dyn std::error::Error>> {
+    fn projected_in(
+        value: Value,
+        writable: bool,
+        thread: Option<&str>,
+    ) -> Result<Projected, Box<dyn std::error::Error>> {
         project(
             serde_json::from_value(value)?,
             source(writable)?,
-            Before::Nothing,
+            Before::Conversation(thread.map(AssistantThreadId::parse).transpose()?),
         )
-            .map_err(|status| format!("{status:?}").into())
+        .map_err(|status| format!("{status:?}").into())
+    }
+
+    fn projected(value: Value, writable: bool) -> Result<Projected, Box<dyn std::error::Error>> {
+        projected_in(value, writable, None)
     }
 
     fn view(value: Value) -> Result<Bound, Box<dyn std::error::Error>> {
@@ -2061,7 +2104,7 @@ mod tests {
             }))
         ));
         for command in [
-            Command::Load,
+            Command::Load { thread: None },
             Command::More,
             Command::Confirm,
             Command::Retry,
@@ -2095,10 +2138,14 @@ mod tests {
         assert!(refreshes(activity(None), Command::More));
         assert!(refreshes(activity(Some(32)), Command::Pause));
 
-        for command in [Command::Retry, Command::Load, Command::Resume] {
+        for command in [
+            Command::Retry,
+            Command::Load { thread: None },
+            Command::Resume,
+        ] {
             assert!(refreshes(Bound::Reviewed(attempt()), command));
         }
-        for command in [Command::Confirm, Command::Load] {
+        for command in [Command::Confirm, Command::Load { thread: None }] {
             let open = Bound::Open {
                 attempt: attempt(),
                 sent: true,
@@ -2257,6 +2304,70 @@ mod tests {
             .and_then(|learned| learned.evidence.as_ref())
             .ok_or("evidence")?;
         assert_eq!(evidence.observed_at, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_switch_names_the_conversation_of_its_view() -> TestResult {
+        let named = projected_in(status(), true, Some("thread-1"))?
+            .1
+            .ok_or("no view")?;
+        assert!(matches!(
+            named.step(Command::Remember { remember: false }),
+            Ok(Step::Preview(Proposal {
+                change: Change::Conversation {
+                    thread: Some(thread),
+                    remember: false
+                },
+                shown: MobileLearningChange::Remember { remember: false },
+                ..
+            })) if thread.as_str() == "thread-1"
+        ));
+
+        let id = format!("project-{}", "ab".repeat(32));
+        let project = projected_in(status(), true, Some(id.as_str()))?
+            .1
+            .ok_or("no view")?;
+        for remember in [false, true] {
+            assert!(stops(
+                project.clone(),
+                Command::Remember { remember },
+                Status::Denied
+            ));
+        }
+        assert!(project.clone().step(Command::Activity).is_ok());
+        assert!(project.step(Command::Pause).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_switch_of_a_named_conversation_hides_no_correction() -> TestResult {
+        let mut value = status();
+        value
+            .as_object_mut()
+            .ok_or("status")?
+            .remove("conversation");
+        let (shown, _) = projected_in(value, true, Some("thread-1"))?;
+        let MobileLearningResult::View {
+            remembered: None,
+            rows,
+            ..
+        } = shown
+        else {
+            return Err("no view".into());
+        };
+        assert!(rows[0].correctable);
+        Ok(())
+    }
+
+    #[test]
+    fn a_status_answers_only_the_question_for_a_status() -> TestResult {
+        let answer = project(
+            serde_json::from_value(status())?,
+            source(true)?,
+            Before::Nothing,
+        );
+        assert!(matches!(answer, Err(Status::Unavailable)));
         Ok(())
     }
 
@@ -2472,9 +2583,7 @@ mod tests {
                 expected: None
             }))
         ));
-        let page = projected(notes([false, true]), true)?
-            .1
-            .ok_or("no notes")?;
+        let page = projected(notes([false, true]), true)?.1.ok_or("no notes")?;
         assert!(matches!(
             page.clone().step(Command::MoreNotes),
             Ok(Step::Read(Action::Notes {

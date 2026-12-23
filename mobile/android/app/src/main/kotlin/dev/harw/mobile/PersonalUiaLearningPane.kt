@@ -115,7 +115,8 @@ private class LearningShare(val note: Note, val index: UInt, val page: LearningP
 /** What the one dialog shows. A later layer lies above the earlier ones. */
 private enum class LearningPlace { OVERVIEW, DETAIL, ACTIVITY, NOTES, COPIES, SHARE, APPLIED, ATTEMPT, REVIEW }
 
-private class LearningWindow {
+/** [thread] is the conversation whose switch is shown. Null is the main one. */
+private class LearningWindow(val thread: String?) {
     var view by mutableStateOf<LearningPage?>(null)
     /** Position of the opened row on exactly this view. */
     var detail by mutableStateOf<Int?>(null)
@@ -135,8 +136,8 @@ private class LearningWindow {
     /** Set while a write must not be left alone: what to say if it is interrupted. */
     var interrupted by mutableStateOf<Int?>(null)
     var notice by mutableStateOf<Int?>(null)
-    /** The confirmed change excludes this conversation. */
-    var excluding = false
+    /** The wanted choice of a confirmed change to this conversation. Null for any other change. */
+    var switched: Boolean? = null
 
     val place get() = when {
         review != null -> LearningPlace.REVIEW
@@ -283,13 +284,15 @@ private class LearningControl(
         private set
     private val props get() = latest.value
 
+    private fun here(window: LearningWindow) = window.thread == access.thread
+
     private fun ready(window: LearningWindow) =
-        this.window === window && window.running == null && props.current() && props.idle()
+        this.window === window && window.running == null && here(window) && props.current() && props.idle()
 
     fun open(): LearningWindow? {
         if (window != null || !props.current() || !props.idle()) return null
         props.onProtect()
-        return LearningWindow().also { window = it }
+        return LearningWindow(access.thread).also { window = it }
     }
 
     fun close() {
@@ -304,6 +307,11 @@ private class LearningControl(
             ?: if (window.attempt?.sent == true) R.string.uia_management_unconfirmed else null
         close()
         if (notice != null) props.onRetire(notice)
+    }
+
+    /** Closes a window whose conversation is no longer shown. */
+    fun leave() {
+        if (window?.let { !here(it) } == true) pause()
     }
 
     /** Always exactly one step back. A running change cannot be left. */
@@ -374,10 +382,10 @@ private class LearningControl(
 
     /** One read or preview. Null means that nothing was verified. */
     private suspend fun ask(window: LearningWindow, command: Command, review: MobileLearningReview?): LearningPage? {
-        if (!props.current() || !props.idle()) return null
+        if (!here(window) || !props.current() || !props.idle()) return null
         val started = SystemClock.elapsedRealtime()
         val reply = access.learningControl(entry, command, review) ?: return null
-        if (this.window !== window || !props.current() || !currentCoroutineContext().isActive) {
+        if (this.window !== window || !here(window) || !props.current() || !currentCoroutineContext().isActive) {
             reply.review?.close()
             throw CancellationException("Closed")
         }
@@ -386,7 +394,7 @@ private class LearningControl(
 
     private suspend fun read(window: LearningWindow) {
         window.dropView()
-        val page = ask(window, Command.Load, null)
+        val page = ask(window, Command.Load(window.thread), null)
         if (page == null) {
             window.say(R.string.uia_management_unavailable)
             return
@@ -424,11 +432,12 @@ private class LearningControl(
         else -> managementNotice(status, null)
     })
 
-    /** Every answer without a page to show. */
-    private suspend fun answered(window: LearningWindow, result: Result?, excluding: Boolean) {
+    /** Every answer without a page to show. [switched] is as in the window. */
+    private suspend fun answered(window: LearningWindow, result: Result?, switched: Boolean?) {
         when (result) {
             Result.Unchanged -> window.say(
-                if (excluding) R.string.uia_learning_control_nothing_left else R.string.uia_persona_editor_unchanged,
+                if (switched == false) R.string.uia_learning_control_nothing_left
+                else R.string.uia_persona_editor_unchanged,
             )
             is Result.Refused -> {
                 // The shown spaces and copies are out of date then.
@@ -436,7 +445,7 @@ private class LearningControl(
                     window.dropShare()
                     window.dropCopies()
                 }
-                window.say(result.reason.learningLabel())
+                window.say(learningRefusal(result.reason, window.thread != null, switched))
             }
             Result.Changed -> {
                 window.restart()
@@ -475,7 +484,7 @@ private class LearningControl(
             when {
                 page.reply.status != Status.READY -> missing(window, page.reply.status)
                 result !is Result.Review && result !is Result.ShareReview ->
-                    answered(window, result, command == Command.Remember(false))
+                    answered(window, result, (command as? Command.Remember)?.remember)
                 !page.live() -> window.say(R.string.uia_learning_control_review_expired)
                 else -> {
                     window.review = page
@@ -498,7 +507,7 @@ private class LearningControl(
         try {
             when {
                 page.reply.status != Status.READY -> missing(window, page.reply.status)
-                page.reply.result !is Result.Activity -> answered(window, page.reply.result, false)
+                page.reply.result !is Result.Activity -> answered(window, page.reply.result, null)
                 !page.live() -> missing(window, Status.REFRESH_REQUIRED)
                 else -> {
                     window.activity += page
@@ -527,7 +536,7 @@ private class LearningControl(
             when {
                 status == Status.DENIED || (status == Status.REFRESH_REQUIRED && !from.live()) -> missing(window, status)
                 status != Status.READY -> window.say(unavailable)
-                page.reply.result == Result.Changed -> answered(window, Result.Changed, false)
+                page.reply.result == Result.Changed -> answered(window, Result.Changed, null)
                 !page.live() -> missing(window, Status.REFRESH_REQUIRED)
                 keep(page) -> kept = true
                 else -> window.say(unavailable)
@@ -567,9 +576,9 @@ private class LearningControl(
         val page = (if (again) window.attempt else window.review) ?: return
         if (!page.live() && !page.sent) return
         if (!again) {
-            window.excluding = when (val review = page.reply.result) {
-                is Result.Review -> review.change == Change.Remember(false)
-                is Result.ShareReview -> false
+            window.switched = when (val review = page.reply.result) {
+                is Result.Review -> (review.change as? Change.Remember)?.remember
+                is Result.ShareReview -> null
                 else -> return
             }
         }
@@ -582,6 +591,8 @@ private class LearningControl(
                 val command = if (again) Command.Retry else Command.Confirm
                 next = access.learningControl(entry, command, page.reply.review)?.let { LearningPage(it, started) }
                 currentCoroutineContext().ensureActive()
+                // After a switch the outcome is only reported as open.
+                if (this.window === window && !here(window)) pause()
                 if (this.window === window && settle(window, next)) next = null
             } finally {
                 page.close()
@@ -608,7 +619,7 @@ private class LearningControl(
                     return true
                 }
                 Result.Unchanged, is Result.Refused, Result.Changed, Result.Protected ->
-                    answered(window, result, window.excluding)
+                    answered(window, result, window.switched)
                 is Result.View, is Result.Activity, is Result.Review, is Result.Notes, is Result.Sharing,
                 is Result.ShareReview, null -> window.unknown()
             }
@@ -658,7 +669,9 @@ private fun PersonalUiaLearningPane(props: PersonalUiaSlotProps) {
     OutlinedButton(enabled = props.idle() && control.window == null, onClick = {
         control.open()?.let { control.load(it) }
     }) { Text(stringResource(R.string.uia_learning_control_title)) }
-    val window = control.window ?: return
+    val thread = access.thread
+    LaunchedEffect(control, thread) { control.leave() }
+    val window = control.window?.takeIf { it.thread == thread } ?: return
     if (!props.current()) return
     LearningDialog(props, control, window)
 }
@@ -770,7 +783,7 @@ private fun LearningOverview(control: LearningControl, window: LearningWindow, e
     val view = window.view?.takeIf { it.live() }?.view
     if (view != null) {
         val change: (Command) -> Unit = { control.preview(window, it) }
-        LearningConversation(view, enabled, change)
+        LearningConversation(view, window.thread, enabled, change)
         HorizontalDivider()
         LearningSwitch(view, enabled, change)
         if (!view.writable) Text(stringResource(R.string.uia_learning_control_read_only))
@@ -805,14 +818,23 @@ private fun LearningOverview(control: LearningControl, window: LearningWindow, e
 
 /** An unknown choice is never shown as included. */
 @Composable
-private fun LearningConversation(view: Result.View, enabled: Boolean, onChange: (Command) -> Unit) {
+private fun LearningConversation(
+    view: Result.View, thread: String?, enabled: Boolean, onChange: (Command) -> Unit,
+) {
     val remembered = view.remembered
     Text(stringResource(R.string.uia_learning_control_conversation), style = MaterialTheme.typography.titleSmall)
+    if (isPersonalUiaProjectThread(thread)) {
+        Text(stringResource(R.string.uia_learning_control_conversation_project))
+        return
+    }
     Text(stringResource(when (remembered) {
         true -> R.string.uia_learning_control_conversation_included
         false -> R.string.uia_learning_control_conversation_excluded
         null -> R.string.uia_learning_control_conversation_unknown
     }))
+    if (thread != null && remembered == null) {
+        Text(stringResource(R.string.uia_learning_control_named_unknown), style = MaterialTheme.typography.bodySmall)
+    }
     Text(
         stringResource(
             if (remembered == false) R.string.uia_learning_control_excluded_hint
@@ -1414,6 +1436,11 @@ private fun Reason.learningLabel(): Int = when (this) {
     Reason.PINNED -> R.string.uia_learning_control_reason_pinned
     Reason.NOT_REMEMBERED -> R.string.uia_learning_control_reason_excluded
 }
+
+/** An older server refuses the switch of every named conversation. */
+internal fun learningRefusal(reason: Refusal, named: Boolean, switched: Boolean?): Int =
+    if (reason == Refusal.NOT_SUPPORTED && named && switched != null) R.string.uia_learning_control_named_refused
+    else reason.learningLabel()
 
 private fun Refusal.learningLabel(): Int = when (this) {
     Refusal.NOT_PERMITTED -> R.string.uia_learning_control_refused_permission

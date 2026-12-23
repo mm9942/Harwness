@@ -347,6 +347,18 @@
     "vi": "Máy chủ không hỗ trợ thay đổi này.",
     "hi": "सर्वर इस बदलाव का समर्थन नहीं करता।"
   },
+  "uia_learning_control.thread_unsupported": {
+    "en": "The server does not support this for this conversation. It may be too old for that. The main conversation is not affected.",
+    "de": "Der Server unterstützt das für dieses Gespräch nicht. Vielleicht ist er dafür zu alt. Das Hauptgespräch ist nicht betroffen.",
+    "es": "El servidor no admite esto para esta conversación. Quizá sea demasiado antiguo para eso. La conversación principal no se ve afectada.",
+    "fr": "Le serveur ne prend pas cela en charge pour cette conversation. Il est peut-être trop ancien pour cela. La conversation principale n’est pas concernée.",
+    "pt": "O servidor não oferece suporte a isso para esta conversa. Talvez ele seja antigo demais para isso. A conversa principal não é afetada.",
+    "ja": "サーバーはこの会話ではこれに対応していません。サーバーが古い可能性があります。メインの会話には影響しません。",
+    "zh-CN": "服务器不支持对此对话执行此操作。服务器可能过旧。主对话不受影响。",
+    "ko": "서버가 이 대화에 대해서는 이 기능을 지원하지 않습니다. 서버가 너무 오래되었을 수 있습니다. 기본 대화에는 영향이 없습니다.",
+    "vi": "Máy chủ không hỗ trợ điều này cho cuộc trò chuyện này. Có thể máy chủ quá cũ. Cuộc trò chuyện chính không bị ảnh hưởng.",
+    "hi": "सर्वर इस बातचीत के लिए इसका समर्थन नहीं करता। हो सकता है वह इसके लिए बहुत पुराना हो। मुख्य बातचीत पर कोई असर नहीं पड़ा।"
+  },
   "uia_learning_control.conversation": {
     "en": "This conversation: {state}",
     "de": "Dieses Gespräch: {state}",
@@ -358,6 +370,18 @@
     "ko": "이 대화: {state}",
     "vi": "Cuộc trò chuyện này: {state}",
     "hi": "यह बातचीत: {state}"
+  },
+  "uia_learning_control.project": {
+    "en": "This conversation belongs to a project with its own memory. Learning from it cannot be switched here.",
+    "de": "Dieses Gespräch gehört zu einem Projekt mit eigenem Gedächtnis. Das Lernen daraus lässt sich hier nicht umschalten.",
+    "es": "Esta conversación pertenece a un proyecto con memoria propia. El aprendizaje a partir de ella no se puede activar ni desactivar aquí.",
+    "fr": "Cette conversation appartient à un projet doté de sa propre mémoire. L’apprentissage à partir de celle-ci ne peut pas être activé ou désactivé ici.",
+    "pt": "Esta conversa pertence a um projeto com memória própria. O aprendizado a partir dela não pode ser ativado nem desativado aqui.",
+    "ja": "この会話は独自の記憶を持つプロジェクトのものです。この会話からの学習はここでは切り替えられません。",
+    "zh-CN": "此对话属于拥有独立记忆的项目。无法在此切换是否从中学习。",
+    "ko": "이 대화는 자체 기억이 있는 프로젝트에 속합니다. 이 대화에서의 학습은 여기에서 전환할 수 없습니다.",
+    "vi": "Cuộc trò chuyện này thuộc về một dự án có bộ nhớ riêng. Không thể bật hoặc tắt việc học từ đó tại đây.",
+    "hi": "यह बातचीत अपनी अलग स्मृति वाले प्रोजेक्ट की है। इससे सीखना यहाँ चालू या बंद नहीं किया जा सकता।"
   },
   "uia_learning_control.included": {
     "en": "included in learning and memory",
@@ -1020,16 +1044,16 @@
     "hi": "सीखे हुए मान को सुधारें: {value}"
   },
   "uia_learning_control.not_correctable": {
-    "en": "A correction needs a current permission with remote review for this device, active learning, no pin and an included conversation.",
-    "de": "Eine Korrektur braucht eine gültige Freigabe mit Fernprüfung für dieses Gerät, aktives Lernen, kein Anheften und ein einbezogenes Gespräch.",
-    "es": "Una corrección necesita un permiso vigente con revisión remota para este dispositivo, el aprendizaje activo, que el campo no esté fijado y una conversación incluida.",
-    "fr": "Une correction exige une autorisation en cours avec vérification à distance pour cet appareil, un apprentissage actif, un champ non épinglé et une conversation incluse.",
-    "pt": "Uma correção precisa de uma permissão vigente com revisão remota para este dispositivo, aprendizado ativo, campo não fixado e uma conversa incluída.",
-    "ja": "修正するには、この端末の遠隔確認を含む有効な許可、有効な学習、固定されていない項目、対象の会話が必要です。",
-    "zh-CN": "更正需要此设备具有允许远程审核的有效许可、学习处于启用状态、字段未固定，并且对话已包含在内。",
-    "ko": "수정하려면 이 기기의 원격 검토가 포함된 유효한 허가, 활성화된 학습, 고정되지 않은 항목, 포함된 대화가 필요합니다.",
-    "vi": "Để sửa cần có quyền còn hiệu lực kèm xem xét từ xa cho thiết bị này, việc học đang hoạt động, trường không bị ghim và cuộc trò chuyện được đưa vào.",
-    "hi": "सुधार के लिए इस डिवाइस की दूरस्थ समीक्षा वाली वर्तमान अनुमति, सक्रिय सीखना, बिना पिन का फ़ील्ड और शामिल बातचीत चाहिए।"
+    "en": "A correction needs a current permission with remote review for this device, active learning, no pin, and the main conversation open and included.",
+    "de": "Eine Korrektur braucht eine gültige Freigabe mit Fernprüfung für dieses Gerät, aktives Lernen, kein Anheften und das geöffnete, einbezogene Hauptgespräch.",
+    "es": "Una corrección necesita un permiso vigente con revisión remota para este dispositivo, el aprendizaje activo, que el campo no esté fijado y que la conversación principal esté abierta e incluida.",
+    "fr": "Une correction exige une autorisation en cours avec vérification à distance pour cet appareil, un apprentissage actif, un champ non épinglé et la conversation principale ouverte et incluse.",
+    "pt": "Uma correção precisa de uma permissão vigente com revisão remota para este dispositivo, aprendizado ativo, campo não fixado e a conversa principal aberta e incluída.",
+    "ja": "修正するには、この端末の遠隔確認を含む有効な許可、有効な学習、固定されていない項目、そしてメインの会話が開かれていて対象に含まれていることが必要です。",
+    "zh-CN": "更正需要此设备具有允许远程审核的有效许可、学习处于启用状态、字段未固定，并且主对话已打开且已包含在内。",
+    "ko": "수정하려면 이 기기의 원격 검토가 포함된 유효한 허가, 활성화된 학습, 고정되지 않은 항목이 필요하며, 기본 대화가 열려 있고 포함되어 있어야 합니다.",
+    "vi": "Để sửa cần có quyền còn hiệu lực kèm xem xét từ xa cho thiết bị này, việc học đang hoạt động, trường không bị ghim, và cuộc trò chuyện chính đang mở và được đưa vào.",
+    "hi": "सुधार के लिए इस डिवाइस की दूरस्थ समीक्षा वाली वर्तमान अनुमति, सक्रिय सीखना, बिना पिन का फ़ील्ड, और मुख्य बातचीत का खुला और शामिल होना ज़रूरी है।"
   },
   "uia_learning_control.forget": {
     "en": "Forget the learned value",

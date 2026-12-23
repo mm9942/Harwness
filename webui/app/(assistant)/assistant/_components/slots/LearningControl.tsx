@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type JSX, type ReactNode } from "react";
 
-import { isToken, type Message } from "@/lib/assistant";
+import { isProjectThread, isToken, type Message } from "@/lib/assistant";
 import { CodeForm } from "../CodeForm";
 import type { Slot, SlotProps } from "./slot";
 
@@ -50,7 +50,8 @@ type Change =
 // The bridge gets this back unchanged. Only the handle is read.
 type Confirm = { raw: Record<string, unknown>; handle: string };
 type View = {
-  status: "view"; valid_ms: number; writable: boolean; conflict: boolean; generation: string;
+  // `thread` is null for the main conversation.
+  status: "view"; thread: string | null; valid_ms: number; writable: boolean; conflict: boolean; generation: string;
   checked_at: string; paused: boolean; pending: number; remembered: boolean | null;
   fields: Field[]; slots: Row[]; preferences: Preference[];
 };
@@ -71,7 +72,7 @@ type Sharing = {
 };
 const plain = [
   "invalid", "unchanged", "protected", "conflict", "expired", "uncertain", "unavailable", "notes_unavailable",
-  "sharing_unavailable",
+  "sharing_unavailable", "thread_refused",
 ] as const;
 type Plain = (typeof plain)[number];
 type Answer =
@@ -173,6 +174,8 @@ const outcomes: Record<Plain, string> = {
     + "gibt.",
   sharing_unavailable: "Die geteilten Speicher sind auf diesem Server im Moment nicht verfügbar. Es ist unbekannt, was "
     + "dort geteilt ist.",
+  thread_refused: "Der Server unterstützt das für dieses Gespräch nicht. Vielleicht ist er dafür zu alt. Das "
+    + "Hauptgespräch ist nicht betroffen.",
 };
 
 // An unknown word of a newer host is never shown as a known one.
@@ -366,7 +369,8 @@ export function readLearning(data: unknown): Answer | undefined {
     switch (answer.status) {
       case "view": {
         const found: View = {
-          status: "view", valid_ms: count(answer.valid_ms, 90_000), writable: flag(answer.writable),
+          status: "view", thread: maybe(answer.thread, filled), valid_ms: count(answer.valid_ms, 90_000),
+          writable: flag(answer.writable),
           conflict: flag(answer.conflict), generation: digits(answer.generation), checked_at: date(answer.checked_at),
           paused: flag(answer.paused), pending: count(answer.pending, 65_535),
           remembered: maybe(answer.remembered, flag), fields: list(answer.fields, readField),
@@ -460,8 +464,10 @@ function limitable(view: View, { slot, field, row }: Entry): Permission | undefi
     && field && !field.pinned && !field.owner_set && field.ceiling !== "manual" ? policy : undefined;
 }
 
+// The server decides with the choice of the main conversation, which is unknown while another one is open.
 function correctable(view: View, entry: Entry): boolean {
-  return limitable(view, entry) !== undefined && entry.preference !== undefined && view.remembered === true;
+  return limitable(view, entry) !== undefined && entry.preference !== undefined && view.thread === null
+    && view.remembered === true;
 }
 
 // A view that is opened again must not restart the clock of its answer.
@@ -728,7 +734,7 @@ function EntryFacts({ entry, view, messages, disabled, onAsk }: AskProps & {
       </details>
     </dd>}
     {preference && !correctable(view, entry) && <dd>Eine Korrektur braucht eine gültige Freigabe mit Fernprüfung für
-      dieses Gerät, aktives Lernen, kein Anheften und ein einbezogenes Gespräch.</dd>}
+      dieses Gerät, aktives Lernen, kein Anheften und das geöffnete, einbezogene Hauptgespräch.</dd>}
     {policy && <dd><Limits slot={slot} policy={policy} checkedAt={view.checked_at} disabled={disabled}
       onAsk={onAsk} /></dd>}
     {view.writable && <dd><div className="assistant-bar">
@@ -742,8 +748,13 @@ function EntryFacts({ entry, view, messages, disabled, onAsk }: AskProps & {
 
 /** An unknown choice is never shown as included. */
 function Conversation({ view, disabled, onAsk }: AskProps & { view: View }) {
-  const { remembered } = view;
-  const ask = (remember: boolean) => onAsk({ kind: "conversation", remember });
+  const { remembered, thread } = view;
+  const ask = (remember: boolean) => onAsk({ kind: "conversation", thread, remember });
+  if (isProjectThread(thread)) return <section aria-label="Dieses Gespräch">
+    <h4>Dieses Gespräch</h4>
+    <p>Dieses Gespräch gehört zu einem Projekt mit eigenem Gedächtnis. Das Lernen daraus lässt sich hier nicht
+      umschalten.</p>
+  </section>;
   return <section aria-label="Dieses Gespräch">
     <h4>Dieses Gespräch</h4>
     <p>{remembered === null ? "Es ist unbekannt, ob dieses Gespräch vom Lernen und vom Gedächtnis erfasst wird."
@@ -762,8 +773,21 @@ function Conversation({ view, disabled, onAsk }: AskProps & { view: View }) {
   </section>;
 }
 
-function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
+/** The conversation on display. After a switch the history is missing for a moment. */
+function conversation(state: SlotProps["state"]): string | null {
+  return state.threads ? state.threads.current : state.history?.thread ?? null;
+}
+
+/** The last answer stays after a change of the conversation. It then counts as missing. */
+function answered(state: SlotProps["state"]): unknown {
   const data = state.domains?.learning_control;
+  const other = typeof data === "object" && data !== null
+    && (data as { thread?: unknown }).thread !== conversation(state);
+  return other ? undefined : data;
+}
+
+function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
+  const data = answered(state);
   const answer = useMemo(() => readLearning(data), [data]);
   const fresh = useFresh(data, answer && "valid_ms" in answer ? answer.valid_ms : undefined);
   // The last view stays behind every later answer.
@@ -1074,9 +1098,10 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   return <>{closed === data ? behind() : body(answer)}</>;
 }
 
-// Nothing learned about one assistant is ever shown for another one.
+// Nothing learned about one assistant is ever shown for another one, and no
+// kept view, review or result moves to another conversation.
 function LearningControl(props: SlotProps): JSX.Element {
-  return <Panel key={props.session.selection} {...props} />;
+  return <Panel key={JSON.stringify([props.session.selection, conversation(props.state)])} {...props} />;
 }
 
 export const learningControl: Slot = { section: { label: "Was die UIA gelernt hat", View: LearningControl } };

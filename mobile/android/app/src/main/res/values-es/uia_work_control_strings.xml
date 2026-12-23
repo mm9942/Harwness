@@ -60,4 +60,6 @@
     <string name="uia_work_control_denied">Este dispositivo no puede ver ni cambiar tareas o la UIA está en pausa.</string>
     <string name="uia_work_control_unsupported">El coordinador no ofrece esto a este dispositivo.</string>
     <string name="uia_work_control_open_short">Solicitud abierta</string>
+    <string name="uia_work_control_project">Estás en un proyecto con memoria propia. No se pueden iniciar tareas a partir de sus mensajes. Usa otra conversación para eso.</string>
+    <string name="uia_work_control_named_refused">No se inició ninguna tarea, tampoco en la conversación principal. El servidor no aceptó una tarea desde esta conversación. Puede ser una versión anterior, o la conversación está archivada.</string>
 </resources>

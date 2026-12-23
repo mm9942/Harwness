@@ -1,8 +1,8 @@
 //! Starting, stopping, pausing, resuming and instructing a job. The owner
 //! previews a change and confirms it. It is sent once, and afterwards only its
 //! receipt is read. The app names a job by its opaque selector and a message
-//! by the selector of the visible page. It never supplies a digest, a revision
-//! or a review token.
+//! by the selector of the visible page, or in a named conversation by its
+//! commit time. It never supplies a digest, a revision or a review token.
 
 use super::super::MobilePersonalUiaSettingsStatus as Status;
 use super::{MobilePersonalUiaVisit, MobilePersonalUiaWorkKind, MobilePersonalUiaWorkState};
@@ -15,13 +15,13 @@ use {
         valid_interval,
     },
     harw_protocol::uia::{
-        ASSISTANT_WORK_INSTRUCTION_BYTES, AssistantCapability, AssistantHistoryRole,
-        AssistantInstanceKey, AssistantPermissionsRequest, AssistantWorkChange,
-        AssistantWorkControlAction, AssistantWorkControlReply, AssistantWorkControlRequest,
-        AssistantWorkControlResult, AssistantWorkControlTarget, AssistantWorkOperation,
-        AssistantWorkOutcome, AssistantWorkReceipt, AssistantWorkRights,
+        ASSISTANT_WORK_INSTRUCTION_BYTES, AssistantCapability, AssistantHistoryMessage,
+        AssistantHistoryRole, AssistantInstanceKey, AssistantPermissionsRequest, AssistantThreadId,
+        AssistantWorkChange, AssistantWorkControlAction, AssistantWorkControlReply,
+        AssistantWorkControlRequest, AssistantWorkControlResult, AssistantWorkControlTarget,
+        AssistantWorkOperation, AssistantWorkOutcome, AssistantWorkReceipt, AssistantWorkRights,
     },
-    harw_types::{ContentDigest, ItemId, SessionId},
+    harw_types::{ContentDigest, ItemId, SessionId, ThreadId},
     jiff::Timestamp,
     std::{
         num::NonZeroU64,
@@ -110,8 +110,14 @@ pub enum MobileWorkControlCommand {
     Load,
     /// `work` is the selector of a row of the work list.
     Open { work: String },
-    /// `message` is the note selector of an own message on the visible page.
-    Start { message: String },
+    /// `message` is the note selector of an own message on the visible page,
+    /// or its commit time in a named conversation. `thread` is the shown
+    /// conversation. None is the main one.
+    Start {
+        message: String,
+        #[uniffi(default = None)]
+        thread: Option<String>,
+    },
     /// `text` belongs to a start or an instruction. `workspace` is a position
     /// on the page before and belongs only to a start.
     Preview {
@@ -295,6 +301,8 @@ enum Bound {
     Message {
         source: ItemId,
         digest: ContentDigest,
+        /// The conversation of the message. None is the main one.
+        thread: Option<String>,
         workspaces: Vec<String>,
     },
     Reviewed {
@@ -319,6 +327,7 @@ impl Bound {
                 Self::Message {
                     source,
                     digest,
+                    thread,
                     workspaces,
                 },
                 Step::Start,
@@ -327,7 +336,7 @@ impl Bound {
             ) => AssistantWorkChange::Admit {
                 source,
                 source_digest: digest,
-                thread: None,
+                thread,
                 objective,
                 workspace: Some(workspaces.into_iter().nth(usize::try_from(index).ok()?)?),
             },
@@ -379,18 +388,72 @@ fn refused(status: Status, writing: bool) -> Status {
     }
 }
 
+/// The message a start comes from, with its conversation.
+#[cfg(feature = "onion")]
+struct OwnMessage {
+    source: ItemId,
+    text: String,
+    thread: Option<String>,
+}
+
+/// The conversation of a start, which must be the shown one. An isolated
+/// project starts no work, and no failure falls back to the main conversation.
+#[cfg(feature = "onion")]
+fn starting_thread(
+    shown: Option<&ThreadId>,
+    asked: Option<&str>,
+) -> Result<Option<String>, Status> {
+    if shown.map(ThreadId::as_str) != asked {
+        return Err(Status::RefreshRequired);
+    }
+    let Some(id) = asked else {
+        return Ok(None);
+    };
+    let thread = AssistantThreadId::parse(id).map_err(|_| Status::Denied)?;
+    if thread.project_part().is_some() {
+        return Err(Status::Denied);
+    }
+    Ok(Some(id.to_owned()))
+}
+
+/// The only own message with exactly this commit time, in the text form of
+/// the visible page. A reply with the same time does not hide it.
+#[cfg(feature = "onion")]
+fn own_at<'a>(
+    messages: &'a [AssistantHistoryMessage],
+    times: Option<&[Timestamp]>,
+    message: &str,
+) -> Option<&'a str> {
+    let times = times.filter(|times| times.len() == messages.len())?;
+    let mut matching = messages.iter().zip(times).filter(|(row, time)| {
+        row.role == AssistantHistoryRole::User && time.to_string() == message
+    });
+    let (row, _) = matching.next()?;
+    matching.next().is_none().then(|| row.id.as_str())
+}
+
 /// The only message a start can come from: own, complete and on display.
 #[cfg(feature = "onion")]
-fn own_message(page: &VisibleNotes, selector: &str) -> Option<(ItemId, String)> {
-    let item = page.item(selector)?;
+fn own_message(page: &VisibleNotes, selector: &str, thread: Option<String>) -> Option<OwnMessage> {
+    let item = if page.thread.is_none() {
+        page.item(selector)
+    } else {
+        // A message of a named conversation has no selector.
+        own_at(&page.page.messages, page.recorded_at.as_deref(), selector)
+    }?;
     let mut matching = page
         .page
         .messages
         .iter()
         .filter(|row| row.id.as_str() == item);
     let row = matching.next()?;
-    (matching.next().is_none() && row.role == AssistantHistoryRole::User && !row.truncated)
-        .then(|| (row.id.clone(), row.text.clone()))
+    (matching.next().is_none() && row.role == AssistantHistoryRole::User && !row.truncated).then(
+        || OwnMessage {
+            source: row.id.clone(),
+            text: row.text.clone(),
+            thread,
+        },
+    )
 }
 
 #[cfg(feature = "onion")]
@@ -474,7 +537,7 @@ impl MobilePersonalUiaVisit {
         match command {
             MobileWorkControlCommand::Load => self.look_at_work(None, None).await,
             MobileWorkControlCommand::Open { work } => self.look_at_work(Some(work), None).await,
-            MobileWorkControlCommand::Start { message } => {
+            MobileWorkControlCommand::Start { message, thread } => {
                 // Only a weak reference may outlive this block, or leaving the
                 // page would go unnoticed.
                 let own = {
@@ -484,7 +547,9 @@ impl MobilePersonalUiaVisit {
                         .ok()
                         .and_then(|page| page.clone())
                         .ok_or(Status::RefreshRequired)?;
-                    let own = own_message(&visible, &message).ok_or(Status::RefreshRequired)?;
+                    let thread = starting_thread(visible.thread.as_ref(), thread.as_deref())?;
+                    let own =
+                        own_message(&visible, &message, thread).ok_or(Status::RefreshRequired)?;
                     (Arc::downgrade(&visible), own)
                 };
                 self.look_at_work(None, Some(own)).await
@@ -508,7 +573,7 @@ impl MobilePersonalUiaVisit {
     async fn look_at_work(
         &self,
         work: Option<String>,
-        message: Option<(Weak<VisibleNotes>, (ItemId, String))>,
+        message: Option<(Weak<VisibleNotes>, OwnMessage)>,
     ) -> Result<MobileWorkControlPage, Status> {
         let started = Instant::now();
         let lane = if work.is_none() && message.is_none() {
@@ -530,8 +595,7 @@ impl MobilePersonalUiaVisit {
             reply.rights,
             message.map(|(_, message)| message),
         )?;
-        let valid_for_millis =
-            valid_interval(reply.checked_at, reply.expires_at).min(LEASE_MILLIS);
+        let valid_for_millis = valid_interval(reply.checked_at, reply.expires_at).min(LEASE_MILLIS);
         if Instant::now() >= started + Duration::from_millis(valid_for_millis)
             || !self.reader.current()
         {
@@ -715,7 +779,7 @@ impl MobilePersonalUiaVisit {
 fn opened(
     result: AssistantWorkControlResult,
     rights: AssistantWorkRights,
-    message: Option<(ItemId, String)>,
+    message: Option<OwnMessage>,
 ) -> Result<(MobileWorkControlResult, Option<Bound>), Status> {
     Ok(match (result, message) {
         (
@@ -736,7 +800,11 @@ fn opened(
                 target: None,
                 workspaces,
             },
-            Some((source, text)),
+            Some(OwnMessage {
+                source,
+                text,
+                thread,
+            }),
         ) => {
             if !rights.admit {
                 return Ok((MobileWorkControlResult::Protected, None));
@@ -750,6 +818,7 @@ fn opened(
             let next = (!workspaces.is_empty()).then_some(Bound::Message {
                 source,
                 digest,
+                thread,
                 workspaces,
             });
             (shown, next)
@@ -857,6 +926,8 @@ mod tests {
     use super::*;
     use harw_protocol::uia::{AssistantWorkKind, AssistantWorkState};
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     const ALL: AssistantWorkRights = AssistantWorkRights {
         admit: true,
         cancel: true,
@@ -878,11 +949,21 @@ mod tests {
         }
     }
 
-    fn message() -> Bound {
+    fn message(thread: Option<&str>) -> Bound {
         Bound::Message {
             source: ItemId("personal-1".into()),
             digest: ContentDigest::of(b"Compare the offers"),
+            thread: thread.map(str::to_owned),
             workspaces: vec!["notes".into()],
+        }
+    }
+
+    fn row(id: &str, role: AssistantHistoryRole) -> AssistantHistoryMessage {
+        AssistantHistoryMessage {
+            id: ItemId(id.into()),
+            role,
+            text: "text".into(),
+            truncated: false,
         }
     }
 
@@ -910,7 +991,11 @@ mod tests {
         };
         assert!(matches!(
             build(Step::Stop, None),
-            Some(AssistantWorkChange::Cancel { expected: 4, lease_epoch: 2, .. })
+            Some(AssistantWorkChange::Cancel {
+                expected: 4,
+                lease_epoch: 2,
+                ..
+            })
         ));
         assert!(matches!(
             build(Step::Pause, None),
@@ -925,7 +1010,7 @@ mod tests {
     #[test]
     fn new_work_needs_a_task_and_an_offered_workspace() {
         let build = |text: Option<&str>, workspace| {
-            message().change(
+            message(None).change(
                 MobileWorkControlOperation::Start,
                 text.map(str::to_owned),
                 workspace,
@@ -947,6 +1032,63 @@ mod tests {
     }
 
     #[test]
+    fn a_start_names_the_conversation_of_its_message() {
+        for named in [None, Some("thread-1")] {
+            let change = message(named).change(
+                MobileWorkControlOperation::Start,
+                Some("Compare two offers".into()),
+                Some(0),
+            );
+            assert!(matches!(
+                change,
+                Some(AssistantWorkChange::Admit { thread, .. }) if thread.as_deref() == named
+            ));
+        }
+    }
+
+    #[test]
+    fn a_start_never_leaves_the_shown_conversation() -> TestResult {
+        let shown = ThreadId::try_from_str("thread-1")?;
+        assert_eq!(starting_thread(None, None), Ok(None));
+        assert_eq!(
+            starting_thread(Some(&shown), Some("thread-1")),
+            Ok(Some("thread-1".to_owned()))
+        );
+        for (shown, asked) in [
+            (None, Some("thread-1")),
+            (Some(&shown), None),
+            (Some(&shown), Some("thread-2")),
+        ] {
+            assert_eq!(starting_thread(shown, asked), Err(Status::RefreshRequired));
+        }
+        let id = format!("project-{}", "ab".repeat(32));
+        let project = ThreadId::try_from_str(&id)?;
+        assert_eq!(
+            starting_thread(Some(&project), Some(id.as_str())),
+            Err(Status::Denied)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_commit_time_names_at_most_one_own_message() -> TestResult {
+        use AssistantHistoryRole::{Assistant, User};
+        let first: Timestamp = "2026-01-02T09:00:00Z".parse()?;
+        let second: Timestamp = "2026-01-02T09:00:00.5Z".parse()?;
+        let name = second.to_string();
+        let rows = [row("item-1", User), row("reply-1", Assistant)];
+        for times in [[second, first], [second, second]] {
+            assert_eq!(own_at(&rows, Some(&times), &name), Some("item-1"));
+        }
+        assert_eq!(own_at(&rows, Some(&[first, second]), &name), None);
+        assert_eq!(own_at(&rows, Some(&[second]), &name), None);
+        assert_eq!(own_at(&rows, None, &name), None);
+        let twice = [row("item-1", User), row("item-2", User)];
+        assert_eq!(own_at(&twice, Some(&[second, second]), &name), None);
+        Ok(())
+    }
+
+    #[test]
     fn a_refused_right_hides_the_change() {
         let shown = job(target(), ALL);
         assert!(shown.can_stop && shown.can_pause);
@@ -958,22 +1100,30 @@ mod tests {
             target: None,
             workspaces: vec!["notes".into()],
         };
-        let own = || Some((ItemId("personal-1".into()), "Compare".to_owned()));
+        let own = |text: &str| {
+            Some(OwnMessage {
+                source: ItemId("personal-1".into()),
+                text: text.to_owned(),
+                thread: Some("thread-1".into()),
+            })
+        };
         assert!(matches!(
-            opened(view(), AssistantWorkRights::default(), own()),
+            opened(view(), AssistantWorkRights::default(), own("Compare")),
             Ok((MobileWorkControlResult::Protected, None))
         ));
         assert!(matches!(
-            opened(view(), ALL, own()),
-            Ok((MobileWorkControlResult::Start { task: Some(_), .. }, Some(Bound::Message { .. })))
+            opened(view(), ALL, own("Compare")),
+            Ok((
+                MobileWorkControlResult::Start { task: Some(_), .. },
+                Some(Bound::Message { thread: Some(thread), .. }),
+            )) if thread == "thread-1"
         ));
         assert!(matches!(
             opened(view(), ALL, None),
             Ok((MobileWorkControlResult::Rights, None))
         ));
-        let long = Some((ItemId("personal-1".into()), "a".repeat(5_000)));
         assert!(matches!(
-            opened(view(), ALL, long),
+            opened(view(), ALL, own(&"a".repeat(5_000))),
             Ok((MobileWorkControlResult::Start { task: None, .. }, _))
         ));
     }

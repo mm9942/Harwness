@@ -192,6 +192,28 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_task_keeps_its_conversation() {
+        let mut input = start("");
+        if let AssistantWorkChange::Admit { thread, .. } = &mut input.change {
+            *thread = Some("house".into());
+        }
+        assert!(matches!(
+            input.finish("Compare only two offers"),
+            Ok(Command::Domain(Domain::WorkControl(Action::Preview {
+                change: AssistantWorkChange::Admit { thread: Some(thread), .. },
+                ..
+            }))) if thread == "house"
+        ));
+        assert!(matches!(
+            start("").finish("Compare only two offers"),
+            Ok(Command::Domain(Domain::WorkControl(Action::Preview {
+                change: AssistantWorkChange::Admit { thread: None, .. },
+                ..
+            })))
+        ));
+    }
+
+    #[test]
     fn a_change_without_a_text_has_no_input() {
         let stop = TextInput {
             change: AssistantWorkChange::Cancel {

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type JSX } from "react";
 
+import { isProjectThread } from "@/lib/assistant";
 import type { MessageProps, Slot, SlotProps } from "./slot";
 
 // Starting, stopping, pausing, resuming and instructing a job. Titles, tasks
@@ -41,7 +42,10 @@ type Answer =
   | Receipt
   | { status: "rights"; rights: Rights; unsettled: boolean }
   | { status: "no_receipt"; rights: Rights }
-  | { status: "uncertain" | "busy" | "conflict" | "protected" | "changed" | "unavailable" | "settled" | "too_long" };
+  | {
+    status: "uncertain" | "busy" | "conflict" | "protected" | "changed" | "unavailable" | "settled" | "too_long"
+      | "project" | "thread_refused";
+  };
 
 const TEXT_BYTES = 4096;
 /** Growing pauses while a change is only requested. Later the person asks. */
@@ -87,7 +91,16 @@ const statuses = {
   settled: "Es gibt keine offene Anfrage.",
   too_long: "Diese Nachricht ist zu lang, um daraus einen Auftrag zu starten.",
   no_receipt: "Der Host hat keinen Beleg zu dieser Anfrage. Es wurde nichts getan.",
+  project: "Aus dem Gespräch eines Projekts mit eigenem Gedächtnis lässt sich kein Auftrag starten. Öffne dafür ein "
+    + "anderes Gespräch.",
+  thread_refused: "Es wurde nichts gestartet, auch nicht im Hauptgespräch. Der Host hat keinen Auftrag aus diesem "
+    + "Gespräch angenommen. Vielleicht ist er dafür zu alt, oder das Gespräch, der Arbeitsbereich oder die Prüfung hat "
+    + "sich geändert.",
 };
+// These belong to the assistant. Every other answer belongs to its conversation.
+const common: readonly string[] = [
+  "jobs", "job", "receipt", "rights", "uncertain", "busy", "no_receipt", "settled",
+];
 const kinds: Record<string, string> = { cycle: "Arbeitszyklus", job: "Hintergrundauftrag" };
 const states: Record<string, string> = {
   scheduled: "Geplant", pending: "Vorgemerkt", ready: "Bereit", running: "Läuft",
@@ -191,6 +204,8 @@ export function readWorkControl(data: unknown): Answer | undefined {
       case "unavailable":
       case "settled":
       case "too_long":
+      case "project":
+      case "thread_refused":
         return { status: answer.status };
       case "no_receipt": return { status: "no_receipt", rights: readRights(answer.rights) };
       case "rights":
@@ -236,9 +251,18 @@ export function readWorkControl(data: unknown): Answer | undefined {
   }
 }
 
+/** The conversation on display. After a switch the history is missing for a moment. */
+function conversation(state: SlotProps["state"]): string | null {
+  return state.threads ? state.threads.current : state.history?.thread ?? null;
+}
+
 function useAnswer(state: SlotProps["state"]): { data: unknown; answer: Answer | undefined } {
   const data = state.domains?.work_control;
   const answer = useMemo(() => readWorkControl(data), [data]);
+  // The last answer stays after a change of the conversation. A preview or a
+  // refusal of the former one then counts as missing.
+  if (answer && !common.includes(answer.status)
+    && (data as { thread?: unknown }).thread !== conversation(state)) return { data: undefined, answer: undefined };
   return { data, answer };
 }
 
@@ -385,11 +409,32 @@ function Look({ wait, run }: { wait: boolean; run: SlotProps["run"] }) {
   return <button disabled={wait} onClick={() => send(run, { op: "receipt" })}>Anfrage prüfen</button>;
 }
 
-function List({ jobs, wait, run }: { jobs: Jobs; wait: boolean; run: SlotProps["run"] }) {
+/** How new work starts here. The chat offers it only at messages of the main conversation. */
+function Begin({ session, state, busy, run }: SlotProps) {
+  const current = conversation(state);
+  if (current === null) return <p>Einen Auftrag startest du an einer deiner Nachrichten im Chat.</p>;
+  if (isProjectThread(current)) return <p>{statuses.project}</p>;
+  const history = state.history?.thread === current ? state.history : undefined;
+  const own = (history?.messages ?? [])
+    .filter(message => message.role === "user" && !message.truncated && message.more === null).reverse();
+  return <>
+    <p>Um aus diesem Gespräch einen Auftrag zu starten, wähle hier eine deiner Nachrichten. Gezeigt werden nur
+      vollständige Nachrichten, die im Chat geladen sind.</p>
+    {(!history || own.length === 0) && <p>Im Chat ist keine vollständige eigene Nachricht geladen.</p>}
+    {history && own.map(message => <article key={message.id}>
+      <p className="harw-data-block-text"><bdi>{message.text}</bdi></p>
+      <button disabled={busy || session.pending}
+        onClick={() => send(run, { op: "start", head: history.head, message: message.id })}>Auftrag starten</button>
+    </article>)}
+  </>;
+}
+
+function List({ jobs, ...props }: SlotProps & { jobs: Jobs }) {
+  const { busy: wait, run } = props;
   const controls = jobs.rights.cancel || jobs.rights.steer;
   return <>
     {jobs.unsettled && <><p role="status">Deine letzte Anfrage ist noch nicht bestätigt.</p><Look wait={wait} run={run} /></>}
-    {jobs.rights.admit && <p>Einen Auftrag startest du an einer deiner Nachrichten im Chat.</p>}
+    {jobs.rights.admit && <Begin {...props} />}
     {!jobs.listed && <p role="status">Die Liste der Aufträge ist gerade nicht verfügbar.</p>}
     {jobs.partial && <p role="status">Diese Liste ist unvollständig.</p>}
     {controls && jobs.listed && !jobs.partial && jobs.rows.length === 0 && <p>Keine laufenden oder wartenden Aufträge</p>}
@@ -403,18 +448,20 @@ function List({ jobs, wait, run }: { jobs: Jobs; wait: boolean; run: SlotProps["
 }
 
 /** The current answer. A change needs its own preview, so an old view stays harmless. */
-function Current({ state, busy, run }: SlotProps): JSX.Element | null {
+function Current(props: SlotProps): JSX.Element | null {
+  const { state, busy, run } = props;
   const { data, answer } = useAnswer(state);
   const expired = useExpired(data, answer && "valid_ms" in answer ? answer.valid_ms : undefined);
   // The text inputs belong to exactly one answer.
   const [version, setVersion] = useState({ data, count: 0 });
   if (version.data !== data) setVersion({ data, count: version.count + 1 });
+  if (data === undefined) return null;
   if (!answer) return <p role="status">Die Antwort konnte nicht gelesen werden.</p>;
   switch (answer.status) {
     case "rights": return answer.unsettled
       ? <><p role="status">Deine letzte Anfrage ist noch nicht bestätigt.</p><Look wait={busy} run={run} /></> : null;
     case "jobs": return expired ? <p role="status">Die Ansicht ist nicht mehr aktuell.</p>
-      : <List jobs={answer} wait={busy} run={run} />;
+      : <List {...props} jobs={answer} />;
     case "job": return <>
       <h4><Name job={answer.job} /></h4>
       <p>{word(states, answer.job.state)} · Revision {answer.job.revision}</p>
@@ -431,7 +478,7 @@ function Current({ state, busy, run }: SlotProps): JSX.Element | null {
 
 function WorkControl(props: SlotProps): JSX.Element {
   const { state, busy, run } = props;
-  const data = state.domains?.work_control;
+  const { data } = useAnswer(state);
   const load = <div className="assistant-bar">
     <button disabled={busy} onClick={() => send(run, { op: "list" })}>Laufende und wartende Aufträge</button>
   </div>;

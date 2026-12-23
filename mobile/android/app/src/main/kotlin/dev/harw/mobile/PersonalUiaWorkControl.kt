@@ -208,8 +208,9 @@ private class ControlPage(
     }
 }
 
-/** With `message` it starts a job from this own message, otherwise it shows the jobs. */
-private class ControlWindow(val message: String?) {
+/** With `message` it starts a job from this own message, otherwise it shows the
+ * jobs. `thread` is the conversation of the message. Null is the main one. */
+private class ControlWindow(val message: String?, val thread: String?) {
     var list by mutableStateOf<PersonalUiaWorkPresence?>(null)
     var page by mutableStateOf<ControlPage?>(null)
     var filter by mutableStateOf(WorkFilter.RUNNING)
@@ -245,11 +246,16 @@ private class ControlSession(
     var active by mutableStateOf<ControlWindow?>(null)
         private set
 
-    fun open(message: String?): ControlWindow? {
+    fun open(message: String?, thread: String? = null): ControlWindow? {
         if (!latest().idle() || !latest().current() || active != null) return null
+        val window = ControlWindow(message, thread)
+        if (!here(window)) return null
         latest().onProtect()
-        return ControlWindow(message).also { active = it }
+        return window.also { active = it }
     }
+
+    /** A message belongs to its conversation. The jobs belong to every one. */
+    private fun here(window: ControlWindow) = window.message == null || access.thread == window.thread
 
     fun close() {
         val window = active ?: return
@@ -258,7 +264,7 @@ private class ControlSession(
     }
 
     private fun ready(window: ControlWindow) =
-        active === window && window.running == null && latest().current() && latest().idle()
+        active === window && window.running == null && here(window) && latest().current() && latest().idle()
 
     private fun perform(window: ControlWindow, @StringRes failure: Int?, work: suspend CoroutineScope.() -> Unit) {
         window.notice = null
@@ -325,13 +331,13 @@ private class ControlSession(
                     entry, ControlCommand.Preview(operation, text, workspace?.toUInt()), review,
                 )
                 val again = reply?.takeIf { it.status == Status.BUSY }?.review
-                if (again != null && active === window && latest().current()) {
+                if (again != null && active === window && here(window) && latest().current()) {
                     // The host allows the same preview again.
                     window.page = ControlPage(page.result, again, null, page.started, page.validFor)
                     window.notice = R.string.uia_work_control_busy
                     return@perform
                 }
-                take(window, reply, started, R.string.uia_work_control_protected)
+                take(window, reply, started, workRefusal(operation, window.thread))
             } finally {
                 review.close()
             }
@@ -366,7 +372,7 @@ private class ControlSession(
                         if (confirmedWork === sent) follow(null)
                         window.notice = when (result) {
                             ControlResult.Conflict -> R.string.uia_work_control_conflict
-                            ControlResult.Protected -> R.string.uia_work_control_protected
+                            ControlResult.Protected -> workRefusal(shown.operation, window.thread)
                             else -> R.string.uia_work_control_not_sent
                         }
                     }
@@ -394,8 +400,10 @@ private class ControlSession(
             reply?.review?.close()
             reply?.request?.close()
         }
-        if (active !== window || !latest().current()) {
+        if (active !== window || !here(window) || !latest().current()) {
             page?.close()
+            // The answer belongs to a conversation that is no longer shown.
+            if (active === window && !here(window)) close()
             return null
         }
         when (val status = reply?.status ?: Status.UNAVAILABLE) {
@@ -447,16 +455,34 @@ private fun rememberControlSession(props: PersonalUiaSlotProps): ControlSession 
     return session
 }
 
+/** What names an own message for a start. In a named conversation this is its
+ * commit time. Null if no job can start from it, as always in a project. */
+internal fun workStartSelector(row: PersonalUiaHistoryRow, thread: String?): String? {
+    if (isPersonalUiaProjectThread(thread)) return null
+    if (thread == null) return row.noteSelector()
+    val message = row.section.message
+    if (row.expired || row.failed || row.section.number != 1 || message.truncated ||
+        message.continuation != null || message.text.isBlank()) return null
+    return row.recordedAt
+}
+
+/** An older server refuses every start from a named conversation. */
+@StringRes
+internal fun workRefusal(operation: ControlOperation, thread: String?): Int =
+    if (operation == ControlOperation.START && thread != null) R.string.uia_work_control_named_refused
+    else R.string.uia_work_control_protected
+
 /** Below a complete own message, only after the host has reported the right. */
 @Composable
 private fun WorkControlFromMessage(props: PersonalUiaSlotProps, row: PersonalUiaHistoryRow) {
     if (row.role != MobilePersonalUiaMessageRole.USER) return
-    val selector = row.noteSelector() ?: return
+    val thread = props.access.thread
+    val selector = workStartSelector(row, thread) ?: return
     val state = props.access.workControlState
     val session = rememberControlSession(props)
     if (session.active == null && (state.unsupported || state.rights?.start != true)) return
     TextButton(enabled = props.idle() && session.active == null, onClick = {
-        session.open(selector)?.let { session.look(it, ControlCommand.Start(selector)) }
+        session.open(selector, thread)?.let { session.look(it, ControlCommand.Start(selector, thread)) }
     }) { Text(stringResource(R.string.uia_work_control_start_message)) }
     session.active?.let { WorkControlDialog(props, session, it) }
 }
@@ -524,7 +550,7 @@ private fun WorkControlDialog(props: PersonalUiaSlotProps, session: ControlSessi
     fun reload() {
         val message = window.message
         when {
-            message != null -> session.look(window, ControlCommand.Start(message))
+            message != null -> session.look(window, ControlCommand.Start(message, window.thread))
             else -> session.list(window)
         }
     }
@@ -590,7 +616,12 @@ private fun WorkControlDialog(props: PersonalUiaSlotProps, session: ControlSessi
                 }
                 window.list?.takeIf { page == null && it.remaining(SystemClock.elapsedRealtime()) > 0L }?.let { list ->
                     ControlJobs(
-                        list.reply, enabled, canStart = props.access.workControlState.rights?.start == true,
+                        list.reply, enabled,
+                        startHint = when {
+                            props.access.workControlState.rights?.start != true -> null
+                            isPersonalUiaProjectThread(props.access.thread) -> R.string.uia_work_control_project
+                            else -> R.string.uia_work_control_start_hint
+                        },
                         onOpen = { session.look(window, ControlCommand.Open(it)) },
                         onOlder = { session.list(window, after = it) },
                     )
@@ -636,7 +667,7 @@ private fun WorkControlDialog(props: PersonalUiaSlotProps, session: ControlSessi
 
 @Composable
 private fun ControlJobs(
-    page: MobilePersonalUiaWorkList, enabled: Boolean, canStart: Boolean,
+    page: MobilePersonalUiaWorkList, enabled: Boolean, @StringRes startHint: Int?,
     onOpen: (String) -> Unit, onOlder: (String) -> Unit,
 ) {
     val rows = page.rows.filter { it.kind == WorkKind.JOB || it.kind == WorkKind.CYCLE }
@@ -656,7 +687,7 @@ private fun ControlJobs(
             Text(stringResource(R.string.uia_work_list_older))
         }
     }
-    if (canStart) Text(stringResource(R.string.uia_work_control_start_hint))
+    startHint?.let { Text(stringResource(it)) }
 }
 
 @Composable

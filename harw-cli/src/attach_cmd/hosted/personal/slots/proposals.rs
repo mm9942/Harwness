@@ -764,10 +764,9 @@ impl Chat {
                 watches::title(language),
                 Domain::Watches(watches::Action::Open),
             )),
-            // That view changes only the main conversation.
             Body::LearningWish {
                 wish: Wish::SkipConversation {},
-            } if self.thread().is_none() && self.offers(&super::learning_control::SLOT) => Some((
+            } if self.offers(&super::learning_control::SLOT) => Some((
                 learning_control::title(language),
                 Domain::LearningControl(learning_control::Action::Open),
             )),

@@ -189,4 +189,7 @@
     <string name="uia_learning_control_refused_source_excluded">Le serveur a refusé : la conversation à l’origine de cette leçon est exclue ou son état est inconnu.</string>
     <string name="uia_learning_control_refused_no_destination">Le serveur a refusé : cette UIA ne peut pas écrire de leçons dans cet espace partagé pour le moment.</string>
     <string name="uia_learning_control_refused_destination_changed">Le serveur a refusé : l’espace partagé, ses lecteurs ou la copie ont peut-être changé. Consultez l’état actuel et vérifiez à nouveau.</string>
+    <string name="uia_learning_control_conversation_project">Cette conversation appartient à un projet avec sa propre mémoire et suit les règles de ce projet. Elle ne peut être ni incluse ni exclue ici.</string>
+    <string name="uia_learning_control_named_unknown">Un serveur plus ancien ne connaît ce choix que pour la conversation principale.</string>
+    <string name="uia_learning_control_named_refused">Rien n’a été modifié, pas non plus dans la conversation principale. Le serveur ne propose pas ce choix pour cette conversation. Sa version est peut-être plus ancienne.</string>
 </resources>

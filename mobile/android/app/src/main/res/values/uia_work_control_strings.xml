@@ -60,4 +60,6 @@
     <string name="uia_work_control_denied">This device may not view or change jobs, or the UIA is paused.</string>
     <string name="uia_work_control_unsupported">The coordinator does not offer this to this device.</string>
     <string name="uia_work_control_open_short">Request open</string>
+    <string name="uia_work_control_project">You are in a project with its own memory. Jobs cannot be started from its messages. Use another conversation for that.</string>
+    <string name="uia_work_control_named_refused">No job was started, not in the main conversation either. The server did not accept a job from this conversation. It may be an older version, or the conversation is archived.</string>
 </resources>

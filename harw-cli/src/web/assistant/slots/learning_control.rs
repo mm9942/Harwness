@@ -21,7 +21,8 @@ use harwness_sdk::{
     AssistantLearningDestination as Destination, AssistantLearningEvidence as Evidence,
     AssistantLearningMode as Mode, AssistantLearningNote as Note,
     AssistantLearningPolicy as Policy, AssistantLearningReader as Reader,
-    AssistantLearningSharedCopy as SharedCopy, AssistantLearningSlotRow as SlotRow, SdkError,
+    AssistantLearningRefusal as Refusal, AssistantLearningSharedCopy as SharedCopy,
+    AssistantLearningSlotRow as SlotRow, AssistantThreadId, SdkError,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,7 @@ use zeroize::Zeroizing;
 use super::super::{
     BrowserAccess, Capability, Failure, Result, Session, grant_deadline, pairing, token,
 };
-use super::{Handled, Slot};
+use super::{Handled, Slot, work_control};
 
 pub(super) const SLOT: Slot = Slot {
     available,
@@ -122,9 +123,9 @@ fn number(text: &str) -> Result<u64> {
 }
 
 /// What a browser may ask for at all. A new permission, automatic learning and
-/// a model are given only on the server, and only the canonical conversation
-/// can be switched here.
-fn supported(change: &Change) -> bool {
+/// a model are given only on the server. Only the conversation on display can
+/// be switched here, and never that of a project.
+fn supported(change: &Change, shown: Option<&AssistantThreadId>) -> bool {
     match change {
         Change::Configure {
             mode,
@@ -132,7 +133,9 @@ fn supported(change: &Change) -> bool {
             allow_remote_review,
             ..
         } => *mode == Mode::Propose && !allow_model && *allow_remote_review,
-        Change::Conversation { thread, .. } => thread.is_none(),
+        Change::Conversation { thread, .. } => {
+            thread.as_ref() == shown && !work_control::in_project(shown)
+        }
         Change::SetManual { .. }
         | Change::Pause {}
         | Change::Resume {}
@@ -173,7 +176,13 @@ fn run<'a>(
     access: &'a BrowserAccess,
     operation: Value,
 ) -> Handled<'a> {
-    Box::pin(visit(session, home, access, operation))
+    Box::pin(async move {
+        let thread = work_control::conversation(session)?;
+        let mut answer = visit(session, home, access, operation, thread.as_ref()).await?;
+        // The page never shows an answer in another conversation.
+        answer["thread"] = json!(thread);
+        Ok(answer)
+    })
 }
 
 async fn visit(
@@ -181,6 +190,7 @@ async fn visit(
     home: &Path,
     access: &BrowserAccess,
     operation: Value,
+    thread: Option<&AssistantThreadId>,
 ) -> Result<Value> {
     let operation = serde_json::from_value::<Operation>(operation).map_err(|_| Failure::Invalid)?;
     let grant = session
@@ -189,8 +199,13 @@ async fn visit(
         .ok_or(Failure::Unsupported)?
         .grant_revision;
     let (call, confirm) = match operation {
-        // The host answers only for the canonical conversation.
-        Operation::Show {} => (Call::Status { thread: None }, None),
+        // The browser never names the conversation of a read.
+        Operation::Show {} => {
+            let call = Call::Status {
+                thread: thread.cloned(),
+            };
+            (call, None)
+        }
         Operation::Activity { from } => (activity(from)?, None),
         Operation::Notes { from } => (notes(from)?, None),
         Operation::Sharing { from } => {
@@ -207,12 +222,17 @@ async fn visit(
             (call, None)
         }
         Operation::Apply { confirm } => (confirm.call()?, Some(confirm)),
-        Operation::Renew { confirm } => return renew(session, home, grant, &confirm),
+        Operation::Renew { confirm } => return renew(session, home, grant, &confirm, thread),
     };
     if let Call::Preview { change, .. } | Call::Apply { change, .. } = &call
-        && !supported(change)
+        && !supported(change, thread)
     {
-        return Err(Failure::Invalid);
+        // A confirmation of another conversation was not sent.
+        return Err(if confirm.is_some() {
+            Failure::Review
+        } else {
+            Failure::Invalid
+        });
     }
     if !valid(session, grant, &call)? {
         return Ok(json!({"status":"invalid"}));
@@ -270,7 +290,7 @@ async fn visit(
         }
     };
     match &reply.result {
-        Outcome::Status { .. } => view(session, &reply, start, false),
+        Outcome::Status { .. } => view(session, &reply, start, false, thread),
         Outcome::Activity { rows, next_offset } => {
             let left = lease(session, &reply, reply.expires_at, start)?;
             Ok(json!({
@@ -353,10 +373,29 @@ async fn visit(
                 "status":"shared", "withdrawn":withdrawn, "receipt":receipt, "replayed":replayed,
             }))
         }
-        Outcome::Refused { reason } => Ok(json!({"status":"refused", "reason":reason})),
+        Outcome::Refused { reason } => {
+            let sent = confirm.as_ref().map(|confirm| &confirm.change);
+            Ok(refused(*reason, previewed.as_ref().or(sent)))
+        }
         Outcome::Unchanged {} => Ok(json!({"status":"unchanged"})),
         Outcome::Protected {} => Ok(json!({"status":"protected"})),
-        Outcome::Conflict {} => Ok(reread(session, home, grant).await),
+        Outcome::Conflict {} => Ok(reread(session, home, grant, thread).await),
+    }
+}
+
+/// An older host knows only the switch of the main conversation.
+fn refused(reason: Refusal, change: Option<&Change>) -> Value {
+    let named = matches!(
+        change,
+        Some(Change::Conversation {
+            thread: Some(_),
+            ..
+        })
+    );
+    if named && reason == Refusal::NotSupported {
+        json!({"status":"thread_refused"})
+    } else {
+        json!({"status":"refused", "reason":reason})
     }
 }
 
@@ -443,25 +482,40 @@ fn valid(session: &Session, grant: NonZeroU64, call: &Call) -> Result<bool> {
 }
 
 /// The state is another one now. This only reads it once and sends no change.
-async fn reread(session: &Session, home: &Path, grant: NonZeroU64) -> Value {
+async fn reread(
+    session: &Session,
+    home: &Path,
+    grant: NonZeroU64,
+    thread: Option<&AssistantThreadId>,
+) -> Value {
     let start = Instant::now();
-    exchange(session, home, grant, Call::Status { thread: None })
+    let call = Call::Status {
+        thread: thread.cloned(),
+    };
+    exchange(session, home, grant, call)
         .await
         .ok()
-        .and_then(|reply| view(session, &reply, start, true).ok())
+        .and_then(|reply| view(session, &reply, start, true, thread).ok())
         .unwrap_or_else(|| json!({"status":"conflict"}))
 }
 
-fn view(session: &Session, reply: &Reply, start: Instant, conflict: bool) -> Result<Value> {
+fn view(
+    session: &Session,
+    reply: &Reply,
+    start: Instant,
+    conflict: bool,
+    thread: Option<&AssistantThreadId>,
+) -> Result<Value> {
     let left = lease(session, reply, reply.expires_at, start)?;
-    let mut shown = state(reply).ok_or(Failure::Changed)?;
+    let mut shown = state(reply, thread).ok_or(Failure::Changed)?;
     shown["valid_ms"] = json!(left.as_millis());
     shown["conflict"] = json!(conflict);
     Ok(shown)
 }
 
-/// The stored state. None for another result.
-fn state(reply: &Reply) -> Option<Value> {
+/// The stored state, with the choice of exactly this conversation. None for
+/// another result.
+fn state(reply: &Reply, thread: Option<&AssistantThreadId>) -> Option<Value> {
     let Outcome::Status {
         paused,
         fields,
@@ -473,13 +527,17 @@ fn state(reply: &Reply) -> Option<Value> {
     else {
         return None;
     };
+    let remembered = conversation
+        .as_ref()
+        .filter(|memory| memory.thread.as_ref() == thread)
+        .map(|memory| memory.remember);
     Some(json!({
         "status":"view", "writable":reply.writable,
         "generation":reply.generation.to_string(),
         "persona_revision":reply.persona_revision.to_string(),
         "checked_at":reply.checked_at.to_string(), "paused":paused, "pending":pending,
         // Null means unknown and never becomes a yes.
-        "remembered":conversation.as_ref().map(|memory| memory.remember),
+        "remembered":remembered,
         "fields":fields,
         "slots":slots.iter().map(|row| slot(row, reply.checked_at)).collect::<Vec<_>>(),
         "preferences":preferences.iter().map(preference).collect::<Vec<_>>(),
@@ -615,9 +673,18 @@ fn remaining(until: Timestamp, now: Timestamp) -> Option<Duration> {
 }
 
 /// Only for a change that needs a code. Any other one is simply sent again.
-fn renew(session: &Session, home: &Path, grant: NonZeroU64, confirm: &Confirm) -> Result<Value> {
-    if confirm.change.narrows() || !supported(&confirm.change) {
+fn renew(
+    session: &Session,
+    home: &Path,
+    grant: NonZeroU64,
+    confirm: &Confirm,
+    thread: Option<&AssistantThreadId>,
+) -> Result<Value> {
+    if confirm.change.narrows() {
         return Err(Failure::Invalid);
+    }
+    if !supported(&confirm.change, thread) {
+        return Err(Failure::Review);
     }
     if proof(session, grant, confirm)? != confirm.handle {
         return Err(Failure::Review);
@@ -629,10 +696,16 @@ fn renew(session: &Session, home: &Path, grant: NonZeroU64, confirm: &Confirm) -
     Ok(json!({"status":"renewed", "valid_ms":left.as_millis(), "confirm":confirm}))
 }
 
-/// Binds the confirmation to this login, selection, grant and the exact host
-/// preview with its request ID.
+/// Binds the confirmation to this login, selection, grant, conversation and
+/// the exact host preview with its request ID.
 fn proof(session: &Session, grant: NonZeroU64, confirm: &Confirm) -> Result<String> {
-    seal(&(&session.binding, &session.selected, grant), confirm)
+    let scope = (
+        &session.binding,
+        &session.selected,
+        grant,
+        session.chat.thread(),
+    );
+    seal(&scope, confirm)
 }
 
 fn seal(scope: &impl Serialize, confirm: &Confirm) -> Result<String> {
@@ -665,7 +738,7 @@ fn offer(session: &Session, home: &Path, confirm: &Confirm) -> Result<()> {
 }
 
 /// The kind of the change and its field only, never a value, a text or the
-/// name of a shared space.
+/// name of a shared space or a conversation.
 fn summary(instance: &str, confirm: &Confirm) -> String {
     let change = match &confirm.change {
         Change::Configure { slot, .. } => {
@@ -676,9 +749,14 @@ fn summary(instance: &str, confirm: &Confirm) -> String {
         Change::Correct { slot, .. } => {
             format!("Lernen: Wert korrigieren, {}", field_name(slot.field))
         }
-        Change::Conversation { remember: true, .. } => {
-            "Gespräch wieder für Lernen und Gedächtnis zulassen".into()
-        }
+        Change::Conversation {
+            thread: Some(_),
+            remember: true,
+        } => "Benanntes Gespräch wieder für Lernen und Gedächtnis zulassen".into(),
+        Change::Conversation {
+            thread: None,
+            remember: true,
+        } => "Gespräch wieder für Lernen und Gedächtnis zulassen".into(),
         Change::Share { .. } => "Lernen: Lehre teilen".into(),
         // These need no code and are never offered to the device.
         Change::SetManual { .. }
@@ -880,7 +958,7 @@ mod tests {
     #[test]
     fn a_browser_asks_for_no_new_permission_and_no_other_conversation() -> TestResult {
         for (change, _) in changes() {
-            assert!(supported(&serde_json::from_value(change)?));
+            assert!(supported(&serde_json::from_value(change)?, None));
         }
         for (member, wider) in [
             ("mode", json!("automatic")),
@@ -890,10 +968,79 @@ mod tests {
         ] {
             let mut change = configure();
             change[member] = wider;
-            assert!(!supported(&serde_json::from_value(change)?), "{member}");
+            assert!(
+                !supported(&serde_json::from_value(change)?, None),
+                "{member}"
+            );
         }
-        let other = json!({"kind":"conversation","thread":"thread-1","remember":false});
-        assert!(!supported(&serde_json::from_value(other)?));
+        // Only the switch of the conversation on display is accepted.
+        let project = format!("project-{}", "ab".repeat(32));
+        let switch = |thread: Option<&str>| {
+            serde_json::from_value::<Change>(match thread {
+                Some(thread) => json!({"kind":"conversation","thread":thread,"remember":false}),
+                None => json!({"kind":"conversation","remember":false}),
+            })
+        };
+        for (named, shown, accepted) in [
+            (None, None, true),
+            (Some("house"), Some("house"), true),
+            (Some("house"), None, false),
+            (None, Some("house"), false),
+            (Some("other"), Some("house"), false),
+            (Some(project.as_str()), Some(project.as_str()), false),
+            (None, Some(project.as_str()), false),
+        ] {
+            let shown = shown.map(AssistantThreadId::parse).transpose()?;
+            assert_eq!(supported(&switch(named)?, shown.as_ref()), accepted);
+        }
+        // Every other change belongs to the assistant.
+        let shown = AssistantThreadId::parse(&project)?;
+        assert!(supported(&Change::Pause {}, Some(&shown)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_host_refuses_a_named_conversation_with_its_own_status() -> TestResult {
+        let named: Change = serde_json::from_value(
+            json!({"kind":"conversation","thread":"house","remember":false}),
+        )?;
+        let main: Change = serde_json::from_value(json!({"kind":"conversation","remember":false}))?;
+        assert_eq!(
+            refused(Refusal::NotSupported, Some(&named)),
+            json!({"status":"thread_refused"})
+        );
+        for change in [Some(&main), None] {
+            assert_eq!(
+                refused(Refusal::NotSupported, change),
+                json!({"status":"refused", "reason":"not_supported"})
+            );
+        }
+        assert_eq!(
+            refused(Refusal::Paused, Some(&named)),
+            json!({"status":"refused", "reason":"paused"})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_choice_of_another_conversation_is_unknown() -> TestResult {
+        let shown = |memory: Value, thread: Option<&AssistantThreadId>| {
+            let reply = reply(json!({
+                "kind":"status", "paused":false, "pending":0, "fields":[], "slots":[],
+                "preferences":[], "conversation":memory,
+            }));
+            reply
+                .ok()
+                .and_then(|reply| state(&reply, thread))
+                .map(|state| state["remembered"].clone())
+        };
+        let house = AssistantThreadId::parse("house")?;
+        let named = json!({"thread":"house","remember":true});
+        let main = json!({"remember":true});
+        assert_eq!(shown(named.clone(), Some(&house)), Some(json!(true)));
+        assert_eq!(shown(main.clone(), None), Some(json!(true)));
+        assert_eq!(shown(named, None), Some(Value::Null));
+        assert_eq!(shown(main, Some(&house)), Some(Value::Null));
         Ok(())
     }
 
@@ -1013,6 +1160,10 @@ mod tests {
             assert!(!text.contains("Check") && !text.contains("team") && !text.contains("lesson"));
             assert_eq!(needed, !text.contains("weniger zulassen"), "{text}");
         }
+        let named = json!({"kind":"conversation","thread":"house-7","remember":true});
+        let confirm: Confirm = serde_json::from_value(confirm(named))?;
+        let text = summary("mira-1", &confirm);
+        assert!(text.contains("Benanntes Gespräch") && !text.contains("house-7"));
         Ok(())
     }
 
@@ -1119,15 +1270,15 @@ mod tests {
 
     #[test]
     fn unknown_stays_null() -> TestResult {
-        let shown = state(&reply(json!({
+        let answer = reply(json!({
             "kind":"status", "paused":false, "pending":0, "fields":[],
             "slots":[{"slot":style(), "mode":"manual", "incomplete":false}],
             "preferences":[{
                 "slot":style(), "value":"concise", "reference":"ef".repeat(32),
                 "explicit":false, "sensitivity":"unspecified",
             }],
-        }))?)
-        .ok_or("state")?;
+        }))?;
+        let shown = state(&answer, None).ok_or("state")?;
         assert_eq!(shown.get("remembered"), Some(&Value::Null));
         assert_eq!(shown["generation"], json!((u64::MAX - 1).to_string()));
         for member in ["policy", "last_check"] {
@@ -1138,7 +1289,7 @@ mod tests {
         for member in ["evidence", "valid_until"] {
             assert_eq!(learned.get(member), Some(&Value::Null));
         }
-        assert!(state(&reply(json!({"kind":"unchanged"}))?).is_none());
+        assert!(state(&reply(json!({"kind":"unchanged"}))?, None).is_none());
         let row: ActivityRow = serde_json::from_value(json!({
             "id":"ef".repeat(32), "slot":style(), "state":"running",
             "evidence":{"source":"owner_messages"}, "before":7, "after":7,

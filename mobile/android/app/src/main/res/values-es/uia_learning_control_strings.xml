@@ -189,4 +189,7 @@
     <string name="uia_learning_control_refused_source_excluded">El servidor lo ha rechazado: la conversación de la que procede esta lección está excluida o su estado es desconocido.</string>
     <string name="uia_learning_control_refused_no_destination">El servidor lo ha rechazado: esta UIA no puede escribir lecciones en ese espacio compartido ahora.</string>
     <string name="uia_learning_control_refused_destination_changed">El servidor lo ha rechazado: el espacio compartido, sus lectores o la copia pueden haber cambiado. Comprueba el estado actual y revísalo de nuevo.</string>
+    <string name="uia_learning_control_conversation_project">Esta conversación pertenece a un proyecto con memoria propia y sigue las reglas de ese proyecto. Aquí no se puede incluir ni excluir.</string>
+    <string name="uia_learning_control_named_unknown">Un servidor anterior solo conoce esta opción para la conversación principal.</string>
+    <string name="uia_learning_control_named_refused">No se cambió nada, tampoco en la conversación principal. El servidor no ofrece esta opción para esta conversación. Puede ser una versión anterior.</string>
 </resources>
