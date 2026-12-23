@@ -757,14 +757,25 @@ impl ReadLedger {
 
 /// `part_root` is the own part of an isolated reader; an ordinary one keeps the
 /// ledger in the state of the profile.
-fn ledger_path(profile_dir: &Path, part_root: Option<&Path>, session: &SessionId) -> PathBuf {
+fn ledger_dir(profile_dir: &Path, part_root: Option<&Path>) -> PathBuf {
     let base = part_root.map_or_else(|| profile_dir.join("state"), Path::to_path_buf);
     base.join(RELEASED_READS_DIR)
-        .join(format!("{}.json", session.as_str()))
+}
+
+fn ledger_name(session: &SessionId) -> String {
+    format!("{}.json", session.as_str())
+}
+
+fn ledger_path(profile_dir: &Path, part_root: Option<&Path>, session: &SessionId) -> PathBuf {
+    ledger_dir(profile_dir, part_root).join(ledger_name(session))
 }
 
 fn ledger_error() -> RuntimeError {
     store_error("the record of released project knowledge in this chat cannot be verified")
+}
+
+fn reader_error() -> RuntimeError {
+    store_error("it cannot be verified whether this chat contains released project knowledge")
 }
 
 /// The stored ledger. A damaged one is an error and is never replaced, because
@@ -814,9 +825,7 @@ fn transcript_head(transcripts: &TranscriptStore, session: &SessionId) -> Runtim
 /// Whether any part of the profile records `session` as its reader. The error of
 /// one damaged part is an error here.
 fn is_recorded_reader(parts: &ProjectPartStore, session: &SessionId) -> RuntimeResult<bool> {
-    let records = parts.list().map_err(|_| {
-        store_error("it cannot be verified whether this chat contains released project knowledge")
-    })?;
+    let records = parts.list().map_err(|_| reader_error())?;
     Ok(records
         .iter()
         .flat_map(|record| record.readers())
@@ -843,6 +852,73 @@ pub fn has_released_reads(
         &ProjectPartStore::new(project_parts_dir(profile_dir)),
         session,
     )
+}
+
+/// Removes the ledger of a deleted chat from the state of the profile. That of
+/// an isolated reader goes with its part.
+///
+/// Call it only after the files of the chat are gone: a chat that still exists
+/// would treat released content as its own afterwards. A missing ledger is a
+/// success, and a damaged one goes too. The lists of readers in the parts stay.
+///
+/// # Errors
+/// [`RuntimeError::Store`] if the entry is not a regular file, its directory is
+/// a symlink, or it cannot be removed. No symlink is followed.
+pub fn remove_released_reads(profile_dir: &Path, session: &SessionId) -> RuntimeResult<()> {
+    use std::os::fd::AsFd as _;
+
+    let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let directory = match harw_fsutil::open_dir_nofollow(&ledger_dir(profile_dir, None)) {
+        Ok(directory) => directory,
+        Err(error) if missing(&error) => return Ok(()),
+        Err(_) => return Err(ledger_error()),
+    };
+    // The helpers accept a single component only, so no id leaves the directory.
+    let name = ledger_name(session);
+    let name = Path::new(&name);
+    match harw_fsutil::entry_type_at(directory.as_fd(), name) {
+        Ok(None) => return Ok(()),
+        Ok(Some(harw_fsutil::EntryType::File)) => {}
+        Ok(Some(_)) | Err(_) => return Err(ledger_error()),
+    }
+    match harw_fsutil::unlink_at(directory.as_fd(), name) {
+        Ok(()) => {}
+        Err(error) if missing(&error) => {}
+        Err(_) => return Err(ledger_error()),
+    }
+    std::fs::File::from(directory)
+        .sync_all()
+        .map_err(|_| ledger_error())
+}
+
+/// Whether `session` was ever given something of the part `source`, no matter
+/// whether that release still holds. `part_root` is the own part of a chat in an
+/// isolated project. Other parts are not examined.
+///
+/// # Errors
+/// [`RuntimeError::Store`] if the ledger or the part cannot be examined. That
+/// never means "no".
+pub fn reads_released_part(
+    profile_dir: &Path,
+    part_root: Option<&Path>,
+    session: &SessionId,
+    source: &harw_home::PartId,
+) -> RuntimeResult<bool> {
+    // The ledger is written before the list of readers, so it may know more.
+    let ledger = read_ledger(&ledger_path(profile_dir, part_root, session), session)?;
+    if ledger.is_some_and(|ledger| ledger.entries.iter().any(|entry| entry.part == *source)) {
+        return Ok(true);
+    }
+    let part = harw_memory::PartId::parse(source.as_str()).map_err(|_| reader_error())?;
+    let record = ProjectPartStore::new(project_parts_dir(profile_dir))
+        .load(&part)
+        .map_err(|_| reader_error())?;
+    Ok(record.is_some_and(|record| {
+        record
+            .readers()
+            .iter()
+            .any(|reader| reader.session() == session.as_str())
+    }))
 }
 
 /// An ordinary chat whose new knowledge belongs to another project.
@@ -2500,6 +2576,122 @@ mod tests {
         beyond.session = "another".to_owned();
         std::fs::write(&path, serde_json::to_vec(&beyond).map_err(ctx("encode"))?)?;
         assert!(world.reads(&folder, &chat()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_ledger_goes_only_with_its_own_chat() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let world = World::new()?;
+        let profile = world.profile_dir();
+        // Nothing was ever recorded in this profile.
+        remove_released_reads(&profile, &chat())?;
+        assert!(!profile.join("state/released-reads").exists());
+
+        let principal = World::principal()?;
+        let source = world.released("garden", &principal)?;
+        let folder = world.reader("shop", &principal, &[&source])?;
+        world.start_chat(&chat())?;
+        World::admit_all(&world.reads(&folder, &chat())?)?;
+        let path = ledger_path(&profile, None, &chat());
+        let other = ledger_path(&profile, None, &SessionId::from_str("other"));
+        std::fs::copy(&path, &other)?;
+        let kept = std::fs::read(&other)?;
+
+        for _ in 0..2 {
+            remove_released_reads(&profile, &chat())?;
+            assert!(!path.exists());
+            assert_eq!(std::fs::read(&other)?, kept);
+        }
+        // The part still knows its reader.
+        assert!(has_released_reads(&profile, None, &chat())?);
+
+        std::fs::write(&path, b"{}")?;
+        remove_released_reads(&profile, &chat())?;
+        assert!(!path.exists());
+
+        // An id with a separator names no entry of the directory.
+        let outside = profile.join("state/outside.json");
+        std::fs::write(&outside, b"kept")?;
+        assert!(remove_released_reads(&profile, &SessionId::from_str("../outside")).is_err());
+        assert_eq!(std::fs::read(&outside)?, b"kept");
+
+        symlink(&other, &path)?;
+        assert!(remove_released_reads(&profile, &chat()).is_err());
+        assert!(std::fs::symlink_metadata(&path)?.is_symlink());
+        assert_eq!(std::fs::read(&other)?, kept);
+        std::fs::remove_file(&path)?;
+
+        let directory = profile.join("state/released-reads");
+        let elsewhere = profile.join("elsewhere");
+        std::fs::rename(&directory, &elsewhere)?;
+        std::fs::write(elsewhere.join("chat.json"), &kept)?;
+        symlink(&elsewhere, &directory)?;
+        assert!(remove_released_reads(&profile, &chat()).is_err());
+        assert_eq!(std::fs::read(elsewhere.join("chat.json"))?, kept);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reader_of_one_part_is_found_there_only() -> TestResult {
+        let world = World::new()?;
+        let profile = world.profile_dir();
+        let principal = World::principal()?;
+        let garden = world.released("garden", &principal)?;
+        let cellar = world.released("cellar", &principal)?;
+        let (read, unread) = (garden.part_id(&principal), cellar.part_id(&principal));
+        let folder = world.reader("shop", &principal, &[&garden, &cellar])?;
+        world.start_chat(&chat())?;
+        let reads = world.reads(&folder, &chat())?;
+        let child = SessionId::from_str("child");
+        reads
+            .announce_child(&child)
+            .map_err(TestError::Unexpected)?;
+        let sources = reads.context.memory.reads().sources.clone();
+        let source = sources
+            .iter()
+            .find(|source| source.part == read)
+            .ok_or(TestError::Missing("released source"))?;
+        reads
+            .admit(chat().as_str(), source)
+            .map_err(TestError::Unexpected)?;
+
+        let found = |session: &SessionId, part| reads_released_part(&profile, None, session, part);
+        for session in [&chat(), &child] {
+            assert!(found(session, &read)?);
+            assert!(!found(session, &unread)?);
+        }
+        assert!(!found(&SessionId::from_str("new"), &read)?);
+
+        // The ledger alone is enough; the list of readers may lack the chat.
+        let noted = SessionId::from_str("noted");
+        let mut ledger = ReadLedger::new(&noted, 0);
+        ledger.entries.push(ReadEntry {
+            project: source.project.clone(),
+            part: read.clone(),
+            epoch: source.epoch,
+            from: 0,
+            until: Some(1),
+        });
+        write_ledger(&ledger_path(&profile, None, &noted), &ledger)?;
+        assert!(found(&noted, &read)?);
+        assert!(!found(&noted, &unread)?);
+
+        // An ended release does not make the chat forget.
+        world.start_chat(&chat())?;
+        world.set_released(&garden, &principal, false)?;
+        assert!(world.reads(&folder, &chat())?.is_reader());
+        assert!(found(&chat(), &read)?);
+
+        // A damaged part matters only to a question about itself.
+        let damaged = project_parts_dir(&profile).join(unread.as_str());
+        std::fs::write(damaged.join("part.v1"), b"{}")?;
+        assert!(found(&child, &read)?);
+        assert!(found(&child, &unread).is_err());
+
+        std::fs::write(ledger_path(&profile, None, &chat()), b"{}")?;
+        assert!(found(&chat(), &read).is_err());
         Ok(())
     }
 

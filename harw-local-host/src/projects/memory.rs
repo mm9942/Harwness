@@ -47,13 +47,13 @@ use harw_session_host::index::{
 };
 use harw_session_store::part_chats::{check_part_chats_idle, delete_part_chats};
 use harw_session_store::{
-    PartId as SessionPart, SessionStoreError, TranscriptStore, list_sessions, meta,
-    part_sessions_root, session_part,
+    CancelRequest, JobListQuery, JobStore, PartId as SessionPart, SessionStoreError,
+    TranscriptStore, list_sessions, meta, part_sessions_root, session_part,
 };
-use harw_types::SessionId;
+use harw_types::{ApprovalActor, SessionId};
 
 use super::{FolderProfileIndex, folder_time, is_safe_slug};
-use change::{Steps, Stop, change_outcome, is_definite};
+use change::{StepError, Steps, Stop, change_outcome, is_definite};
 pub(super) use scope::ProjectScope;
 pub(crate) use scope::lacks_profile_store;
 use scope::{CreateRequest, CreateRequests};
@@ -975,16 +975,45 @@ impl FolderProfileIndex {
         let store = scope.part_store();
         let project = harw_memory::ProjectId::parse(id.as_str()).map_err(|_| Stop::Uncertain)?;
         steps.run(|| store.begin_delete(part, &project))?;
+        // Wie `harw project memory delete`: Die Aufträge enden, bevor ihr Speicher
+        // verschwindet.
+        steps.run(|| stop_part_jobs(&store.part_dir(part)))?;
         // Erst jetzt ist der Teil zu und kein neuer Chat mehr möglich.
         if let Some(roots) = chats {
             let sessions = SessionPart::parse(part.as_str()).map_err(|_| Stop::Uncertain)?;
             for root in roots {
                 steps.run(|| delete_part_chats(root, &sessions))?;
             }
+            // Erst wenn alle Speicher leer sind: ein Chat, den es noch gibt, hielte
+            // freigegebenes Wissen sonst für eigenes.
+            steps.run(|| Self::forget_part_reads(scope, roots, part, &sessions))?;
         }
         steps.run(|| store.finish_delete(part))?;
         steps.run(|| confirm_part_teardown(home, id, principal, operation))?;
         steps.run(|| finish_delete(home, id, principal, operation, &scope.part_base))
+    }
+
+    /// Entfernt, was das Profil über gelesene Freigaben der gelöschten Chats von `part`
+    /// festhält, auch für Chats, die der Host nicht kennt. `part.v1` behält die Liste
+    /// seiner Chats.
+    fn forget_part_reads(
+        scope: &ProjectScope,
+        roots: &[PathBuf],
+        part: &harw_memory::PartId,
+        sessions: &SessionPart,
+    ) -> Result<(), StepError> {
+        let record = scope.part_store().load(part)?.ok_or(StepError::Other)?;
+        for id in record.bound_sessions() {
+            let id = SessionId::from_str(id.as_str());
+            let bound = roots.iter().any(
+                |root| matches!(session_part(root, &id), Ok(Some(bound)) if bound == *sessions),
+            );
+            if bound {
+                harw_runtime::project_memory::remove_released_reads(&scope.part_base, &id)
+                    .map_err(|_| StepError::Other)?;
+            }
+        }
+        Ok(())
     }
 
     /// Legt `part.v1` an, falls die UIA ihren Teil nie benutzt hat: ohne ihn bliebe das
@@ -1423,6 +1452,33 @@ impl ProjectMemoryAuthority for FolderProfileIndex {
             Ok(self.record_view(scope, deleted))
         })())
     }
+
+    fn reads_released(&self, id: &SessionId, source: &ProjectMemoryView) -> bool {
+        let Some(part) = &source.part_id else {
+            return false;
+        };
+        let (None, Ok(scope), Ok(own), Ok(part)) = (
+            &source.instance_id,
+            self.scope(),
+            session_part(&self.sessions_root, id),
+            part.as_str().parse::<harw_home::PartId>(),
+        ) else {
+            return true;
+        };
+        let root = own.map(|own| harw_home::project_parts_dir(&scope.part_base).join(own.as_str()));
+        harw_runtime::project_memory::reads_released_part(
+            &scope.part_base,
+            root.as_deref(),
+            id,
+            &part,
+        )
+        .unwrap_or(true)
+    }
+
+    fn forget_released_reads(&self, id: &SessionId) -> Result<(), HostError> {
+        harw_runtime::project_memory::remove_released_reads(&self.scope()?.part_base, id)
+            .map_err(|_| HostError::Storage("released reads of a chat not removed".to_owned()))
+    }
 }
 
 impl FolderProfileIndex {
@@ -1477,6 +1533,46 @@ impl FolderProfileIndex {
             }
         };
         self.finish_move(scope, steps, &work)
+    }
+}
+
+/// Beendet alle offenen Aufträge eines Teils. Aufträge von Kind-Agenten eines isolierten
+/// Projekts stehen in dessen Teil, nicht im Speicher des Hosts.
+fn stop_part_jobs(part_dir: &Path) -> Result<(), SessionStoreError> {
+    match std::fs::symlink_metadata(part_dir.join("jobs")) {
+        Ok(found) if found.is_dir() => {}
+        // Hinter einem Symlink lägen Aufträge eines anderen Speichers. Den Eintrag selbst
+        // entfernt das Löschen des Teils.
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let store = JobStore::new(part_dir);
+    let mut query = JobListQuery::default();
+    loop {
+        let page = store.list(&query)?;
+        for job in &page.jobs {
+            let request = CancelRequest {
+                cancelled_at: jiff::Timestamp::now(),
+                cancelled_by: ApprovalActor::Operator {
+                    id: "local-host".to_owned(),
+                },
+                reason: "project memory deleted".to_owned(),
+            };
+            match store.cancel_or_deny_blocked(&job.job.id, &request) {
+                // Ein schon beendeter Auftrag lässt sich nicht mehr abbrechen.
+                Ok(_)
+                | Err(
+                    SessionStoreError::JobNotCancellable { .. }
+                    | SessionStoreError::JobNotFound { .. },
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        match page.next_cursor {
+            Some(cursor) => query.cursor = Some(cursor),
+            None => return Ok(()),
+        }
     }
 }
 
@@ -1650,4 +1746,247 @@ fn recorded_sessions(root: &Path, part: Option<&SessionPart>) -> Option<HashSet<
         sessions.insert(id);
     }
     Some(sessions)
+}
+
+#[cfg(test)]
+mod part_delete_tests {
+    use std::cell::Cell;
+
+    use harw_tools::serde_json::{self, json};
+    use harw_types::WorkId;
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// Ein isoliertes Projekt mit angelegtem Teil und einem gebundenen Chat.
+    struct Garden {
+        _dir: tempfile::TempDir,
+        scope: ProjectScope,
+        record: ProjectRecord,
+        part: harw_memory::PartId,
+        sessions: PathBuf,
+        chat: SessionId,
+    }
+
+    impl Garden {
+        fn new() -> TestResult<Self> {
+            let dir = tempfile::tempdir()?;
+            let user = std::fs::canonicalize(dir.path())?.join("user");
+            let home = user.join(".harw");
+            std::fs::create_dir_all(home.join("profiles/default"))?;
+            let scope = ProjectScope::open(&home).ok_or("scope missing")?;
+            let folder = user.join("projects/garden");
+            std::fs::create_dir_all(&folder)?;
+            let request = CreateIsolated {
+                folder,
+                name: "Garden".to_owned(),
+                request_id: "request-garden".to_owned(),
+                principal: scope.principal.clone(),
+                read_general: false,
+                include_unknown_origin: false,
+                read_projects: false,
+                released: false,
+                part_base: scope.part_base.clone(),
+            };
+            let begun = begin_create(&home, &request, &SessionInventory::complete(Vec::new()))?;
+            let Some(PendingOperation::Create { operation, .. }) = &begun.pending else {
+                return Err("open creation missing".into());
+            };
+            prepare_create(&home, &begun.id, operation)?;
+            let record = activate_create(&home, &begun.id, operation)?;
+            let part = harw_memory::PartId::parse(record.part_id(&scope.principal).as_str())?;
+            let store = scope.part_store();
+            store.create(&part, &harw_memory::ProjectId::parse(record.id.as_str())?)?;
+
+            let sessions = scope.part_base.join("sessions");
+            let chat = SessionId::from_str("chat");
+            store.bind_session(&part, chat.as_str())?;
+            harw_session_store::bind_session(
+                &sessions,
+                &chat,
+                &SessionPart::parse(part.as_str())?,
+            )?;
+            Ok(Self {
+                _dir: dir,
+                scope,
+                record,
+                part,
+                sessions,
+                chat,
+            })
+        }
+
+        fn part_dir(&self) -> PathBuf {
+            self.scope.part_store().part_dir(&self.part)
+        }
+
+        /// Was das Profil über gelesene Freigaben von `id` festhält.
+        fn reads_of(&self, id: &str) -> PathBuf {
+            self.scope
+                .part_base
+                .join("state/released-reads")
+                .join(format!("{id}.json"))
+        }
+
+        /// Beschließt das Löschen und führt es zu Ende.
+        fn delete(
+            &self,
+            chats: Option<&[PathBuf]>,
+            admitted: Admitted<'_>,
+        ) -> TestResult<ProjectRecord> {
+            let operation = begin_delete(
+                &self.scope.home,
+                &self.record.id,
+                &self.scope.principal,
+                self.record.revision,
+                &self.record.name,
+                chats.is_some(),
+            )?;
+            FolderProfileIndex::finish_part_delete(
+                &self.scope,
+                &mut Steps::new(admitted),
+                &self.record.id,
+                &self.part,
+                &operation,
+                chats,
+            )
+            .map_err(|_| "the deletion stopped".into())
+        }
+    }
+
+    /// Ein wartender Auftrag in `store`. Seine Typen sind hier nicht benennbar.
+    fn add_job(store: &JobStore, id: &WorkId) -> TestResult {
+        let now = jiff::Timestamp::now();
+        store.admit(&serde_json::from_value(json!({
+            "job": {
+                "id": id.as_str(),
+                "kind": "dream",
+                "state": "ready",
+                "budget": { "max_tokens": null, "max_wall": null, "max_tool_calls": null },
+                "usage": { "tokens": 0, "wall": "PT0S", "tool_calls": 0 },
+                "retry": {
+                    "max_attempts": 1,
+                    "base_delay": "PT1S",
+                    "factor": 2.0,
+                    "max_delay": "PT1S",
+                },
+                "attempts": 0,
+                "created_at": now,
+                "updated_at": now,
+            },
+            "scope": {
+                "tenant": "tenant",
+                "workspace": "workspace",
+                "submitter": { "kind": "operator", "id": "test" },
+            },
+            "input": {},
+            "submitted_at": now,
+            "not_before": now,
+            "lease": null,
+            "lease_epoch": 0,
+            "completion": null,
+            "cancellation": null,
+            "revision": 0,
+        }))?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_end_before_the_content_of_their_part_goes() -> TestResult {
+        for delete_chats in [true, false] {
+            let garden = Garden::new()?;
+            let jobs = JobStore::new(&garden.part_dir());
+            let id = WorkId::from_str("job");
+            add_job(&jobs, &id)?;
+            let (own, other) = (
+                garden.reads_of(garden.chat.as_str()),
+                garden.reads_of("other"),
+            );
+            std::fs::create_dir_all(own.parent().ok_or("no directory")?)?;
+            std::fs::write(&own, b"own")?;
+            std::fs::write(&other, b"other")?;
+
+            // Vor einem späteren Schritt ist der Auftrag beendet und noch lesbar.
+            let stopped = Cell::new(false);
+            let admitted = || -> Result<(), HostError> {
+                if !stopped.get() {
+                    stopped.set(jobs.get(&id).is_ok_and(|job| job.cancellation.is_some()));
+                }
+                Ok(())
+            };
+            let roots = [garden.sessions.clone()];
+            let deleted = garden.delete(delete_chats.then_some(roots.as_slice()), &admitted)?;
+            assert!(
+                deleted.effective_policy(&garden.scope.principal).part_state == PartState::Deleted
+            );
+            assert!(stopped.get());
+            assert!(!garden.part_dir().join("jobs").exists());
+            // Ein behaltener Chat weiß weiter, was er gelesen hat.
+            assert_eq!(own.exists(), !delete_chats);
+            assert!(other.is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_jobs_of_the_part_itself_are_stopped() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (part, other) = (dir.path().join("part"), dir.path().join("other"));
+        std::fs::create_dir_all(&part)?;
+        stop_part_jobs(&part)?;
+        assert!(!part.join("jobs").exists());
+
+        let id = WorkId::from_str("job");
+        let foreign = JobStore::new(&other);
+        add_job(&foreign, &id)?;
+        std::os::unix::fs::symlink(other.join("jobs"), part.join("jobs"))?;
+        stop_part_jobs(&part)?;
+        assert!(foreign.get(&id)?.cancellation.is_none());
+
+        for _ in 0..2 {
+            stop_part_jobs(&other)?;
+            assert!(foreign.get(&id)?.cancellation.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_cannot_be_checked_counts_as_read() -> TestResult {
+        let garden = Garden::new()?;
+        let home = &garden.scope.home;
+        let projects = home.join("projects");
+        std::fs::create_dir_all(&projects)?;
+        let index = FolderProfileIndex::new(garden.sessions.clone(), projects.clone());
+        let known = FolderProfileIndex {
+            memory: ProjectScope::open(home),
+            ..FolderProfileIndex::new(garden.sessions.clone(), projects)
+        };
+        let mut view = known.record_view(&garden.scope, garden.record.clone());
+        let chat = SessionId::from_str("shop");
+        assert!(!known.reads_released(&chat, &view));
+        // Ohne Kenntnis des Homes ist nichts prüfbar.
+        assert!(index.reads_released(&chat, &view));
+        assert!(index.forget_released_reads(&chat).is_err());
+
+        let shop = harw_memory::ProjectId::parse(&"3".repeat(32))?;
+        garden
+            .scope
+            .part_store()
+            .record_reader(&garden.part, chat.as_str(), &shop)?;
+        assert!(known.reads_released(&chat, &view));
+
+        let own = garden.reads_of("new");
+        std::fs::create_dir_all(own.parent().ok_or("no directory")?)?;
+        std::fs::write(&own, b"{}")?;
+        let new = SessionId::from_str("new");
+        assert!(known.reads_released(&new, &view));
+        known.forget_released_reads(&new)?;
+        assert!(!own.exists() && !known.reads_released(&new, &view));
+
+        // Ein gewöhnliches Projekt hat keine Leser.
+        view.part_id = None;
+        assert!(!known.reads_released(&chat, &view));
+        Ok(())
+    }
 }

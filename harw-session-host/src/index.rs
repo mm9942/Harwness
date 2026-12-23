@@ -298,6 +298,19 @@ pub trait ProjectMemoryAuthority: Send + Sync {
         confirmed: bool,
         admitted: Admitted<'_>,
     ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError>;
+    /// Ob der Chat `id` je Freigegebenes aus `source` gelesen hat. Was sich nicht pruefen
+    /// laesst, zaehlt als ja.
+    fn reads_released(&self, _id: &SessionId, _source: &ProjectMemoryView) -> bool {
+        true
+    }
+    /// Entfernt, was das Profil ueber gelesene Freigaben eines geloeschten Chats festhaelt.
+    /// Nur aufrufen, wenn dessen Dateien nachweislich weg sind.
+    ///
+    /// # Errors
+    /// `HostError`, wenn der Eintrag nicht entfernt werden konnte.
+    fn forget_released_reads(&self, _id: &SessionId) -> Result<(), HostError> {
+        Ok(())
+    }
 }
 
 /// Index ueber `<profile>/sessions`. Implementiert in `harw-cli/src/profile_index.rs`.

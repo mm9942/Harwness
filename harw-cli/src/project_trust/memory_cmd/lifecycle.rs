@@ -817,14 +817,32 @@ impl Part {
         if include_chats {
             let part =
                 harw_session_store::PartId::parse(self.id.as_str()).map_err(withhold_parts)?;
-            for root in sessions::profile_roots(&place.home, &place.profile)? {
-                harw_session_store::part_chats::delete_part_chats(&root, &part).map_err(
+            let roots = sessions::profile_roots(&place.home, &place.profile)?;
+            for root in &roots {
+                harw_session_store::part_chats::delete_part_chats(root, &part).map_err(
                     // Der Pfad enthält den Teil, also nur eine allgemeine Meldung.
                     |_| {
                         "Die Chats lassen sich nicht löschen. Beende offene Chats dieses Projekts und wiederhole den Befehl."
                             .to_owned()
                     },
                 )?;
+            }
+            // Erst wenn alle Speicher leer sind: ein Chat, den es noch gibt, hielte
+            // freigegebenes Wissen sonst für eigenes.
+            if let Some(record) = self.record()? {
+                for id in record.bound_sessions() {
+                    let id = harw_types::SessionId::from_str(id.as_str());
+                    let bound = roots.iter().any(|root| {
+                        matches!(
+                            harw_session_store::session_part(root, &id),
+                            Ok(Some(bound)) if bound == part
+                        )
+                    });
+                    if bound {
+                        harw_runtime::project_memory::remove_released_reads(&place.part_base, &id)
+                            .map_err(withhold_parts)?;
+                    }
+                }
             }
         }
         if started {

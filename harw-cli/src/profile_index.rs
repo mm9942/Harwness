@@ -2310,10 +2310,35 @@ impl FsProfileIndex {
             for root in roots {
                 steps.run(|| delete_part_chats(root, &sessions))?;
             }
+            // Erst wenn alle Speicher leer sind: ein Chat, den es noch gibt, hielte
+            // freigegebenes Wissen sonst für eigenes.
+            steps.run(|| Self::forget_part_reads(scope, roots, part, &sessions))?;
         }
         steps.run(|| store.finish_delete(part))?;
         steps.run(|| confirm_part_teardown(home, id, principal, operation))?;
         steps.run(|| finish_delete(home, id, principal, operation, &scope.part_base))
+    }
+
+    /// Entfernt, was das Profil über gelesene Freigaben der gelöschten Chats von `part`
+    /// festhält, auch für Chats, die der Host nicht kennt.
+    fn forget_part_reads(
+        scope: &ProjectScope,
+        roots: &[PathBuf],
+        part: &harw_memory::PartId,
+        sessions: &SessionPart,
+    ) -> Result<(), StepError> {
+        let record = scope.part_store().load(part)?.ok_or(StepError::Other)?;
+        for id in record.bound_sessions() {
+            let id = SessionId::from_str(id.as_str());
+            let bound = roots.iter().any(
+                |root| matches!(session_part(root, &id), Ok(Some(bound)) if bound == *sessions),
+            );
+            if bound {
+                harw_runtime::project_memory::remove_released_reads(&scope.part_base, &id)
+                    .map_err(|_| StepError::Other)?;
+            }
+        }
+        Ok(())
     }
 
     /// Legt `part.v1` an, falls die UIA ihren Teil nie benutzt hat: ohne ihn bliebe das
@@ -2876,6 +2901,33 @@ impl ProjectMemoryAuthority for FsProfileIndex {
             )?;
             Ok(Self::record_view(scope, deleted))
         })())
+    }
+
+    fn reads_released(&self, id: &SessionId, source: &ProjectMemoryView) -> bool {
+        let Some(part) = &source.part_id else {
+            return false;
+        };
+        let (None, Ok(scope), Ok(own), Ok(part)) = (
+            &source.instance_id,
+            self.scope(),
+            session_part(&self.sessions_root, id),
+            part.as_str().parse::<harw_home::PartId>(),
+        ) else {
+            return true;
+        };
+        let root = own.map(|own| harw_home::project_parts_dir(&scope.part_base).join(own.as_str()));
+        harw_runtime::project_memory::reads_released_part(
+            &scope.part_base,
+            root.as_deref(),
+            id,
+            &part,
+        )
+        .unwrap_or(true)
+    }
+
+    fn forget_released_reads(&self, id: &SessionId) -> Result<(), HostError> {
+        harw_runtime::project_memory::remove_released_reads(&self.scope()?.part_base, id)
+            .map_err(|_| HostError::Storage("released reads of a chat not removed".to_owned()))
     }
 }
 

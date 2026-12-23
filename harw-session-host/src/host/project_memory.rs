@@ -8,6 +8,7 @@
 //! shows them; JobEvents and JobControl use it for the jobs of these projects.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -212,7 +213,7 @@ impl HostInner {
                 continue;
             }
             // Before the slot, so that nobody loads the record once more.
-            if !self.remove_chat_record(&id) {
+            if !self.remove_chat_record(share, &id) {
                 continue;
             }
             if let Ok(mut slots) = self.slots.lock() {
@@ -224,8 +225,24 @@ impl HostInner {
         }
     }
 
-    /// The record goes last: as long as it exists, the next start tries again.
-    fn remove_chat_record(&self, id: &SessionId) -> bool {
+    /// Whether no file of a chat is left that could still be opened. What
+    /// cannot be read counts as left.
+    fn chat_files_gone(&self, root: &Path, id: &SessionId) -> bool {
+        matches!(meta::load(root, id), Ok(None)) && matches!(self.transcripts.head(id), Ok(0))
+    }
+
+    /// First what the profile knows about released content in the chat, and
+    /// only if its files are provably gone: a chat that still exists would
+    /// otherwise treat that content as its own. The record goes last: as long
+    /// as it exists, the next start tries again.
+    fn remove_chat_record(&self, share: &ProfileShare, id: &SessionId) -> bool {
+        if self.chat_files_gone(share.index.sessions_root(), id)
+            && let Some(authority) = share.index.project_memory()
+            && authority.forget_released_reads(id).is_err()
+        {
+            tracing::warn!("session host: the released reads of a deleted chat were not removed");
+            return false;
+        }
         let removed = self
             .records
             .remove_limits(id)
@@ -255,11 +272,8 @@ impl HostInner {
         };
         for record in records {
             let id = &record.session_id;
-            if matches!(session_part(root, id), Ok(Some(_)))
-                && matches!(meta::load(root, id), Ok(None))
-                && matches!(self.transcripts.head(id), Ok(0))
-            {
-                self.remove_chat_record(id);
+            if matches!(session_part(root, id), Ok(Some(_))) && self.chat_files_gone(root, id) {
+                self.remove_chat_record(share, id);
             }
         }
     }
@@ -295,13 +309,15 @@ impl HostInner {
         true
     }
 
-    /// Idle chats of a changed project rebuild their context with the next
-    /// turn. A running one checks the project again before its next step. One
-    /// with running child agents rebuilds with the first turn after they ended.
+    /// Idle chats of a changed project, and those that ever read from it,
+    /// rebuild their context with the next turn. A running one checks the
+    /// project again before its next step. While a chat is in use or its child
+    /// agents run, its context stays and is rebuilt afterwards. A chat whose
+    /// reading cannot be verified counts as a reader.
     fn refresh_project_chats(&self, share: &ProfileShare, memory: &ProjectMemoryView) {
         let root = share.index.sessions_root();
         for slot in self.all_slots() {
-            let affected = match session_part(root, &slot.id) {
+            let own = match session_part(root, &slot.id) {
                 Ok(Some(part)) => memory
                     .part_id
                     .as_ref()
@@ -311,15 +327,21 @@ impl HostInner {
                 }),
                 Err(_) => false,
             };
+            // Only a project with its own memory has readers. Reads files, so
+            // it comes before the lock of the slot.
+            let affected = own
+                || (memory.part_id.is_some()
+                    && share
+                        .index
+                        .project_memory()
+                        .is_none_or(|authority| authority.reads_released(&slot.id, memory)));
             if !affected {
                 continue;
             }
             let Ok(mut state) = slot.lock() else { continue };
-            if self.driver.has_running_agents(&slot.id) {
+            // Dropping the core now would end its turn, approval or children.
+            if occupied(&state) || self.driver.has_running_agents(&slot.id) {
                 state.core_outdated = true;
-                continue;
-            }
-            if occupied(&state) {
                 continue;
             }
             if self.forget_driver_state(&slot.id).is_err() {
@@ -976,6 +998,14 @@ mod tests {
         resolved: AtomicUsize,
         /// Chats of the isolated project.
         rows: Mutex<Vec<ProfileRow>>,
+        /// Chats that read from the isolated project.
+        readers: Mutex<HashSet<SessionId>>,
+        /// Nobody can tell who read from it.
+        unreadable: AtomicBool,
+        /// Chats whose released reads were removed.
+        forgotten: Mutex<Vec<SessionId>>,
+        /// Released reads cannot be removed.
+        stuck: AtomicBool,
     }
 
     fn part() -> TestResult<harw_session_store::PartId> {
@@ -1087,6 +1117,23 @@ mod tests {
             admitted: Admitted<'_>,
         ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
             self.change(params, confirmed, admitted)
+        }
+        fn reads_released(&self, id: &SessionId, _: &ProjectMemoryView) -> bool {
+            self.unreadable.load(Ordering::SeqCst)
+                || self
+                    .readers
+                    .lock()
+                    .map_or(true, |readers| readers.contains(id))
+        }
+        fn forget_released_reads(&self, id: &SessionId) -> Result<(), HostError> {
+            if self.stuck.load(Ordering::SeqCst) {
+                return Err(HostError::Storage("stuck".into()));
+            }
+            self.forgotten
+                .lock()
+                .map_err(|_| HostError::Storage("poisoned".into()))?
+                .push(id.clone());
+            Ok(())
         }
     }
 
@@ -1369,6 +1416,12 @@ mod tests {
 
         fn writes(&self) -> usize {
             self.index.writes.load(Ordering::SeqCst)
+        }
+
+        /// The chats whose released reads were removed.
+        fn forgotten(&self) -> TestResult<Vec<SessionId>> {
+            let forgotten = self.index.forgotten.lock().map_err(|_| "poisoned")?;
+            Ok(forgotten.clone())
         }
     }
 
@@ -2049,6 +2102,73 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn readers_of_a_changed_project_rebuild_their_context() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let owner = fx.granted().await?;
+        let inner = &fx.host.inner;
+        let share = inner.profile.as_ref().ok_or("missing share")?;
+        let mut slots = Vec::new();
+        for _ in 0..3 {
+            let id = owner.create(CreateParams::default()).await?.session_id;
+            let slot = inner.slot(&id)?;
+            slot.lock()?.driver_head = Some(0);
+            slots.push(slot);
+        }
+        let [idle, parked, stranger] = slots.as_slice() else {
+            return Err("three chats expected".into());
+        };
+        parked.lock()?.parked = true;
+        fx.index
+            .readers
+            .lock()
+            .map_err(|_| "poisoned")?
+            .extend([idle.id.clone(), parked.id.clone()]);
+
+        inner.refresh_project_chats(share, &view(2)?);
+        assert_eq!(idle.lock()?.driver_head, None);
+        assert!(!idle.lock()?.core_outdated);
+        // Its approval stays open; the first turn after it rebuilds.
+        assert_eq!(parked.lock()?.driver_head, Some(0));
+        assert!(parked.lock()?.core_outdated);
+        assert_eq!(stranger.lock()?.driver_head, Some(0));
+        assert!(!stranger.lock()?.core_outdated);
+        assert_eq!(fx.driver.forgotten.load(Ordering::SeqCst), 1);
+
+        // An ordinary project has no readers, whatever cannot be read.
+        fx.index.unreadable.store(true, Ordering::SeqCst);
+        let mut ordinary = view(3)?;
+        ordinary.part_id = None;
+        inner.refresh_project_chats(share, &ordinary);
+        assert_eq!(stranger.lock()?.driver_head, Some(0));
+        assert!(!stranger.lock()?.core_outdated);
+        assert_eq!(fx.driver.forgotten.load(Ordering::SeqCst), 1);
+
+        inner.refresh_project_chats(share, &view(3)?);
+        assert_eq!(stranger.lock()?.driver_head, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_released_reads_of_a_chat_go_before_its_record() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let owner = fx.granted().await?;
+        let id = fx.bound_chat(&owner).await?;
+        let inner = &fx.host.inner;
+        let share = inner.profile.as_ref().ok_or("missing share")?;
+        std::fs::remove_file(meta::meta_path(&fx.index.root, &id))?;
+
+        fx.index.stuck.store(true, Ordering::SeqCst);
+        assert!(!inner.remove_chat_record(share, &id));
+        assert!(inner.records.load(&id)?.is_some());
+
+        fx.index.stuck.store(false, Ordering::SeqCst);
+        assert!(inner.remove_chat_record(share, &id));
+        assert!(inner.records.load(&id)?.is_none());
+        assert_eq!(fx.forgotten()?, [id]);
+        Ok(())
+    }
+
     fn deletion(delete_chats: bool) -> TestResult<ProjectMemoryDeleteParams> {
         Ok(ProjectMemoryDeleteParams {
             target: ProjectMemoryTarget {
@@ -2109,6 +2229,8 @@ mod tests {
             assert_eq!(inner.loaded_slot(&id).is_none(), gone);
         }
         assert!(inner.records.load_limits(&id)?.is_none());
+        // This index deleted no files, so what the chat read is still known.
+        assert!(fx.forgotten()?.is_empty());
         assert!(matches!(inner.slot(&id), Err(HostError::NotFound)));
         assert!(inner.records.load(&ordinary)?.is_some());
         assert!(inner.loaded_slot(&ordinary).is_some());
@@ -2172,6 +2294,7 @@ mod tests {
         let records = &restarted.inner.records;
         assert!(records.load(&deleted)?.is_none());
         assert!(records.load_limits(&deleted)?.is_none());
+        assert_eq!(fx.forgotten()?, std::slice::from_ref(&deleted));
         for id in kept {
             assert!(records.load(id)?.is_some());
             assert!(records.load_limits(id)?.is_some());
