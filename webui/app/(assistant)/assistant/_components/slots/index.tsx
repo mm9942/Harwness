@@ -90,9 +90,12 @@ export function SlotHeaders(props: SlotProps) {
     Header && fits(domain, props.state) && <Header key={domain} {...props} />)}</>;
 }
 
+// A named conversation gets only the functions that work there. A project keeps its own memory.
 export function SlotMessages(props: MessageProps) {
-  return <>{offered(props.session).map(({ domain, slot: { message: Decorator } }) =>
-    Decorator && <Decorator key={domain} {...props} />)}</>;
+  const conversation = props.state.threads?.current ?? props.state.history?.thread ?? null;
+  return <>{offered(props.session).map(({ domain, slot: { message: Decorator, named } }) =>
+    Decorator && (conversation === null || (named && !isProjectThread(conversation)))
+      && <Decorator key={domain} {...props} />)}</>;
 }
 
 export function SlotSections(props: SlotProps) {

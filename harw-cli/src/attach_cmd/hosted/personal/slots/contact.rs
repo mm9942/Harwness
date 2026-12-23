@@ -9,7 +9,7 @@ use harw_tui::hosted::personal::slots::{
     Domain,
     contact::{Action, MessageWish, title},
 };
-use harw_types::ItemId;
+use harw_types::{ItemId, ThreadId};
 use harwness_sdk::{
     AssistantContactAction, AssistantContactChange as Preference, AssistantContactKind as Kind,
     AssistantContactLookBack as LookBack, AssistantContactLookBackSetting as LookBackSetting,
@@ -46,8 +46,14 @@ fn opening(id: &str) -> Option<ItemId> {
         .filter(harw_protocol::uia::is_personal_interaction_item_id)
 }
 
+/// Such a message stands in the main conversation, and the request names no
+/// other, so a named conversation has no row for it.
+fn opening_in(thread: Option<&ThreadId>, id: &str) -> Option<ItemId> {
+    opening(id).filter(|_| thread.is_none())
+}
+
 fn message(chat: &Chat, id: &str) -> Vec<OptionRow> {
-    let Some(item) = opening(id) else {
+    let Some(item) = opening_in(chat.thread().as_ref(), id) else {
         return Vec::new();
     };
     let row = |label: &str, wish, confirmation: Option<&str>| OptionRow {
@@ -1534,6 +1540,15 @@ mod tests {
             assert!(action(wrong).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_named_conversation_has_no_contact_row_at_a_message() {
+        let id = format!("uia-opening-v1-{}", "ab".repeat(32));
+        let house = ThreadId("house".into());
+        assert!(opening_in(None, &id).is_some());
+        assert!(opening_in(Some(&house), &id).is_none());
+        assert!(opening_in(None, "item-1").is_none());
     }
 
     #[test]

@@ -12,6 +12,8 @@ type Panel = { label: string; View: ComponentType<SlotProps> };
 export type Slot = {
   header?: ComponentType<SlotProps>;
   message?: ComponentType<MessageProps>;
+  /** The `message` part also works in a named conversation: its bridge names that conversation and the host handles it. */
+  named?: boolean;
   tab?: Panel;
   section?: Panel;
   /** Hides the tab until the host has reported this function. Without it an offered tab is always shown. */

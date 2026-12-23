@@ -34,7 +34,7 @@ use super::super::{
     CHANGED, Capability, Chat, Command, OptionRow, Report, UNAVAILABLE, digest, optional,
     projection_deadline, selection_review,
 };
-use super::{Domain, Handled, Slot, place};
+use super::{Domain, Handled, Slot};
 
 /// The optional read beside a view must not hold it up for long.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -505,13 +505,9 @@ impl Chat {
             }
         })
         .await;
+        // Rows come from `decorate`. The commands are left out, because one
+        // command alone always means the main conversation.
         if named {
-            // The other functions add no rows there, so these come from here.
-            // The commands are left out, because one command alone always
-            // means the main conversation.
-            if self.offers(&SLOT) {
-                place(report, |id| message_rows(self, id));
-            }
             return;
         }
         let language = self.language;

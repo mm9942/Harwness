@@ -991,8 +991,8 @@ impl Page {
         self
     }
 
-    /// How new work starts in this conversation. The messages of a named one
-    /// carry no option of their own in the chat, so they are offered here.
+    /// How new work starts in this conversation. A named one also lists its
+    /// messages here.
     fn starts(
         &mut self,
         language: UiLanguage,

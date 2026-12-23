@@ -177,12 +177,9 @@ impl Chat {
         Ok(report)
     }
 
-    /// Adds the rows of offered functions for the messages on display.
+    /// Adds the rows of offered functions for the messages on display. In a
+    /// named conversation each function decides for itself whether it adds one.
     pub(super) fn decorate(&self, report: &mut Report) {
-        // These functions find a message only in the main conversation.
-        if self.thread().is_some() {
-            return;
-        }
         place(report, |id| self.message_rows(id));
     }
 }

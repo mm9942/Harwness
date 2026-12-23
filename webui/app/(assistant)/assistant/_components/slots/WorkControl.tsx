@@ -270,6 +270,19 @@ function send(run: SlotProps["run"], step: Record<string, unknown>) {
   void run({ action: "domain", domain: "work_control", operation: step });
 }
 
+// The rights belong to the assistant. A sent message or another conversation
+// drops the last answer, but not them. The host checks every start again.
+const admitting = new Set<string>();
+
+function admits(selection: string | null | undefined, answer: Answer | undefined): boolean {
+  if (!selection) return false;
+  if (answer && "rights" in answer) {
+    if (answer.rights.admit) admitting.add(selection);
+    else admitting.delete(selection);
+  }
+  return admitting.has(selection);
+}
+
 /** Whether a sent change still has no final answer. */
 function open(answer: Answer): boolean {
   return answer.status === "uncertain" || (answer.status === "receipt" && answer.outcome === "requested");
@@ -279,6 +292,8 @@ function open(answer: Answer): boolean {
 // sent change with a few growing pauses. It only reads.
 function Follow({ session, state, busy, run }: SlotProps): JSX.Element | null {
   const { data, answer } = useAnswer(state);
+  // Recorded here too, because no message may be on display.
+  admits(session.selection, answer);
   const asked = useRef(false);
   const following = useRef(false);
   const attempt = useRef(0);
@@ -409,7 +424,7 @@ function Look({ wait, run }: { wait: boolean; run: SlotProps["run"] }) {
   return <button disabled={wait} onClick={() => send(run, { op: "receipt" })}>Anfrage prüfen</button>;
 }
 
-/** How new work starts here. The chat offers it only at messages of the main conversation. */
+/** How new work starts from this view. The chat also offers it at single messages. */
 function Begin({ session, state, busy, run }: SlotProps) {
   const current = conversation(state);
   if (current === null) return <p>Einen Auftrag startest du an einer deiner Nachrichten im Chat.</p>;
@@ -490,12 +505,11 @@ function WorkControl(props: SlotProps): JSX.Element {
 function FromMessage(props: MessageProps): JSX.Element | null {
   const { message, session, state, busy, run } = props;
   const { answer } = useAnswer(state);
-  const [admit, setAdmit] = useState(false);
+  const admit = admits(session.selection, answer);
   const [mine, setMine] = useState(false);
   const [seen, setSeen] = useState<Answer>();
   if (answer !== undefined && answer !== seen) {
     setSeen(answer);
-    if ("rights" in answer) setAdmit(answer.rights.admit);
     // The answers after this start belong to it until something else is opened.
     if (answer.status === "start") setMine(answer.message === message.id);
     else if (answer.status === "jobs" || answer.status === "job" || answer.status === "rights") setMine(false);
@@ -503,6 +517,9 @@ function FromMessage(props: MessageProps): JSX.Element | null {
   const head = state.history?.head;
   if (message.role !== "user" || message.truncated || message.more !== null) return null;
   if (!admit || head === undefined) return null;
+  // The host starts no work from an archived conversation.
+  const current = conversation(state);
+  if (state.threads?.rows?.some(row => row.thread === current && row.archived)) return null;
   return <>
     <button disabled={busy || session.pending}
       onClick={() => send(run, { op: "start", head, message: message.id })}>Auftrag starten</button>
@@ -512,4 +529,5 @@ function FromMessage(props: MessageProps): JSX.Element | null {
 
 export const workControl: Slot = {
   header: Follow, message: FromMessage, tab: { label: "Aufträge steuern", View: WorkControl },
+  named: true,
 };

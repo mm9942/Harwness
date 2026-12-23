@@ -677,8 +677,8 @@ function Header({ session, state, busy, run }: SlotProps): JSX.Element | null {
   useList(wanted, history?.messages.at(-1)?.id, data, run);
   useFollow(wanted, answer, run);
   if (!answer || !history) return null;
-  // The page puts no functions below the messages of a named conversation, so
-  // all of its suggestions stand here.
+  // No suggestion stands below a message of a named conversation, so all of its
+  // suggestions stand here.
   const named = answer.thread !== null;
   const rest = named ? answer.rows
     : answer.rows.filter(row => anchorOf(history.messages, row.message) === undefined);

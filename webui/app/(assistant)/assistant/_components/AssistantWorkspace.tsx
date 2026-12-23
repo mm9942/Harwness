@@ -344,7 +344,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
                   {message?.role === "user" && <RecordedFiles files={attachments.recorded.get(id)}
                     unread={attachments.unread.has(id)} />}
                   {!!message?.tools?.length && <small>Werkzeuge: {message.tools.map(usedTool).join(", ")}</small>}
-                  {action}{message && !named && <SlotMessages {...slotProps} message={message} />}</>;
+                  {action}{message && <SlotMessages {...slotProps} message={message} />}</>;
               },
             }} />
           <LiveReply key={conversation} session={session} history={history} expanded={state.expanded} busy={!!busy || attaching} run={run}

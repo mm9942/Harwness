@@ -5,7 +5,7 @@ use std::{collections::HashMap, time::Duration};
 
 use harw_protocol::uia::MAX_ASSISTANT_HISTORY_MESSAGE_ATTACHMENTS;
 use harw_tui::hosted::personal::slots::attachments::{self as tui, Action, FileOffer, LocalFile};
-use harw_types::ItemId;
+use harw_types::{ItemId, ThreadId};
 use harwness_sdk::{
     AssistantAttachmentInfo, AssistantAttachmentMedia, AssistantAttachmentSupport,
     AssistantHistoryAttachment, AssistantRecordedFile,
@@ -102,8 +102,17 @@ fn file_text(language: harw_config::UiLanguage, file: &AssistantHistoryAttachmen
     }
 }
 
+/// A named conversation has no files, and a file is only read from the main one.
+fn listed<'a>(
+    recorded: &'a HashMap<String, Recorded>,
+    thread: Option<&ThreadId>,
+    id: &str,
+) -> Option<&'a Recorded> {
+    recorded.get(id).filter(|_| thread.is_none())
+}
+
 fn message_rows(chat: &Chat, id: &str) -> Vec<OptionRow> {
-    let Some(message) = chat.attachments.recorded.get(id) else {
+    let Some(message) = listed(&chat.attachments.recorded, chat.thread().as_ref(), id) else {
         return Vec::new();
     };
     let row = |label: String, index: u16| OptionRow {
@@ -495,6 +504,20 @@ mod tests {
         state.retire();
         assert!(state.take_outgoing().is_some());
         Ok(())
+    }
+
+    #[test]
+    fn a_named_conversation_lists_no_files_at_a_message() {
+        let message = Recorded {
+            id: ItemId("a".into()),
+            count: 0,
+            files: Vec::new(),
+        };
+        let recorded = HashMap::from([("a".to_owned(), message)]);
+        let house = ThreadId("house".into());
+        assert!(listed(&recorded, None, "a").is_some());
+        assert!(listed(&recorded, Some(&house), "a").is_none());
+        assert!(listed(&recorded, None, "b").is_none());
     }
 
     #[test]
