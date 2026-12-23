@@ -10,6 +10,7 @@ use std::{
 use clap::{Args, Subcommand, ValueEnum};
 use harw_authority::{WorkspaceBinding, WorkspaceRegistration, WorkspaceRegistry};
 use harw_fsutil::{OpenMode, open_nofollow};
+use harw_memory::routing::federation::{RecordSelector, WorkRecordRef};
 use harw_plan::PlanNodeKind;
 use harw_plan_bridge::{
     ReadOnlyCycleSpec,
@@ -49,6 +50,7 @@ use crate::{
     cli::GlobalArgs,
     output::Printer,
     personal_uia_grant::Target,
+    personal_uia_memory::{MAX_WORK_RECORD_BYTES, WorkAuthority, review_work_records, with_term},
     personal_uia_policy::project_id,
     personal_uia_provision::{INVALID_CONFIRMATION, open_private},
     personal_uia_result::{Decidable, Decided, Decisions, decidable, decide},
@@ -178,6 +180,35 @@ struct CycleSpec {
     expires_at: Timestamp,
     token_budget: NonZeroU64,
     cycle: ReadOnlyCycleSpec,
+    /// Records released for background work that the model of this cycle may
+    /// read. Omitting them preserves the approval bytes of older documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    memories: Vec<RecordSelector>,
+}
+
+/// What a review and a status show of the named records, never their text.
+fn memory_rows(records: &[WorkRecordRef]) -> Vec<Value> {
+    records
+        .iter()
+        .map(|record| {
+            let row = json!({
+                "space": record.space,
+                "fact": record.fact,
+                "revision": record.revision,
+            });
+            with_term(row, Some(record.expires_at))
+        })
+        .collect()
+}
+
+/// The records that a cycle was allowed to use. Without any there is no
+/// field, and null means that its launch binding cannot be read.
+fn note_memories(output: &mut Value, jobs: &JobStore, work: &WorkId) {
+    match execution::retained_memories(jobs, work) {
+        Ok(records) if records.is_empty() => {}
+        Ok(records) => output["memories"] = json!(memory_rows(&records)),
+        Err(_) => output["memories"] = Value::Null,
+    }
 }
 
 pub(crate) fn run(global: &GlobalArgs, args: UiaCycleArgs) -> Result<(), String> {
@@ -268,14 +299,39 @@ fn run_json_with_launcher(
                                 harw_home::trust::project_digest(workspace.canonical_root())
                                     .map_err(|error| HostError::Denied(error.to_string()))?;
                             let directory = workspace.canonical_root().metadata()?;
+                            let private = open_private(&instance_dir)?;
+                            // A record is released for the assistant's own model
+                            // only, so its work never uses another worker route.
+                            let worker = if spec.memories.is_empty() {
+                                crate::personal_uia_chat_settings::worker_route(&private, record)?
+                            } else {
+                                None
+                            };
                             let execution = execution::Binding::prepare(
                                 &home, &target, record, epoch, receipt.witness_digest(),
                                 trust_digest.clone(), (directory.dev(), directory.ino()),
-                                crate::personal_uia_chat_settings::worker_route(
-                                    &open_private(&instance_dir)?,
-                                    record,
-                                )?,
+                                worker,
                             )?;
+                            let execution = if spec.memories.is_empty() {
+                                execution
+                            } else {
+                                let authority = WorkAuthority {
+                                    home: &home,
+                                    target: &target,
+                                    directory: &private,
+                                    catalog: record,
+                                    send: (
+                                        execution.original_grant(),
+                                        execution.original_grant_expiry(),
+                                    ),
+                                };
+                                let records = review_work_records(
+                                    &authority,
+                                    &spec.memories,
+                                    MAX_WORK_RECORD_BYTES,
+                                )?;
+                                execution.with_memories(records)?
+                            };
                             let (execution, device_approval) = if prepare_for_device {
                                 let grant = target.current_delegate_grant()?;
                                 if grant.revision != execution.original_grant()
@@ -350,6 +406,13 @@ fn run_json_with_launcher(
                                     "work_id": work,
                                     "confirmation": token,
                                 });
+                                if !execution.memories().is_empty() {
+                                    preview["memories"] = json!({
+                                        "records": memory_rows(execution.memories()),
+                                        "readers": record.canonical_session,
+                                        "processor": execution.review_route(),
+                                    });
+                                }
                                 if prepare_for_device {
                                     preview["action"] = json!("prepare_for_device");
                                     preview["device"] = json!(target.member().device);
@@ -391,6 +454,7 @@ fn run_json_with_launcher(
                                 // returns its status while new work is paused.
                                 if is_new {
                                     require_new_work(catalog, record, project_root)?;
+                                    execution.require_memories(&home, &target)?;
                                 }
                                 if prepare_for_device {
                                     if !is_new || triggers.get(&review.schedule().key)
@@ -570,6 +634,15 @@ fn observe_cycle(
                             let (_, decision, _) = current_result(target, jobs, record, &selected)?;
                             output["decision"] = json!(decision);
                         }
+                        note_memories(&mut output, jobs, &selector.work_id);
+                        // Null means that the launch record cannot be read.
+                        match launch::start_withdrawn(jobs, &selector.work_id) {
+                            Ok(true) => {
+                                output["launch"] = json!(launch::LaunchOutcome::SourceWithdrawn);
+                            }
+                            Ok(false) => {}
+                            Err(_) => output["launch"] = Value::Null,
+                        }
                         Ok(output)
                     }
                 })
@@ -644,14 +717,18 @@ fn show_result(
 ) -> Result<Value, HostError> {
     with_result_owner(target, records, |record| {
         let (found, current, history) = current_result(target, jobs, record, selected)?;
-        Ok(json!({
+        let mut output = json!({
             "target": found.target,
             "result": found.reference,
             "content": found.content,
             "requires_owner_acceptance": current.is_none(),
             "decision": current,
             "history": history,
-        }))
+        });
+        if let AssistantResultTarget::Cycle { work, .. } = selected {
+            note_memories(&mut output, jobs, work);
+        }
+        Ok(output)
     })
 }
 
@@ -1204,15 +1281,18 @@ fn unavailable() -> HostError {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{cell::Cell, fs};
 
     use clap::Parser as _;
-    use harw_protocol::uia::AssistantCapability;
+    use harw_node_listener::{DeviceRecord, DeviceRegistry};
+    use harw_protocol::uia::{AssistantCapability, AssistantCycleStartState};
     use harw_session_store::JobListQuery;
     use jiff::SignedDuration;
 
     use super::{
-        integration_tests::{ORIGIN, cycle_spec, owner_fixture, write_completed_turn},
+        integration_tests::{
+            ORIGIN, OwnerFixture, cycle_spec, owner_fixture, write_completed_turn,
+        },
         *,
     };
     use crate::cli::{Cli, Command, UiaAction};
@@ -1311,6 +1391,7 @@ mod tests {
 
         let preview = cycle(&submit)?;
         assert!(preview.get("new_work_paused").is_none());
+        assert!(preview.get("memories").is_none());
         let confirm = [&submit[..], &["--confirm", token(&preview)?]].concat();
         let work = preview["work_id"].as_str().ok_or("missing WorkId")?;
         let work_id = WorkId::try_from_str(work)?;
@@ -1362,6 +1443,7 @@ mod tests {
         let selected = ["--trigger", trigger, "--work", work];
         let recovered = cycle(&[&["recover"][..], &selected].concat())?;
         assert_eq!(recovered["status"]["state"], "ready");
+        assert!(recovered.get("memories").is_none());
         let exported = cycle(&[&["export"][..], &selected].concat())?;
         assert_eq!(exported, admitted["activity"]);
         let launch = [&["launch"][..], &selected].concat();
@@ -1369,6 +1451,467 @@ mod tests {
         change("resume-work")?;
         assert_eq!(cycle(&launch)?["launch"], "not_requested");
         assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_cycle_document_keeps_its_exact_bytes() -> TestResult {
+        let now = Timestamp::now();
+        let expiry = now.checked_add(SignedDuration::from_secs(3600))?;
+        let mut document = cycle_spec(Path::new("/workspace"), now, expiry)?;
+        let older: CycleSpec = serde_json::from_value(document.clone())?;
+        assert!(older.memories.is_empty());
+        assert!(!serde_json::to_string(&older)?.contains("memories"));
+        document["memories"] = json!([{"space": "garden", "fact": "water"}]);
+        let named: CycleSpec = serde_json::from_value(document.clone())?;
+        assert_eq!(named.memories.len(), 1);
+        assert_ne!(digest(&older)?, digest(&named)?);
+        document["memories"][0]["text"] = json!("no field for this");
+        assert!(serde_json::from_value::<CycleSpec>(document).is_err());
+        Ok(())
+    }
+
+    const CANARY: &str = "Tomatoes want water twice a week.";
+    const LATER: &str = "Tomatoes want water every morning.";
+    const WATER: [&str; 4] = ["--space", "garden", "--fact", "water"];
+    const BINDINGS: &str = "personal-intent-cycles";
+    const CHAT: &[AssistantCapability] = &[
+        AssistantCapability::Discover,
+        AssistantCapability::ReadConversation,
+        AssistantCapability::SendMessage,
+        AssistantCapability::ObserveActivity,
+    ];
+    const DELEGATE: &[AssistantCapability] = &[
+        AssistantCapability::Discover,
+        AssistantCapability::ReadConversation,
+        AssistantCapability::SendMessage,
+        AssistantCapability::ObserveActivity,
+        AssistantCapability::DelegateTasks,
+    ];
+
+    /// Only the synthetic originating Owner opts in to remote approval.
+    fn opt_in(remote: &Path, device: &DeviceId) -> TestResult {
+        let mut devices = DeviceRegistry::new(remote).records()?;
+        devices
+            .iter_mut()
+            .find(|row| &row.device == device)
+            .ok_or("missing fixture Owner")?
+            .approve_optin = true;
+        let text = devices
+            .iter()
+            .map(DeviceRecord::render)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(
+            remote.join(harw_node_listener::identity::REGISTRY_FILE),
+            format!("{text}\n"),
+        )?;
+        Ok(())
+    }
+
+    fn work_id(preview: &Value) -> TestResult<WorkId> {
+        let work = preview["work_id"].as_str().ok_or("missing WorkId")?;
+        Ok(WorkId::try_from_str(work)?)
+    }
+
+    /// One saved record and a cycle document that names it. Nothing is
+    /// released yet.
+    struct Garden {
+        owner: OwnerFixture,
+        target: Target,
+        document: PathBuf,
+        spec: PathBuf,
+        workspace: PathBuf,
+        trigger: String,
+        root: tempfile::TempDir,
+    }
+
+    impl Garden {
+        fn open(capabilities: &'static [AssistantCapability]) -> TestResult<Self> {
+            let root = tempfile::tempdir()?;
+            let owner = owner_fixture(root.path())?;
+            let (home, record) = (owner.home.as_path(), &owner.record);
+            let records = RecordStore::new(&owner.remote.join("host"));
+            let epoch = NonZeroU64::new(records.next_epoch()?).ok_or("missing epoch")?;
+            let device = DeviceId::try_from_str(ORIGIN)?;
+            if capabilities.contains(&AssistantCapability::DelegateTasks) {
+                opt_in(&owner.remote, &device)?;
+            }
+            let name = record.instance.instance_id.as_str();
+            let target = owner
+                .authhub
+                .block_on(Target::open(home, &device, Some(name)))?;
+            let now = Timestamp::now();
+            let expiry = now.checked_add(SignedDuration::from_secs(3600))?;
+            target.apply_fixture_grant(expiry, capabilities)?;
+            let source = write_completed_turn(
+                &target.instance_dir(),
+                record,
+                instance(record, epoch),
+                target.member(),
+            )?;
+            let document = root.path().join("receipt.json");
+            fs::write(&document, source.encode_document()?)?;
+            let workspace = root.path().join("workspace");
+            fs::create_dir(&workspace)?;
+            fs::write(workspace.join("README.md"), "# Fixture\n\n## Usage\n")?;
+            harw_home::trust::trust_project(home, &workspace)?;
+            let mut cycle = cycle_spec(&workspace, now, expiry)?;
+            let trigger = cycle["trigger_id"].as_str().ok_or("missing trigger")?;
+            let trigger = trigger.to_owned();
+            cycle["memories"] = json!([{"space": "garden", "fact": "water"}]);
+            let spec = root.path().join("cycle.json");
+            fs::write(&spec, serde_json::to_vec(&cycle)?)?;
+
+            let garden = Self {
+                owner,
+                target,
+                document,
+                spec,
+                workspace,
+                trigger,
+                root,
+            };
+            garden.memory("create", &["create", "--space", "garden"], "")?;
+            let select = [
+                "select",
+                "--read",
+                "garden",
+                "--write",
+                "garden",
+                "--expected-revision",
+                "0",
+            ];
+            garden.memory("select", &select, "")?;
+            let writing = ["grant", "--right", "write", "--space", "garden"];
+            garden.memory("allow-write", &writing, "")?;
+            garden.write("first", "0", CANARY)?;
+            Ok(garden)
+        }
+
+        fn name(&self) -> &str {
+            self.owner.record.instance.instance_id.as_str()
+        }
+
+        /// The real command of the owner, reviewed and then confirmed.
+        fn memory(&self, id: &str, action: &[&str], body: &str) -> TestResult {
+            let base = [
+                "harw",
+                "--home",
+                self.owner.home.to_str().ok_or("fixture home")?,
+                "uia",
+                "memory",
+                "--device",
+                ORIGIN,
+                "--instance",
+                self.name(),
+                "spaces",
+                "--mutation-id",
+                id,
+            ];
+            let run = |confirm: &[&str]| -> TestResult<Value> {
+                let cli = Cli::try_parse_from([&base[..], action, confirm].concat())?;
+                let Some(Command::Uia {
+                    action: UiaAction::Memory(args),
+                }) = cli.command
+                else {
+                    return Err("wrong memory command".into());
+                };
+                Ok(crate::personal_uia_memory::memory_command_fixture(
+                    &cli.global,
+                    args,
+                    self.root.path(),
+                    body.as_bytes(),
+                )?)
+            };
+            let review = run(&[])?;
+            let applied = run(&["--confirm", token(&review)?])?;
+            assert_eq!(applied["state"], "applied");
+            Ok(())
+        }
+
+        fn write(&self, id: &str, revision: &str, body: &str) -> TestResult {
+            let action = ["write", "--expected-revision", revision];
+            self.memory(id, &[&action[..], &WATER].concat(), body)
+        }
+
+        fn release(&self, id: &str) -> TestResult {
+            let read = [&["grant", "--right", "read"][..], &WATER].concat();
+            self.memory(&format!("read-{id}"), &read, "")?;
+            let acknowledged = ["--allow-canonical-readership", "--allow-background"];
+            let work = [&["grant", "--right", "work"][..], &WATER, &acknowledged].concat();
+            self.memory(&format!("work-{id}"), &work, "")
+        }
+
+        fn revoke(&self) -> TestResult {
+            let work = [&["revoke", "--right", "work"][..], &WATER].concat();
+            self.memory("revoke-work", &work, "")
+        }
+
+        fn cycle(&self, action: &[&str]) -> Result<Value, String> {
+            let selected = [
+                "cycle-personal",
+                "--device",
+                ORIGIN,
+                "--instance",
+                self.name(),
+            ];
+            uia(&self.owner.home, &[&selected[..], action].concat())
+        }
+
+        /// Preview or confirm the cycle document with `submit` or
+        /// `prepare-for-device`.
+        fn review(&self, command: &str, confirm: Option<&str>) -> Result<Value, String> {
+            let mut action = vec![
+                command,
+                "--source",
+                self.document.to_str().ok_or("source")?,
+                "--spec",
+                self.spec.to_str().ok_or("spec")?,
+            ];
+            if let Some(token) = confirm {
+                action.extend_from_slice(&["--confirm", token]);
+            }
+            self.cycle(&action)
+        }
+
+        fn recover(&self, work: &WorkId) -> Result<Value, String> {
+            let selected = ["--trigger", self.trigger.as_str(), "--work", work.as_str()];
+            self.cycle(&[&["recover"][..], &selected].concat())
+        }
+
+        fn jobs(&self) -> JobStore {
+            JobStore::new(&self.owner.profile)
+        }
+
+        /// The retained preparation as it is on disk.
+        fn stored(&self, work: &WorkId) -> TestResult<(harw_job_store::RecordStore<()>, Value)> {
+            let store =
+                harw_job_store::RecordStore::<()>::open_existing_ambient(self.jobs().root())?
+                    .ok_or("missing preparation")?;
+            let wire = store
+                .read_sidecar(BINDINGS, work.as_str())?
+                .ok_or("missing binding")?;
+            Ok((store, serde_json::from_slice(&wire)?))
+        }
+
+        fn confirmed_state(
+            &self,
+            work: &WorkId,
+            binding: &execution::Binding,
+        ) -> Result<AssistantCycleStartState, HostError> {
+            let jobs = self.jobs();
+            self.target.with_current_work_directory(|_, _| {
+                device::confirmed_state(&self.owner.home, &self.target, &jobs, work, binding)
+            })
+        }
+    }
+
+    #[test]
+    fn a_review_names_released_records_without_their_text() -> TestResult {
+        let garden = Garden::open(CHAT)?;
+        let submit = |confirm: Option<&str>| garden.review("submit", confirm);
+
+        // Naming a record gives no right to it.
+        assert!(submit(None).is_err());
+        garden.release("first")?;
+        let preview = submit(None)?;
+        let shown = &preview["memories"];
+        assert_eq!(shown["records"].as_array().map(Vec::len), Some(1));
+        assert_eq!(shown["records"][0]["space"], "garden");
+        assert_eq!(shown["records"][0]["fact"], "water");
+        assert_eq!(shown["records"][0]["revision"], 1);
+        assert_eq!(
+            shown["readers"],
+            json!(garden.owner.record.canonical_session)
+        );
+        assert_eq!(shown["processor"], preview["model_route"]);
+        assert!(!preview.to_string().contains(CANARY));
+
+        // Another revision needs another review, even once it is released.
+        let confirm = Some(token(&preview)?);
+        garden.write("second", "1", LATER)?;
+        assert!(submit(confirm).is_err());
+        garden.release("second")?;
+        assert!(submit(confirm).unwrap_err().contains(INVALID_CONFIRMATION));
+        let jobs = garden.jobs();
+        assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+
+        let preview = submit(None)?;
+        assert_eq!(preview["memories"]["records"][0]["revision"], 2);
+        let confirm = Some(token(&preview)?);
+        let admitted = submit(confirm)?;
+        assert_eq!(admitted["state"], "admitted");
+        assert_eq!(submit(confirm)?, admitted);
+        let recovered = garden.recover(&work_id(&preview)?)?;
+        assert_eq!(recovered["memories"], preview["memories"]["records"]);
+        assert!(!recovered.to_string().contains(LATER));
+        assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_device_start_needs_its_records_until_the_admission() -> TestResult {
+        let garden = Garden::open(DELEGATE)?;
+        garden.release("first")?;
+        let preview = garden.review("prepare-for-device", None)?;
+        assert_eq!(preview["memories"]["records"][0]["revision"], 1);
+        let prepared = garden.review("prepare-for-device", Some(token(&preview)?))?;
+        assert_eq!(prepared["state"], "prepared_for_device");
+        let work = work_id(&preview)?;
+        let (_, stored) = garden.stored(&work)?;
+        let binding: execution::Binding = serde_json::from_value(stored["binding"].clone())?;
+        assert_eq!(binding.memories().len(), 1);
+        assert!(matches!(
+            garden.confirmed_state(&work, &binding),
+            Ok(AssistantCycleStartState::Admitted)
+        ));
+
+        garden.revoke()?;
+        let Err(error) = garden.confirmed_state(&work, &binding) else {
+            return Err("a withdrawn record was accepted".into());
+        };
+        assert!(execution::source_withdrawn(&error));
+        let jobs = garden.jobs();
+        assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_pending_handoff_with_records_stays_visible_after_a_withdrawal() -> TestResult {
+        let garden = Garden::open(DELEGATE)?;
+        garden.release("first")?;
+        let preview = garden.review("prepare-for-device", None)?;
+        garden.review("prepare-for-device", Some(token(&preview)?))?;
+
+        // Commit the outbox only, as if the gateway stopped before the job.
+        let payload = &preview["review"];
+        let request: TriggerCycleRequest = serde_json::from_value(payload["request"].clone())?;
+        let approval = request.approval.request.clone();
+        let workspace =
+            resolve_workspace(&garden.owner.home, &request.key.tenant, &garden.workspace)?;
+        let owner = local_owner();
+        let review = TriggerCycleReview::prepare(request, &workspace, &owner)?;
+        assert_eq!(review.approval_payload(), payload);
+        let schedule = review.schedule();
+        let work = work_id(&preview)?;
+        let now = Timestamp::now();
+        let input = IntentCycleJobInput {
+            schema_version: harw_plan_bridge::cycle_job::INTENT_CYCLE_INPUT_SCHEMA_VERSION,
+            cycle_id: work.to_string(),
+            intent_id: format!("intent-{work}"),
+            spec: review.request().spec.clone(),
+            requested_by: owner.id().to_owned(),
+            tenant: Some(schedule.key.tenant.clone()),
+            workspace_root: Some(workspace.canonical_root().to_path_buf()),
+            learning_root: None,
+            personal_execution: Some(schedule.source),
+        };
+        let job = harw_plan_bridge::cycle_job::build_ready_cycle_job(
+            &workspace,
+            work.clone(),
+            &input,
+            Some(review.request().token_budget.get()),
+            now,
+            review.request().due_at,
+        )?;
+        let triggers = TriggerAdmissionStore::new(&garden.target.instance_dir());
+        triggers.create_or_verify(schedule)?;
+        assert!(!triggers.commit_due(schedule, &job, now)?.admitted());
+
+        let document = garden.document.to_str().ok_or("source")?;
+        let pending = || {
+            garden.cycle(&[
+                "recover-pending",
+                "--trigger",
+                garden.trigger.as_str(),
+                "--work",
+                work.as_str(),
+                "--approval-id",
+                approval.as_str(),
+                "--source",
+                document,
+            ])
+        };
+        assert_eq!(pending()?["state"], "pending_admission");
+        // It only observes, so a withdrawal does not hide the handoff.
+        garden.revoke()?;
+        assert_eq!(pending()?["state"], "pending_admission");
+
+        // Without its records the preparation is not the approved one.
+        let (store, mut stored) = garden.stored(&work)?;
+        let binding = stored["binding"].as_object_mut().ok_or("no binding")?;
+        assert!(binding.remove("memories").is_some());
+        store.write_sidecar(BINDINGS, work.as_str(), &serde_json::to_vec(&stored)?)?;
+        assert!(pending().is_err());
+        let jobs = garden.jobs();
+        assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_queued_job_reports_its_withdrawn_record_and_stays_unclaimed() -> TestResult {
+        let garden = Garden::open(CHAT)?;
+        garden.release("first")?;
+        let preview = garden.review("submit", None)?;
+        garden.review("submit", Some(token(&preview)?))?;
+        let work = work_id(&preview)?;
+        let trigger = WorkId::try_from_str(garden.trigger.as_str())?;
+        let jobs = garden.jobs();
+        let job = jobs.get(&work)?;
+        let ticket = Cell::new(None);
+        let start = |explicit: bool| {
+            launch::start_with_spawner(
+                &garden.owner.home,
+                &garden.target,
+                &jobs,
+                &trigger,
+                &work,
+                explicit,
+                |_, _, _, _, value| {
+                    ticket.set(Some(value));
+                    Ok(())
+                },
+            )
+        };
+        assert!(matches!(start(false), Ok(launch::LaunchOutcome::Requested)));
+        let issued = ticket.take().ok_or("no ticket")?;
+        assert!(garden.recover(&work)?.get("launch").is_none());
+
+        garden.revoke()?;
+        let home = garden.owner.home.canonicalize()?;
+        let cwd = garden.workspace.canonicalize()?;
+        let run = || launch::run_detached_in_scope(home.clone(), cwd.clone(), work.clone(), issued);
+        let reported = || -> TestResult {
+            assert_eq!(jobs.get(&work)?, job);
+            let recovered = garden.recover(&work)?;
+            assert_eq!(recovered["status"]["state"], "ready");
+            assert_eq!(recovered["launch"], "source_withdrawn");
+            Ok(())
+        };
+        assert!(run().is_err());
+        reported()?;
+
+        // Only an explicit start checks again, and it issues no ticket.
+        assert!(matches!(
+            start(false),
+            Ok(launch::LaunchOutcome::AlreadyRecorded)
+        ));
+        assert!(matches!(
+            start(true),
+            Ok(launch::LaunchOutcome::SourceWithdrawn)
+        ));
+        assert!(ticket.take().is_none());
+        assert!(run().is_err());
+        reported()?;
+
+        // A repeated confirmation from a device still finds the admitted job.
+        let (_, stored) = garden.stored(&work)?;
+        let binding: execution::Binding = serde_json::from_value(stored["binding"].clone())?;
+        assert!(matches!(
+            garden.confirmed_state(&work, &binding),
+            Ok(AssistantCycleStartState::AlreadyAdmitted)
+        ));
         Ok(())
     }
 

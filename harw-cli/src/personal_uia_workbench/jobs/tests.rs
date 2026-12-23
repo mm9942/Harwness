@@ -258,6 +258,7 @@ fn each_step_of_a_research_has_its_own_key_that_survives_a_restart() -> TestResu
         search_host: "search.example.org".into(),
         processor: ContentDigest::of(b"route"),
         only_changes: true,
+        records: Vec::new(),
     };
     let first = key(&row)?;
     assert_eq!(first, key(&row.clone())?);

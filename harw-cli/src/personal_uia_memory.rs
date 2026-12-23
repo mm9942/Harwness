@@ -52,6 +52,10 @@ pub(crate) use spaces::local_conversations;
 pub(crate) use spaces::{Finding, Kept, RememberDirective, keep_finding};
 #[cfg(test)]
 pub(crate) use spaces::{LessonCopy, LessonDestination};
+pub(crate) use spaces::{
+    MAX_WORK_RECORD_BYTES, WorkAuthority, review_work_records, with_background_records,
+    work_records_stand,
+};
 pub(crate) use spaces::{OutreachFact, SpaceSelection, outreach_fact_stands, with_outreach_fact};
 pub(crate) use spaces::{SetupMemory, setup_memory};
 pub(crate) use spaces::{SetupSpace, setup_space};
@@ -1075,7 +1079,10 @@ impl Serialize for ApprovalTerm {
 }
 
 /// Add the displayed term of an approval to a reported row.
-fn with_term(mut row: serde_json::Value, expires_at: Option<Timestamp>) -> serde_json::Value {
+pub(crate) fn with_term(
+    mut row: serde_json::Value,
+    expires_at: Option<Timestamp>,
+) -> serde_json::Value {
     let term = serde_json::json!(ApprovalTerm(expires_at));
     if let (Some(row), serde_json::Value::Object(term)) = (row.as_object_mut(), term) {
         row.extend(term);

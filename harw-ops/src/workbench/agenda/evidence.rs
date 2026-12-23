@@ -5,7 +5,9 @@
 use std::collections::BTreeSet;
 
 use harw_knowledge::workbench::{assistant::valid_text, topic::HypothesisStatus};
-use harw_memory::{facts::redact, learning_gate::looks_like_instruction};
+use harw_memory::{
+    facts::redact, learning_gate::looks_like_instruction, routing::federation::WorkRecordRef,
+};
 use harw_types::{ContentDigest, WorkId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -49,6 +51,8 @@ pub enum Gap {
     BudgetExhausted,
     /// The owner has not decided about this website.
     PendingDomain,
+    /// A memory released for this work was withdrawn or changed.
+    SourceWithdrawn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +278,10 @@ pub struct ResearchRun {
     /// Measured tokens. None is unknown, never zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    /// Released memories the findings were written with, as references
+    /// without their text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memories: Vec<WorkRecordRef>,
     pub state: ResearchState,
 }
 
@@ -304,6 +312,7 @@ impl ResearchRun {
                 .all(|row| valid_text(&row.reason, MAX_REASON_BYTES, false) && known(&row.evidence))
             && self.open.len() <= MAX_OPEN_POINTS
             && self.gaps.len() <= MAX_RUN_GAPS
+            && (self.memories.is_empty() || WorkRecordRef::valid_set(&self.memories))
             && self
                 .message
                 .as_deref()
@@ -350,8 +359,8 @@ impl ResearchRun {
         }
     }
 
-    /// Remove everything that was derived from the note or a page. Digests,
-    /// times and the charge stay.
+    /// Remove everything that was derived from the note, a page or a memory.
+    /// Digests, times, the charge and the references to memories stay.
     pub fn forget(&mut self) {
         self.message = None;
         self.next_step = None;
@@ -855,8 +864,44 @@ mod research_tests {
             next_step: None,
             message: None,
             tokens: None,
+            memories: Vec::new(),
             state: ResearchState::Complete,
         }
+    }
+
+    fn record(fact: &str) -> WorkRecordRef {
+        WorkRecordRef {
+            space: "home".into(),
+            fact: fact.into(),
+            revision: std::num::NonZeroU64::MIN,
+            digest: ContentDigest::of(b"text"),
+            grant_revision: std::num::NonZeroU64::MIN,
+            expires_at: Timestamp::MAX,
+        }
+    }
+
+    #[test]
+    fn a_run_names_its_memories_only_if_it_had_some() -> Result<(), serde_json::Error> {
+        let mut value = run(Vec::new());
+        let stored = serde_json::to_value(&value)?;
+        assert!(stored.get("memories").is_none());
+        assert_eq!(serde_json::from_value::<ResearchRun>(stored)?, value);
+
+        value.memories = vec![record("garden"), record("trip")];
+        value.message = Some("The price is 5".into());
+        assert!(value.valid());
+        let kept = value.memories.clone();
+        value.forget();
+        assert_eq!(value.memories, kept);
+        assert!(value.valid() && value.message.is_none());
+        let stored = serde_json::to_value(&value)?;
+        assert_eq!(serde_json::from_value::<ResearchRun>(stored)?, value);
+
+        value.memories = vec![record("garden"), record("garden")];
+        assert!(!value.valid());
+        value.memories = (0..9).map(|row| record(&format!("fact-{row}"))).collect();
+        assert!(!value.valid());
+        Ok(())
     }
 
     #[test]

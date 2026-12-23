@@ -1,17 +1,22 @@
 //! Immutable retained execution authority for Personal UIA trigger jobs.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     num::NonZeroU64,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use harw_core::{ModelError, ModelFuture, ModelProvider, ModelRequest};
 use harw_job_runtime::{JobClaim, LeaseToken, StoredJob};
 use harw_job_store::{RecordStore, StoreError};
+use harw_memory::routing::federation::WorkRecordRef;
 use harw_plan_bridge::{
     CYCLE_RECORD_SCHEMA, CycleStore, LeaseHold, LeaseLivenessGuard, OBSERVATION_SCHEMA,
     RunObservationV1,
@@ -28,11 +33,34 @@ use harw_session_store::{JobStore, TriggerAdmissionStore, TriggerSchedule};
 use harw_types::{ContentDigest, DeviceId, ItemId, ModelId, WorkId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::{Target, as_host_error, digest, resolve_workspace, revalidate_workspace};
+use crate::personal_uia_memory::{
+    MAX_WORK_RECORD_BYTES, WorkAuthority, with_background_records, work_records_stand,
+};
 
 const SIDECARS: &str = "personal-intent-cycles";
 const MAX_BINDING_BYTES: usize = 8192;
+/// Never names the record or the reason.
+const SOURCE_WITHDRAWN: &str =
+    "Eine für diese Arbeit freigegebene Erinnerung ist nicht mehr verfügbar.";
+
+/// A lasting refusal of a named record. A busy or unreadable store proves no
+/// withdrawal and keeps its own error.
+fn withdrawal(error: HostError) -> HostError {
+    match error {
+        HostError::Denied(_) | HostError::Revoked | HostError::NotFound => {
+            HostError::Denied(SOURCE_WITHDRAWN.into())
+        }
+        other => other,
+    }
+}
+
+/// Whether the work ended because one of its named records lost its right.
+pub(crate) fn source_withdrawn(error: &HostError) -> bool {
+    matches!(error, HostError::Denied(reason) if reason == SOURCE_WITHDRAWN)
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +86,10 @@ pub(super) struct Binding {
     // The device path must retain its stronger grant after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_approval: Option<ItemId>,
+    // The records that this work may show its model, never their text. An
+    // older worker refuses a binding with this field instead of ignoring it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    memories: Vec<WorkRecordRef>,
 }
 
 impl Binding {
@@ -102,7 +134,58 @@ impl Binding {
             route,
             destination,
             device_approval: None,
+            memories: Vec::new(),
         })
+    }
+
+    /// Name the reviewed records before the source commitment is built. The
+    /// caller has prepared the assistant's own route, because no other model
+    /// may read them. [`Self::require_memories`] refuses any other route.
+    pub(super) fn with_memories(mut self, records: Vec<WorkRecordRef>) -> Result<Self, HostError> {
+        if records.is_empty() {
+            return Ok(self);
+        }
+        if !self.memories.is_empty() || !WorkRecordRef::valid_set(&records) {
+            return Err(HostError::Revoked);
+        }
+        self.memories = records;
+        Ok(self)
+    }
+
+    pub(super) fn memories(&self) -> &[WorkRecordRef] {
+        &self.memories
+    }
+
+    /// Every named record still has its exact revision and right. The caller
+    /// holds epoch, catalog and the device grant of this binding.
+    pub(super) fn require_memories(&self, home: &Path, target: &Target) -> Result<(), HostError> {
+        if self.memories.is_empty() {
+            return Ok(());
+        }
+        self.with_memory_authority(home, target, |authority| {
+            work_records_stand(authority, &self.memories).map(drop)
+        })
+    }
+
+    fn with_memory_authority<T>(
+        &self,
+        home: &Path,
+        target: &Target,
+        operation: impl FnOnce(&WorkAuthority<'_>) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let catalog = target.record();
+        if catalog.model_route.as_ref() != Some(&self.route) {
+            return Err(withdrawal(HostError::Revoked));
+        }
+        let directory = super::open_private(&target.instance_dir())?;
+        operation(&WorkAuthority {
+            home,
+            target,
+            directory: &directory,
+            catalog,
+            send: (self.grant_revision, self.grant_expiry),
+        })
+        .map_err(withdrawal)
     }
 
     /// Include the exact approval in the source commitment before building
@@ -205,6 +288,11 @@ impl Prepared {
         &self.binding.route
     }
 
+    /// The records which were frozen with the approval.
+    pub(super) fn memories(&self) -> &[WorkRecordRef] {
+        &self.binding.memories
+    }
+
     pub(super) fn matches(&self, schedule: &TriggerSchedule, binding: &Binding) -> bool {
         &self.schedule == schedule && &self.binding == binding
     }
@@ -282,16 +370,19 @@ impl Prepared {
         let records = HostRecords::new(&target.remote_dir().join("host"));
         let mut effect = Some(effect);
         retry_epoch_window(
-            job.lease.is_some(),
+            job.lease.is_some() || !binding.memories.is_empty(),
             || {
-                records
+                let contended = Cell::new(false);
+                let result = records
                     .try_with_current_durable_epoch(|epoch| {
                         self.with_authority(target, epoch, || {
                             self.require_matching_operation(home, cwd, jobs, target, job)?;
-                            effect.take().ok_or(HostError::Revoked)?()
+                            let checked = binding.require_memories(home, target);
+                            checked_effect(&contended, checked, &mut effect)
                         })
                     })?
-                    .transpose()
+                    .transpose();
+                if contended.get() { Ok(None) } else { result }
             },
             std::thread::sleep,
         )
@@ -375,8 +466,23 @@ impl Prepared {
     }
 }
 
-// Wait only when the independently checked epoch lock is contended and
-// a leased worker needs to revalidate. No authority lock survives a wait.
+/// A busy memory store leaves the effect untouched for another attempt. Once
+/// the effect has started, its own errors keep their meaning.
+fn checked_effect<T, E: FnOnce() -> Result<T, HostError>>(
+    contended: &Cell<bool>,
+    checked: Result<(), HostError>,
+    effect: &mut Option<E>,
+) -> Result<T, HostError> {
+    if let Err(error) = checked {
+        contended.set(matches!(error, HostError::Busy(_)));
+        return Err(error);
+    }
+    effect.take().ok_or(HostError::Revoked)?()
+}
+
+// Wait only when the independently checked epoch lock or the memory store
+// is contended, and only for a leased worker or work with named records.
+// No authority lock survives a wait.
 fn retry_epoch_window<T>(
     leased: bool,
     mut attempt: impl FnMut() -> Result<Option<T>, HostError>,
@@ -406,6 +512,14 @@ pub(crate) struct Execution {
     jobs: Arc<JobStore>,
     claim: JobClaim,
     model: Arc<dyn ModelProvider>,
+    /// Set by the first check that found a named record withdrawn.
+    withdrawn: AtomicBool,
+}
+
+fn note_withdrawal<T>(withdrawn: &AtomicBool, result: &Result<T, HostError>) {
+    if result.as_ref().is_err_and(source_withdrawn) {
+        withdrawn.store(true, Ordering::Release);
+    }
 }
 
 fn current_claim(jobs: &JobStore, claim: &JobClaim) -> Result<StoredJob, HostError> {
@@ -464,6 +578,7 @@ impl Execution {
             jobs,
             claim: claim.clone(),
             model,
+            withdrawn: AtomicBool::new(false),
         };
         execution.verify()?;
         Ok(execution)
@@ -510,14 +625,54 @@ impl Execution {
         effect: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
         let job = current_claim(&self.jobs, &self.claim)?;
-        self.prepared.with_current(
+        let result = self.prepared.with_current(
             &self.home,
             &self.cwd,
             &self.jobs,
             &self.target,
             &job,
             effect,
+        );
+        note_withdrawal(&self.withdrawn, &result);
+        result
+    }
+
+    /// Whether any check of this run found a named record withdrawn.
+    pub(crate) fn source_withdrawn(&self) -> bool {
+        self.withdrawn.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_work_records(&self) -> bool {
+        !self.prepared.memories().is_empty()
+    }
+
+    /// The labelled text of the named records for one request. None if this
+    /// work names none. It is read again each time and never stored.
+    pub(crate) fn work_records(&self) -> Result<Option<Zeroizing<String>>, HostError> {
+        let binding = &self.prepared.binding;
+        if binding.memories.is_empty() {
+            return Ok(None);
+        }
+        let read = || {
+            binding.with_memory_authority(&self.home, &self.target, |authority| {
+                with_background_records(
+                    authority,
+                    &binding.memories,
+                    MAX_WORK_RECORD_BYTES,
+                    |text, _| Ok(Zeroizing::new(text.to_owned())),
+                )
+            })
+        };
+        // Reading has no effect, so a store that became busy is tried again.
+        retry_epoch_window(
+            true,
+            || match self.with_current(read) {
+                Err(HostError::Busy(_)) => Ok(None),
+                other => other.map(Some),
+            },
+            std::thread::sleep,
         )
+        .map(Some)
     }
 
     pub(crate) fn with_current_lease<T>(&self, effect: impl FnOnce() -> T) -> Result<T, HostError> {
@@ -731,13 +886,29 @@ pub(crate) fn cycle_trigger(jobs: &JobStore, work: &WorkId) -> Result<Option<Wor
     Ok(Some(Prepared::read(jobs, work)?.trigger().clone()))
 }
 
+/// The records named by one retained cycle, also after their rights ended.
+/// Empty without a launch binding. A damaged one is an error.
+pub(super) fn retained_memories(
+    jobs: &JobStore,
+    work: &WorkId,
+) -> Result<Vec<WorkRecordRef>, HostError> {
+    if cycle_trigger(jobs, work)?.is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(Prepared::read(jobs, work)?.memories().to_vec())
+}
+
 /// Typed observations of exactly this verified attempt. They hold no text of a
-/// model, an executor or the owner. Nothing is acknowledged or removed.
+/// model, an executor or the owner. Nothing is acknowledged or removed. Work
+/// with named records yields none, so nothing drawn from them is learned.
 pub(crate) fn finished_observations(
     jobs: &JobStore,
     work: &WorkId,
     result: AssistantCycleResult,
 ) -> Result<Vec<RunObservationV1>, HostError> {
+    if !retained_memories(jobs, work)?.is_empty() {
+        return Ok(Vec::new());
+    }
     let cycle = CycleStore::open_existing_in_job_root(jobs.root())
         .map_err(as_host_error)?
         .ok_or(HostError::Revoked)?
@@ -953,6 +1124,7 @@ mod tests {
             route: record.model_route.clone().ok_or("test route")?,
             destination: ContentDigest::of(b"destination"),
             device_approval: None,
+            memories: Vec::new(),
         };
         let schedule = TriggerSchedule {
             key: TriggerKey {
@@ -971,6 +1143,181 @@ mod tests {
             due_at: Some(Timestamp::UNIX_EPOCH),
         };
         Ok((record, binding, schedule))
+    }
+
+    fn memory(fact: &str) -> WorkRecordRef {
+        WorkRecordRef {
+            space: "garden".into(),
+            fact: fact.into(),
+            revision: NonZeroU64::MIN,
+            digest: ContentDigest::of(b"text"),
+            grant_revision: NonZeroU64::MIN,
+            expires_at: Timestamp::MAX,
+        }
+    }
+
+    #[test]
+    fn named_records_belong_to_the_commitment_and_no_older_worker_ignores_them() -> TestResult {
+        /// The fields of a binding before records could be named.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Older {
+            receipt: ContentDigest,
+            catalog_record: ContentDigest,
+            home_directory: (u64, u64),
+            profile: String,
+            profile_directory: (u64, u64),
+            instance: harw_protocol::uia::AssistantInstanceRef,
+            config_revision: NonZeroU64,
+            device: DeviceId,
+            member_node: NodeId,
+            member_pin: [u8; 32],
+            member_revision: u64,
+            grant_revision: NonZeroU64,
+            grant_expiry: Timestamp,
+            workspace_digest: String,
+            workspace_directory: (u64, u64),
+            route: PersonalUiaModelRoute,
+            destination: ContentDigest,
+            #[serde(default)]
+            device_approval: Option<ItemId>,
+        }
+
+        let (_, binding, schedule) = fixture()?;
+        let wire = serde_json::to_string(&binding)?;
+        assert!(!wire.contains("memories"));
+        serde_json::from_str::<Older>(&wire)?;
+        let unnamed = binding.clone().with_memories(Vec::new())?;
+        assert_eq!(serde_json::to_string(&unnamed)?, wire);
+        assert_eq!(unnamed.source()?, schedule.source);
+
+        let named = binding.clone().with_memories(vec![memory("water")])?;
+        assert_ne!(named.source()?, schedule.source);
+        assert!(serde_json::from_str::<Older>(&serde_json::to_string(&named)?).is_err());
+        for change in [
+            |record: &mut WorkRecordRef| record.revision = NonZeroU64::MAX,
+            |record: &mut WorkRecordRef| record.grant_revision = NonZeroU64::MAX,
+            |record: &mut WorkRecordRef| record.digest = ContentDigest::of(b"other"),
+        ] {
+            let mut record = memory("water");
+            change(&mut record);
+            let other = binding.clone().with_memories(vec![record])?;
+            assert_ne!(other.source()?, named.source()?);
+        }
+        // A reviewed set is never extended or replaced.
+        assert!(named.with_memories(vec![memory("shade")]).is_err());
+        let twice = vec![memory("water"), memory("water")];
+        assert!(binding.with_memories(twice).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_largest_set_of_records_fits_the_binding() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let jobs = JobStore::new(root.path());
+        let (_, binding, mut schedule) = fixture()?;
+        let long = "a".repeat(58);
+        let records: Vec<_> = (0..8)
+            .map(|index| WorkRecordRef {
+                space: format!("s{index}{long}"),
+                fact: format!("f{index}{long}"),
+                revision: NonZeroU64::MAX,
+                digest: ContentDigest::of(b"text"),
+                grant_revision: NonZeroU64::MAX,
+                expires_at: Timestamp::MAX,
+            })
+            .collect();
+        assert!(records.iter().all(|record| record.space.len() == 60));
+        let approval = ItemId::try_from_str(format!("cycle-device-{}", ContentDigest::of(b"a")))?;
+        let binding = binding
+            .with_memories(records.clone())?
+            .for_device(&approval)?;
+        schedule.source = binding.source()?;
+        let work = schedule.occurrence_id().ok_or("test occurrence")?;
+        assert!(retained_memories(&jobs, &work)?.is_empty());
+        binding.persist(&jobs, &schedule, &work)?;
+        assert_eq!(retained_memories(&jobs, &work)?, records);
+        // Room for longer names of profile, instance, route and workspace.
+        let wire = serde_json::to_vec(&Prepared::read(&jobs, &work)?)?;
+        assert!(wire.len() + 2048 <= MAX_BINDING_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_store_is_tried_again_without_spending_the_effect() -> TestResult {
+        let attempt = |checks: Vec<Result<(), HostError>>, outcome: Result<u8, HostError>| {
+            let mut checks = checks.into_iter();
+            let runs = Cell::new(0);
+            let mut effect = Some(|| {
+                runs.set(runs.get() + 1);
+                outcome
+            });
+            let result = retry_epoch_window(
+                true,
+                || {
+                    let contended = Cell::new(false);
+                    let checked = checks
+                        .next()
+                        .unwrap_or_else(|| Err(HostError::Busy("store".into())));
+                    let result = checked_effect(&contended, checked, &mut effect);
+                    if contended.get() {
+                        Ok(None)
+                    } else {
+                        result.map(Some)
+                    }
+                },
+                |_| {},
+            );
+            (result, runs.get())
+        };
+        let busy = || Err(HostError::Busy("store".into()));
+        assert_eq!(attempt(vec![busy(), busy(), Ok(())], Ok(7)), (Ok(7), 1));
+
+        // Lasting contention stays busy and never reads as withdrawn.
+        let (result, runs) = attempt(Vec::new(), Ok(7));
+        let error = result.err().ok_or("still busy")?;
+        assert!(matches!(error, HostError::Busy(_)) && !source_withdrawn(&error));
+        assert_eq!(runs, 0);
+
+        // A withdrawal ends at once, and a busy effect is never repeated.
+        let refused = Err(withdrawal(HostError::Revoked));
+        let (result, runs) = attempt(vec![refused, Ok(())], Ok(7));
+        assert!(result.is_err_and(|error| source_withdrawn(&error)));
+        assert_eq!(runs, 0);
+        let late = HostError::Busy("effect".into());
+        assert_eq!(
+            attempt(vec![Ok(()), Ok(())], Err(late.clone())),
+            (Err(late), 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_lasting_refusal_of_a_record_counts_as_withdrawn() {
+        let flag = AtomicBool::new(false);
+        for other in [
+            HostError::Busy("store".into()),
+            HostError::Storage("store".into()),
+        ] {
+            assert_eq!(withdrawal(other.clone()), other);
+            note_withdrawal::<()>(&flag, &Err(other));
+        }
+        // The same kinds from another check of the work say nothing about it.
+        note_withdrawal::<()>(&flag, &Err(HostError::Revoked));
+        note_withdrawal::<()>(&flag, &Err(HostError::Denied("other".into())));
+        note_withdrawal(&flag, &Ok(()));
+        assert!(!flag.load(Ordering::Acquire));
+        for lasting in [
+            HostError::Denied("garden:water".into()),
+            HostError::Revoked,
+            HostError::NotFound,
+        ] {
+            let error = withdrawal(lasting);
+            assert_eq!(error, HostError::Denied(SOURCE_WITHDRAWN.into()));
+            note_withdrawal::<()>(&flag, &Err(error));
+            assert!(flag.swap(false, Ordering::AcqRel));
+        }
     }
 
     #[test]
@@ -1138,6 +1485,14 @@ mod tests {
                 Err(HostError::Revoked)
             );
         }
+
+        // The same attempt yields nothing once the work named records.
+        let (_, binding, mut schedule) = fixture()?;
+        let binding = binding.with_memories(vec![memory("water")])?;
+        schedule.source = binding.source()?;
+        let named = schedule.occurrence_id().ok_or("test occurrence")?;
+        binding.persist(&jobs, &schedule, &named)?;
+        assert!(finished_observations(&jobs, &named, result(1, 3)?)?.is_empty());
         Ok(())
     }
 

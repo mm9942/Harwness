@@ -14,7 +14,10 @@ use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -23,7 +26,11 @@ use harw_config::UiLanguage;
 use harw_egress::EgressPolicy;
 use harw_knowledge::workbench::{assistant::Notebook, topic::ResearchTopic};
 use harw_local_host::build_personal_uia_composer;
-use harw_memory::{facts::redact, learning_gate::looks_like_instruction};
+use harw_memory::{
+    facts::redact,
+    learning_gate::looks_like_instruction,
+    routing::federation::{RecordSelector, WorkRecordRef},
+};
 use harw_ops::workbench::agenda::{
     Action, Binding, CandidateState, Entry, Gap, MAX_ASKED, MAX_CANDIDATES, MAX_FETCHES,
     MAX_HIT_BYTES, MAX_HITS, Observation, ReadSource, ResearchAnswer, ResearchCandidate,
@@ -178,12 +185,13 @@ pub(in super::super) fn allowed(policy: &EffectivePolicy, row: &Entry, notes: &N
         && policy.topic(&labels)
 }
 
-/// The exact action an owner reviews. It pins the search service and the model
-/// route of this moment.
+/// The exact action an owner reviews. It pins the search service, the model
+/// route and the released memories of this moment.
 pub(in super::super) fn action(
     owner: &Owner<'_>,
     topic: WorkId,
     only_changes: bool,
+    records: &[RecordSelector],
 ) -> Result<Action, HostError> {
     let profile = owner.target.profile_name();
     let config = trusted_config(owner.home, profile).map_err(|_| unavailable())?;
@@ -193,6 +201,7 @@ pub(in super::super) fn action(
         search_host: search.host,
         processor: wake::route(owner.home, profile, owner.record)?,
         only_changes,
+        records: super::review_records(owner, records)?,
     })
 }
 
@@ -437,7 +446,15 @@ pub(in super::super) fn apply(
                 passages,
             });
         }
-        (StepKind::Plan, ResearchStep::Failed { gap, .. }) => progress.failed = Some(gap),
+        // No result may rest on a withdrawn memory, so the run ends here too.
+        (StepKind::Plan, ResearchStep::Failed { gap, .. })
+        | (
+            StepKind::Findings,
+            ResearchStep::Failed {
+                gap: gap @ Gap::SourceWithdrawn,
+                ..
+            },
+        ) => progress.failed = Some(gap),
         (StepKind::Findings, ResearchStep::Failed { gap, .. }) => {
             progress.model_closed = true;
             progress.miss(gap, None);
@@ -466,7 +483,8 @@ fn term_of(progress: &ResearchProgress, candidate: u8) -> Option<String> {
 }
 
 /// The result of a finished run without its notice. A run which read nothing
-/// is partial, and that is not the same as a run without a finding.
+/// is partial, and that is not the same as a run without a finding. The caller
+/// adds the references to its memories.
 pub(in super::super) fn outcome(
     mut progress: ResearchProgress,
     access: &dyn Fn(&str) -> Access,
@@ -507,6 +525,7 @@ pub(in super::super) fn outcome(
         next_step,
         message: None,
         tokens: progress.tokens,
+        memories: Vec::new(),
         state: if partial {
             ResearchState::Partial
         } else {
@@ -533,6 +552,7 @@ fn gap_word(language: UiLanguage, gap: Gap) -> &'static str {
         Gap::Interrupted => ("uia_research.gap_interrupted", "interrupted"),
         Gap::BudgetExhausted => ("uia_research.gap_budget", "limit used up"),
         Gap::PendingDomain => ("uia_research.gap_pending", "without your decision"),
+        Gap::SourceWithdrawn => ("uia_research.gap_source_withdrawn", "memory withdrawn"),
     };
     tr_for(language, key, english)
 }
@@ -687,6 +707,9 @@ pub(in super::super) struct Material {
     processor: ContentDigest,
     question: String,
     topic: Vec<String>,
+    /// References only. Both model calls check them, and only the findings
+    /// read their text, directly before the request.
+    records: Vec<WorkRecordRef>,
     ask: Ask,
 }
 
@@ -732,6 +755,7 @@ pub(in super::super) fn prepare(
         topic,
         search_host,
         processor,
+        records,
         ..
     } = &row.plan.action
     else {
@@ -790,6 +814,7 @@ pub(in super::super) fn prepare(
         processor: *processor,
         question: redact(row.source_text(&state.notes).ok_or(HostError::Revoked)?),
         topic: topic_lines(topic),
+        records: records.clone(),
         ask,
     })))
 }
@@ -1025,9 +1050,46 @@ struct Live {
     approval: ContentDigest,
     reservation: Reservation,
     processor: ContentDigest,
+    records: Vec<WorkRecordRef>,
+    /// Set once a check found a memory withdrawn.
+    withdrawn: Arc<AtomicBool>,
 }
 
 impl Live {
+    /// The check around one request.
+    fn guard(self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        Arc::new(move || self.current())
+    }
+
+    /// The text of the released memories for the request that writes the
+    /// findings. None without any memory. A failure names the reason and never
+    /// a memory.
+    fn released(&self) -> Result<Option<String>, Gap> {
+        if self.records.is_empty() {
+            return Ok(None);
+        }
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // The outer result is about the owner, the inner one about the
+            // memories. Only the inner one can be a withdrawal.
+            let opened = authorized_owner(&self.home, &self.target, None, |owner| {
+                if owner.epoch != self.epoch {
+                    return Err(HostError::Revoked);
+                }
+                Ok(super::open_records(owner, &self.records))
+            });
+            match opened {
+                Ok(Ok(text)) => return Ok(text),
+                Err(HostError::Busy(_)) | Ok(Err(HostError::Busy(_))) => {}
+                Ok(Err(error)) if super::lasting(&error) => return Err(Gap::SourceWithdrawn),
+                Ok(Err(_)) | Err(_) => return Err(Gap::Unreachable),
+            }
+        }
+        Err(Gap::Unreachable)
+    }
+
     /// Another short notebook change does not end a step.
     fn current(&self) -> bool {
         for attempt in 0..ATTEMPTS {
@@ -1068,9 +1130,18 @@ impl Live {
             }
             owner.require_live(row.plan.expires_at)?;
             let policy = personal_uia_policy::current(owner.catalog, owner.record);
-            Ok(allowed(&policy, row, &session.state.notes)
-                && wake::route(owner.home, owner.target.profile_name(), owner.record)?
-                    == self.processor)
+            if !allowed(&policy, row, &session.state.notes) {
+                return Ok(false);
+            }
+            // Before the route, because a memory is released for one model.
+            if !super::records_stand(owner, &self.records)? {
+                self.withdrawn.store(true, Ordering::Release);
+                return Ok(false);
+            }
+            Ok(
+                wake::route(owner.home, owner.target.profile_name(), owner.record)?
+                    == self.processor,
+            )
         })
     }
 }
@@ -1084,16 +1155,18 @@ async fn think(home: &Path, material: Material, attempt: &Attempt) -> Result<Ste
     if target.record() != &material.record {
         return Err(Gap::Stale);
     }
-    if !wake::route(home, target.profile_name(), target.record())
-        .is_ok_and(|current| current == material.processor)
-    {
-        return Err(Gap::Refused);
+    match wake::route(home, target.profile_name(), target.record()) {
+        Ok(current) if current == material.processor => {}
+        // The memories were released for the model of the review.
+        Ok(_) if !material.records.is_empty() => return Err(Gap::SourceWithdrawn),
+        _ => return Err(Gap::Refused),
     }
     let mut composer = composer(home, &target, &material.instance).map_err(|_| Gap::Unreachable)?;
     let processor = composer
         .recall_processor_route()
         .map(str::to_owned)
         .ok_or(Gap::Unreachable)?;
+    let withdrawn = Arc::new(AtomicBool::new(false));
     let live = Live {
         home: home.to_owned(),
         target,
@@ -1103,13 +1176,14 @@ async fn think(home: &Path, material: Material, attempt: &Attempt) -> Result<Ste
         approval: material.approval,
         reservation: attempt.reservation,
         processor: material.processor,
+        records: material.records,
+        withdrawn: Arc::clone(&withdrawn),
     };
-    let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || live.current());
     let (question, topic) = (material.question, material.topic);
     let (value, sent, answered, timed_out, tokens) = match material.ask {
         Ask::Plan => {
             let reply = composer
-                .compose_personal_research_plan(&processor, &question, &topic, current)
+                .compose_personal_research_plan(&processor, &question, &topic, live.guard())
                 .await;
             let tokens = reply.tokens;
             let queries = reply.value.map(|plan| {
@@ -1140,8 +1214,14 @@ async fn think(home: &Path, material: Material, attempt: &Attempt) -> Result<Ste
             sources,
         } => {
             let (ids, statements): (Vec<WorkId>, Vec<String>) = hypotheses.into_iter().unzip();
-            let used = serde_json::to_string(&(&question, &topic, &statements, &previous))
+            let released = live.released()?;
+            let mut used = serde_json::to_string(&(&question, &topic, &statements, &previous))
                 .map_or(usize::MAX, |json| json.len());
+            if let Some(text) = &released {
+                let sent = serde_json::to_string(text).map_or(usize::MAX, |json| json.len());
+                // The field name around the text.
+                used = used.saturating_add(sent).saturating_add(32);
+            }
             let (pages, texts): (Vec<ContentDigest>, Vec<String>) =
                 fit(used, sources).into_iter().unzip();
             let reply = composer
@@ -1152,7 +1232,8 @@ async fn think(home: &Path, material: Material, attempt: &Attempt) -> Result<Ste
                     &statements,
                     &previous,
                     &texts,
-                    current,
+                    released.as_deref(),
+                    live.guard(),
                 )
                 .await;
             let tokens = reply.tokens;
@@ -1194,7 +1275,9 @@ async fn think(home: &Path, material: Material, attempt: &Attempt) -> Result<Ste
     };
     // A request which was sent may have been charged without a reported use.
     let tokens = if sent { tokens } else { Some(0) };
-    let gap = if sent && timed_out {
+    let gap = if withdrawn.load(Ordering::Acquire) {
+        Gap::SourceWithdrawn
+    } else if sent && timed_out {
         Gap::Timeout
     } else if sent && answered {
         Gap::Untrusted
@@ -1289,6 +1372,98 @@ pub(in super::super) fn observation(result: Result<ResearchRun, Gap>) -> Observa
     match result {
         Ok(run) => Observation::Research(Box::new(run)),
         Err(gap) => Observation::Unavailable(gap),
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    /// A run whose only page was read, before its findings.
+    fn read() -> Result<ResearchProgress, Gap> {
+        let now = Timestamp::UNIX_EPOCH;
+        let url = "https://a.example.org/";
+        let text = "The price is 5";
+        let mut progress = ResearchProgress::new(
+            WorkId::from_str("survey"),
+            ContentDigest::of(b"approval"),
+            now,
+            now,
+        );
+        progress.queries = vec![ResearchQuery {
+            query: "heat pump price".into(),
+            term: "price".into(),
+        }];
+        progress.searched = 1;
+        progress.model_calls = 1;
+        progress.sources = vec![ReadSource {
+            term: "price".into(),
+            measurement: harw_ops::workbench::agenda::measure(
+                url,
+                "price",
+                now,
+                "text/plain",
+                None,
+                ContentDigest::of(text.as_bytes()),
+                text,
+            )?,
+            passages: vec![text.into()],
+        }];
+        Ok(progress)
+    }
+
+    #[test]
+    fn a_withdrawn_memory_ends_the_run_and_another_failure_keeps_its_pages() -> Result<(), Gap> {
+        let listed = |_: &str| Access::Listed;
+        let ended = |gap| -> Result<ResearchProgress, Gap> {
+            let mut progress = read()?;
+            assert_eq!(
+                next_step(&progress, &listed),
+                Next::Step(StepKind::Findings)
+            );
+            let step = ResearchStep::Failed {
+                model: true,
+                gap,
+                tokens: None,
+            };
+            apply(
+                &mut progress,
+                StepKind::Findings,
+                step,
+                "search.example.org",
+            );
+            assert_eq!(next_step(&progress, &listed), Next::Finish);
+            // The use of the request is unknown, not zero.
+            assert_eq!(progress.tokens, None);
+            Ok(progress)
+        };
+        let withdrawn = ended(Gap::SourceWithdrawn)?;
+        assert_eq!(
+            outcome(withdrawn, &listed).err(),
+            Some(Gap::SourceWithdrawn)
+        );
+        let run = outcome(ended(Gap::Timeout)?, &listed)?;
+        assert_eq!(run.state, ResearchState::Partial);
+        assert_eq!(run.observations.len(), 1);
+        assert_eq!(run.gaps[0].gap, Gap::Timeout);
+        assert!(run.memories.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_withdrawn_memory_before_the_plan_starts_no_search() -> Result<(), Gap> {
+        let mut progress = read()?;
+        progress.queries.clear();
+        let step = ResearchStep::Failed {
+            model: true,
+            gap: Gap::SourceWithdrawn,
+            tokens: Some(0),
+        };
+        let listed = |_: &str| Access::Listed;
+        apply(&mut progress, StepKind::Plan, step, "search.example.org");
+        assert_eq!(next_step(&progress, &listed), Next::Finish);
+        assert_eq!(outcome(progress, &listed).err(), Some(Gap::SourceWithdrawn));
+        Ok(())
     }
 }
 

@@ -63,6 +63,10 @@ use super::{MemoryRecord, observation_processor, valid_fact_name, with_term};
 use model::{Identity, Namespace, State, digest, unavailable};
 
 pub(crate) use recall::{
+    MAX_WORK_RECORD_BYTES, WorkAuthority, review_work_records, with_background_records,
+    work_records_stand,
+};
+pub(crate) use recall::{
     OutreachFact, SetupMemory, SpaceSelection, outreach_fact_stands, setup_memory,
     with_outreach_fact,
 };
@@ -181,7 +185,8 @@ enum Action {
         expires_at: Option<String>,
         #[arg(long)]
         allow_canonical_readership: bool,
-        /// Nur für eine einzeln geprüfte, unbedenkliche Kontaktaufnahme.
+        /// Nur für eine einzeln geprüfte, unbedenkliche Kontaktaufnahme oder für einzeln
+        /// freigegebene Hintergrundarbeit.
         #[arg(long)]
         allow_background: bool,
     },
@@ -250,6 +255,8 @@ enum Right {
     Derive,
     /// Nutzung durch genau ein Modell auf dem Gerät. Erteilt nur das Gerät selbst.
     DeviceInference,
+    /// Nutzung durch einzeln freigegebene Hintergrundarbeit des Assistenten.
+    Work,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args, Serialize, Deserialize)]
@@ -453,7 +460,7 @@ impl Action {
             self,
             Self::Grant {
                 scope: GrantScope {
-                    right: Right::Inference | Right::Outreach,
+                    right: Right::Inference | Right::Outreach | Right::Work,
                     ..
                 },
                 ..

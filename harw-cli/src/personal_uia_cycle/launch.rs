@@ -1,6 +1,7 @@
 //! One-use detached launch for an already admitted, unclaimed Personal cycle.
 
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     io,
     path::{Path, PathBuf},
@@ -19,7 +20,10 @@ use harw_types::{ContentDigest, WorkId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use super::{Target, as_host_error, digest, execution::Prepared};
+use super::{
+    Target, as_host_error, digest,
+    execution::{Prepared, source_withdrawn},
+};
 use crate::{
     job_worker::{
         JobRuntimeRoot, JobWorkerContext, LEASE_TTL_SECONDS, run_admitted_personal_cycle,
@@ -43,14 +47,20 @@ pub(super) enum LaunchOutcome {
     OwnerBudget,
     /// As for the budget, but the assistant policy does not allow the start.
     Policy,
+    /// As for the budget, but a record named by this work was withdrawn.
+    SourceWithdrawn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state", deny_unknown_fields)]
 enum Phase {
-    Armed { ticket: ContentDigest },
+    Armed {
+        ticket: ContentDigest,
+    },
     Consumed,
     SpawnFailed,
+    /// Only a note. The unclaimed job itself is unchanged.
+    SourceWithdrawn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,12 +144,26 @@ pub(super) fn start_with_spawner(
         if !can_arm(previous.as_ref(), &armed, explicit_recovery)? {
             return Ok(LaunchOutcome::AlreadyRecorded);
         }
-        prepared.with_current(&home, &cwd, jobs, target, &record, || {
+        let reserved = prepared.with_current(&home, &cwd, jobs, target, &record, || {
             if jobs.get(work)? != record {
                 return Err(HostError::Revoked);
             }
             save_state(&store, work, &armed)
-        })?;
+        });
+        if let Err(error) = reserved {
+            if !source_withdrawn(&error) || !jobs.get(work).is_ok_and(|job| job == record) {
+                return Err(error);
+            }
+            save_state(
+                &store,
+                work,
+                &LaunchState {
+                    phase: Phase::SourceWithdrawn,
+                    ..armed
+                },
+            )?;
+            return Ok(LaunchOutcome::SourceWithdrawn);
+        }
     }
 
     // Do not hold membership, epoch, catalog or launch locks across spawn.
@@ -207,7 +231,7 @@ pub(crate) fn run_detached(home_override: Option<PathBuf>, raw_work: &str) -> Re
     run_detached_in_scope(home, cwd, work, ticket)
 }
 
-fn run_detached_in_scope(
+pub(super) fn run_detached_in_scope(
     home: PathBuf,
     cwd: PathBuf,
     work: WorkId,
@@ -253,6 +277,26 @@ fn run_detached_in_scope(
         }
         Ok(())
     };
+    // The three checks before the claim remember a withdrawn record.
+    let withdrawn = Cell::new(false);
+    let refused = |error: HostError| {
+        if source_withdrawn(&error) {
+            withdrawn.set(true);
+        }
+        error.to_string()
+    };
+    let check_current = || {
+        check_ticket()?;
+        prepared
+            .with_current(&home, &cwd, &jobs, &target, &job, || Ok(()))
+            .map_err(refused)
+    };
+    // Needs the launch lock, so no caller may still hold it.
+    let note_refusal = || {
+        if withdrawn.get() && note_withdrawal(&store, &jobs, &work, &expected, &job).is_err() {
+            tracing::debug!("A stopped Personal UIA start was not noted.");
+        }
+    };
     // The shared owner budget comes before the profile lane, which holds the
     // profile-wide writer, and before the claim. It replaces none of the checks.
     let project = personal_uia_policy::project_id(&cwd);
@@ -265,22 +309,13 @@ fn run_detached_in_scope(
             project: Some(&project),
             session: Some(&target.record().canonical_session),
         },
-        || {
-            check_ticket()?;
-            prepared
-                .with_current(&home, &cwd, &jobs, &target, &job, || Ok(()))
-                .map_err(|error| error.to_string())
-        },
-    )?;
+        check_current,
+    )
+    .inspect_err(|_| note_refusal())?;
     let run = || -> Result<(), String> {
         // A withdrawn grant, replaced ticket or competing claim ends this
         // wait. No caller/launch locks and no credential resolution while idle.
-        let admission = crate::job_worker::personal_admission(&home, &jobs, &job, || {
-            check_ticket()?;
-            prepared
-                .with_current(&home, &cwd, &jobs, &target, &job, || Ok(()))
-                .map_err(|error| error.to_string())
-        })?;
+        let admission = crate::job_worker::personal_admission(&home, &jobs, &job, check_current)?;
         let launch_lock = store
             .lock(&lock_id(&work))
             .map_err(|error| error.to_string())?;
@@ -307,7 +342,7 @@ fn run_detached_in_scope(
                 )?;
                 Ok(claim)
             })
-            .map_err(|error| error.to_string())?;
+            .map_err(refused)?;
         drop(launch_lock);
         let _permit = admission
             .activate(&claim)
@@ -335,6 +370,9 @@ fn run_detached_in_scope(
         ))
     };
     let result = run();
+    if result.is_err() {
+        note_refusal();
+    }
     if let Some(permit) = budget {
         permit.settle(&jobs);
     }
@@ -342,6 +380,42 @@ fn run_detached_in_scope(
         propose_lessons(&home, &target, prepared.trigger(), &work);
     }
     result
+}
+
+/// Record why this start ended before its claim. A consumed or replaced ticket
+/// and a changed job keep their state, and the job itself is never written.
+fn note_withdrawal(
+    store: &RecordStore<()>,
+    jobs: &JobStore,
+    work: &WorkId,
+    expected: &LaunchState,
+    job: &StoredJob,
+) -> Result<(), HostError> {
+    let _launch = store.lock(&lock_id(work)).map_err(as_host_error)?;
+    if read_state(store, work)?.as_ref() != Some(expected) || jobs.get(work)? != *job {
+        return Err(HostError::Revoked);
+    }
+    save_state(
+        store,
+        work,
+        &LaunchState {
+            phase: Phase::SourceWithdrawn,
+            ..expected.clone()
+        },
+    )
+}
+
+/// Whether the last start of this still unclaimed job ended because a named
+/// record was withdrawn. A later start, claim or cancellation voids the note.
+pub(super) fn start_withdrawn(jobs: &JobStore, work: &WorkId) -> Result<bool, HostError> {
+    let Some(state) = read_state(&launch_store(jobs)?, work)? else {
+        return Ok(false);
+    };
+    if state.phase != Phase::SourceWithdrawn {
+        return Ok(false);
+    }
+    let job = jobs.get(work)?;
+    Ok(job.job.state == JobState::Ready && job.lease.is_none() && job.revision == state.revision)
 }
 
 /// A verified cycle can leave lessons for the owner's review. The job is
@@ -566,8 +640,14 @@ mod tests {
                 LaunchOutcome::NotRequested,
                 LaunchOutcome::OwnerBudget,
                 LaunchOutcome::Policy,
+                LaunchOutcome::SourceWithdrawn,
             ])?,
-            serde_json::json!(["not_requested", "owner_budget", "policy"])
+            serde_json::json!([
+                "not_requested",
+                "owner_budget",
+                "policy",
+                "source_withdrawn"
+            ])
         );
         Ok(())
     }
@@ -606,6 +686,12 @@ mod tests {
         };
         assert!(!can_arm(Some(&consumed), &armed, false)?);
         assert!(can_arm(Some(&consumed), &armed, true)?);
+        let withdrawn = LaunchState {
+            phase: Phase::SourceWithdrawn,
+            ..armed.clone()
+        };
+        assert!(!can_arm(Some(&withdrawn), &armed, false)?);
+        assert!(can_arm(Some(&withdrawn), &armed, true)?);
         let moved = LaunchState {
             scope: launch_scope(Path::new("/foreign-home"), "owner", Path::new("/workspace"))?,
             ..armed.clone()

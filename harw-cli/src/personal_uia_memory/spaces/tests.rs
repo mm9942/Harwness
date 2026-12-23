@@ -140,8 +140,11 @@ impl Fixture {
         Action::Grant {
             scope,
             expires_at: Some(self.send.expires_at.to_string()),
-            allow_canonical_readership: matches!(right, Right::Inference | Right::Outreach),
-            allow_background: right == Right::Outreach,
+            allow_canonical_readership: matches!(
+                right,
+                Right::Inference | Right::Outreach | Right::Work
+            ),
+            allow_background: matches!(right, Right::Outreach | Right::Work),
         }
     }
 
@@ -456,6 +459,12 @@ fn mixed_evidence_requires_every_source_and_only_the_selected_destination() -> T
     assert!(fixture.authorize(reads, Right::Outreach, route).is_err());
     fixture.allow("outreach-a", Right::Outreach, "a")?;
     assert!(fixture.authorize("a:label", Right::Outreach, route).is_ok());
+    // Background work needs its own right for the exact processor.
+    let work = |processor: &str| fixture.authorize("a:label", Right::Work, processor);
+    assert!(work(route).is_err());
+    fixture.allow("work-a", Right::Work, "a")?;
+    assert!(work(route).is_ok());
+    assert!(work("other-processor").is_err());
     fixture.member.key_fingerprint = [9; 32];
     assert!(fixture.authorize(reads, infer, route).is_err());
     fixture.member.key_fingerprint = [2; 32];
@@ -547,6 +556,11 @@ fn private_namespace_has_no_hosted_fallback_or_provider_right() -> TestResult {
     assert!(
         fixture
             .prepare(fixture.grant(scope(Right::Inference, "a")), None)
+            .is_err()
+    );
+    assert!(
+        fixture
+            .prepare(fixture.grant(scope(Right::Work, "a")), None)
             .is_err()
     );
     fixture.mode = Mode::Hosted;

@@ -107,6 +107,13 @@
 //! no write follows, the observations stay pending and the job fails with a
 //! fixed reason.
 //!
+//! # Records released for a personal cycle
+//! The launch binding of a personal cycle may name single records which the
+//! Owner released for exactly this work. They are read again before every model
+//! call and reach only its data block, never the checkpoint, a lesson or a
+//! reason. Once one of them is withdrawn, no further call follows and the job
+//! ends with its own fixed reason.
+//!
 //! # Fenced to the live claim
 //! The cycle store is opened with a lease guard
 //! ([`CycleStore::with_lease_liveness`]) backed by
@@ -260,6 +267,63 @@ impl ModelProvider for MemoryGuardedProvider {
     }
 }
 
+/// The labelled text of the released records, or None if they cannot be used
+/// now.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+type RecordSource = Arc<dyn Fn() -> Option<zeroize::Zeroizing<String>> + Send + Sync>;
+
+/// Outermost provider of a personal cycle with released records: reads them
+/// again for every model call and makes none without them.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+struct RecordsProvider {
+    inner: Arc<dyn ModelProvider>,
+    records: RecordSource,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl ModelProvider for RecordsProvider {
+    fn respond<'a>(&'a self, mut request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+        Box::pin(async move {
+            let records = Arc::clone(&self.records);
+            let text = tokio::task::spawn_blocking(move || records())
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    harw_core::ModelError::RequestFailed(
+                        "the records released for this work are unavailable".to_owned(),
+                    )
+                })?;
+            let mut data = request.data_block.take().unwrap_or_default();
+            if !data.is_empty() {
+                data.push_str("\n\n");
+            }
+            data.push_str(&text);
+            request.data_block = Some(data);
+            self.inner.respond(request).await
+        })
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        self.inner.pinned_model_id()
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        self.inner.pinned_provider_id()
+    }
+
+    fn pacing_wait(&self) -> Option<Duration> {
+        self.inner.pacing_wait()
+    }
+
+    fn active_model_limits(
+        &self,
+        session: &SessionId,
+    ) -> Option<harw_core::model::ActiveModelLimits> {
+        self.inner.active_model_limits(session)
+    }
+}
+
 /// Outcome of a cycle whose project memory cannot be used (any more).
 fn memory_refused(claim: &JobClaim, error: JobMemoryError, personal: bool) -> JobOutcome {
     tracing::warn!(work_id = %claim.job.id.as_str(), reason = %error, "intent-cycle project memory refused");
@@ -375,6 +439,9 @@ pub(super) async fn execute_intent_cycle_claim(
         .await
         {
             Ok(execution) => Some(Arc::new(execution)),
+            Err(error) if crate::personal_uia_cycle::execution::source_withdrawn(&error) => {
+                return source_withdrawn_outcome();
+            }
             Err(_reason) => return personal_authority_unavailable(),
         }
     } else {
@@ -456,6 +523,7 @@ pub(super) async fn execute_intent_cycle_claim(
     let ensured = match &personal {
         Some(execution) => match execution.with_current_lease(ensure) {
             Ok(result) => result,
+            Err(_) if execution.source_withdrawn() => return source_withdrawn_outcome(),
             Err(_) => return personal_authority_unavailable(),
         },
         None => ensure(),
@@ -502,10 +570,23 @@ pub(super) async fn execute_intent_cycle_claim(
     } else {
         budgeted
     };
-    let guarded = Arc::new(MemoryGuardedProvider {
+    let guarded: Arc<dyn ModelProvider> = Arc::new(MemoryGuardedProvider {
         inner: budgeted,
         memory: Arc::clone(&memory),
     });
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let guarded = match &personal {
+        Some(execution) if execution.has_work_records() => {
+            let execution = Arc::clone(execution);
+            let provider: Arc<dyn ModelProvider> = Arc::new(RecordsProvider {
+                inner: guarded,
+                // An unreadable store is as final for this call as a withdrawal.
+                records: Arc::new(move || execution.work_records().ok().flatten()),
+            });
+            provider
+        }
+        _ => guarded,
+    };
     let proposer = ModelCycleProposer::new(guarded, routes)
         .with_excerpts(cache.clone())
         .with_lessons(lessons);
@@ -553,6 +634,14 @@ pub(super) async fn execute_intent_cycle_claim(
             let result = attempt.await;
             match result {
                 Err(CycleRunError::ProposerUnavailable(reason)) => {
+                    // No later attempt could use the withdrawn record.
+                    #[cfg(all(target_os = "linux", feature = "onion"))]
+                    if personal
+                        .as_ref()
+                        .is_some_and(|execution| execution.source_withdrawn())
+                    {
+                        return Err(CycleRunError::ProposerUnavailable(reason));
+                    }
                     let Some(wait) = backoff.next() else {
                         return Err(CycleRunError::ProposerUnavailable(reason));
                     };
@@ -618,7 +707,11 @@ pub(super) async fn execute_intent_cycle_claim(
     };
     #[cfg(all(target_os = "linux", feature = "onion"))]
     if let Some(execution) = &personal {
-        if execution.verify_after_run().await.is_err()
+        let verified = execution.verify_after_run().await;
+        if execution.source_withdrawn() {
+            return withdrawn_cycle_outcome(outcome);
+        }
+        if verified.is_err()
             || (matches!(&outcome, JobOutcome::Succeeded { .. })
                 && !control.personal_success.bind(execution))
         {
@@ -651,6 +744,24 @@ fn personal_cycle_outcome(outcome: JobOutcome) -> JobOutcome {
         JobOutcome::Cancelled { .. } => JobOutcome::Cancelled {
             reason: "Personal UIA intent cycle cancelled".into(),
         },
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn source_withdrawn_outcome() -> JobOutcome {
+    JobOutcome::Blocked {
+        reason: "Personal UIA intent cycle stopped: source withdrawn".to_owned(),
+    }
+}
+
+/// Whatever the run reached may rest on the withdrawn record. Only a
+/// cancellation keeps its own outcome.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn withdrawn_cycle_outcome(outcome: JobOutcome) -> JobOutcome {
+    if matches!(outcome, JobOutcome::Cancelled { .. }) {
+        personal_cycle_outcome(outcome)
+    } else {
+        source_withdrawn_outcome()
     }
 }
 
@@ -1862,6 +1973,114 @@ mod tests {
             result: serde_json::json!({"terminal": "completion_proposed"}),
         };
         assert_eq!(personal_cycle_outcome(success.clone()), success);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn a_withdrawn_record_ends_every_run_except_a_cancelled_one() {
+        let stopped = source_withdrawn_outcome();
+        assert_ne!(stopped, personal_authority_unavailable());
+        for reached in [
+            JobOutcome::Succeeded {
+                result: serde_json::json!({"terminal": "completion_proposed"}),
+            },
+            JobOutcome::Failed {
+                reason: "budget: used up".into(),
+            },
+            JobOutcome::Blocked {
+                reason: "intent cycle blocked".into(),
+            },
+        ] {
+            assert_eq!(withdrawn_cycle_outcome(reached), stopped);
+        }
+        let cancelled = withdrawn_cycle_outcome(JobOutcome::Cancelled {
+            reason: "stop".into(),
+        });
+        assert!(matches!(cancelled, JobOutcome::Cancelled { .. }));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[tokio::test]
+    async fn released_records_are_read_for_every_call_and_none_is_made_without_them() -> TestResult
+    {
+        use harw_core::{
+            ConversationHistory, ModelError, ModelFuture, ModelRequest, ModelResponse,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<Option<String>>>);
+
+        impl ModelProvider for Seen {
+            fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+                if let Ok(mut seen) = self.0.lock() {
+                    seen.push(request.data_block);
+                }
+                Box::pin(async { Ok(ModelResponse::text("done")) })
+            }
+
+            fn pinned_model_id(&self) -> Option<String> {
+                Some("pinned-model".to_owned())
+            }
+
+            fn pinned_provider_id(&self) -> Option<String> {
+                Some("pinned-provider".to_owned())
+            }
+
+            fn pacing_wait(&self) -> Option<Duration> {
+                Some(Duration::from_secs(3))
+            }
+        }
+
+        let seen = Arc::new(Seen::default());
+        let released = Arc::new(Mutex::new(Some("first".to_owned())));
+        let source = Arc::clone(&released);
+        let provider = RecordsProvider {
+            inner: seen.clone(),
+            records: Arc::new(move || {
+                let text = source.lock().ok()?.clone()?;
+                Some(zeroize::Zeroizing::new(text))
+            }),
+        };
+        assert_eq!(provider.pinned_model_id().as_deref(), Some("pinned-model"));
+        assert_eq!(
+            provider.pinned_provider_id().as_deref(),
+            Some("pinned-provider")
+        );
+        assert_eq!(provider.pacing_wait(), Some(Duration::from_secs(3)));
+
+        let request = |data: Option<&str>| {
+            ModelRequest::new(
+                harw_extension_api::LoadedInstructions::default(),
+                Vec::new(),
+                ConversationHistory::new(),
+                Vec::new(),
+            )
+            .with_data_block(data.map(str::to_owned))
+        };
+        let release = |text: Option<&str>| {
+            if let Ok(mut released) = released.lock() {
+                *released = text.map(str::to_owned);
+            }
+        };
+        provider
+            .respond(request(None))
+            .await
+            .map_err(ctx("first call"))?;
+        release(Some("second"));
+        provider
+            .respond(request(Some("kept")))
+            .await
+            .map_err(ctx("second call"))?;
+        release(None);
+        let refused = provider.respond(request(Some("kept"))).await;
+        assert!(matches!(refused, Err(ModelError::RequestFailed(_))));
+        let calls = seen.0.lock().map_err(|_| TestError::Missing("calls"))?;
+        assert_eq!(
+            *calls,
+            [Some("first".to_owned()), Some("kept\n\nsecond".to_owned())]
+        );
+        Ok(())
     }
 
     #[test]

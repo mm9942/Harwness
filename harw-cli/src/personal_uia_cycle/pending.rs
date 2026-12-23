@@ -167,7 +167,9 @@ fn inspect(
         (metadata.dev(), metadata.ino()),
         // The frozen route of the approved job, never the current setting.
         Some(prepared.route().clone()),
-    )?;
+    )?
+    // Only an observation, so it also works after a withdrawal of a record.
+    .with_memories(prepared.memories().to_vec())?;
     let original = if selected
         .approval
         .as_str()

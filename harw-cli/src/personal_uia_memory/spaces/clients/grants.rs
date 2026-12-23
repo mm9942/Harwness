@@ -61,7 +61,7 @@ impl Proposal {
             Right::Write => "write",
             Right::Inference => "inference",
             Right::Outreach => "outreach",
-            Right::Derive | Right::DeviceInference => return Err(unavailable()),
+            Right::Derive | Right::DeviceInference | Right::Work => return Err(unavailable()),
         };
         let mut command = format!(
             "harw uia memory --device {} --instance {} spaces grant --right {right} --space {}",
@@ -118,19 +118,20 @@ fn stored(right: WireRight) -> Right {
 }
 
 /// A transfer into a derived record is no right of this channel. The use by a
-/// model on the device has its own list in `releases`.
+/// model on the device has its own list in `releases`. Background work is
+/// released only on the host.
 fn shown(right: Right) -> Option<WireRight> {
     match right {
         Right::Read => Some(WireRight::Read),
         Right::Inference => Some(WireRight::Inference),
         Right::Outreach => Some(WireRight::Outreach),
         Right::Write => Some(WireRight::Write),
-        Right::Derive | Right::DeviceInference => None,
+        Right::Derive | Right::DeviceInference | Right::Work => None,
     }
 }
 
 fn discloses(right: Right) -> bool {
-    matches!(right, Right::Inference | Right::Outreach)
+    matches!(right, Right::Inference | Right::Outreach | Right::Work)
 }
 
 fn target(space: &str, fact: Option<&str>, right: WireRight) -> GrantScope {
@@ -808,7 +809,7 @@ impl Enrollment {
                             .open_body(context, &selector)
                             .is_ok_and(|text| recall::eligible_for_outreach(&text))
                 }
-                Right::Write | Right::Derive | Right::DeviceInference => false,
+                Right::Write | Right::Derive | Right::DeviceInference | Right::Work => false,
             })
             .filter_map(shown)
             .collect()
@@ -1004,5 +1005,27 @@ impl Enrollment {
 fn rights_result(result: View) -> ResultView {
     ResultView::Rights {
         result: Box::new(result),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::personal_uia_memory::spaces::tests::{Fixture, scope};
+
+    #[test]
+    fn background_work_is_released_only_on_the_host() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(shown(Right::Work).is_none());
+        assert!(discloses(Right::Work));
+        assert!(!RECORD_RIGHTS.contains(&Right::Work));
+        let f = Fixture::new(Mode::Hosted)?;
+        let proposal = Proposal {
+            target: f.context(true).identity,
+            scope: scope(Right::Work, "a"),
+            expires_at: None,
+            valid_until: Timestamp::MAX,
+        };
+        assert!(proposal.command("uia").is_err());
+        Ok(())
     }
 }

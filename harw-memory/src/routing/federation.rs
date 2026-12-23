@@ -52,6 +52,40 @@ impl RecordSelector {
     }
 }
 
+/// One record revision that the owner released for one background work. It
+/// names the record and never holds its text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkRecordRef {
+    pub space: String,
+    pub fact: String,
+    pub revision: NonZeroU64,
+    pub digest: ContentDigest,
+    pub grant_revision: NonZeroU64,
+    pub expires_at: Timestamp,
+}
+
+impl WorkRecordRef {
+    #[must_use]
+    pub fn selector(&self) -> RecordSelector {
+        RecordSelector {
+            space: self.space.clone(),
+            fact: self.fact.clone(),
+        }
+    }
+
+    /// Between one and [`MAX_SELECTION`] valid and distinct records.
+    #[must_use]
+    pub fn valid_set(records: &[Self]) -> bool {
+        let mut seen = BTreeSet::new();
+        (1..=MAX_SELECTION).contains(&records.len())
+            && records.iter().all(|record| {
+                let selector = record.selector();
+                selector.valid() && seen.insert(selector)
+            })
+    }
+}
+
 /// A verified hit retains local identity and source digest. Only the
 /// explicitly disclosable label, revision, time and text reach the model.
 pub struct AuthorizedEvidence {
@@ -142,6 +176,51 @@ mod tests {
             digest: ContentDigest::of(body.as_bytes()),
             body: body.into(),
         }
+    }
+
+    fn work(space: &str, fact: &str) -> WorkRecordRef {
+        WorkRecordRef {
+            space: space.into(),
+            fact: fact.into(),
+            revision: NonZeroU64::MIN,
+            digest: ContentDigest::of(b"text"),
+            grant_revision: NonZeroU64::MIN,
+            expires_at: Timestamp::MAX,
+        }
+    }
+
+    #[test]
+    fn a_work_set_is_bounded_distinct_and_exactly_named() {
+        let named = |count: usize| -> Vec<WorkRecordRef> {
+            (0..count)
+                .map(|index| work("a", &format!("fact-{index}")))
+                .collect()
+        };
+        assert!(!WorkRecordRef::valid_set(&[]));
+        assert!(WorkRecordRef::valid_set(&named(1)));
+        assert!(WorkRecordRef::valid_set(&named(MAX_SELECTION)));
+        assert!(!WorkRecordRef::valid_set(&named(MAX_SELECTION + 1)));
+        // Another revision of the same record is no further record.
+        let mut later = work("a", "x");
+        later.revision = NonZeroU64::MAX;
+        assert!(!WorkRecordRef::valid_set(&[work("a", "x"), later]));
+        assert!(WorkRecordRef::valid_set(&[work("a", "x"), work("b", "x")]));
+        for (space, fact) in [("", "x"), ("a", "../x"), ("A", "x"), ("a", "")] {
+            assert!(!WorkRecordRef::valid_set(&[work(space, fact)]));
+        }
+    }
+
+    #[test]
+    fn a_work_record_keeps_an_open_end_and_refuses_an_unknown_field() {
+        let record = work("a", "x");
+        let value = serde_json::to_value(&record).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_value::<WorkRecordRef>(value.clone()).ok(),
+            Some(record)
+        );
+        let mut extended = value;
+        extended["text"] = serde_json::json!("yes");
+        assert!(serde_json::from_value::<WorkRecordRef>(extended).is_err());
     }
 
     #[test]

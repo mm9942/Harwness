@@ -316,6 +316,14 @@ harw uia notebook --device D --instance UIA website --id ID --host example.org -
 
 Add `--every`, `--at` and `--until` or `--count` to repeat it, and `--only-changes` to hear only about changes. A website outside your own list is not read until you decide with `website`. An app or terminal from an earlier version cannot show the schedule page while a topic research is on it, so update your devices first.
 
+Add `--memory SPACE/FACT` up to eight times to let the assistant use saved
+memories when it writes the findings. Each one needs its own `work` release
+first, see `spaces grant --right work`. The preview names each memory, its
+revision and its end, never its text. Planned searches, the search service and
+websites never get it. If a release ends or a memory changes, the run ends
+without a result and a repeated research pauses. Such a research suggests no
+hypothesis changes and stays out of briefings.
+
 ### Let the assistant decide after a watched event
 
 By default a watch only tells you that something changed. You can allow one short decision per event: wait, tell you, ask you, or suggest a plan or a task. It uses no tools and starts nothing. A suggestion waits for your confirmation like any other. The switch has no end and holds until you turn it off.
@@ -349,6 +357,36 @@ harw uia outreach --device DEVICE --instance UIA reflection off
 - The result is one report in the notices inbox (`harw uia chat ... notices`) with at most five proposals. The report changes nothing by itself. Proposed notes wait in `learning list`. Whether the assistant writes to you first about a topic is still decided by your contact rules.
 
 Without `on` or `off` the command shows the state, the last run and in `waiting_for` why it waits. The value is `conversation_excluded`, `assistant_policy`, `device_changed`, `route_changed`, `time` or `no_new_messages`. It shows no text from the conversation. A [backup](setup/personal-uia-lifecycle.md) does not include the look back.
+
+### Give one background task selected memories
+
+A background cycle (`harw uia cycle-personal`) sees none of your memories by default. You can release single records for it. The record needs a read release first, and its space must be [selected for reading](guides/personal-memory-spaces.md). Run both commands on the gateway. Each one shows a preview. Repeat it with `--confirm` and the value from `confirmation`.
+
+```sh
+harw uia memory --device D --instance UIA spaces grant --right read --space garden --fact water --mutation-id ID1
+harw uia memory --device D --instance UIA spaces grant --right work --space garden --fact water --allow-canonical-readership --allow-background --mutation-id ID2
+```
+
+`work` covers one revision of the record, this device and the current model of the assistant. On an Owner device whose [device grant](guides/personal-device-access.md) lasts until you revoke it, a release without `--expires-at` does too. It ends with that device grant. The rights to read, to use a record in the conversation and to contact you do not include `work`. The phone neither offers nor lists this right.
+
+Then name the records in the cycle document for `submit` or `prepare-for-device`:
+
+```json
+"memories": [{"space": "garden", "fact": "water"}]
+```
+
+- A cycle takes at most 8 records with 12 KiB of text together. Records that do not fit are refused, never shortened.
+- The preview lists the names, revisions and ends of the records, the conversation that can read them and the model. It never shows their text.
+- Such a cycle always uses the assistant's own model, even if you chose another one for background work.
+- Derived and mounted records are refused, and so are records that contain a secret or read like an instruction. A project with its own memory cannot run such a cycle.
+
+If you change, withdraw or release a record again, the work stops, also while it is still queued. `recover` shows `"launch": "source_withdrawn"` for a job that stopped before it began. To continue, release the current revision and use a new cycle document with another `trigger_id`. A start from the device also needs a new completed message. Repeating the old confirmation after such a change is refused. Use `recover` to see the status.
+
+To withdraw the release:
+
+```sh
+harw uia memory --device D --instance UIA spaces revoke --right work --space garden --fact water --mutation-id ID3
+```
 
 ### Keep conversations on this device
 

@@ -128,7 +128,8 @@ pub struct ResearchProgress {
     /// Tokens of all model calls. None is unknown, never zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
-    /// The plan failed, so there is no run to report.
+    /// The plan failed or a released memory was withdrawn, so there is no run
+    /// to report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Gap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -591,6 +592,7 @@ mod tests {
         assistant::{AssistantScope, Author, NoteChange, NoteContent},
         topic::{TopicChange, TopicContent, TopicState},
     };
+    use harw_memory::routing::federation::WorkRecordRef;
     use harw_types::DeviceId;
 
     const HOUR: i64 = 3600;
@@ -623,7 +625,27 @@ mod tests {
             search_host: "html.duckduckgo.com".into(),
             processor: ContentDigest::of(b"route"),
             only_changes: true,
+            records: Vec::new(),
         }
+    }
+
+    fn record(fact: &str) -> WorkRecordRef {
+        WorkRecordRef {
+            space: "home".into(),
+            fact: fact.into(),
+            revision: std::num::NonZeroU64::MIN,
+            digest: ContentDigest::of(b"text"),
+            grant_revision: std::num::NonZeroU64::MIN,
+            expires_at: Timestamp::MAX,
+        }
+    }
+
+    fn with_records(named: Vec<WorkRecordRef>) -> Action {
+        let mut action = action();
+        if let Action::Survey { records, .. } = &mut action {
+            *records = named;
+        }
+        action
     }
 
     fn daily(runs: u16) -> Recurrence {
@@ -786,6 +808,7 @@ mod tests {
             next_step: None,
             message: message.map(str::to_owned),
             tokens: None,
+            memories: Vec::new(),
             state: ResearchState::Partial,
         }))
     }
@@ -834,6 +857,69 @@ mod tests {
             .change_topic(&topic, 1, TopicChange::SetState { state }, at(1))
             .map_err(refused)?;
         assert!(!row.check(action(), None));
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_without_memories_keeps_its_exact_bytes() -> TestResult {
+        let digest = ContentDigest::of(b"route");
+        let digest = serde_json::to_string(&digest).map_err(ctx("digest"))?;
+        let stored = format!(
+            r#"{{"kind":"survey","topic":"offers","search_host":"html.duckduckgo.com","processor":{digest},"only_changes":true}}"#
+        );
+        let loaded: Action = serde_json::from_str(&stored).map_err(ctx("read"))?;
+        assert_eq!(loaded, action());
+        assert_eq!(
+            serde_json::to_string(&loaded).map_err(ctx("write"))?,
+            stored
+        );
+
+        let named = with_records(vec![record("garden")]);
+        let stored = serde_json::to_string(&named).map_err(ctx("write"))?;
+        assert!(stored.contains(r#""fact":"garden""#));
+        let loaded: Action = serde_json::from_str(&stored).map_err(ctx("read"))?;
+        assert_eq!(loaded, named);
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_names_at_most_eight_distinct_memories() -> TestResult {
+        let row = Fixture::new(None)?;
+        let named = |count: usize| {
+            with_records(
+                (0..count)
+                    .map(|index| record(&format!("fact-{index}")))
+                    .collect(),
+            )
+        };
+        assert!(row.check(named(1), None));
+        assert!(row.check(named(8), None));
+        assert!(!row.check(named(9), None));
+        let twice = with_records(vec![record("garden"), record("garden")]);
+        assert!(!row.check(twice, None));
+        Ok(())
+    }
+
+    #[test]
+    fn a_withdrawn_memory_pauses_the_schedule_and_a_timeout_does_not() -> TestResult {
+        for (gap, expected) in [
+            (Gap::SourceWithdrawn, Status::Paused),
+            (Gap::Timeout, Status::Scheduled),
+        ] {
+            let mut row = Fixture::new(Some(3))?;
+            let now = at(HOUR);
+            let reservation = row.reserved(now, StepCharge::Free)?;
+            let entry = row
+                .agenda
+                .find_mut(&id())
+                .ok_or(TestError::Missing("entry"))?;
+            let work = WorkId::from_str("work");
+            entry
+                .finish(reservation, work, now, Observation::Unavailable(gap), now)
+                .map_err(ctx("finish"))?;
+            assert_eq!(entry.status, expected);
+            assert_eq!(entry.runs[0].inbox, Notification::None);
+        }
         Ok(())
     }
 

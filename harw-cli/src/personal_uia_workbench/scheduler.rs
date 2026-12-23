@@ -16,6 +16,7 @@ use harw_knowledge::workbench::{
     assistant::Notebook,
     topic::{HypothesisUpdate, TopicState},
 };
+use harw_memory::routing::federation::WorkRecordRef;
 use harw_ops::workbench::agenda::{
     Action, Binding, Delta, Entry, Gap, MAX_ACTIVE, Notification, Observation, Parked,
     ResearchProgress, ResearchRun, ResearchStep, Run, Status, StepCharge, StepKind, StepSlot,
@@ -54,6 +55,7 @@ use super::{
     research::{
         Started,
         pipeline::{self, Call, Next, Reach},
+        records_stand,
     },
     store::due_devices,
     unavailable, wake, with_owner,
@@ -1182,21 +1184,27 @@ fn record_step(
 
 /// Turn the progress into the one result of this date. Suggested statuses,
 /// the result and the end of the progress are one save. None is a clock that
-/// has not passed the last step yet, so the end stays due.
+/// has not passed the last step yet, so the end stays due. A busy memory store
+/// is an error before any change, so it stays due as well.
 fn conclude(
     owner: &Owner<'_>,
     session: &mut Session<'_>,
     id: &WorkId,
     binding: &Binding,
-    progress: ResearchProgress,
+    mut progress: ResearchProgress,
     access: &dyn Fn(&str) -> pipeline::Access,
     deadline: Timestamp,
 ) -> Result<Option<Run>, HostError> {
     let row = authorized(owner, session, binding, id)?;
-    let Action::Survey { topic, .. } = &row.plan.action else {
+    let Action::Survey { topic, records, .. } = &row.plan.action else {
         return Err(HostError::Revoked);
     };
-    let topic = topic.clone();
+    let (topic, records) = (topic.clone(), records.clone());
+    // A restart may lie between the answer and its report.
+    let answered = progress.answer.is_some();
+    if answered && !records_stand(owner, &records)? {
+        progress.failed = Some(Gap::SourceWithdrawn);
+    }
     let now = Timestamp::now();
     let state = &mut session.state;
     if !state
@@ -1221,6 +1229,9 @@ fn conclude(
     };
     let mut result = pipeline::outcome(progress, access);
     if let Ok(run) = &mut result {
+        if answered {
+            run.memories = records;
+        }
         suggest(&mut state.notes, &topic, run, &work_id, now);
         let title = state
             .notes
@@ -1245,7 +1256,8 @@ fn conclude(
 }
 
 /// Store the suggested statuses in the topic. The owner still decides about
-/// each of them. A refused suggestion does not fail the run.
+/// each of them. A refused suggestion does not fail the run. A topic cannot
+/// carry the release of a memory, so a run with memories suggests nothing.
 fn suggest(
     notes: &mut Notebook,
     topic: &WorkId,
@@ -1253,6 +1265,12 @@ fn suggest(
     work: &WorkId,
     now: Timestamp,
 ) {
+    if !run.memories.is_empty() {
+        for row in &mut run.hypothesis_updates {
+            row.refused = true;
+        }
+        return;
+    }
     let mut revision = notes.topic_for_run(topic).map(|topic| topic.revision);
     for row in &mut run.hypothesis_updates {
         let update = HypothesisUpdate {
@@ -1451,6 +1469,19 @@ fn record(
     }
 }
 
+/// References to the released memories behind the pending result of a topic
+/// research. Every other result has none here.
+fn pending_records(row: &Entry) -> &[WorkRecordRef] {
+    row.runs
+        .iter()
+        .find(|run| run.inbox == Notification::Pending)
+        .and_then(|run| match &run.observation {
+            Observation::Research(result) => Some(result.memories.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 fn pending(row: &mut Entry) -> Result<&mut Run, HostError> {
     row.runs
         .iter_mut()
@@ -1518,10 +1549,10 @@ fn deliver(
             return Ok(result);
         }
     }
-    let gone = topic_state(
-        session.state.agenda.find(id).ok_or(HostError::NotFound)?,
-        &session.state.notes,
-    ) == Some(None);
+    let row = session.state.agenda.find(id).ok_or(HostError::NotFound)?;
+    // The same holds for the memories of a topic research.
+    let gone = topic_state(row, &session.state.notes) == Some(None)
+        || !records_stand(owner, pending_records(row))?;
     let row = session
         .state
         .agenda
@@ -1993,6 +2024,7 @@ mod tests {
             search_host: "search.example.org".into(),
             processor: ContentDigest::of(b"route"),
             only_changes: false,
+            records: Vec::new(),
         })
     }
 
@@ -2133,6 +2165,89 @@ mod tests {
         let (_, closed) = change(revision, TopicChange::SetState { state })?;
         assert!(!allows_check(&open, &row, &closed));
         assert_eq!(topic_state(&row, &closed), Some(Some(TopicState::Closed)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_research_with_memories_suggests_nothing_in_its_topic() -> TestResult {
+        use harw_knowledge::workbench::topic::{
+            HypothesisStatus, HypothesisText, TopicChange, TopicContent,
+        };
+        use harw_ops::workbench::agenda::{ResearchState, ResearchUpdate};
+
+        let now = Timestamp::now();
+        let topic = WorkId::try_from_str("offers")?;
+        let hypothesis = WorkId::try_from_str("cheap")?;
+        let mut notes = Notebook::new(AssistantScope::from_catalog_digest(ContentDigest::of(
+            b"scope",
+        )));
+        let content = TopicContent {
+            title: "Offers".into(),
+            objective: "Find the best one".into(),
+            questions: Vec::new(),
+            hypotheses: vec![HypothesisText {
+                id: hypothesis.clone(),
+                statement: "The first one is cheap".into(),
+            }],
+            baseline: None,
+            gaps: Vec::new(),
+            next_review_at: None,
+            stopping: Vec::new(),
+        };
+        notes
+            .change_topic(&topic, 0, TopicChange::Save { content }, now)
+            .map_err(|error| format!("{error:?}"))?;
+        let mut run = ResearchRun {
+            queries: Vec::new(),
+            observations: Vec::new(),
+            findings: Vec::new(),
+            hypothesis_updates: vec![ResearchUpdate {
+                hypothesis,
+                status: HypothesisStatus::Supported,
+                reason: "Two prices agree".into(),
+                evidence: vec![ContentDigest::of(b"page")],
+                refused: false,
+            }],
+            open: Vec::new(),
+            gaps: Vec::new(),
+            uncited: 0,
+            next_step: None,
+            message: None,
+            tokens: None,
+            memories: vec![WorkRecordRef {
+                space: "home".into(),
+                fact: "garden".into(),
+                revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"text"),
+                grant_revision: NonZeroU64::MIN,
+                expires_at: Timestamp::MAX,
+            }],
+            state: ResearchState::Complete,
+        };
+        let work = WorkId::try_from_str("work")?;
+        let revision = |notes: &Notebook| notes.topics().get(&topic).map(|topic| topic.revision);
+        let before = revision(&notes);
+
+        let mut released = run.clone();
+        suggest(&mut notes, &topic, &mut released, &work, now);
+        assert_eq!(revision(&notes), before);
+        assert!(released.hypothesis_updates.iter().all(|row| row.refused));
+
+        run.memories.clear();
+        suggest(&mut notes, &topic, &mut run, &work, now);
+        assert_ne!(revision(&notes), before);
+        assert!(run.hypothesis_updates.iter().all(|row| !row.refused));
+        let stored = notes.topics().get(&topic).ok_or("missing topic")?;
+        assert!(stored.hypotheses[0].proposal.is_some());
+
+        // Only the pending result of a research names its memories.
+        let mut row = ended(survey()?, now, now)?;
+        assert!(pending_records(&row).is_empty());
+        let memories = released.memories.clone();
+        row.runs[0].observation = Observation::Research(Box::new(released));
+        assert!(pending_records(&row).is_empty());
+        row.runs[0].inbox = Notification::Pending;
+        assert_eq!(pending_records(&row), memories.as_slice());
         Ok(())
     }
 

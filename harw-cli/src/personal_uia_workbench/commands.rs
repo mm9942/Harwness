@@ -19,7 +19,10 @@ use harw_knowledge::{
         topic::TopicContent,
     },
 };
-use harw_memory::facts::redact;
+use harw_memory::{
+    facts::redact,
+    routing::federation::{RecordSelector, WorkRecordRef},
+};
 use harw_ops::workbench::agenda::{
     Action, Binding, Control, Entry, LinkChoice, MAX_ACTIVE, MAX_WAKES_PER_DAY, MAX_WEB_BYTES,
     MAX_WEB_PER_DAY, MemoryPick, Notification, Observation, Plan, Question, SetupScope, Status,
@@ -40,8 +43,10 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{
-    personal_uia_grant::Target, personal_uia_memory::valid_fact_name,
-    personal_uia_outreach::withdraw_reminder, personal_uia_provision::INVALID_CONFIRMATION,
+    personal_uia_grant::Target,
+    personal_uia_memory::{valid_fact_name, with_term},
+    personal_uia_outreach::withdraw_reminder,
+    personal_uia_provision::INVALID_CONFIRMATION,
 };
 
 use super::{
@@ -501,6 +506,10 @@ enum Command {
         /// Nur melden, wenn sich etwas geändert hat.
         #[arg(long)]
         only_changes: bool,
+        /// Gespeicherte Erinnerung, bis zu achtmal. Jede benötigt eine eigene Freigabe für
+        /// Hintergrundarbeit (work) und geht nur an den Schritt, der die Ergebnisse schreibt.
+        #[arg(long = "memory", value_name = "SPACE/FACT")]
+        memories: Vec<String>,
         #[command(flatten)]
         quiet: Quiet,
     },
@@ -1185,6 +1194,7 @@ fn dispatch(
             repeat,
             topic,
             only_changes,
+            memories,
             quiet,
         } => {
             let calendar = Calendar {
@@ -1192,7 +1202,8 @@ fn dispatch(
                 quiet_hours: quiet.hours(false)?,
             };
             without_credentials(session, &input)?;
-            let action = research::pipeline::action(owner, id(&topic)?, only_changes)?;
+            let records = selectors(&memories)?;
+            let action = research::pipeline::action(owner, id(&topic)?, only_changes, &records)?;
             schedule(owner, session, binding, input, action, calendar)
         }
         Command::Website {
@@ -1622,6 +1633,63 @@ fn memory_pick(name: &str) -> Result<MemoryPick, HostError> {
             fact: fact.to_owned(),
         })
         .ok_or_else(|| denied("Erinnerung als SPACE/FACT angeben."))
+}
+
+/// The named memories of a topic research. A repeated name stays, so that the
+/// review refuses it.
+fn selectors(names: &[String]) -> Result<Vec<RecordSelector>, HostError> {
+    names
+        .iter()
+        .map(|name| {
+            memory_pick(name).map(|MemoryPick { space, fact }| RecordSelector { space, fact })
+        })
+        .collect()
+}
+
+/// Exactly what one topic research may send and where, for the owner's review.
+/// A memory is named with its revision and its end, never with its text.
+fn survey_budget(records: &[WorkRecordRef], record: &PersonalUiaRecord) -> Value {
+    let mut sent = vec![
+        "question_note",
+        "selected_research_topic",
+        "earlier_findings",
+        "short_passages_of_read_pages",
+    ];
+    if !records.is_empty() {
+        sent.push("released_memories");
+    }
+    let mut budget = json!({
+        "role": "survey", "tools": false, "model_calls_per_run": 2,
+        "searches_per_run": 4, "pages_per_run": 8,
+        "rolling_24h_checks_per_instance": MAX_WEB_PER_DAY,
+        "new_websites": "ask_the_owner_first",
+        "sent_to_model": sent,
+        "missed": "coalesce_one", "retries": 0,
+    });
+    if !records.is_empty() {
+        let route = record.model_route.as_ref();
+        let rows: Vec<Value> = records
+            .iter()
+            .map(|row| {
+                let named = json!({
+                    "space": row.space, "fact": row.fact, "revision": row.revision,
+                });
+                with_term(named, Some(row.expires_at))
+            })
+            .collect();
+        budget["memories"] = json!({
+            "records": rows,
+            "readers": record.canonical_session,
+            "processor": {
+                "provider": route.map(|route| &route.provider),
+                "model": route.map(|route| &route.model),
+            },
+            "read_by": "findings_step_only",
+            "never_sent_to": ["planned_searches", "search_service", "websites"],
+            "if_withdrawn": "the_run_ends_as_source_withdrawn",
+        });
+    }
+    budget
 }
 
 /// Exactly what one wake may send and where, for the owner's review.
@@ -2197,16 +2265,8 @@ fn schedule(
             Some(setup_budget(scope.as_ref()))
         } else if plan.thinks() {
             Some(wake_budget(&plan, owner.record))
-        } else if plan.surveys() {
-            Some(json!({
-                "role": "survey", "tools": false, "model_calls_per_run": 2,
-                "searches_per_run": 4, "pages_per_run": 8,
-                "rolling_24h_checks_per_instance": MAX_WEB_PER_DAY,
-                "new_websites": "ask_the_owner_first",
-                "sent_to_model": ["question_note", "selected_research_topic", "earlier_findings",
-                    "short_passages_of_read_pages"],
-                "missed": "coalesce_one", "retries": 0,
-            }))
+        } else if let Action::Survey { records, .. } = &plan.action {
+            Some(survey_budget(records, owner.record))
         } else {
             plan.research().then(|| {
                 json!({
@@ -2916,8 +2976,75 @@ mod wake_tests {
     }
 
     #[test]
-    fn the_review_names_the_model_and_everything_it_gets() -> TestResult {
-        let record: PersonalUiaRecord = serde_json::from_value(json!({
+    fn a_research_keeps_every_named_memory_for_its_review() -> TestResult {
+        let tail = [
+            "--topic",
+            "offers",
+            "--memory",
+            "home/garden",
+            "--memory",
+            "home/garden",
+        ];
+        let Command::Survey { memories, .. } = parse("survey", &tail[..2])? else {
+            return Err("another command".into());
+        };
+        assert!(memories.is_empty());
+        let Command::Survey { memories, .. } = parse("survey", &tail)? else {
+            return Err("another command".into());
+        };
+        // The review refuses the repeated name, it is not dropped here.
+        let picks = selectors(&memories)?;
+        assert_eq!(picks.len(), 2);
+        assert!(
+            picks
+                .iter()
+                .all(|pick| pick.space == "home" && pick.fact == "garden")
+        );
+        assert!(selectors(&["home/../garden".to_owned()]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_review_of_a_research_names_its_memories_without_their_text() -> TestResult {
+        let record = reviewed_record()?;
+        let plain = survey_budget(&[], &record);
+        assert!(plain.get("memories").is_none());
+        assert_eq!(
+            plain["sent_to_model"],
+            json!([
+                "question_note",
+                "selected_research_topic",
+                "earlier_findings",
+                "short_passages_of_read_pages"
+            ])
+        );
+        let memory = WorkRecordRef {
+            space: "home".into(),
+            fact: "garden".into(),
+            revision: std::num::NonZeroU64::new(3).ok_or("revision")?,
+            digest: ContentDigest::of(b"text"),
+            grant_revision: std::num::NonZeroU64::MIN,
+            expires_at: Timestamp::UNIX_EPOCH,
+        };
+        let budget = survey_budget(&[memory], &record);
+        let shown = &budget["memories"];
+        assert_eq!(shown["records"][0]["space"], "home");
+        assert_eq!(shown["records"][0]["fact"], "garden");
+        assert_eq!(shown["records"][0]["revision"], 3);
+        assert_eq!(
+            shown["records"][0]["expires_at"],
+            json!(Timestamp::UNIX_EPOCH)
+        );
+        assert_eq!(shown["readers"], "canonical");
+        assert_eq!(shown["processor"]["provider"], "local");
+        assert_eq!(shown["processor"]["model"], "small");
+        assert_eq!(shown["read_by"], "findings_step_only");
+        assert_eq!(budget["sent_to_model"][4], "released_memories");
+        Ok(())
+    }
+
+    fn reviewed_record() -> TestResult<PersonalUiaRecord> {
+        Ok(serde_json::from_value(json!({
             "instance": {"scope": {"issuer": "issuer", "issuer_key_fingerprint": vec![1_u8; 32],
                 "tenant": "tenant", "user_id": "user"}, "instance_id": "assistant"},
             "coordinator_node": "issuer",
@@ -2926,7 +3053,12 @@ mod wake_tests {
             "definition": {"id": "definition", "revision": 1, "digest": "ab".repeat(32)},
             "config_revision": 1,
             "model_route": {"provider": "local", "model": "small"},
-        }))?;
+        }))?)
+    }
+
+    #[test]
+    fn the_review_names_the_model_and_everything_it_gets() -> TestResult {
+        let record = reviewed_record()?;
         let now = Timestamp::now();
         let plan = Plan {
             id: WorkId::try_from_str("think")?,

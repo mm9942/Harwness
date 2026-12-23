@@ -177,7 +177,8 @@ fn outcome(observation: &Observation) -> ScheduledOutcome {
             | Gap::Stale
             | Gap::Untrusted
             | Gap::BudgetExhausted
-            | Gap::PendingDomain,
+            | Gap::PendingDomain
+            | Gap::SourceWithdrawn,
         ) => ScheduledOutcome::Failed,
         // The result of one job is never a run.
         Observation::Step(_) => ScheduledOutcome::Unknown,
@@ -270,6 +271,7 @@ mod tests {
             (Gap::Interrupted, ScheduledOutcome::Unknown),
             (Gap::Timeout, ScheduledOutcome::TimedOut),
             (Gap::Refused, ScheduledOutcome::Failed),
+            (Gap::SourceWithdrawn, ScheduledOutcome::Failed),
         ] {
             assert_eq!(outcome(&Observation::Unavailable(gap)), expected);
         }

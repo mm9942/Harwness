@@ -1,6 +1,10 @@
 //! Single-use researcher-web executor for an exact, previously approved
 //! public URL. No browser, discovery, cookies, proxy, redirects, process cache
 //! or model context. The search term stays local.
+//!
+//! The helpers for released records belong only to the model request which
+//! writes the findings of a topic research. No search, address or other web
+//! request ever sees such a record.
 
 use std::{
     future::{Future, ready},
@@ -12,18 +16,98 @@ use std::{
 };
 
 use harw_egress::{EgressPolicy, EgressUrl, build_client};
-use harw_memory::facts::redact;
+use harw_memory::{
+    facts::redact,
+    routing::federation::{RecordSelector, WorkRecordRef},
+};
 use harw_ops::workbench::agenda::{
     Gap, MAX_PASSAGE_BYTES, MAX_WEB_BYTES, Measurement, Observation, WEB_TIMEOUT_SECS, measure,
     passages,
 };
+use harw_session_host::HostError;
 use harw_tool_web::fetch::{OutputFormat, check_content_type, render};
 use harw_types::ContentDigest;
 use jiff::Timestamp;
 use reqwest::{Response, StatusCode, header};
 
+use super::Owner;
+use crate::personal_uia_memory::{
+    WorkAuthority, review_work_records, with_background_records, work_records_stand,
+};
+
 /// Research of one topic over several sources.
 pub(super) mod pipeline;
+
+/// All records of one research as its model reads them, next to the texts of
+/// the sources.
+pub(super) const MAX_SURVEY_RECORD_BYTES: usize = 4 * 1024;
+
+fn work_authority<'a>(owner: &'a Owner<'_>) -> WorkAuthority<'a> {
+    WorkAuthority {
+        home: owner.home,
+        target: owner.target,
+        directory: owner.dir,
+        catalog: owner.record,
+        send: (owner.grant.revision, owner.grant.expires_at),
+    }
+}
+
+/// The exact records for the review of a research. None selected means none.
+pub(super) fn review_records(
+    owner: &Owner<'_>,
+    selected: &[RecordSelector],
+) -> Result<Vec<WorkRecordRef>, HostError> {
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    review_work_records(&work_authority(owner), selected, MAX_SURVEY_RECORD_BYTES)
+}
+
+/// False only after a lasting refusal. A busy or unreadable store proves no
+/// withdrawal and stays an error.
+pub(super) fn records_stand(
+    owner: &Owner<'_>,
+    records: &[WorkRecordRef],
+) -> Result<bool, HostError> {
+    if records.is_empty() {
+        return Ok(true);
+    }
+    standing(work_records_stand(&work_authority(owner), records).map(drop))
+}
+
+fn standing(checked: Result<(), HostError>) -> Result<bool, HostError> {
+    match checked {
+        Ok(()) => Ok(true),
+        Err(error) if lasting(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the check of a record failed for good. Only valid for an error
+/// about the record itself, never for one about the owner.
+fn lasting(error: &HostError) -> bool {
+    matches!(
+        error,
+        HostError::Denied(_) | HostError::Revoked | HostError::NotFound
+    )
+}
+
+/// The labelled text for the one request that writes the findings. None if
+/// the research names no record. A withdrawn one is an error, never None.
+pub(super) fn open_records(
+    owner: &Owner<'_>,
+    records: &[WorkRecordRef],
+) -> Result<Option<String>, HostError> {
+    if records.is_empty() {
+        return Ok(None);
+    }
+    with_background_records(
+        &work_authority(owner),
+        records,
+        MAX_SURVEY_RECORD_BYTES,
+        |text, _| Ok(Some(text.to_owned())),
+    )
+}
 
 fn approved_url(role: &EgressPolicy, raw: &str) -> Result<EgressUrl, Gap> {
     let checked = role.check_url(raw).map_err(|_| Gap::Refused)?;
@@ -234,6 +318,26 @@ pub(crate) fn check_response(
 mod tests {
     use super::*;
     use crate::test_support::{TestResult, ctx};
+
+    #[test]
+    fn only_a_lasting_refusal_counts_as_a_withdrawn_record() {
+        assert_eq!(standing(Ok(())), Ok(true));
+        for lasting in [
+            HostError::Denied("record".into()),
+            HostError::Revoked,
+            HostError::NotFound,
+        ] {
+            assert!(super::lasting(&lasting));
+            assert_eq!(standing(Err(lasting)), Ok(false));
+        }
+        for other in [
+            HostError::Busy("store".into()),
+            HostError::Storage("store".into()),
+        ] {
+            assert!(!lasting(&other));
+            assert_eq!(standing(Err(other.clone())), Err(other));
+        }
+    }
 
     #[test]
     fn exact_public_https_only_even_when_general_egress_is_open() -> TestResult {

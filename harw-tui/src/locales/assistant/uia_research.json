@@ -143,6 +143,18 @@
     "vi": "chưa có quyết định của bạn",
     "hi": "आपके निर्णय के बिना"
   },
+  "uia_research.gap_source_withdrawn": {
+    "en": "memory withdrawn",
+    "de": "Erinnerung zurückgezogen",
+    "es": "recuerdo retirado",
+    "fr": "souvenir retiré",
+    "pt": "memória retirada",
+    "ja": "メモリーの許可取り消し",
+    "zh-CN": "记忆授权已撤回",
+    "ko": "기억 사용 허가 철회됨",
+    "vi": "ký ức đã bị thu hồi",
+    "hi": "स्मृति की अनुमति वापस ली गई"
+  },
   "uia_research.title": {
     "en": "Research on {topic}",
     "de": "Recherche zu {topic}",

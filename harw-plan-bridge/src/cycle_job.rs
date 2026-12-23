@@ -36,7 +36,9 @@ pub struct IntentCycleJobInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learning_root: Option<PathBuf>,
     /// Immutable commitment to a separately verified Personal UIA execution
-    /// sidecar. Ordinary cycles omit this field and use the existing lane.
+    /// sidecar. Ordinary cycles omit this field and use the existing lane. The
+    /// commitment also covers records that the Owner released for the cycle, and
+    /// an older worker refuses a sidecar that names any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_execution: Option<ContentDigest>,
 }

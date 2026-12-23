@@ -9,6 +9,7 @@ use harw_knowledge::workbench::{
     assistant::{Author, NoteRef, Notebook, valid_id, valid_text},
     topic::TopicState,
 };
+use harw_memory::routing::federation::WorkRecordRef;
 use harw_types::{ContentDigest, DeviceId, WorkId};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
@@ -125,6 +126,11 @@ pub enum Action {
         processor: ContentDigest,
         /// Notify only about a first or a changed result.
         only_changes: bool,
+        /// Released memories by revision, never their text. Only the request
+        /// that writes the findings reads them. Omitting them preserves the
+        /// exact approval bytes of a schedule without them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        records: Vec<WorkRecordRef>,
     },
 }
 
@@ -350,7 +356,10 @@ impl Plan {
                 self.validate_wake(notes, &source.text)?;
             }
             Action::Survey {
-                topic, search_host, ..
+                topic,
+                search_host,
+                records,
+                ..
             } => {
                 if source.text.trim().is_empty() || source.text.len() > MAX_REMINDER_BYTES {
                     return Err(
@@ -366,6 +375,9 @@ impl Plan {
                 }
                 if !canonical_host(search_host) {
                     return Err("Der bestätigte Suchdienst ist ungültig.");
+                }
+                if !records.is_empty() && !WorkRecordRef::valid_set(records) {
+                    return Err("Höchstens acht verschiedene, gültige Erinnerungen sind möglich.");
                 }
             }
             Action::Reminder => {}
@@ -1056,9 +1068,13 @@ impl Entry {
             _ => return Err("Die Beobachtung gehört nicht zum genehmigten Termin."),
         };
         // The next wake covers the period of a failed one, so only a refusal
-        // needs the owner. The next research starts anew as well.
+        // needs the owner. The next research starts anew as well. A withdrawn
+        // memory never stands again in this exact revision and release.
         let pause = if self.plan.thinks() || self.plan.surveys() {
-            matches!(observation, Observation::Unavailable(Gap::Refused))
+            matches!(
+                observation,
+                Observation::Unavailable(Gap::Refused | Gap::SourceWithdrawn)
+            )
         } else {
             matches!(
                 observation,

@@ -262,10 +262,11 @@ impl State {
                     return Err(unavailable());
                 }
                 if *allow_canonical_readership != action.discloses()
-                    || *allow_background != (scope.right == Right::Outreach)
+                    || *allow_background != matches!(scope.right, Right::Outreach | Right::Work)
                 {
                     return Err(HostError::Denied(
-                        "Bestätige die genaue Leserschaft und ggf. den Hintergrundkontakt.".into(),
+                        "Bestätige die genaue Leserschaft und ggf. den Hintergrundkontakt oder die Hintergrundarbeit."
+                            .into(),
                     ));
                 }
                 let (expiry, device_grant) =
@@ -472,13 +473,21 @@ impl State {
             return Ok(grant);
         }
         if self.namespace.mode != Mode::Hosted
-            || !matches!(scope.right, Right::Inference | Right::Outreach)
-            || (scope.right == Right::Outreach && !value.origins.is_empty())
+            || !matches!(
+                scope.right,
+                Right::Inference | Right::Outreach | Right::Work
+            )
+            || (scope.right != Right::Inference && !value.origins.is_empty())
         {
             return Err(unavailable());
         }
         let text = self.open_body(context, &selector)?;
-        if scope.right == Right::Outreach && !super::recall::eligible_for_outreach(&text) {
+        let eligible = match scope.right {
+            Right::Outreach => super::recall::eligible_for_outreach(&text),
+            Right::Work => super::recall::eligible_for_work(&text),
+            _ => true,
+        };
+        if !eligible {
             return Err(unavailable());
         }
         let send = context.send.ok_or_else(unavailable)?;

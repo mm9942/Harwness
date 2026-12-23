@@ -86,6 +86,8 @@ fn recorded(gap: Gap) -> RecordedGap {
         Gap::Interrupted => RecordedGap::Interrupted,
         Gap::BudgetExhausted => RecordedGap::BudgetExhausted,
         Gap::PendingDomain => RecordedGap::PendingDomain,
+        // Older devices refuse an unknown reason, so there is no own one.
+        Gap::SourceWithdrawn => RecordedGap::Refused,
     }
 }
 
@@ -473,6 +475,7 @@ mod tests {
             (Gap::Stale, "stale"),
             (Gap::Untrusted, "untrusted"),
             (Gap::Interrupted, "interrupted"),
+            (Gap::SourceWithdrawn, "refused"),
         ] {
             let mut case = watch(1)?;
             let run = case.entry("watch")?.runs.first_mut().ok_or("run")?;

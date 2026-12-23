@@ -690,6 +690,16 @@ pub(super) fn begin(
         .map(Step::Committed)
 }
 
+/// A model call is not even prepared once a record of its research is
+/// withdrawn.
+fn start_model<T>(records: bool, start: impl FnOnce() -> Result<T, Gap>) -> Result<T, Gap> {
+    if records {
+        start()
+    } else {
+        Err(Gap::SourceWithdrawn)
+    }
+}
+
 /// Claim and start one reserved step of a topic research. `start` runs at most
 /// once and only for a job that nobody claimed before. A `model` call is only
 /// handed over here and checks its authority itself.
@@ -700,15 +710,17 @@ pub(super) fn begin_step(
     start: impl FnOnce() -> Result<Call, Gap>,
     attempted: &mut bool,
 ) -> Result<Step, HostError> {
-    if !row.plan.surveys() {
+    let Action::Survey { records, .. } = &row.plan.action else {
         return Err(HostError::Revoked);
-    }
+    };
+    // A busy memory store ends the pass here, before anything is claimed.
+    let stands = !model || research::records_stand(owner, records)?;
     let (occurrence, attempt) = match claim(owner, row, attempted)? {
         Claimed::Attempt(occurrence, attempt) => (occurrence, attempt),
         Claimed::Settled(step) => return Ok(step),
     };
     let started = if model {
-        start()
+        start_model(stands, start)
     } else {
         occurrence.request(owner, row, &attempt, start)?
     };
@@ -890,6 +902,7 @@ mod wake_tests {
             search_host: "search.example.org".into(),
             processor: ContentDigest::of(b"route"),
             only_changes: false,
+            records: Vec::new(),
         })?;
         assert_eq!(
             step.job.kind,
@@ -901,5 +914,19 @@ mod wake_tests {
         let bytes = serde_json::to_string(&step)?;
         assert!(!bytes.contains("private-topic") && !bytes.contains("search.example.org"));
         Ok(())
+    }
+
+    #[test]
+    fn a_withdrawn_record_never_starts_a_model_call() {
+        let mut started = 0;
+        let mut start = |stands| {
+            start_model(stands, || {
+                started += 1;
+                Ok(())
+            })
+        };
+        assert_eq!(start(false), Err(Gap::SourceWithdrawn));
+        assert_eq!(start(true), Ok(()));
+        assert_eq!(started, 1);
     }
 }

@@ -250,6 +250,22 @@ impl<'a> Local<'a> {
             harw_home::trust::project_digest(workspace.canonical_root()).map_err(as_host_error)?;
         let metadata = workspace.canonical_root().metadata()?;
         let directory = (metadata.dev(), metadata.ino());
+        // The records come from the retained preparation. The comparison with
+        // the approved source below refuses any other set.
+        let work = review
+            .schedule()
+            .occurrence_id()
+            .ok_or(HostError::Revoked)?;
+        let retained = execution::Prepared::read(&self.jobs, &work)?;
+        let worker = if retained.memories().is_empty() {
+            crate::personal_uia_chat_settings::worker_route(
+                &open_private(&self.target.instance_dir())?,
+                record,
+            )?
+        } else {
+            // Released for the assistant's own model only.
+            None
+        };
         let execution = execution::Binding::prepare(
             home,
             self.target,
@@ -258,11 +274,9 @@ impl<'a> Local<'a> {
             receipt.witness_digest(),
             trust.clone(),
             directory,
-            crate::personal_uia_chat_settings::worker_route(
-                &open_private(&self.target.instance_dir())?,
-                record,
-            )?,
+            worker,
         )?
+        .with_memories(retained.memories().to_vec())?
         .for_device(&id)?;
         if execution.source()? != review.schedule().source
             || execution.original_grant() != grant.revision
@@ -313,7 +327,13 @@ impl<'a> Local<'a> {
         if !confirmed {
             return Ok(None);
         }
-        let state = start_state(self.target, &self.jobs, work)?;
+        let state = confirmed_state(
+            &self.mount.home,
+            self.target,
+            &self.jobs,
+            work,
+            &reviewed.execution,
+        )?;
         let principal = local_owner();
         let authority = OwnerAdmission {
             workspace: &reviewed.workspace,
@@ -389,6 +409,22 @@ pub(super) fn start_state(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// State of a confirmed start. Only a new job needs its named records now. An
+/// admitted one returns its state even after a withdrawal.
+pub(super) fn confirmed_state(
+    home: &Path,
+    target: &Target,
+    jobs: &JobStore,
+    work: &harw_types::WorkId,
+    binding: &execution::Binding,
+) -> Result<AssistantCycleStartState, HostError> {
+    let state = start_state(target, jobs, work)?;
+    if state == AssistantCycleStartState::Admitted {
+        binding.require_memories(home, target)?;
+    }
+    Ok(state)
 }
 
 fn make_offer(

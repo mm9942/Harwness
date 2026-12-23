@@ -40,7 +40,7 @@ local_memory() {
 | Named fact or single-purpose Persona, Owner device | Ends with the current device grant | Any future time up to the end of the device grant |
 | Named fact or single-purpose Persona, other device | Refused | Within 24 hours and no later than the device grant |
 | `spaces grant`, hosted | Ends with the current device grant and is bound to it | Within 24 hours without that binding. A later time up to the end of the device grant is bound to it |
-| `spaces grant`, hosted, no live device grant for reading and sending | Refused | Within 24 hours. `inference` and `outreach` are always refused |
+| `spaces grant`, hosted, no live device grant for reading and sending | Refused | Within 24 hours. `inference`, `outreach` and `work` are always refused |
 | `spaces grant`, local or private | Refused | Within 24 hours |
 | `clients share` | Ends with the current device grant | Any future time up to the end of the device grant |
 | `shared grant` | Lasts until you revoke it, independent of any device grant | Any future time |
@@ -56,7 +56,7 @@ good. After you renew a device grant, approve again what should continue.
 Dated approvals stay as approved and are never extended.
 
 A read grant must last at least as long as the grants built on it. An undated
-`inference`, `outreach` or `derive` grant is refused while its read grant ends
+`inference`, `outreach`, `work` or `derive` grant is refused while its read grant ends
 earlier. Renew the read grant without an end, or give the new grant an end.
 
 ## Review every change
@@ -366,6 +366,10 @@ budget. For a derivative, every source needs its own current inference grant.
 A single eligible low-risk record can separately receive `--right outreach`
 with `--allow-background --allow-canonical-readership`. That step grants no
 standing permission to initiate contact.
+
+A single direct record can also receive `--right work` with the same two flags.
+A read-only cycle or a research run can then name it, see
+[the command reference](../cli.md#give-one-background-task-selected-memories).
 
 ```sh
 memory_spaces revoke --space ideas --fact sketch --right inference --mutation-id stop-sketch

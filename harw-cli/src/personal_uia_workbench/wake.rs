@@ -530,6 +530,12 @@ fn recent(
             let text = match (&row.plan.action, &run.observation) {
                 (Action::Research { .. }, _) => checked("Source check", state, row, run),
                 (Action::SetupHealth { .. }, _) => checked("Local setup check", state, row, run),
+                // These memories were released for the research, not for a
+                // briefing.
+                (Action::Survey { records, .. }, _) if !records.is_empty() => {
+                    found.miss(name, true);
+                    continue;
+                }
                 (Action::Survey { .. }, _) => checked("Topic research", state, row, run),
                 (Action::Reminder, _) if shown => {
                     let Some(text) = row.source_text(&state.notes) else {
@@ -1253,8 +1259,9 @@ mod tests {
         assistant::{AssistantScope, Author, NoteChange, NoteContent, NoteRef},
         topic::{TopicChange, TopicContent},
     };
+    use harw_memory::routing::federation::WorkRecordRef;
     use harw_ops::workbench::{
-        agenda::{Agenda, Plan, measure},
+        agenda::{Agenda, Plan, ResearchRun, ResearchState, measure},
         watch::Seen,
     };
     use harw_protocol::uia::{AssistantWatchGap, AssistantWatchGapReason};
@@ -1557,6 +1564,57 @@ mod tests {
         let lost = found(&state, false)?;
         assert!(lost.items.is_empty() && lost.fresh_gap);
         assert_eq!(lost.unchecked, ["think"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_research_with_memories_stays_out_of_a_briefing() -> TestResult {
+        let survey = |records| Action::Survey {
+            topic: WorkId::from_str("offers"),
+            search_host: "search.example.org".into(),
+            processor: ContentDigest::of(b"route"),
+            only_changes: false,
+            records,
+        };
+        let result = || {
+            Observation::Research(Box::new(ResearchRun {
+                queries: Vec::new(),
+                observations: Vec::new(),
+                findings: Vec::new(),
+                hypothesis_updates: Vec::new(),
+                open: Vec::new(),
+                gaps: Vec::new(),
+                uncited: 0,
+                next_step: None,
+                message: Some("Two offers remain.".into()),
+                tokens: None,
+                memories: Vec::new(),
+                state: ResearchState::Complete,
+            }))
+        };
+        let record = WorkRecordRef {
+            space: "home".into(),
+            fact: "garden".into(),
+            revision: NonZeroU64::MIN,
+            digest: ContentDigest::of(b"text"),
+            grant_revision: NonZeroU64::MIN,
+            expires_at: Timestamp::MAX,
+        };
+        let (mut state, source) = state()?;
+        state.agenda.entries.push(entry(
+            "offers",
+            &source,
+            survey(vec![record]),
+            vec![run("one", 20, result())?],
+        )?);
+        let withheld = found(&state, true)?;
+        assert!(withheld.items.is_empty() && withheld.fresh_gap);
+        assert_eq!(withheld.unchecked, ["offers"]);
+
+        state.agenda.entries[0].plan.action = survey(Vec::new());
+        let shown = found(&state, true)?;
+        assert_eq!(shown.items.len(), 1);
+        assert!(shown.unchecked.is_empty());
         Ok(())
     }
 

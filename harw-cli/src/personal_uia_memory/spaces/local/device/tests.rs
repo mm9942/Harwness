@@ -216,7 +216,19 @@ fn a_device_owner_has_no_record_and_no_membership() -> TestResult {
 #[test]
 fn what_needs_an_installed_assistant_is_refused() -> TestResult {
     let expiry = ["--expires-at", "2027-01-02T03:04:05Z"];
-    let refused: [&[&str]; 19] = [
+    let refused: [&[&str]; 21] = [
+        &[
+            "grant",
+            "--right",
+            "work",
+            "--space",
+            "a",
+            "--fact",
+            "f",
+            "--allow-canonical-readership",
+            "--allow-background",
+        ],
+        &["revoke", "--right", "work", "--space", "a", "--fact", "f"],
         &["clients", "status"],
         &["clients", "revoke"],
         &["remote", "detach", "--alias", "a"],
