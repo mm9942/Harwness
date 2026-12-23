@@ -16,8 +16,9 @@ use harw_tui::{
         slots::{
             Domain,
             watches::{
-                Action, Draft, End, Input, Target, Wanted, compared, event, events, field,
-                freshness, gap, kind, status, target, title,
+                Action, Draft, End, Input, Limits, Target, USUAL_LIMITS, Wanted, clock, compared,
+                decision, event, events, field, freshness, gap, kind, minute, missing, outcome,
+                status, target, title, wait,
             },
             work_list,
         },
@@ -27,12 +28,16 @@ use harw_tui::{
 use harw_types::NodeId;
 use harwness_sdk::{
     ASSISTANT_MAX_WATCHES, ASSISTANT_WATCHES_PAGE, ASSISTANT_WORK_PAGE,
-    AssistantWatchChange as Change, AssistantWatchEvent as Event, AssistantWatchField as Field,
-    AssistantWatchPredicate as Predicate, AssistantWatchRow as Row, AssistantWatchSource as Source,
-    AssistantWatchStatus as Status, AssistantWatchesAction as Call, AssistantWatchesReply as Reply,
-    AssistantWatchesRequest, AssistantWatchesResult as Outcome, AssistantWorkKind,
-    AssistantWorkListAction, AssistantWorkListResult, AssistantWorkRow, RemoteCallErrorKind,
-    RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
+    AssistantWatchChange as Change, AssistantWatchDecisionOutcome as Followed,
+    AssistantWatchDecisionRow as DecisionRow, AssistantWatchDecisionsAction as Decide,
+    AssistantWatchDecisionsChange as Switch, AssistantWatchDecisionsResult as Decided,
+    AssistantWatchDecisionsStatus as DecisionsStatus, AssistantWatchDecisionsSwitch as Switched,
+    AssistantWatchDecisionsTerms as Terms, AssistantWatchEvent as Event,
+    AssistantWatchField as Field, AssistantWatchPredicate as Predicate, AssistantWatchRow as Row,
+    AssistantWatchSource as Source, AssistantWatchStatus as Status, AssistantWatchesAction as Call,
+    AssistantWatchesReply as Reply, AssistantWatchesRequest, AssistantWatchesResult as Outcome,
+    AssistantWorkKind, AssistantWorkListAction, AssistantWorkListResult, AssistantWorkRow,
+    RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
@@ -48,10 +53,14 @@ use super::{Handled, Slot};
 const WATCHES: &str = "harw.cli.personal.watches.v1";
 /// Host data is shown no longer than this, whatever the grant allows.
 const PAGE_TIME: Duration = Duration::from_secs(90);
+/// The list does not wait longer for the decisions beside it.
+const DECISIONS_TIME: Duration = Duration::from_secs(20);
 const MAX_DAYS: u16 = 365;
 const SOURCE_ERROR: &str = "Die Angaben passen nicht zur Quelle. Jede Quelle außer approvals braucht --target, und --node gilt nur für session, project, job und goal.";
 const REPORT_ERROR: &str = "Diese Quelle meldet das nicht. approvals meldet nur waiting, node nur unreachable und available, und --change gilt für beide nicht. Den Titel gibt es nur bei session und project.";
 const END_ERROR: &str = "Die Bestätigung braucht --expires-at aus der unveränderten Vorschau.";
+const CLOCK_ERROR: &str = "Eine Uhrzeit hat die Form HH:MM, zum Beispiel 08:00.";
+const QUIET_ERROR: &str = "Beginn und Ende der Ruhezeit müssen verschieden sein.";
 
 /// The menu entry is only a candidate. The host decides about the release.
 pub(super) const SLOT: Slot<Action> = Slot {
@@ -65,6 +74,9 @@ pub(super) const SLOT: Slot<Action> = Slot {
 pub(in super::super) struct State {
     /// The host has refused the function for this selection.
     refused: bool,
+    /// Whether the host answers about the decisions after an event. None means
+    /// that it never answered.
+    decisions: Option<bool>,
 }
 
 fn run<'a>(chat: &'a mut Chat, action: Action) -> Handled<'a> {
@@ -131,6 +143,39 @@ enum Operation {
         #[command(flatten)]
         confirmation: Confirmation,
     },
+    /// Schaltet die Entscheidungen nach einem Ereignis ein oder aus. Ihren
+    /// Stand zeigt die Liste.
+    Decisions {
+        #[command(subcommand)]
+        operation: SwitchOperation,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SwitchOperation {
+    /// Schaltet sie nach Vorschau ein oder ändert ihre Grenzen.
+    On {
+        /// Höchstens so viele Entscheidungen am Tag.
+        #[arg(long, default_value_t = USUAL_LIMITS.per_day, value_parser = clap::value_parser!(u8).range(1..=24))]
+        per_day: u8,
+        /// Beginn der Ruhezeit als HH:MM.
+        #[arg(long, default_value = "22:00", value_parser = time_of_day)]
+        quiet_from: u16,
+        /// Ende der Ruhezeit als HH:MM.
+        #[arg(long, default_value = "08:00", value_parser = time_of_day)]
+        quiet_until: u16,
+        #[command(flatten)]
+        confirmation: Confirmation,
+    },
+    /// Schaltet sie nach Vorschau aus.
+    Off {
+        #[command(flatten)]
+        confirmation: Confirmation,
+    },
+}
+
+fn time_of_day(text: &str) -> Result<u16, String> {
+    minute(text).ok_or_else(|| CLOCK_ERROR.into())
 }
 
 #[derive(Debug, Args)]
@@ -270,6 +315,19 @@ impl Confirmation {
             review: self.review,
         })
     }
+
+    fn switch(self, change: Switch) -> Action {
+        let review = self.review;
+        match (self.confirm, self.until) {
+            (Some(approval), Some(until)) => Action::ApplySwitch {
+                change,
+                approval,
+                until,
+                review,
+            },
+            _ => Action::PreviewSwitch { change, review },
+        }
+    }
 }
 
 impl Arguments {
@@ -294,9 +352,7 @@ impl Arguments {
                 every_event,
                 confirmation,
             } => {
-                let source = source
-                    .source(target.as_deref(), node)
-                    .ok_or(SOURCE_ERROR)?;
+                let source = source.source(target.as_deref(), node).ok_or(SOURCE_ERROR)?;
                 let predicate = predicate(&source, on, change, every).ok_or(REPORT_ERROR)?;
                 confirmation.action(Wanted::Create {
                     source,
@@ -310,6 +366,25 @@ impl Arguments {
                 expected,
                 confirmation,
             } => confirmation.action(Wanted::Remove { id, expected }),
+            Operation::Decisions { operation } => match operation {
+                SwitchOperation::On {
+                    per_day,
+                    quiet_from,
+                    quiet_until,
+                    confirmation,
+                } => {
+                    let limits = Limits {
+                        per_day,
+                        quiet_from_minute: quiet_from,
+                        quiet_until_minute: quiet_until,
+                    };
+                    if !limits.valid() {
+                        return Err(QUIET_ERROR.into());
+                    }
+                    Ok(confirmation.switch(Switch::On { limits }))
+                }
+                SwitchOperation::Off { confirmation } => Ok(confirmation.switch(Switch::Off {})),
+            },
         }
     }
 }
@@ -365,6 +440,9 @@ enum Refusal {
     NotShared,
     /// The release of the shown page is no longer the current one.
     Changed,
+    /// The host does not know the decisions, or their answer cannot be read.
+    /// The watches themselves are not affected.
+    Unknown,
 }
 
 enum Answer {
@@ -373,6 +451,17 @@ enum Answer {
     Refused(Refusal),
     /// A change was sent and its effect is unknown.
     Lost,
+}
+
+/// The decisions after an event as the list shows them. A failed read is never
+/// shown as switched off.
+enum Decisions {
+    /// This host never answered about them.
+    Hidden,
+    /// They were shown before, but cannot be read now.
+    Unread,
+    /// The status, whether it may be changed here and the end of its page.
+    Shown(Box<DecisionsStatus>, bool, Instant),
 }
 
 /// Only the refusal of the session itself means a missing function. A refused
@@ -520,6 +609,19 @@ fn command(change: &Change, review: &str) -> Option<String> {
         }
     };
     Some(format!("watches {rest} --review {review}"))
+}
+
+/// The CLI call that previews this switch.
+fn switch_command(change: &Switch, review: &str) -> String {
+    match change {
+        Switch::On { limits } => format!(
+            "watches decisions on --per-day {} --quiet-from {} --quiet-until {} --review {review}",
+            limits.per_day,
+            clock(limits.quiet_from_minute),
+            clock(limits.quiet_until_minute)
+        ),
+        Switch::Off {} => format!("watches decisions off --review {review}"),
+    }
 }
 
 /// The handle of a job list entry stays out of the JSON output, too.
@@ -672,7 +774,9 @@ impl Context<'_> {
 
     /// Title or, without one, the kind of the source.
     fn name(&self, row: &Row) -> String {
-        row.label.clone().unwrap_or_else(|| self.source(&row.source))
+        row.label
+            .clone()
+            .unwrap_or_else(|| self.source(&row.source))
     }
 
     fn row(&self, row: &Row) -> Vec<String> {
@@ -685,7 +789,11 @@ impl Context<'_> {
         facts.push(if row.status == Status::AccessLost {
             state.into()
         } else {
-            self.with("uia_watches.status", "Status: {status}", &[("status", state)])
+            self.with(
+                "uia_watches.status",
+                "Status: {status}",
+                &[("status", state)],
+            )
         });
         facts.push(self.with(
             "uia_watches.freshness",
@@ -737,10 +845,8 @@ impl Context<'_> {
             ));
         }
         if rows.is_empty() {
-            page.text.push(
-                self.text("uia_watches.empty", "No watches to show.")
-                    .into(),
-            );
+            page.text
+                .push(self.text("uia_watches.empty", "No watches to show.").into());
         }
         for row in rows {
             let words = self.row(row);
@@ -787,8 +893,10 @@ impl Context<'_> {
         }
         if self.writable {
             page.options.push(self.to_new());
-            page.commands
-                .push(format!("watches add --source SOURCE --review {}", self.review));
+            page.commands.push(format!(
+                "watches add --source SOURCE --review {}",
+                self.review
+            ));
         } else {
             page.text.push(
                 self.text(
@@ -818,8 +926,11 @@ impl Context<'_> {
         ));
         if jobs {
             page.options.push(offer(
-                self.text("uia_watches.choose_job", "Choose an entry from the job list")
-                    .into(),
+                self.text(
+                    "uia_watches.choose_job",
+                    "Choose an entry from the job list",
+                )
+                .into(),
                 Action::Jobs {
                     after: None,
                     review: self.review.to_owned(),
@@ -853,8 +964,11 @@ impl Context<'_> {
             .collect::<Vec<_>>();
         let mut page = Page {
             text: vec![
-                self.text("uia_watches.choose_job", "Choose an entry from the job list")
-                    .into(),
+                self.text(
+                    "uia_watches.choose_job",
+                    "Choose an entry from the job list",
+                )
+                .into(),
             ],
             ..Page::default()
         };
@@ -1138,7 +1252,9 @@ impl Context<'_> {
                 "uia_watches.protected",
                 "This is not allowed for this device. Nothing was changed.",
             ),
-            Outcome::Page { .. } | Outcome::Review { .. } => return None,
+            Outcome::Page { .. } | Outcome::Review { .. } | Outcome::Decisions { .. } => {
+                return None;
+            }
         };
         Some(Page {
             text: vec![text.into()],
@@ -1151,6 +1267,358 @@ impl Context<'_> {
         self.text(
             "uia_watches.changed",
             "The watch or its release has changed in the meantime. Nothing was changed. Read the watches again.",
+        )
+    }
+
+    /// What the decisions do and do not do, in one place.
+    fn decides(&self) -> String {
+        self.text(
+            "uia_watches.decisions_effect",
+            "After an event of a watch, the assistant makes at most one short decision. It uses no tools and starts nothing. Suggestions wait for you.",
+        )
+        .into()
+    }
+
+    fn per_day(&self, limits: Limits) -> String {
+        self.with(
+            "uia_watches.decisions_per_day",
+            "At most per day: {limit}",
+            &[("limit", &limits.per_day.to_string())],
+        )
+    }
+
+    fn quiet(&self, limits: Limits) -> String {
+        self.with(
+            "uia_watches.decisions_quiet",
+            "Quiet time: {from} to {until}",
+            &[
+                ("from", &clock(limits.quiet_from_minute)),
+                ("until", &clock(limits.quiet_until_minute)),
+            ],
+        )
+    }
+
+    fn zone(&self, zone: &str) -> String {
+        self.with(
+            "uia_watches.decisions_zone",
+            "Time zone: {zone}",
+            &[("zone", zone)],
+        )
+    }
+
+    /// Off has no numbers. An unknown use is said in words and is never zero.
+    fn switch(&self, switch: Option<&Switched>) -> Vec<String> {
+        let Some(switch) = switch else {
+            return vec![
+                self.text("uia_watches.decisions_off", "Switched off")
+                    .into(),
+            ];
+        };
+        let limit = switch.limits.per_day.to_string();
+        let mut rows = vec![
+            self.text("uia_watches.decisions_on", "Switched on").into(),
+            switch.used_today.map_or_else(
+                || {
+                    self.with(
+                        "uia_watches.decisions_used_unknown",
+                        "Today: unknown, at most {limit}",
+                        &[("limit", &limit)],
+                    )
+                },
+                |used| {
+                    self.with(
+                        "uia_watches.decisions_used",
+                        "Today: {used} of {limit}",
+                        &[("used", &used.to_string()), ("limit", &limit)],
+                    )
+                },
+            ),
+            self.quiet(switch.limits),
+            self.zone(&switch.time_zone),
+        ];
+        if let Some(reason) = switch.waits_for {
+            rows.push(self.with(
+                "uia_watches.decisions_waits",
+                "Waiting: {reason}",
+                &[("reason", wait(self.language, reason))],
+            ));
+        }
+        rows
+    }
+
+    /// The reason is text of a model and only ever shown as text.
+    fn decision(&self, row: &DecisionRow) -> Vec<String> {
+        let mut rows = vec![match row.kind {
+            Some(kind) => format!("{} · {}", row.at, decision(self.language, kind)),
+            None => row.at.to_string(),
+        }];
+        if !matches!(row.outcome, Followed::Asking | Followed::Interrupted) {
+            let why = match (row.missing, &row.reason) {
+                (Some(found), _) => missing(self.language, found).to_owned(),
+                (None, Some(reason)) => self.with(
+                    "uia_watches.decision_reason",
+                    "Why: {reason}",
+                    &[("reason", reason)],
+                ),
+                (None, None) => self
+                    .text("uia_watches.decision_hidden", "The reason cannot be shown.")
+                    .to_owned(),
+            };
+            rows.push(format!("  {why}"));
+        }
+        let outcome = self.with(
+            "uia_watches.decision_outcome",
+            "Outcome: {outcome}",
+            &[("outcome", outcome(self.language, row.outcome))],
+        );
+        rows.push(format!("  {outcome}"));
+        rows
+    }
+
+    fn preview_switch(&self, label: &str, change: Switch) -> OptionRow {
+        offer(
+            label.to_owned(),
+            Action::PreviewSwitch {
+                change,
+                review: self.review.to_owned(),
+            },
+        )
+    }
+
+    fn limits_row(&self, label: String, limits: Limits) -> OptionRow {
+        let review = self.review.to_owned();
+        offer(label, Action::Limits { limits, review })
+    }
+
+    /// The block below the watches. The last decisions are shown while the
+    /// switch is off, too.
+    fn decisions(&self, page: &mut Page, status: &DecisionsStatus) {
+        page.text.push(
+            self.text("uia_watches.decisions", "Decisions after an event")
+                .into(),
+        );
+        page.text.push(self.decides());
+        page.text.extend(self.switch(status.switch.as_ref()));
+        if status.recent.is_empty() {
+            page.text.push(
+                self.text("uia_watches.decisions_none", "No decisions yet.")
+                    .into(),
+            );
+        } else {
+            page.text.push(
+                self.text("uia_watches.decisions_recent", "Last decisions")
+                    .into(),
+            );
+            for row in &status.recent {
+                page.text.extend(self.decision(row));
+            }
+        }
+        if !self.writable {
+            return;
+        }
+        let limits = status
+            .switch
+            .as_ref()
+            .map_or(USUAL_LIMITS, |switch| switch.limits);
+        let label = if status.switch.is_some() {
+            self.text("uia_watches.decisions_change", "Change limits")
+        } else {
+            self.text("uia_watches.decisions_switch_on", "Switch decisions on")
+        };
+        page.options.push(self.limits_row(label.into(), limits));
+        page.commands
+            .push(switch_command(&Switch::On { limits }, self.review));
+        if status.switch.is_some() {
+            let label = self.text("uia_watches.decisions_switch_off", "Switch decisions off");
+            page.options
+                .push(self.preview_switch(label, Switch::Off {}));
+            page.commands
+                .push(switch_command(&Switch::Off {}, self.review));
+        }
+    }
+
+    /// The local form. Only the host names the time zone and the model.
+    fn limits(&self, limits: Limits) -> Page {
+        let mut page = Page {
+            text: vec![
+                self.text(
+                    "uia_watches.decisions_draft",
+                    "Draft. Nothing is switched yet.",
+                )
+                .into(),
+                self.per_day(limits),
+                self.quiet(limits),
+                self.decides(),
+            ],
+            ..Page::default()
+        };
+        let label = self.text("uia_watches.decisions_check", "Check these limits");
+        page.options
+            .push(self.preview_switch(label, Switch::On { limits }));
+        let label = self.text("uia_watches.decisions_set_quiet", "Set the quiet time");
+        let input = Input::quiet(limits, self.review.to_owned());
+        page.options.push(self.input(label, input));
+        for per_day in [1, 2, 4, 8, 12, 24] {
+            if per_day != limits.per_day {
+                let next = Limits { per_day, ..limits };
+                page.options.push(self.limits_row(self.per_day(next), next));
+            }
+        }
+        page.options.push(self.to_list());
+        page
+    }
+
+    /// Everything the owner confirms with this switch.
+    fn whole_switch(&self, change: &Switch, terms: Option<&Terms>) -> String {
+        let Switch::On { limits } = change else {
+            return self
+                .text(
+                    "uia_watches.decisions_turns_off",
+                    "Switches the decisions off. What is still open is dropped.",
+                )
+                .into();
+        };
+        let mut rows = vec![
+            self.text(
+                "uia_watches.decisions_turns_on",
+                "Switches the decisions on with these limits:",
+            )
+            .to_owned(),
+            self.per_day(*limits),
+            self.quiet(*limits),
+        ];
+        if let Some(terms) = terms {
+            rows.push(self.zone(&terms.time_zone));
+            let mut model = self.with(
+                "uia_watches.decisions_model",
+                "Model: {provider}, {model}",
+                &[
+                    ("provider", &terms.model.provider),
+                    ("model", &terms.model.model),
+                ],
+            );
+            if let Some(effort) = &terms.model.effort {
+                model.push_str(" · ");
+                model.push_str(effort);
+            }
+            rows.push(model);
+        }
+        rows.push(
+            self.text(
+                "uia_watches.decisions_data",
+                "State and times of the watch, recent notebook results and research topics go to this model. Memories do not.",
+            )
+            .into(),
+        );
+        rows.push(
+            self.text(
+                "uia_watches.decisions_lasting",
+                "They stay on until you switch them off.",
+            )
+            .into(),
+        );
+        rows.push(self.decides());
+        rows.join("\n")
+    }
+
+    fn confirm_switch(
+        &self,
+        change: Switch,
+        terms: Option<&Terms>,
+        approval: String,
+        until: Timestamp,
+    ) -> Page {
+        let whole = self.whole_switch(&change, terms);
+        let command = format!(
+            "{} --confirm {approval} --until {until}",
+            switch_command(&change, self.review)
+        );
+        let (label, back) = match &change {
+            Switch::On { limits } => (
+                self.text(
+                    "uia_watches.decisions_confirm_on",
+                    "Switch on with these limits",
+                ),
+                Some(
+                    self.limits_row(
+                        self.text("uia_watches.to_draft", "Back to the draft")
+                            .into(),
+                        *limits,
+                    ),
+                ),
+            ),
+            Switch::Off {} => (
+                self.text("uia_watches.decisions_confirm_off", "Switch off now"),
+                None,
+            ),
+        };
+        let mut options = vec![OptionRow {
+            label: label.into(),
+            command: Command::Domain(Domain::Watches(Action::ApplySwitch {
+                change,
+                approval,
+                until,
+                review: self.review.to_owned(),
+            })),
+            confirmation: Some(whole.clone()),
+        }];
+        options.extend(back);
+        options.push(self.to_list());
+        Page {
+            text: vec![whole],
+            options,
+            commands: vec![command],
+        }
+    }
+
+    /// A final answer about the switch. None if this is not one.
+    fn switched(&self, result: &Decided) -> Option<Page> {
+        let text = match result {
+            Decided::Applied { status } => {
+                let text = if status.switch.is_some() {
+                    self.text(
+                        "uia_watches.decisions_switched_on",
+                        "The decisions are switched on.",
+                    )
+                } else {
+                    self.text(
+                        "uia_watches.decisions_switched_off",
+                        "The decisions are switched off.",
+                    )
+                };
+                let mut rows = vec![text.to_owned()];
+                if status.switch.is_some() {
+                    rows.extend(self.switch(status.switch.as_ref()).into_iter().skip(1));
+                }
+                rows
+            }
+            Decided::Conflict {} => vec![
+                self.text(
+                    "uia_watches.decisions_conflict",
+                    "The decisions or their terms have changed in the meantime. Nothing was changed. Read the watches again.",
+                )
+                .into(),
+            ],
+            Decided::Protected {} => vec![
+                self.text(
+                    "uia_watches.decisions_protected",
+                    "This is not allowed for this device, or the assistant has no usable model. Nothing was changed.",
+                )
+                .into(),
+            ],
+            Decided::Status { .. } | Decided::Review { .. } => return None,
+        };
+        Some(Page {
+            text,
+            options: vec![self.to_list()],
+            commands: Vec::new(),
+        })
+    }
+
+    fn unread(&self) -> &'static str {
+        self.text(
+            "uia_watches.decisions_unread",
+            "The decisions after an event cannot be read right now.",
         )
     }
 }
@@ -1210,6 +1678,23 @@ impl Chat {
                 self.watches_apply(*change, draft.as_deref(), approval, until, &review)
                     .await
             }
+            Action::Limits { limits, review } => {
+                self.watches_reviewed(&review)?;
+                let page = self.watches_context(&review, true).limits(limits);
+                self.watches_page(json!({ "status": "draft" }), page, None)
+            }
+            Action::PreviewSwitch { change, review } => {
+                self.watches_preview_switch(change, &review).await
+            }
+            Action::ApplySwitch {
+                change,
+                approval,
+                until,
+                review,
+            } => {
+                self.watches_apply_switch(change, approval, until, &review)
+                    .await
+            }
         }
     }
 
@@ -1222,11 +1707,7 @@ impl Chat {
     }
 
     fn watches_grant(&self) -> Result<NonZeroU64, String> {
-        Ok(self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision)
+        Ok(self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision)
     }
 
     /// A page of another selection, grant or server never continues.
@@ -1294,7 +1775,14 @@ impl Chat {
             Ok(Ok(reply)) => reply,
             _ if writes => return Ok(Answer::Lost),
             Ok(Err(error)) => {
-                let refused = refusal(&error, sharing_revision.is_some()).ok_or(UNAVAILABLE)?;
+                // An older host refuses only the decisions this way.
+                let unknown = matches!(request.action, Call::Decisions { .. })
+                    && matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol));
+                let refused = if unknown {
+                    Refusal::Unknown
+                } else {
+                    refusal(&error, sharing_revision.is_some()).ok_or(UNAVAILABLE)?
+                };
                 self.verify().await?;
                 return Ok(Answer::Refused(refused));
             }
@@ -1322,8 +1810,16 @@ impl Chat {
         let end = projection_deadline(start, reply.checked_at, reply.expires_at)?;
         self.valid_until = Some(lease.min(end));
         let mut until = end.min(start + PAGE_TIME);
-        if let Outcome::Review { review_until, .. } = &reply.result {
-            let review = projection_deadline(start, reply.checked_at, *review_until)?;
+        let review_until = match &reply.result {
+            Outcome::Review { review_until, .. } => Some(*review_until),
+            Outcome::Decisions { result } => match &**result {
+                Decided::Review { review_until, .. } => Some(*review_until),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(review_until) = review_until {
+            let review = projection_deadline(start, reply.checked_at, review_until)?;
             until = until.min(review);
         }
         let review = token(
@@ -1348,7 +1844,8 @@ impl Chat {
         } else {
             Some(self.watches_reviewed(review)?)
         };
-        let (reply, until, review) = match self.watches_send(list(after), sharing).await? {
+        let first = after.is_none();
+        let (reply, mut until, review) = match self.watches_send(list(after), sharing).await? {
             Answer::Reply(reply, until, review) => (reply, until, review),
             Answer::Refused(refusal) => return self.watches_refused(&refusal),
             Answer::Lost => return Err(UNAVAILABLE.into()),
@@ -1356,10 +1853,69 @@ impl Chat {
         let Outcome::Page { rows, next, total } = &reply.result else {
             return Err(UNAVAILABLE.into());
         };
-        let page = self
-            .watches_context(&review, reply.writable)
-            .list(rows, next.as_deref(), *total);
-        self.watches_page(envelope(&reply, &review, None), page, Some(until))
+        let mut page =
+            self.watches_context(&review, reply.writable)
+                .list(rows, next.as_deref(), *total);
+        let mut json = envelope(&reply, &review, None);
+        if first {
+            match self
+                .watches_decisions(reply.sharing_revision, until)
+                .await?
+            {
+                Decisions::Hidden => {}
+                Decisions::Unread => page
+                    .text
+                    .push(self.watches_context(&review, false).unread().into()),
+                Decisions::Shown(status, writable, end) => {
+                    self.watches_context(&review, reply.writable && writable)
+                        .decisions(&mut page, &status);
+                    json["decisions"] = json!(status);
+                    until = until.min(end);
+                }
+            }
+        }
+        self.watches_page(json, page, Some(until))
+    }
+
+    /// One read beside the first page. Whatever goes wrong with it leaves the
+    /// list as it is, as long as the selection itself still holds.
+    async fn watches_decisions(
+        &mut self,
+        sharing: NonZeroU64,
+        list: Instant,
+    ) -> Result<Decisions, String> {
+        if self.watches.decisions == Some(false) {
+            return Ok(Decisions::Hidden);
+        }
+        let action = Call::Decisions {
+            action: Decide::Status {},
+        };
+        // The list has to outlast this second read.
+        let left = list.saturating_duration_since(Instant::now()) / 2;
+        let call = self.watches_send(action, Some(sharing));
+        let answer = tokio::time::timeout(DECISIONS_TIME.min(left), call).await;
+        match answer {
+            Ok(Ok(Answer::Reply(reply, until, _))) => {
+                let writable = reply.writable;
+                if let Outcome::Decisions { result } = reply.result
+                    && let Decided::Status { status } = *result
+                {
+                    self.watches.decisions = Some(true);
+                    return Ok(Decisions::Shown(Box::new(status), writable, until));
+                }
+            }
+            Ok(Ok(Answer::Refused(Refusal::Unknown))) if self.watches.decisions.is_none() => {
+                self.watches.decisions = Some(false);
+                return Ok(Decisions::Hidden);
+            }
+            _ => {}
+        }
+        self.verify().await?;
+        Ok(if self.watches.decisions == Some(true) {
+            Decisions::Unread
+        } else {
+            Decisions::Hidden
+        })
     }
 
     /// One read of the job list. It has its own rights and no release, so its
@@ -1534,6 +2090,77 @@ impl Chat {
         self.watches_lost()
     }
 
+    async fn watches_preview_switch(
+        &mut self,
+        change: Switch,
+        review: &str,
+    ) -> Result<Report, String> {
+        let sharing = self.watches_reviewed(review)?;
+        if !change.valid() {
+            return Err(CHANGED.into());
+        }
+        let action = Call::Decisions {
+            action: Decide::Preview {
+                change: change.clone(),
+            },
+        };
+        let (reply, until, review) = match self.watches_send(action, Some(sharing)).await? {
+            Answer::Reply(reply, until, review) => (reply, until, review),
+            Answer::Refused(refusal) => return self.watches_refused(&refusal),
+            Answer::Lost => return Err(UNAVAILABLE.into()),
+        };
+        let Outcome::Decisions { result } = &reply.result else {
+            return Err(UNAVAILABLE.into());
+        };
+        let mut json = envelope(&reply, &review, None);
+        json["change"] = json!(change);
+        let context = self.watches_context(&review, reply.writable);
+        let page = match &**result {
+            Decided::Review {
+                review: approval,
+                review_until,
+                terms,
+            } => context.confirm_switch(change, terms.as_ref(), approval.clone(), *review_until),
+            result => context.switched(result).ok_or(UNAVAILABLE)?,
+        };
+        self.watches_page(json, page, Some(until))
+    }
+
+    async fn watches_apply_switch(
+        &mut self,
+        change: Switch,
+        approval: String,
+        review_until: Timestamp,
+        review: &str,
+    ) -> Result<Report, String> {
+        let sharing = self.watches_reviewed(review)?;
+        // The client library checks this end only for a change of a watch.
+        // Nothing is sent here, so the outcome is known.
+        if Timestamp::now() >= review_until {
+            return Err(CHANGED.into());
+        }
+        let action = Call::Decisions {
+            action: Decide::Apply {
+                change,
+                review: approval,
+                review_until,
+            },
+        };
+        let answer = self.watches_send(action, Some(sharing)).await?;
+        // The switch was sent. Whatever cannot be shown now is unconfirmed.
+        if let Answer::Reply(reply, until, review) = answer
+            && let Outcome::Decisions { result } = &reply.result
+            && let Some(page) = self
+                .watches_context(&review, reply.writable)
+                .switched(result)
+            && let Ok(report) =
+                self.watches_page(envelope(&reply, &review, None), page, Some(until))
+        {
+            return Ok(report);
+        }
+        self.watches_lost()
+    }
+
     /// Only a new read is offered, also not the draft: its watch may exist.
     fn watches_lost(&self) -> Result<Report, String> {
         let lost = self.label(
@@ -1572,6 +2199,7 @@ impl Chat {
                 );
                 ("not_shared", text)
             }
+            Refusal::Unknown => ("unsupported", self.watches_context("", false).unread()),
         };
         let options = if *refusal == Refusal::NotOffered {
             Vec::new()
@@ -1858,14 +2486,8 @@ mod tests {
     #[test]
     fn a_refused_change_keeps_its_draft_and_a_final_one_does_not() -> TestResult {
         let draft = Draft::new(Source::Approvals, None);
-        for result in [
-            Outcome::LimitReached,
-            Outcome::Conflict,
-            Outcome::Protected,
-        ] {
-            let page = context(true)
-                .done(Some(&draft), &result)
-                .ok_or("no page")?;
+        for result in [Outcome::LimitReached, Outcome::Conflict, Outcome::Protected] {
+            let page = context(true).done(Some(&draft), &result).ok_or("no page")?;
             assert!(matches!(
                 page.options.first().map(|option| &option.command),
                 Some(Command::Domain(Domain::Watches(Action::Form { .. })))
@@ -1884,6 +2506,220 @@ mod tests {
                 ..
             }]
         ));
+        Ok(())
+    }
+
+    fn on() -> TestResult<DecisionsStatus> {
+        Ok(serde_json::from_value(json!({
+            "switch": {
+                "limits": {"per_day": 6, "quiet_from_minute": 1290, "quiet_until_minute": 425},
+                "time_zone": "Europe/Berlin", "since": "2026-05-01T10:00:00Z"
+            },
+            "recent": []
+        }))?)
+    }
+
+    fn shown(writable: bool, status: &DecisionsStatus) -> Page {
+        let mut page = Page::default();
+        context(writable).decisions(&mut page, status);
+        page
+    }
+
+    #[test]
+    fn a_printed_switch_repeats_the_exact_change() -> TestResult {
+        let until: Timestamp = "2026-05-01T10:01:00.123456789Z".parse()?;
+        let approval = "ab".repeat(32);
+        let limits = Limits {
+            per_day: 6,
+            quiet_from_minute: 1290,
+            quiet_until_minute: 425,
+        };
+        for change in [Switch::On { limits }, Switch::Off {}] {
+            let command = switch_command(&change, REVIEW);
+            assert!(matches!(
+                parsed(&command)?,
+                Action::PreviewSwitch { change: sent, review } if sent == change && review == REVIEW
+            ));
+            let page = context(true).confirm_switch(change.clone(), None, approval.clone(), until);
+            let command = page.commands.first().ok_or("no command")?;
+            let Action::ApplySwitch {
+                change: sent,
+                approval: found,
+                until: end,
+                review,
+            } = parsed(command)?
+            else {
+                return Err("no confirmation".into());
+            };
+            assert!(sent == change, "{command}");
+            assert_eq!((&found, end, review.as_str()), (&approval, until, REVIEW));
+        }
+        let on = |rest: &str| parsed(&format!("watches decisions on {rest} --review {REVIEW}"));
+        assert!(matches!(
+            on("--per-day 4")?,
+            Action::PreviewSwitch { change: Switch::On { limits }, .. } if limits == USUAL_LIMITS
+        ));
+        for wrong in [
+            "--per-day 0",
+            "--per-day 25",
+            "--quiet-from 24:00",
+            "--quiet-from 8:00",
+            "--quiet-from 08:00",
+            "--confirm code",
+        ] {
+            assert!(on(wrong).is_err(), "{wrong}");
+        }
+        assert!(parsed("watches decisions off").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_switch_that_is_off_shows_no_numbers_and_an_unknown_use_is_not_zero() -> TestResult {
+        let off: DecisionsStatus = serde_json::from_value(json!({ "recent": [] }))?;
+        let page = shown(true, &off);
+        let text = page.text.join("\n");
+        assert!(text.contains("Switched off") && text.contains("No decisions yet."));
+        assert!(!text.chars().any(|ch| ch.is_ascii_digit()), "{text}");
+        assert_eq!(page.options.len(), 1);
+        assert!(matches!(
+            &page.options[0].command,
+            Command::Domain(Domain::Watches(Action::Limits { limits, .. }))
+                if *limits == USUAL_LIMITS
+        ));
+
+        let mut on = on()?;
+        let text = shown(true, &on).text.join("\n");
+        assert!(text.contains("Today: unknown, at most 6"), "{text}");
+        assert!(text.contains("Quiet time: 21:30 to 07:05"), "{text}");
+        assert!(text.contains("Europe/Berlin") && !text.contains("Waiting"));
+        // A lowered limit may already be exceeded.
+        if let Some(switch) = &mut on.switch {
+            switch.used_today = Some(9);
+            switch.waits_for = Some(harwness_sdk::AssistantWatchDecisionsWait::AnotherDevice);
+        }
+        let page = shown(true, &on);
+        let text = page.text.join("\n");
+        assert!(text.contains("Today: 9 of 6"), "{text}");
+        assert!(text.contains("Waiting: switched on by another device"));
+        assert!(matches!(
+            page.options.as_slice(),
+            [
+                OptionRow {
+                    command: Command::Domain(Domain::Watches(Action::Limits { .. })),
+                    ..
+                },
+                OptionRow {
+                    command: Command::Domain(Domain::Watches(Action::PreviewSwitch {
+                        change: Switch::Off {},
+                        ..
+                    })),
+                    ..
+                },
+            ]
+        ));
+        // A device that may only read sees the same words and no switch.
+        let page = shown(false, &on);
+        assert_eq!(page.text.join("\n"), text);
+        assert!(page.options.is_empty() && page.commands.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_decision_names_its_reason_or_why_there_is_none() -> TestResult {
+        let words = |extra: Value| -> TestResult<String> {
+            let mut row = json!({
+                "watch": "private-watch", "at": "2026-05-01T10:00:00Z", "outcome": "nothing"
+            });
+            if let (Some(row), Some(extra)) = (row.as_object_mut(), extra.as_object()) {
+                row.extend(extra.clone());
+            }
+            let row: DecisionRow = serde_json::from_value(row)?;
+            Ok(context(true).decision(&row).join("\n"))
+        };
+        let told = words(json!({
+            "kind": "answer", "reason": "The {outcome} is ready", "outcome": "entered"
+        }))?;
+        assert_eq!(
+            told,
+            "2026-05-01T10:00:00Z · Message to you\n  Why: The {outcome} is ready\n  Outcome: in your inbox"
+        );
+        let failed = words(json!({ "kind": "wait", "missing": "timeout" }))?;
+        assert!(failed.contains("The model did not answer in time."));
+        let hidden = words(json!({ "kind": "observe" }))?;
+        assert!(hidden.contains("The reason cannot be shown."));
+        for open in ["asking", "interrupted"] {
+            let open = words(json!({ "outcome": open }))?;
+            assert_eq!(open.lines().count(), 2, "{open}");
+        }
+        for text in [told, failed, hidden] {
+            assert!(!text.contains("private-watch"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_review_names_everything_that_is_confirmed() -> TestResult {
+        let terms: Terms = serde_json::from_value(json!({
+            "time_zone": "Europe/Berlin",
+            "model": {"provider": "local", "model": "small", "effort": "low"}
+        }))?;
+        let change = Switch::On {
+            limits: USUAL_LIMITS,
+        };
+        let until = Timestamp::UNIX_EPOCH;
+        let page = context(true).confirm_switch(change, Some(&terms), "code".into(), until);
+        let text = page.text.join("\n");
+        for expected in [
+            "At most per day: 4",
+            "Quiet time: 22:00 to 08:00",
+            "Time zone: Europe/Berlin",
+            "Model: local, small · low",
+            "Memories do not.",
+            "They stay on until you switch them off.",
+            "at most one short decision",
+        ] {
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+        assert_eq!(page.options[0].confirmation.as_deref(), Some(text.as_str()));
+        let page = context(true).confirm_switch(Switch::Off {}, None, "code".into(), until);
+        assert!(page.text[0].contains("Switches the decisions off."));
+        assert_eq!(page.options.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_final_answer_about_the_switch_offers_only_the_list() -> TestResult {
+        let off: DecisionsStatus = serde_json::from_value(json!({ "recent": [] }))?;
+        for (result, words) in [
+            (
+                Decided::Applied { status: on()? },
+                "The decisions are switched on.",
+            ),
+            (
+                Decided::Applied {
+                    status: off.clone(),
+                },
+                "The decisions are switched off.",
+            ),
+            (Decided::Conflict {}, "Nothing was changed."),
+            (Decided::Protected {}, "Nothing was changed."),
+        ] {
+            let page = context(true).switched(&result).ok_or("no page")?;
+            assert!(page.text.join("\n").contains(words), "{words}");
+            assert!(page.commands.is_empty());
+            assert!(matches!(
+                page.options.as_slice(),
+                [OptionRow {
+                    command: Command::Domain(Domain::Watches(Action::Open)),
+                    ..
+                }]
+            ));
+        }
+        assert!(
+            context(true)
+                .switched(&Decided::Status { status: off })
+                .is_none()
+        );
         Ok(())
     }
 }

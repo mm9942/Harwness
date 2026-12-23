@@ -25,6 +25,11 @@
 //!
 //! An assistant in a project with its own memory does not take part, and
 //! neither does a watch on such a project or its sessions.
+//!
+//! The local command and a device with the right for watches reach the same
+//! switch. Every check asks one [`Seat`], so both of them and a pass follow
+//! the same rules. A change of a device is reviewed first, and its switch
+//! waits as soon as the device loses that right.
 
 use std::{
     fs::File,
@@ -41,20 +46,22 @@ use harw_ops::workbench::{
     watch::Watch,
 };
 use harw_protocol::uia::{
-    AssistantBackgroundMode, AssistantCapability, AssistantInstanceKey, AssistantInstanceRef,
-    AssistantIntentBody, AssistantNoticeKind, AssistantNoticeSource, AssistantWatchSource,
+    ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_WATCH_DECISIONS_SHOWN, AssistantBackgroundMode,
+    AssistantCapability, AssistantInstanceKey, AssistantInstanceRef, AssistantIntentBody,
+    AssistantModelChoice, AssistantNoticeKind, AssistantNoticeSource, AssistantWatchDecisionKind,
+    AssistantWatchDecisionLimits, AssistantWatchDecisionMissing, AssistantWatchDecisionOutcome,
+    AssistantWatchDecisionRow, AssistantWatchDecisionsAction, AssistantWatchDecisionsChange,
+    AssistantWatchDecisionsResult, AssistantWatchDecisionsStatus, AssistantWatchDecisionsSwitch,
+    AssistantWatchDecisionsTerms, AssistantWatchDecisionsWait, AssistantWatchSource,
     AssistantWatchStatus, personal_author_item_id,
 };
 use harw_session_host::{
     HostError, SessionHost,
+    membership::VerifiedUserMembership,
     record::{HostedSessionRecord, RecordStore},
-    uia_catalog::PersonalUiaRecord,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
-use harw_session_store::{
-    JobStore,
-    meta::{SessionMeta, load_for_catalog},
-    session_part,
-};
+use harw_session_store::{JobStore, meta::load_for_catalog, session_part};
 use harw_tui::i18n::tr_args_for;
 use harw_types::{ContentDigest, ItemId, SessionId, TenantId, WorkId};
 use jiff::{
@@ -63,10 +70,17 @@ use jiff::{
     tz::TimeZone,
 };
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq as _;
 
 use super::super::{
-    Mount, Owner, Session, authorized_owner, calendar::quiet_hours, commands::confirmed, denied,
-    digest, setup::Source, store::State, unavailable,
+    Mount, Owner, Session, authorized_owner,
+    calendar::quiet_hours,
+    commands::confirmed,
+    denied, digest,
+    setup::Source,
+    store::State,
+    unavailable,
+    watches::{Seal, folder, shown},
 };
 use super::{
     ATTEMPTS, Found, Item, Period, TOKENS, WALL, composer, fit,
@@ -234,6 +248,8 @@ fn inside(from: Time, until: Time, local: Time) -> bool {
 enum Held {
     Device,
     Owner,
+    /// The device which switched it on lost its release for watches.
+    Release,
     Elsewhere,
     Paused,
     Policy,
@@ -249,6 +265,7 @@ impl Held {
         match self {
             Self::Device => "device",
             Self::Owner => "owner",
+            Self::Release => "device_release",
             Self::Elsewhere => "hosted_elsewhere",
             Self::Paused => "paused",
             Self::Policy => "policy",
@@ -259,23 +276,27 @@ impl Held {
             Self::Limit => "daily_limit",
         }
     }
-}
 
-/// The exact identity that switched the decisions on. A renewed device grant
-/// keeps it, a device enrolled again does not.
-fn identity(owner: &Owner<'_>) -> Result<ContentDigest, HostError> {
-    let (record, member) = (owner.record, owner.target.member());
-    digest(&(
-        "harw.personal-uia.wake-decisions.owner/v1",
-        &record.instance,
-        &record.canonical_session,
-        &record.coordinator_node,
-        record.coordinator_key,
-        &member.device,
-        &member.node,
-        member.key_fingerprint,
-        member.issued_revision,
-    ))
+    fn wire(self) -> AssistantWatchDecisionsWait {
+        use AssistantWatchDecisionsWait as W;
+        match self {
+            Self::Device => W::AnotherDevice,
+            Self::Owner => W::OwnerChanged,
+            Self::Release | Self::Access => W::Access,
+            Self::Elsewhere => W::HostedElsewhere,
+            Self::Paused => W::Paused,
+            Self::Policy => W::Policy,
+            Self::Quiet => W::QuietHours,
+            Self::WorkPaused => W::NewWorkPaused,
+            Self::Model => W::ModelChanged,
+            Self::Limit => W::DailyLimit,
+        }
+    }
+
+    /// Whether the switch still belongs to the device that asks.
+    fn own(held: Option<Self>) -> bool {
+        !matches!(held, Some(Self::Device | Self::Owner))
+    }
 }
 
 fn observes(owner: &Owner<'_>) -> bool {
@@ -285,49 +306,228 @@ fn observes(owner: &Owner<'_>) -> bool {
         .contains(&AssistantCapability::ObserveActivity)
 }
 
-/// What holds back the effect of a stored decision.
-fn held(owner: &Owner<'_>, approval: &Approval, now: Timestamp) -> Result<Option<Held>, HostError> {
-    if approval.device != owner.target.member().device {
-        return Ok(Some(Held::Device));
-    }
-    if approval.owner != identity(owner)? {
-        return Ok(Some(Held::Owner));
-    }
-    let policy = personal_uia_policy::current(owner.catalog, owner.record);
-    if policy.paused() {
-        return Ok(Some(Held::Paused));
-    }
-    if !policy.runs(AssistantBackgroundMode::Observe) {
-        return Ok(Some(Held::Policy));
-    }
-    Ok(Clock::new(approval, now)?
-        .quiet(approval)
-        .then_some(Held::Quiet))
+/// What the switch is checked against, for a pass, the local command and a
+/// device. The caller holds the guards of the catalogue and the device grant.
+pub(in crate::personal_uia_workbench) struct Seat<'a> {
+    pub(in crate::personal_uia_workbench) home: &'a Path,
+    pub(in crate::personal_uia_workbench) remote: &'a Path,
+    pub(in crate::personal_uia_workbench) profile: &'a str,
+    pub(in crate::personal_uia_workbench) dir: &'a File,
+    pub(in crate::personal_uia_workbench) catalog: &'a PersonalUiaCatalog,
+    pub(in crate::personal_uia_workbench) record: &'a PersonalUiaRecord,
+    pub(in crate::personal_uia_workbench) member: &'a VerifiedUserMembership,
+    /// The device grant holds the right to observe activity.
+    pub(in crate::personal_uia_workbench) observe: bool,
+    /// The record is the one that was opened.
+    pub(in crate::personal_uia_workbench) same: bool,
 }
 
-/// What holds back a new request, in addition to its effect.
-fn held_request(
-    owner: &Owner<'_>,
-    approval: &Approval,
-    now: Timestamp,
-) -> Result<Option<Held>, HostError> {
-    let held = held(owner, approval, now)?;
-    if held.is_some() {
-        return Ok(held);
+impl<'a> Seat<'a> {
+    fn of(owner: &Owner<'a>) -> Self {
+        Self {
+            home: owner.home,
+            remote: owner.target.remote_dir(),
+            profile: owner.target.profile_name(),
+            dir: owner.dir,
+            catalog: owner.catalog,
+            record: owner.record,
+            member: owner.target.member(),
+            observe: observes(owner),
+            same: owner.record == owner.target.record(),
+        }
     }
-    if !crate::personal_uia_lifecycle::hosted_here(owner.home, owner.record) {
-        return Ok(Some(Held::Elsewhere));
+
+    /// The exact identity that switched the decisions on. A renewed device
+    /// grant keeps it, a device enrolled again does not.
+    fn identity(&self) -> Result<ContentDigest, HostError> {
+        let (record, member) = (self.record, self.member);
+        digest(&(
+            "harw.personal-uia.wake-decisions.owner/v1",
+            &record.instance,
+            &record.canonical_session,
+            &record.coordinator_node,
+            record.coordinator_key,
+            &member.device,
+            &member.node,
+            member.key_fingerprint,
+            member.issued_revision,
+        ))
     }
-    if owner.catalog.work_intake(owner.record)?.paused {
-        return Ok(Some(Held::WorkPaused));
+
+    /// What holds back the effect of a stored decision.
+    fn held(&self, approval: &Approval, now: Timestamp) -> Result<Option<Held>, HostError> {
+        if approval.device != self.member.device {
+            return Ok(Some(Held::Device));
+        }
+        if approval.owner != self.identity()? {
+            return Ok(Some(Held::Owner));
+        }
+        let policy = personal_uia_policy::current(self.catalog, self.record);
+        if policy.paused() {
+            return Ok(Some(Held::Paused));
+        }
+        if !policy.runs(AssistantBackgroundMode::Observe) {
+            return Ok(Some(Held::Policy));
+        }
+        Ok(Clock::new(approval, now)?
+            .quiet(approval)
+            .then_some(Held::Quiet))
     }
-    if !observes(owner) {
-        return Ok(Some(Held::Access));
+
+    /// What holds back a new request, in addition to its effect.
+    fn held_request(
+        &self,
+        approval: &Approval,
+        state: &State,
+        binding: &Binding,
+        now: Timestamp,
+    ) -> Result<Option<Held>, HostError> {
+        let held = self.held(approval, now)?;
+        if held.is_some() {
+            return Ok(held);
+        }
+        if approval.granted && !releases(state, binding) {
+            return Ok(Some(Held::Release));
+        }
+        if !crate::personal_uia_lifecycle::hosted_here(self.home, self.record) {
+            return Ok(Some(Held::Elsewhere));
+        }
+        if self.catalog.work_intake(self.record)?.paused {
+            return Ok(Some(Held::WorkPaused));
+        }
+        if !self.observe {
+            return Ok(Some(Held::Access));
+        }
+        let same = self.same
+            && route(self.home, self.profile, self.record)
+                .is_ok_and(|current| current == approval.destination);
+        Ok((!same).then_some(Held::Model))
     }
-    let same = owner.record == owner.target.record()
-        && route(owner.home, owner.target.profile_name(), owner.record)
-            .is_ok_and(|current| current == approval.destination);
-    Ok((!same).then_some(Held::Model))
+
+    /// Decisions of this day and what holds back the next one.
+    fn waits(
+        &self,
+        approval: &Approval,
+        journal: &Journal,
+        state: &State,
+        binding: &Binding,
+        now: Timestamp,
+    ) -> Result<(u8, Option<Held>), HostError> {
+        let used = journal.used(Clock::new(approval, now)?.date());
+        let held = self
+            .held_request(approval, state, binding, now)?
+            .or_else(|| (used >= approval.per_day).then_some(Held::Limit));
+        Ok((used, held))
+    }
+
+    /// The switch which this device wants now.
+    fn approval(
+        &self,
+        destination: ContentDigest,
+        quiet: (Time, Time),
+        per_day: u8,
+        granted: bool,
+        now: Timestamp,
+    ) -> Result<Approval, HostError> {
+        let (remote, dir) = (self.remote, self.dir);
+        let zone = crate::personal_uia_intents::zone(remote, dir, self.catalog, self.record, now);
+        Ok(Approval {
+            device: self.member.device.clone(),
+            owner: self.identity()?,
+            destination,
+            zone: zone.iana_name().ok_or_else(unavailable)?.to_owned(),
+            quiet_from: quiet.0,
+            quiet_until: quiet.1,
+            per_day,
+            at: now,
+            granted,
+        })
+    }
+
+    /// The same for a request of a device, with the model that would be asked.
+    /// None without a usable one.
+    fn wanted(
+        &self,
+        limits: &AssistantWatchDecisionLimits,
+        now: Timestamp,
+    ) -> Result<Option<(Approval, AssistantModelChoice)>, HostError> {
+        let Some(selected) = &self.record.model_route else {
+            return Ok(None);
+        };
+        let model = AssistantModelChoice {
+            provider: selected.provider.as_str().to_owned(),
+            model: selected.model.as_str().to_owned(),
+            effort: None,
+        };
+        let (Ok(()), Ok(destination)) = (
+            model.validate(),
+            route(self.home, self.profile, self.record),
+        ) else {
+            return Ok(None);
+        };
+        let quiet = time(limits.quiet_from_minute)
+            .zip(time(limits.quiet_until_minute))
+            .ok_or_else(unavailable)?;
+        let approval = self.approval(destination, quiet, limits.per_day, true, now)?;
+        Ok(Some((approval, model)))
+    }
+
+    /// The switch and the last decisions for a device. What cannot be checked
+    /// now is unknown there and never hides that the switch is on.
+    fn status(
+        &self,
+        journal: &Journal,
+        state: &State,
+        binding: &Binding,
+        now: Timestamp,
+    ) -> Result<AssistantWatchDecisionsStatus, HostError> {
+        let (mut switch, mut mine) = (None, false);
+        if let Some(approval) = &journal.approval {
+            let (used_today, waits_for) = match self.waits(approval, journal, state, binding, now) {
+                Ok((used, held)) => {
+                    mine = Held::own(held);
+                    (Some(used), held.map(Held::wire))
+                }
+                Err(_) => (None, Some(AssistantWatchDecisionsWait::Unknown)),
+            };
+            switch = Some(AssistantWatchDecisionsSwitch {
+                limits: AssistantWatchDecisionLimits {
+                    per_day: approval.per_day,
+                    quiet_from_minute: minute(approval.quiet_from).ok_or_else(unavailable)?,
+                    quiet_until_minute: minute(approval.quiet_until).ok_or_else(unavailable)?,
+                },
+                time_zone: approval.zone.clone(),
+                since: approval.at.min(now),
+                used_today,
+                waits_for,
+            });
+        }
+        Ok(AssistantWatchDecisionsStatus {
+            switch,
+            recent: visible(journal, state, binding, mine)
+                .take(ASSISTANT_WATCH_DECISIONS_SHOWN)
+                .map(|row| wire_row(journal, state, row, now))
+                .collect(),
+        })
+    }
+}
+
+/// Whether this device still holds its release for watches.
+fn releases(state: &State, binding: &Binding) -> bool {
+    state
+        .scheduling
+        .iter()
+        .any(|grant| grant.watches && &grant.binding == binding)
+}
+
+fn time(minute: u16) -> Option<Time> {
+    let part = |value: u16| i8::try_from(value).ok();
+    Time::new(part(minute / 60)?, part(minute % 60)?, 0, 0).ok()
+}
+
+fn minute(time: Time) -> Option<u16> {
+    let part = |value: i8| u16::try_from(value).ok();
+    Some(part(time.hour())? * 60 + part(time.minute())?)
 }
 
 /// Watches with an undecided event since the switch, the oldest event first.
@@ -384,22 +584,6 @@ struct Places<'a> {
     hosted: RecordStore,
     tenant: &'a TenantId,
     canonical: &'a SessionId,
-}
-
-/// Project key and folder of a session.
-fn folder(meta: Option<SessionMeta>, workspace: Option<&str>) -> Option<(String, PathBuf)> {
-    let (key, root) = meta.map_or((None, None), |meta| {
-        (meta.project_key, meta.project_root.or(meta.cwd))
-    });
-    let root = root.or_else(|| workspace.map(PathBuf::from))?;
-    let key = match key {
-        Some(key) => key,
-        None => {
-            let project = harw_home::project::discover_project(&root, &[]).ok()?;
-            harw_home::project::project_key(&project.root)
-        }
-    };
-    Some((key, root))
 }
 
 impl<'a> Places<'a> {
@@ -699,7 +883,14 @@ impl Standing {
                     && watch.created == self.created
                     && watch.binding == self.binding
             })
-            && held_request(owner, &self.approval, Timestamp::now())?.is_none())
+            && Seat::of(owner)
+                .held_request(
+                    &self.approval,
+                    &session.state,
+                    &self.binding,
+                    Timestamp::now(),
+                )?
+                .is_none())
     }
 
     /// Store the answer while everything still holds. Otherwise the request
@@ -924,7 +1115,9 @@ impl Pass<'_> {
         let now = Timestamp::now();
         let today = Clock::new(&approval, now)?.date();
         if journal.used(today) >= approval.per_day
-            || held_request(owner, &approval, now)?.is_some()
+            || Seat::of(owner)
+                .held_request(&approval, &session.state, &binding, now)?
+                .is_some()
             || !(self.live)()
         {
             return Ok(None);
@@ -1013,7 +1206,7 @@ impl Pass<'_> {
             };
             let now = Timestamp::now();
             let held = match &journal.approval {
-                Some(approval) => held(owner, approval, now)?,
+                Some(approval) => Seat::of(owner).held(approval, now)?,
                 None => Some(Held::Owner),
             };
             let ending = match held {
@@ -1262,12 +1455,29 @@ fn end(
     }
     let writer = Writer::begin(dir, key)?;
     let mut journal = writer.read()?;
-    let mut changed = journal.approval.take().is_some();
-    changed |= journal.drop_effects();
+    let changed = switch_off(&mut journal);
     if changed {
         writer.save(&mut journal, authorized)?;
     }
     Ok(changed)
+}
+
+/// Marks, count and rows stay. True means a change.
+fn switch_off(journal: &mut Journal) -> bool {
+    let changed = journal.approval.take().is_some();
+    journal.drop_effects() || changed
+}
+
+/// What another device or an earlier enrollment left open ends here.
+fn put(journal: &mut Journal, approval: Approval) {
+    if journal
+        .approval
+        .as_ref()
+        .is_some_and(|old| old.owner != approval.owner)
+    {
+        journal.drop_effects();
+    }
+    journal.approval = Some(approval);
 }
 
 fn switch_on(owner: &Owner<'_>, binding: &Binding, on: &On) -> Result<Value, HostError> {
@@ -1285,31 +1495,22 @@ fn switch_on(owner: &Owner<'_>, binding: &Binding, on: &On) -> Result<Value, Hos
         ));
     }
     let now = Timestamp::now();
-    let zone = crate::personal_uia_intents::zone(
-        owner.target.remote_dir(),
-        owner.dir,
-        owner.catalog,
-        owner.record,
-        now,
-    );
     let selected = owner
         .record
         .model_route
         .as_ref()
         .ok_or_else(|| denied("Zuerst ein Modell für diesen Assistenten festlegen."))?;
-    let approval = Approval {
-        device: owner.target.member().device.clone(),
-        owner: identity(owner)?,
-        destination: route(owner.home, owner.target.profile_name(), owner.record)?,
-        zone: zone.iana_name().ok_or_else(unavailable)?.to_owned(),
-        quiet_from: quiet.from,
-        quiet_until: quiet.until,
-        per_day: on.per_day,
-        at: now,
-    };
+    let approval = Seat::of(owner).approval(
+        route(owner.home, owner.target.profile_name(), owner.record)?,
+        (quiet.from, quiet.until),
+        on.per_day,
+        false,
+        now,
+    )?;
     let key = &owner.record.instance;
     let stored = journal::read(owner.dir, key)?;
-    // The same switch again keeps its start.
+    // The same switch again keeps its start. One of a device grant differs,
+    // because the local command makes it independent of that grant.
     if let Some(old) = &stored.approval
         && *old
             == (Approval {
@@ -1347,15 +1548,7 @@ fn switch_on(owner: &Owner<'_>, binding: &Binding, on: &On) -> Result<Value, Hos
             "Die Entscheidungen haben sich geändert. Vorschau erneut abrufen.".into(),
         ));
     }
-    // What another device or an earlier enrollment left open ends here.
-    if journal
-        .approval
-        .as_ref()
-        .is_some_and(|old| old.owner != approval.owner)
-    {
-        journal.drop_effects();
-    }
-    journal.approval = Some(approval);
+    put(&mut journal, approval);
     writer.save(&mut journal, || {
         owner.require_live(owner.grant.expires_at).is_ok()
     })?;
@@ -1367,34 +1560,44 @@ fn status(owner: &Owner<'_>, session: &Session<'_>, binding: &Binding) -> Result
     let now = Timestamp::now();
     let (mut waits, mut switch, mut mine) = (None, Value::Null, false);
     if let Some(approval) = &journal.approval {
-        let used = journal.used(Clock::new(approval, now)?.date());
-        waits = held_request(owner, approval, now)?
-            .or_else(|| (used >= approval.per_day).then_some(Held::Limit));
-        mine = !matches!(waits, Some(Held::Device | Held::Owner));
+        let (used, held) =
+            Seat::of(owner).waits(approval, &journal, &session.state, binding, now)?;
+        waits = held;
+        mine = Held::own(held);
         switch = json!({
             "device": approval.device, "since": approval.at, "used_today": used,
             "per_day": approval.per_day, "quiet_from": approval.quiet_from,
             "quiet_until": approval.quiet_until, "time_zone": approval.zone,
         });
     }
-    // Only what belongs to this device. A watch which no longer exists cannot
-    // tell it.
-    let shown = |row: &Row| {
-        mine || session.state.watches.iter().any(|watch| {
-            watch.id == row.watch && watch.created == row.created && &watch.binding == binding
-        })
-    };
-    let rows: Vec<Value> = journal
-        .rows
-        .iter()
-        .rev()
-        .filter(|row| shown(row))
+    let rows: Vec<Value> = visible(&journal, &session.state, binding, mine)
         .map(|row| shown_row(&journal, row))
         .collect();
     Ok(json!({
         "decisions": if journal.approval.is_some() { "on" } else { "off" },
         "switch": switch, "waits_for": waits.map(Held::code), "recent": rows,
     }))
+}
+
+/// Decisions which belong to this device, the newest first. A watch which no
+/// longer exists cannot tell it.
+fn visible<'a>(
+    journal: &'a Journal,
+    state: &'a State,
+    binding: &'a Binding,
+    mine: bool,
+) -> impl Iterator<Item = &'a Row> {
+    journal.rows.iter().rev().filter(move |row| {
+        mine || state.watches.iter().any(|watch| {
+            watch.id == row.watch && watch.created == row.created && &watch.binding == binding
+        })
+    })
+}
+
+fn not_before(journal: &Journal, row: &Row) -> Option<Timestamp> {
+    row.decided()
+        .map(|decided| decided.not_before)
+        .or_else(|| Some(journal.mark(&row.watch, row.created)?.not_before))
 }
 
 /// One decision for the owner. An unknown use stays null.
@@ -1406,9 +1609,7 @@ fn shown_row(journal: &Journal, row: &Row) -> Value {
         Stage::Done(decided) => decided.ending.name(),
     };
     let decided = row.decided();
-    let not_before = decided
-        .map(|decided| decided.not_before)
-        .or_else(|| Some(journal.mark(&row.watch, row.created)?.not_before));
+    let not_before = not_before(journal, row);
     json!({
         "at": row.at, "watch": row.watch, "outcome": outcome,
         "decision": decided.map(|decided| decided.kind.name()),
@@ -1418,6 +1619,255 @@ fn shown_row(journal: &Journal, row: &Row) -> Value {
         "tokens": decided.and_then(|decided| decided.tokens),
         "proposal": decided.and_then(|decided| decided.proposal.as_deref()),
         "next": {"needs": "new_event_of_this_watch", "not_before": not_before},
+    })
+}
+
+/// The same decision for a device. The text, the use and the proposal stay
+/// here. A reason which the wire refuses is left out, never changed.
+fn wire_row(
+    journal: &Journal,
+    state: &State,
+    row: &Row,
+    now: Timestamp,
+) -> AssistantWatchDecisionRow {
+    use AssistantWatchDecisionKind as K;
+    use AssistantWatchDecisionMissing as M;
+    use AssistantWatchDecisionOutcome as O;
+    let decided = row.decided();
+    let outcome = match &row.stage {
+        Stage::Reserved => O::Asking,
+        Stage::Interrupted => O::Interrupted,
+        Stage::Decided(decided) | Stage::Done(decided) if !decided.kind.acts() => O::Nothing,
+        Stage::Decided(decided) | Stage::Done(decided) => match decided.ending {
+            Ending::None => O::Pending,
+            Ending::Entered => O::Entered,
+            Ending::Proposed => O::Proposed,
+            Ending::ListFull => O::ListFull,
+            Ending::Dropped => O::Dropped,
+            Ending::NotDelivered => O::NotDelivered,
+        },
+    };
+    let continues = state.watches.iter().any(|watch| {
+        watch.id == row.watch
+            && watch.created == row.created
+            && watch.status_at(now) == AssistantWatchStatus::Active
+    });
+    AssistantWatchDecisionRow {
+        watch: row.watch.as_str().to_owned(),
+        at: row.at.min(now),
+        kind: decided.map(|decided| match decided.kind {
+            Kind::Observe => K::Observe,
+            Kind::Answer => K::Answer,
+            Kind::Plan => K::Plan,
+            Kind::Delegate => K::Delegate,
+            Kind::Ask => K::Ask,
+            Kind::Wait => K::Wait,
+        }),
+        reason: decided
+            .filter(|decided| !decided.invalid)
+            .and_then(|decided| shown(Some(decided.reason.as_str()))),
+        missing: decided.filter(|decided| decided.invalid).map(|decided| {
+            match decided.reason.as_str() {
+                "not_sent" => M::NotSent,
+                "timeout" => M::Timeout,
+                "no_answer" => M::NoAnswer,
+                _ => M::InvalidAnswer,
+            }
+        }),
+        outcome,
+        next_not_before: not_before(journal, row).filter(|_| continues),
+    }
+}
+
+/// The answer to one request of a device.
+pub(in crate::personal_uia_workbench) struct Visit<'a> {
+    pub(in crate::personal_uia_workbench) result: AssistantWatchDecisionsResult,
+    /// The answer may not be sent later.
+    pub(in crate::personal_uia_workbench) until: Timestamp,
+    /// Only for a new change. The caller checks its answer first.
+    pub(in crate::personal_uia_workbench) pending: Option<Pending<'a>>,
+}
+
+/// A confirmed change which is not stored yet. It holds the journal lock.
+pub(in crate::personal_uia_workbench) struct Pending<'a> {
+    writer: Writer<'a>,
+    journal: Journal,
+    until: Timestamp,
+}
+
+impl Pending<'_> {
+    /// Never repeat it after an error, because it may be stored already.
+    pub(in crate::personal_uia_workbench) fn save(
+        mut self,
+        authorized: impl FnOnce() -> bool,
+    ) -> Result<(), HostError> {
+        let until = self.until;
+        self.writer.save(&mut self.journal, || {
+            Timestamp::now() < until && authorized()
+        })
+    }
+}
+
+/// How the request of a device meets the stored switch.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Review(String),
+    /// Something is not as it was reviewed, or the review ended.
+    Conflict,
+    /// It is stored already, so a lost answer is only repeated.
+    Replay,
+    /// Store it before this time.
+    Change(Timestamp),
+}
+
+/// The review is bound to the stored switch and not to the journal revision,
+/// which every decision in the background moves. `wanted` is None for off.
+fn weigh(
+    stored: Option<&Approval>,
+    wanted: Option<&(Approval, AssistantModelChoice)>,
+    seal: &Seal<'_>,
+    confirmation: Option<(&str, Timestamp)>,
+    now: Timestamp,
+    latest: Timestamp,
+) -> Result<Step, HostError> {
+    // Without the start, which the confirmation sets.
+    let subject = wanted.map(|(approval, model)| {
+        let approval = Approval {
+            at: Timestamp::UNIX_EPOCH,
+            ..approval.clone()
+        };
+        (approval, model)
+    });
+    let review = |until| {
+        seal.sign(
+            "harw.personal-uia.watches.decisions.review/v1",
+            &(&subject, stored),
+            until,
+        )
+    };
+    let Some((given, until)) = confirmation else {
+        return Ok(Step::Review(review(latest)?));
+    };
+    if until <= now || until > latest {
+        return Ok(Step::Conflict);
+    }
+    let replay = match (stored, wanted) {
+        (None, None) => true,
+        (Some(old), Some((new, _))) => {
+            *old == Approval {
+                at: old.at,
+                granted: old.granted,
+                ..new.clone()
+            }
+        }
+        _ => false,
+    };
+    if replay {
+        return Ok(Step::Replay);
+    }
+    let confirmed = bool::from(given.as_bytes().ct_eq(review(until)?.as_bytes()));
+    Ok(if confirmed {
+        Step::Change(until)
+    } else {
+        Step::Conflict
+    })
+}
+
+/// One request of a device which holds the right for watches. The caller has
+/// checked that right and holds the notebook. Status and preview create
+/// nothing, and only a confirmed change is pending afterwards.
+pub(in crate::personal_uia_workbench) fn visit<'a>(
+    seat: &Seat<'a>,
+    state: &State,
+    seal: &Seal<'_>,
+    action: &AssistantWatchDecisionsAction,
+    now: Timestamp,
+    expires_at: Timestamp,
+) -> Result<Visit<'a>, HostError> {
+    use AssistantWatchDecisionsAction as A;
+    use AssistantWatchDecisionsResult as R;
+    let key = &seat.record.instance;
+    let answer = |result| Visit {
+        result,
+        until: expires_at,
+        pending: None,
+    };
+    let status = |journal: &Journal| seat.status(journal, state, seal.binding, now);
+    let (change, confirmation) = match action {
+        A::Status {} => {
+            let status = status(&journal::read(seat.dir, key)?)?;
+            return Ok(answer(R::Status { status }));
+        }
+        A::Preview { change } => (change, None),
+        A::Apply {
+            change,
+            review,
+            review_until,
+        } => (change, Some((review.as_str(), *review_until))),
+    };
+    // Off needs neither a model nor a time zone, so it always works.
+    let wanted = match change {
+        AssistantWatchDecisionsChange::Off {} => None,
+        AssistantWatchDecisionsChange::On { limits } => match seat.wanted(limits, now)? {
+            Some(wanted) => Some(wanted),
+            None => return Ok(answer(R::Protected {})),
+        },
+    };
+    // The lock covers the check and the write. Off without a file needs none.
+    let locks = confirmation.is_some() && (wanted.is_some() || journal::exists(seat.dir)?);
+    let writer = locks.then(|| Writer::begin(seat.dir, key)).transpose()?;
+    let mut journal = journal::read(seat.dir, key)?;
+    let latest = now
+        .checked_add(SignedDuration::from_secs(ASSISTANT_DOMAIN_REVIEW_SECS))
+        .map_err(|_| HostError::Revoked)?
+        .min(expires_at);
+    let step = weigh(
+        journal.approval.as_ref(),
+        wanted.as_ref(),
+        seal,
+        confirmation,
+        now,
+        latest,
+    )?;
+    Ok(match step {
+        Step::Review(review) => Visit {
+            result: R::Review {
+                review,
+                review_until: latest,
+                terms: wanted.map(|(approval, model)| AssistantWatchDecisionsTerms {
+                    time_zone: approval.zone,
+                    model,
+                }),
+            },
+            until: latest,
+            pending: None,
+        },
+        Step::Conflict => answer(R::Conflict {}),
+        Step::Replay => answer(R::Applied {
+            status: status(&journal)?,
+        }),
+        Step::Change(until) => {
+            let writer = writer.ok_or_else(|| {
+                HostError::Busy("Die Entscheidungen haben sich geändert. Erneut versuchen.".into())
+            })?;
+            match wanted {
+                Some((approval, _)) => put(&mut journal, approval),
+                None => {
+                    switch_off(&mut journal);
+                }
+            }
+            Visit {
+                result: R::Applied {
+                    status: status(&journal)?,
+                },
+                until: expires_at,
+                pending: Some(Pending {
+                    writer,
+                    journal,
+                    until,
+                }),
+            }
+        }
     })
 }
 
@@ -1443,13 +1893,14 @@ impl Source {
             let mut journal = writer.read()?;
             journal.approval = Some(Approval {
                 device: owner.target.member().device.clone(),
-                owner: identity(owner)?,
+                owner: Seat::of(owner).identity()?,
                 destination: ContentDigest::of(b"no destination"),
                 zone: "UTC".into(),
                 quiet_from: hour(6)?,
                 quiet_until: hour(8)?,
                 per_day: DEFAULT_PER_DAY,
                 at: now,
+                granted: false,
             });
             let claim = Claim {
                 occurrence,
@@ -1507,10 +1958,14 @@ mod tests {
         },
         watch::{Event, Notice},
     };
-    use harw_protocol::uia::AssistantWatchEvent;
+    use harw_protocol::uia::{
+        AssistantWatchEvent, AssistantWatchesAction, AssistantWatchesReply,
+        AssistantWatchesRequest, AssistantWatchesResult, CoordinatorRef,
+    };
+    use harw_types::{DeviceId, NodeId};
 
     use super::*;
-    use crate::personal_uia_workbench::watches::sample;
+    use crate::personal_uia_workbench::{scheduling::Grant, watches::sample};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1536,6 +1991,7 @@ mod tests {
             quiet_until: Time::new(8, 0, 0, 0)?,
             per_day: DEFAULT_PER_DAY,
             at: at(at_seconds),
+            granted: false,
         });
         Ok(journal)
     }
@@ -1825,6 +2281,467 @@ mod tests {
             let foreign = personal_author_item_id(ContentDigest::of(b"message"))?;
             assert!(!proposed(&journal, &foreign, digest, objective));
         }
+        Ok(())
+    }
+
+    fn private() -> TestResult<tempfile::TempDir> {
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        Ok(root)
+    }
+
+    /// A device with the release for watches and an assistant without a model.
+    struct Desk {
+        root: tempfile::TempDir,
+        home: tempfile::TempDir,
+        dir: File,
+        catalog: PersonalUiaCatalog,
+        record: PersonalUiaRecord,
+        member: VerifiedUserMembership,
+        instance: AssistantInstanceRef,
+        binding: Binding,
+        state: State,
+    }
+
+    impl Desk {
+        fn new() -> TestResult<Self> {
+            let (root, home) = (private()?, private()?);
+            let record: PersonalUiaRecord = serde_json::from_value(json!({
+                "instance": {"scope": {"issuer": "issuer",
+                    "issuer_key_fingerprint": vec![1_u8; 32], "tenant": "tenant",
+                    "user_id": "user"}, "instance_id": "assistant"},
+                "coordinator_node": "issuer",
+                "coordinator_key": vec![1_u8; 32],
+                "canonical_session": "canonical",
+                "definition": {"id": "definition", "revision": 1, "digest": "ab".repeat(32)},
+                "config_revision": 1,
+            }))?;
+            let watch = moved("one", 200)?;
+            let binding = watch.binding.clone();
+            let mut state = empty()?;
+            state.watches.push(watch);
+            state.scheduling.push(Grant {
+                binding: binding.clone(),
+                revision: NonZeroU64::MIN,
+                config_revision: record.config_revision,
+                notebook_revision: NonZeroU64::MIN,
+                reminders: Vec::new(),
+                key: KEY,
+                automation_reminders: false,
+                automation_research: false,
+                watches: true,
+            });
+            Ok(Self {
+                dir: File::open(root.path())?,
+                catalog: PersonalUiaCatalog::open(home.path())?,
+                member: VerifiedUserMembership {
+                    user_id: "user".into(),
+                    tenant: "tenant".try_into()?,
+                    device: DeviceId::try_from_str("phone")?,
+                    node: NodeId::try_from_str("phone-node")?,
+                    key_fingerprint: [2; 32],
+                    issued_revision: 1,
+                },
+                instance: AssistantInstanceRef {
+                    key: record.instance.clone(),
+                    coordinator: CoordinatorRef {
+                        node: record.coordinator_node.clone(),
+                        key_fingerprint: record.coordinator_key,
+                        epoch: NonZeroU64::MIN,
+                    },
+                },
+                root,
+                home,
+                record,
+                binding,
+                state,
+            })
+        }
+
+        fn seat(&self) -> Seat<'_> {
+            Seat {
+                home: self.home.path(),
+                remote: self.home.path(),
+                profile: "default",
+                dir: &self.dir,
+                catalog: &self.catalog,
+                record: &self.record,
+                member: &self.member,
+                observe: true,
+                same: true,
+            }
+        }
+
+        fn seal(&self) -> Seal<'_> {
+            Seal {
+                key: &KEY,
+                scope: ContentDigest::of(b"scope"),
+                binding: &self.binding,
+                instance: &self.instance,
+                definition: &self.record.definition,
+                config_revision: self.record.config_revision,
+                sharing_revision: NonZeroU64::MIN,
+            }
+        }
+
+        fn approval(&self, granted: bool) -> TestResult<Approval> {
+            let approval = switched(100)?.approval.ok_or("approval")?;
+            Ok(Approval {
+                owner: self.seat().identity()?,
+                granted,
+                ..approval
+            })
+        }
+
+        /// The answer as the wire accepts it.
+        fn told(
+            &self,
+            action: AssistantWatchDecisionsAction,
+            result: AssistantWatchDecisionsResult,
+            now: Timestamp,
+        ) -> TestResult<AssistantWatchDecisionsResult> {
+            let request = AssistantWatchesRequest {
+                instance: self.instance.clone(),
+                definition: self.record.definition.clone(),
+                config_revision: self.record.config_revision,
+                grant_revision: NonZeroU64::MIN,
+                sharing_revision: Some(NonZeroU64::MIN),
+                action: AssistantWatchesAction::Decisions { action },
+            };
+            let reply = AssistantWatchesReply {
+                instance: self.instance.clone(),
+                definition: self.record.definition.clone(),
+                config_revision: self.record.config_revision,
+                grant_revision: NonZeroU64::MIN,
+                sharing_revision: NonZeroU64::MIN,
+                checked_at: now,
+                expires_at: now + SignedDuration::from_hours(1),
+                writable: true,
+                result: AssistantWatchesResult::Decisions {
+                    result: Box::new(result),
+                },
+            };
+            reply.validate_for(&request).map_err(|_| "wire contract")?;
+            match reply.result {
+                AssistantWatchesResult::Decisions { result } => Ok(*result),
+                _ => Err("another result".into()),
+            }
+        }
+
+        /// One request, answered and stored like the provider does it.
+        fn call(
+            &self,
+            action: &AssistantWatchDecisionsAction,
+        ) -> TestResult<AssistantWatchDecisionsResult> {
+            let now = Timestamp::now();
+            let end = now + SignedDuration::from_hours(1);
+            let visit = visit(&self.seat(), &self.state, &self.seal(), action, now, end)?;
+            let result = self.told(action.clone(), visit.result, now)?;
+            if let Some(pending) = visit.pending {
+                pending.save(|| true)?;
+            }
+            Ok(result)
+        }
+
+        /// Store another state of the journal.
+        fn store(&self, change: impl FnOnce(&mut Journal)) -> TestResult {
+            let writer = Writer::begin(&self.dir, &self.record.instance)?;
+            let mut journal = writer.read()?;
+            change(&mut journal);
+            writer.save(&mut journal, || true)?;
+            Ok(())
+        }
+
+        fn files(&self) -> TestResult<usize> {
+            Ok(fs::read_dir(self.root.path())?.count())
+        }
+    }
+
+    const KEY: [u8; 32] = [7; 32];
+
+    fn off(review: &str) -> AssistantWatchDecisionsAction {
+        AssistantWatchDecisionsAction::Apply {
+            change: AssistantWatchDecisionsChange::Off {},
+            review: review.to_owned(),
+            review_until: Timestamp::now() + SignedDuration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn a_status_or_preview_creates_nothing_also_while_off() -> TestResult {
+        use AssistantWatchDecisionsAction as A;
+        use AssistantWatchDecisionsResult as R;
+        let desk = Desk::new()?;
+        let status = desk.call(&A::Status {})?;
+        assert!(matches!(status, R::Status { status }
+            if status.switch.is_none() && status.recent.is_empty()));
+        let preview = desk.call(&A::Preview {
+            change: AssistantWatchDecisionsChange::Off {},
+        })?;
+        assert!(matches!(preview, R::Review { terms: None, .. }));
+        // Without a model there is nothing to confirm.
+        let on = AssistantWatchDecisionsChange::On {
+            limits: AssistantWatchDecisionLimits {
+                per_day: 4,
+                quiet_from_minute: 22 * 60,
+                quiet_until_minute: 8 * 60,
+            },
+        };
+        let refused = desk.call(&A::Preview { change: on })?;
+        assert!(matches!(refused, R::Protected {}));
+        // Off is already the case, so nothing is written either.
+        let applied = desk.call(&off(&"cd".repeat(32)))?;
+        assert!(matches!(applied, R::Applied { status } if status.switch.is_none()));
+        assert_eq!(desk.files()?, 0);
+        // A damaged journal never reads as off.
+        desk.store(|_| {})?;
+        fs::write(desk.root.path().join(journal::FILE), b"broken")?;
+        assert!(desk.call(&A::Status {}).is_err());
+        assert!(desk.call(&off(&"cd".repeat(32))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_switches_off_after_its_review_and_keeps_marks_and_count() -> TestResult {
+        use AssistantWatchDecisionsAction as A;
+        use AssistantWatchDecisionsResult as R;
+        let desk = Desk::new()?;
+        let today = Timestamp::now().to_zoned(TimeZone::UTC).date();
+        let watches = [WorkId::try_from_str("one")?, WorkId::try_from_str("two")?];
+        let present = [(&watches[0], 1), (&watches[1], 1)];
+        let enter = |journal: &mut Journal, index: usize, name: &[u8]| {
+            let claim = Claim {
+                occurrence: ContentDigest::of(name),
+                watch: &watches[index],
+                created: 1,
+                sequence: 1,
+            };
+            let answer = judged(Some(said(Kind::Answer, Some("It is done."), None)));
+            assert!(journal.reserve(&claim, &present, today, Timestamp::now()));
+            assert!(journal.decide(claim.occurrence, answer));
+        };
+        // Also a switch of another device can be ended.
+        let mut approval = desk.approval(false)?;
+        approval.device = DeviceId::try_from_str("tablet")?;
+        desk.store(|journal| {
+            journal.approval = Some(approval);
+            enter(journal, 0, b"first");
+        })?;
+        let status = desk.call(&A::Status {})?;
+        let R::Status { status } = status else {
+            return Err("no status".into());
+        };
+        let switch = status.switch.ok_or("no switch")?;
+        assert_eq!(
+            (switch.used_today, switch.waits_for),
+            (Some(1), Some(AssistantWatchDecisionsWait::AnotherDevice))
+        );
+        assert_eq!(switch.limits.quiet_from_minute, 22 * 60);
+        assert_eq!(status.recent.len(), 1);
+
+        let preview = desk.call(&A::Preview {
+            change: AssistantWatchDecisionsChange::Off {},
+        })?;
+        let R::Review {
+            review,
+            review_until,
+            ..
+        } = preview
+        else {
+            return Err("no review".into());
+        };
+        let apply = A::Apply {
+            change: AssistantWatchDecisionsChange::Off {},
+            review,
+            review_until,
+        };
+        let wrong = desk.call(&off(&"cd".repeat(32)))?;
+        assert!(matches!(wrong, R::Conflict {}));
+        let limit = |per_day| {
+            move |journal: &mut Journal| {
+                if let Some(approval) = &mut journal.approval {
+                    approval.per_day = per_day;
+                }
+            }
+        };
+        desk.store(limit(9))?;
+        assert!(matches!(desk.call(&apply)?, R::Conflict {}));
+        desk.store(limit(DEFAULT_PER_DAY))?;
+        // Another decision in the background does not end the review.
+        desk.store(|journal| enter(journal, 1, b"second"))?;
+        for _ in 0..2 {
+            let applied = desk.call(&apply)?;
+            assert!(matches!(applied, R::Applied { status } if status.switch.is_none()));
+        }
+        let journal = journal::read(&desk.dir, &desk.record.instance)?;
+        assert!(journal.approval.is_none() && !journal.unfinished());
+        assert_eq!((journal.rows.len(), journal.used(today)), (2, 2));
+        assert!(journal.mark(&watches[0], 1).is_some());
+        assert!(journal.rows.iter().all(|row| {
+            row.decided()
+                .is_some_and(|decided| decided.ending == Ending::Dropped)
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn a_review_of_on_is_bound_to_the_stored_switch_and_its_terms() -> TestResult {
+        let desk = Desk::new()?;
+        let seal = desk.seal();
+        let (now, latest) = (at(1000), at(1090));
+        let model = |name: &str| AssistantModelChoice {
+            provider: "provider".into(),
+            model: name.into(),
+            effort: None,
+        };
+        let wanted = (desk.approval(true)?, model("model"));
+        let step = |stored: Option<&Approval>, wanted, confirmation| {
+            weigh(stored, Some(wanted), &seal, confirmation, now, latest)
+        };
+        let Step::Review(token) = step(None, &wanted, None)? else {
+            return Err("no review".into());
+        };
+        let given = |until| Some((token.as_str(), until));
+        assert_eq!(step(None, &wanted, given(latest))?, Step::Change(latest));
+        // The start is set by the confirmation and is no part of the review.
+        let mut later = wanted.clone();
+        later.0.at = at(1050);
+        assert_eq!(step(None, &later, given(latest))?, Step::Change(latest));
+        let forged = "cd".repeat(32);
+        for confirmation in [
+            Some((forged.as_str(), latest)),
+            given(at(1089)),
+            given(at(1091)),
+            given(now),
+        ] {
+            assert_eq!(step(None, &wanted, confirmation)?, Step::Conflict);
+        }
+        let mut zone = wanted.clone();
+        zone.0.zone = "Europe/Berlin".into();
+        let mut limits = wanted.clone();
+        limits.0.per_day += 1;
+        let other = (wanted.0.clone(), model("other"));
+        for changed in [&zone, &limits, &other] {
+            assert_eq!(step(None, changed, given(latest))?, Step::Conflict);
+        }
+        let other = Some(&limits.0);
+        assert_eq!(step(other, &wanted, given(latest))?, Step::Conflict);
+        // A repeated confirmation keeps the start and also a local approval.
+        let mut stored = wanted.0.clone();
+        stored.at = at(10);
+        stored.granted = false;
+        let stored = Some(&stored);
+        assert_eq!(step(stored, &wanted, given(latest))?, Step::Replay);
+        assert_eq!(step(stored, &wanted, given(now))?, Step::Conflict);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_switch_of_a_device_grant_needs_its_release() -> TestResult {
+        let mut desk = Desk::new()?;
+        // Noon is outside the quiet window.
+        let noon = at(12 * 3600);
+        for (granted, released, held) in [
+            (true, true, Held::Model),
+            (true, false, Held::Release),
+            (false, true, Held::Model),
+            (false, false, Held::Model),
+        ] {
+            desk.state.scheduling[0].watches = released;
+            let approval = desk.approval(granted)?;
+            let seat = desk.seat();
+            let found = seat.held_request(&approval, &desk.state, &desk.binding, noon)?;
+            assert_eq!(found, Some(held));
+            // What was decided before still follows.
+            assert_eq!(seat.held(&approval, noon)?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_decision_has_a_row_on_the_wire() -> TestResult {
+        use AssistantWatchDecisionMissing as M;
+        use AssistantWatchDecisionOutcome as O;
+        let mut desk = Desk::new()?;
+        let now = at(3000);
+        let row = |index: u64, stage: Stage| -> TestResult<Row> {
+            Ok(Row {
+                occurrence: ContentDigest::of(&index.to_be_bytes()),
+                watch: WorkId::try_from_str("one")?,
+                created: 1,
+                sequence: index,
+                at: at(10),
+                stage,
+            })
+        };
+        let answer = || judged(Some(said(Kind::Answer, Some("It is done."), None)));
+        let ended = |ending| {
+            let mut decided = answer();
+            decided.ending = ending;
+            Stage::Done(decided)
+        };
+        let silent = |kind| Stage::Done(judged(Some(said(kind, None, None))));
+        let missing = |code| Stage::Done(judge(None, code, None, UiLanguage::English, at(0)));
+        let mut refused = answer();
+        refused.reason = "Line\nbreak".into();
+        for (stage, outcome, reason, code) in [
+            (Stage::Reserved, O::Asking, false, None),
+            (Stage::Interrupted, O::Interrupted, false, None),
+            (Stage::Decided(answer()), O::Pending, true, None),
+            (Stage::Decided(refused), O::Pending, false, None),
+            (ended(Ending::Entered), O::Entered, true, None),
+            (ended(Ending::Proposed), O::Proposed, true, None),
+            (ended(Ending::ListFull), O::ListFull, true, None),
+            (ended(Ending::Dropped), O::Dropped, true, None),
+            (ended(Ending::NotDelivered), O::NotDelivered, true, None),
+            (silent(Kind::Observe), O::Nothing, true, None),
+            (silent(Kind::Wait), O::Nothing, true, None),
+            (missing("not_sent"), O::Nothing, false, Some(M::NotSent)),
+            (missing("timeout"), O::Nothing, false, Some(M::Timeout)),
+            (missing("no_answer"), O::Nothing, false, Some(M::NoAnswer)),
+            (
+                missing("invalid_answer"),
+                O::Nothing,
+                false,
+                Some(M::InvalidAnswer),
+            ),
+        ] {
+            let mut journal = Journal::default();
+            journal.rows.push(row(1, stage)?);
+            let shown = desk
+                .seat()
+                .status(&journal, &desk.state, &desk.binding, now)?;
+            let found = shown.recent.first().ok_or("no row")?;
+            assert_eq!(found.outcome, outcome);
+            assert_eq!(found.reason.is_some(), reason, "{outcome:?}");
+            assert_eq!(found.missing, code);
+            let result = AssistantWatchDecisionsResult::Status { status: shown };
+            desk.told(AssistantWatchDecisionsAction::Status {}, result, now)?;
+        }
+
+        // Only the newest ones cross, and no next time without the watch.
+        let mut journal = Journal::default();
+        for index in 0..20 {
+            journal.rows.push(row(index, silent(Kind::Wait))?);
+        }
+        journal.rows.push(row(20, Stage::Interrupted)?);
+        let status = desk
+            .seat()
+            .status(&journal, &desk.state, &desk.binding, now)?;
+        assert_eq!(status.recent.len(), ASSISTANT_WATCH_DECISIONS_SHOWN);
+        assert_eq!(status.recent[0].outcome, O::Interrupted);
+        assert_eq!(status.recent[1].next_not_before, Some(at(15 * 60)));
+        desk.state.watches[0].status = AssistantWatchStatus::Finished;
+        let status = desk
+            .seat()
+            .status(&journal, &desk.state, &desk.binding, now)?;
+        assert!(status.recent[1].next_not_before.is_none());
+        // Without a switch only an existing watch tells whose decision it is.
+        desk.state.watches.clear();
+        let status = desk
+            .seat()
+            .status(&journal, &desk.state, &desk.binding, now)?;
+        assert!(status.recent.is_empty());
         Ok(())
     }
 }

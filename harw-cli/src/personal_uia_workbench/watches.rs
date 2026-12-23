@@ -11,7 +11,9 @@
 //!
 //! The `watches` enrollment of a device decides about creating and removing.
 //! It carries no other right. Watches of the local command only need the
-//! notebook of their device and its right to observe activity.
+//! notebook of their device and its right to observe activity. The same
+//! enrollment reaches the switch for decisions after an event, see
+//! [`super::wake`].
 
 use std::{
     cell::OnceCell,
@@ -63,6 +65,7 @@ use harw_session_store::{
 use harw_tui::i18n::tr_for;
 use harw_types::{ContentDigest, SessionId, WorkId};
 use jiff::{SignedDuration, Timestamp};
+use serde::Serialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -74,7 +77,7 @@ use super::{
     scheduling::Grant,
     setup::{Opened, Source, Witness, identity},
     store::{Snapshot, State, watching_devices},
-    unavailable,
+    unavailable, wake,
 };
 use crate::{
     personal_uia_capabilities::activity::list::{self, WorkItem, WorkSources, WorkTarget},
@@ -190,7 +193,7 @@ impl Sighting {
 }
 
 /// The same limits as on the wire. Another title is left out, never changed.
-fn shown(title: Option<&str>) -> Option<String> {
+pub(super) fn shown(title: Option<&str>) -> Option<String> {
     title
         .filter(|text| {
             !text.is_empty()
@@ -262,13 +265,20 @@ struct Folder {
     isolated: bool,
 }
 
-fn folder(meta: Option<SessionMeta>, workspace: Option<&str>) -> Option<(String, PathBuf)> {
-    if let Some(meta) = meta
-        && let Some(key) = meta.project_key
-    {
-        return Some((key, meta.project_root.or(meta.cwd)?));
+/// Project key and folder of a session. The folder of its record counts only
+/// if its metadata names none.
+pub(super) fn folder(
+    meta: Option<SessionMeta>,
+    workspace: Option<&str>,
+) -> Option<(String, PathBuf)> {
+    let (key, root) = meta.map_or((None, None), |meta| {
+        (meta.project_key, meta.project_root.or(meta.cwd))
+    });
+    let root = root.or_else(|| workspace.map(PathBuf::from))?;
+    if let Some(key) = key {
+        return Some((key, root));
     }
-    let project = harw_home::project::discover_project(Path::new(workspace?), &[]).ok()?;
+    let project = harw_home::project::discover_project(&root, &[]).ok()?;
     let key = harw_home::project::project_key(&project.root);
     Some((key, project.root))
 }
@@ -345,18 +355,46 @@ impl Sight<'_> {
         session_part(&sessions, id).ok().map(|part| part.is_none())
     }
 
+    /// What a source in this folder answers instead of its reading. None if it
+    /// may be read, also while a damaged registry leaves an unmarked folder.
+    fn closed(&self, root: &Path) -> Option<Observation> {
+        match crate::runtime_entry::profile_memory_context(&self.source.home, root) {
+            Ok(context) if context.memory.state() == ProjectMemoryState::Isolated => {
+                Some(Observation::Lost)
+            }
+            Ok(_) => None,
+            Err(_) => Some(Observation::Unavailable),
+        }
+    }
+
+    /// The folder of a session. None if it cannot be verified.
+    fn root(&self, row: &HostedSessionRecord) -> Option<PathBuf> {
+        let sessions = crate::runtime_entry::profile_sessions_root(&self.source.home).ok()?;
+        let meta = load_for_catalog(&sessions, &row.session_id).ok()?;
+        folder(meta, row.workspace.as_deref()).map(|(_, root)| root)
+    }
+
     fn session(&self, id: &SessionId) -> Sighting {
-        match self.sessions().load(id) {
-            Ok(Some(row)) if self.owns(&row) => match self.ordinary(id) {
-                Some(true) => Sighting {
-                    observation: Observation::Readings(vec![session_reading(&row)]),
-                    label: shown(row.title.as_deref()),
-                },
-                Some(false) => Sighting::plain(Observation::Lost),
-                None => Sighting::plain(Observation::Unavailable),
+        let row = match self.sessions().load(id) {
+            Ok(Some(row)) if self.owns(&row) => row,
+            Ok(_) => return Sighting::plain(Observation::Lost),
+            Err(_) => return Sighting::plain(Observation::Unavailable),
+        };
+        // A session without its own files yet is only known by its folder.
+        let refused = match self.ordinary(id) {
+            Some(true) => match self.root(&row) {
+                Some(root) => self.closed(&root),
+                None => Some(Observation::Unavailable),
             },
-            Ok(_) => Sighting::plain(Observation::Lost),
-            Err(_) => Sighting::plain(Observation::Unavailable),
+            Some(false) => Some(Observation::Lost),
+            None => Some(Observation::Unavailable),
+        };
+        if let Some(observation) = refused {
+            return Sighting::plain(observation);
+        }
+        Sighting {
+            observation: Observation::Readings(vec![session_reading(&row)]),
+            label: shown(row.title.as_deref()),
         }
     }
 
@@ -408,12 +446,8 @@ impl Sight<'_> {
             .map(|folder| &folder.root)
             .collect::<HashSet<_>>()
         {
-            match crate::runtime_entry::profile_memory_context(&self.source.home, root) {
-                Ok(context) if context.memory.state() == ProjectMemoryState::Isolated => {
-                    return Sighting::plain(Observation::Lost);
-                }
-                Ok(_) => {}
-                Err(_) => return Sighting::plain(Observation::Unavailable),
+            if let Some(observation) = self.closed(root) {
+                return Sighting::plain(observation);
             }
             let trusted = harw_home::paths::config_layers_report_at_profile(
                 &self.source.home,
@@ -970,12 +1004,14 @@ impl Source {
 
     /// Each instance comes with its pinned private directory, that path and
     /// its device grants.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn install_watches(
         host: &SessionHost,
         home: &Path,
         remote: &Path,
         pinned: &File,
         profile: &str,
+        catalog: Arc<PersonalUiaCatalog>,
         jobs: JobStore,
         instances: impl Iterator<
             Item = (
@@ -1008,6 +1044,7 @@ impl Source {
         }
         host.install_persistent_uia_watches(Arc::new(Watches {
             instances: mounted,
+            catalog,
             jobs,
         }))
     }
@@ -1015,7 +1052,7 @@ impl Source {
     fn watches(
         &self,
         opened: Opened<'_>,
-        record: &PersonalUiaRecord,
+        seat: &wake::Seat<'_>,
         request: &AssistantWatchesRequest,
         seen: Option<&Sighting>,
         expires_at: Timestamp,
@@ -1027,6 +1064,7 @@ impl Source {
             binding,
             scope,
         } = opened;
+        let record = seat.record;
         let grant = released(&session.state, &binding, record.config_revision)?;
         let sharing_revision = grant.revision;
         let key = Zeroizing::new(grant.key);
@@ -1054,6 +1092,7 @@ impl Source {
             sharing_revision,
         };
         let created = session.next_revision()?;
+        let mut pending: Option<wake::Pending<'_>> = None;
         let decision = match &request.action {
             Action::Page { after, limit } => Decision {
                 result: page(
@@ -1091,6 +1130,18 @@ impl Source {
                 checked_at,
                 expires_at,
             )?,
+            Action::Decisions { action } => {
+                let visit =
+                    wake::visit(seat, &session.state, &seal, action, checked_at, expires_at)?;
+                pending = visit.pending;
+                Decision {
+                    result: Reply::Decisions {
+                        result: Box::new(visit.result),
+                    },
+                    until: visit.until,
+                    save: None,
+                }
+            }
         };
         let Decision {
             result,
@@ -1118,6 +1169,12 @@ impl Source {
             })?;
             snapshot = Snapshot::capture(&self.directory)?;
         }
+        // The notebook stays as it is, so its snapshot still stands.
+        if let Some(pending) = pending {
+            pending.save(|| {
+                self.current().is_ok() && snapshot.confirm(&self.directory).is_ok() && attached()
+            })?;
+        }
         self.current()?;
         snapshot.confirm(&self.directory)?;
         if !attached() || Timestamp::now() >= until {
@@ -1142,6 +1199,7 @@ struct Mounted {
 
 struct Watches {
     instances: HashMap<AssistantInstanceRef, Mounted>,
+    catalog: Arc<PersonalUiaCatalog>,
     jobs: JobStore,
 }
 
@@ -1184,7 +1242,7 @@ impl AssistantWatchesProvider for Watches {
                 Change::Create { source, .. } => Some(source),
                 Change::Remove { .. } => None,
             },
-            Action::Page { .. } => None,
+            Action::Page { .. } | Action::Decisions { .. } => None,
         };
         let seen = match created {
             Some(wanted) => {
@@ -1207,7 +1265,19 @@ impl AssistantWatchesProvider for Watches {
             None => None,
         };
         let opened = source.open(record, member, revision, expires_at)?;
-        source.watches(opened, record, request, seen.as_ref(), expires_at, attached)
+        let seat = wake::Seat {
+            home: &source.home,
+            remote: &source.remote,
+            profile: &source.profile,
+            dir: &source.directory,
+            catalog: &self.catalog,
+            record,
+            member,
+            // Checked above, and the host has just read this record.
+            observe: true,
+            same: true,
+        };
+        source.watches(opened, &seat, request, seen.as_ref(), expires_at, attached)
     }
 }
 
@@ -1227,14 +1297,14 @@ fn released<'a>(
 }
 
 /// Everything a review stays bound to besides the exact change.
-struct Seal<'a> {
-    key: &'a [u8; 32],
-    scope: ContentDigest,
-    binding: &'a Binding,
-    instance: &'a AssistantInstanceRef,
-    definition: &'a DefinitionRef,
-    config_revision: NonZeroU64,
-    sharing_revision: NonZeroU64,
+pub(super) struct Seal<'a> {
+    pub(super) key: &'a [u8; 32],
+    pub(super) scope: ContentDigest,
+    pub(super) binding: &'a Binding,
+    pub(super) instance: &'a AssistantInstanceRef,
+    pub(super) definition: &'a DefinitionRef,
+    pub(super) config_revision: NonZeroU64,
+    pub(super) sharing_revision: NonZeroU64,
 }
 
 impl Seal<'_> {
@@ -1244,17 +1314,30 @@ impl Seal<'_> {
         existing: Option<u64>,
         until: Timestamp,
     ) -> Result<String, HostError> {
+        self.sign(
+            "harw.personal-uia.watches.review/v1",
+            &(change, existing),
+            until,
+        )
+    }
+
+    /// Each kind of review has its own `domain`, so none stands for another.
+    pub(super) fn sign(
+        &self,
+        domain: &str,
+        subject: &impl Serialize,
+        until: Timestamp,
+    ) -> Result<String, HostError> {
         let reviewed = Zeroizing::new(
             serde_json::to_vec(&(
-                "harw.personal-uia.watches.review/v1",
+                domain,
                 self.scope,
                 self.binding,
                 self.instance,
                 self.definition,
                 self.config_revision,
                 self.sharing_revision,
-                change,
-                existing,
+                subject,
                 until,
             ))
             .map_err(|_| HostError::Revoked)?,
@@ -2074,6 +2157,8 @@ mod tests {
                     )?;
                     (decision.result, decision.save)
                 }
+                // Tested with the switch itself.
+                Action::Decisions { .. } => return Err("decisions".into()),
             };
             let request = AssistantWatchesRequest {
                 instance: instance.clone(),
@@ -2652,6 +2737,8 @@ mod tests {
             (row.observation, row.label),
             (Observation::Unavailable, None)
         );
+        let row = sight().session(&"bare".try_into()?);
+        assert_eq!((row.observation, row.label), (Observation::Lost, None));
 
         let row = sight().project(&key(&open));
         assert!(read(&row));
@@ -2663,11 +2750,16 @@ mod tests {
 
         world.damage_registry()?;
         assert!(read(&sight().project(&key(&open))));
-        let row = sight().project(&key(&bare));
-        assert_eq!(
-            (row.observation, row.label),
-            (Observation::Unavailable, None)
-        );
+        assert!(read(&sight().session(&"open".try_into()?)));
+        for row in [
+            sight().project(&key(&bare)),
+            sight().session(&"bare".try_into()?),
+        ] {
+            assert_eq!(
+                (row.observation, row.label),
+                (Observation::Unavailable, None)
+            );
+        }
         Ok(())
     }
 

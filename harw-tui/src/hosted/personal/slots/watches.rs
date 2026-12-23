@@ -6,8 +6,12 @@ use super::super::Command;
 use super::Domain;
 use crate::i18n::{tr, tr_for};
 use harw_config::UiLanguage;
+pub use harw_protocol::uia::AssistantWatchDecisionLimits as Limits;
 use harw_protocol::uia::{
-    AssistantWatchChange, AssistantWatchEvent as Event, AssistantWatchField as Field,
+    AssistantWatchChange, AssistantWatchDecisionKind as Decided,
+    AssistantWatchDecisionMissing as Missing, AssistantWatchDecisionOutcome as Outcome,
+    AssistantWatchDecisionsChange as Switch, AssistantWatchDecisionsWait as Wait,
+    AssistantWatchEvent as Event, AssistantWatchField as Field,
     AssistantWatchFreshness as Freshness, AssistantWatchGapReason as GapReason,
     AssistantWatchPredicate as Predicate, AssistantWatchSource as Source,
     AssistantWatchStatus as Status,
@@ -20,8 +24,18 @@ use zeroize::Zeroizing;
 const SCOPE_BYTES: usize = 192;
 const JOB_BYTES: usize = 128;
 const GOAL_BYTES: usize = 80;
+/// Two times with a hyphen and a few spaces.
+const QUIET_BYTES: usize = 16;
 /// Usual pause between two checks for a change.
 const POLL_SECONDS: u32 = 300;
+
+/// What the form of the decisions starts with: 4 a day, quiet from 22:00 to
+/// 08:00.
+pub const USUAL_LIMITS: Limits = Limits {
+    per_day: 4,
+    quiet_from_minute: 22 * 60,
+    quiet_until_minute: 8 * 60,
+};
 
 /// Typed inputs of this function. The driver checks each one against its
 /// live selection. An empty review reads the current release first.
@@ -62,12 +76,49 @@ pub enum Action {
         until: Timestamp,
         review: String,
     },
+    /// Local form for the decisions after an event. Nothing is switched yet.
+    Limits {
+        limits: Limits,
+        review: String,
+    },
+    /// Asks the host what this switch means.
+    PreviewSwitch {
+        change: Switch,
+        review: String,
+    },
+    /// Sends exactly the previewed switch once.
+    ApplySwitch {
+        change: Switch,
+        approval: String,
+        until: Timestamp,
+        review: String,
+    },
 }
 
 /// Name in the access menu.
 #[must_use]
 pub fn title(language: UiLanguage) -> &'static str {
     tr_for(language, "uia_watches.title", "Watches")
+}
+
+/// Local minutes after midnight as `HH:MM`.
+#[must_use]
+pub fn clock(minute: u16) -> String {
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+/// Exactly `HH:MM` before midnight, otherwise None.
+#[must_use]
+pub fn minute(text: &str) -> Option<u16> {
+    let &[hour_tens, hour_ones, b':', tens, ones] = text.as_bytes() else {
+        return None;
+    };
+    let number = |tens: u8, ones: u8| {
+        (tens.is_ascii_digit() && ones.is_ascii_digit())
+            .then(|| u16::from(tens - b'0') * 10 + u16::from(ones - b'0'))
+    };
+    let (hour, minute) = (number(hour_tens, hour_ones)?, number(tens, ones)?);
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
 }
 
 /// A change before the driver gives it a name and an exact end.
@@ -293,7 +344,9 @@ impl Target {
             Source::Session { node, session } => {
                 Some((Self::Session, node.as_ref(), session.as_str()))
             }
-            Source::Project { node, project } => Some((Self::Project, node.as_ref(), project.as_str())),
+            Source::Project { node, project } => {
+                Some((Self::Project, node.as_ref(), project.as_str()))
+            }
             Source::Job { node, job } => Some((Self::Job, node.as_ref(), job.as_str())),
             Source::Goal { node, goal } => Some((Self::Goal, node.as_ref(), goal.as_str())),
             Source::Work { .. } | Source::Approvals | Source::Node { .. } => None,
@@ -306,9 +359,11 @@ enum Entry {
     Source(Target),
     /// The node of a draft.
     Node(Box<Draft>),
+    /// The quiet time of the decisions.
+    Quiet(Limits),
 }
 
-/// Editor for one ID of a draft.
+/// Editor for one ID of a draft or for the quiet time of the decisions.
 #[derive(Clone)]
 pub struct Input {
     entry: Entry,
@@ -332,6 +387,14 @@ impl Input {
         }
     }
 
+    #[must_use]
+    pub fn quiet(limits: Limits, review: String) -> Self {
+        Self {
+            entry: Entry::Quiet(limits),
+            review,
+        }
+    }
+
     pub(in super::super) fn prompt(&self) -> &'static str {
         tr(
             "uia_watches.input_line",
@@ -346,6 +409,7 @@ impl Input {
             Entry::Source(Target::Session | Target::Project | Target::Node) | Entry::Node(_) => {
                 SCOPE_BYTES
             }
+            Entry::Quiet(_) => QUIET_BYTES,
         }
     }
 
@@ -371,6 +435,20 @@ impl Input {
                     ),
                 )
             }
+            Entry::Quiet(limits) => {
+                *draft = Zeroizing::new(format!(
+                    "{}-{}",
+                    clock(limits.quiet_from_minute),
+                    clock(limits.quiet_until_minute)
+                ));
+                (
+                    tr("uia_watches.decisions_set_quiet", "Set the quiet time"),
+                    tr(
+                        "uia_watches.decisions_hint_quiet",
+                        "Start and end, for example 22:00-08:00",
+                    ),
+                )
+            }
         };
         format!("{heading}\n{hint}")
     }
@@ -390,6 +468,21 @@ impl Input {
                     source: target.source(node, id)?,
                     ..(**form).clone()
                 }
+            }
+            Entry::Quiet(limits) => {
+                let (from, until) = draft.split_once('-')?;
+                let (from, until) = (minute(from.trim())?, minute(until.trim())?);
+                let limits = Limits {
+                    quiet_from_minute: from,
+                    quiet_until_minute: until,
+                    ..*limits
+                };
+                return (from != until).then(|| {
+                    Command::Domain(Domain::Watches(Action::Limits {
+                        limits,
+                        review: self.review.clone(),
+                    }))
+                });
             }
         };
         Some(Command::Domain(Domain::Watches(Action::Form {
@@ -494,6 +587,111 @@ pub fn gap(language: UiLanguage, reason: GapReason) -> &'static str {
     tr_for(language, key, english)
 }
 
+/// Why the assistant decides nothing now.
+#[must_use]
+pub fn wait(language: UiLanguage, wait: Wait) -> &'static str {
+    let (key, english) = match wait {
+        Wait::AnotherDevice => (
+            "uia_watches.wait_another_device",
+            "switched on by another device",
+        ),
+        Wait::OwnerChanged => (
+            "uia_watches.wait_owner_changed",
+            "this device or the assistant was set up again",
+        ),
+        Wait::HostedElsewhere => (
+            "uia_watches.wait_hosted_elsewhere",
+            "the assistant runs on another server",
+        ),
+        Wait::Paused => ("uia_watches.wait_paused", "the assistant is paused"),
+        Wait::Policy => (
+            "uia_watches.wait_policy",
+            "the background rules do not allow it",
+        ),
+        Wait::QuietHours => ("uia_watches.wait_quiet", "it is quiet time"),
+        Wait::NewWorkPaused => ("uia_watches.wait_new_work", "new work is paused"),
+        Wait::Access => (
+            "uia_watches.wait_access",
+            "the release for the watches is missing",
+        ),
+        Wait::ModelChanged => (
+            "uia_watches.wait_model",
+            "the model has changed, switch it on again",
+        ),
+        Wait::DailyLimit => ("uia_watches.wait_limit", "the daily limit is reached"),
+        Wait::Unknown => (
+            "uia_watches.wait_unknown",
+            "the reason is not known right now",
+        ),
+    };
+    tr_for(language, key, english)
+}
+
+#[must_use]
+pub fn decision(language: UiLanguage, decided: Decided) -> &'static str {
+    let (key, english) = match decided {
+        Decided::Observe => ("uia_watches.decided_observe", "Keep watching"),
+        Decided::Answer => ("uia_watches.decided_answer", "Message to you"),
+        Decided::Plan => ("uia_watches.decided_plan", "Suggested plan"),
+        Decided::Delegate => ("uia_watches.decided_delegate", "Suggested task"),
+        Decided::Ask => ("uia_watches.decided_ask", "Question to you"),
+        Decided::Wait => ("uia_watches.decided_wait", "Wait"),
+    };
+    tr_for(language, key, english)
+}
+
+/// Why there was no usable answer of the model.
+#[must_use]
+pub fn missing(language: UiLanguage, missing: Missing) -> &'static str {
+    let (key, english) = match missing {
+        Missing::NotSent => ("uia_watches.missing_not_sent", "The request was not sent."),
+        Missing::Timeout => (
+            "uia_watches.missing_timeout",
+            "The model did not answer in time.",
+        ),
+        Missing::NoAnswer => ("uia_watches.missing_no_answer", "The model gave no answer."),
+        Missing::InvalidAnswer => (
+            "uia_watches.missing_invalid",
+            "The answer could not be used.",
+        ),
+    };
+    tr_for(language, key, english)
+}
+
+#[must_use]
+pub fn outcome(language: UiLanguage, outcome: Outcome) -> &'static str {
+    let (key, english) = match outcome {
+        Outcome::Asking => ("uia_watches.outcome_asking", "the model is being asked"),
+        Outcome::Interrupted => (
+            "uia_watches.outcome_interrupted",
+            "unknown, the request is not repeated",
+        ),
+        Outcome::Pending => (
+            "uia_watches.outcome_pending",
+            "decided, not delivered to you yet",
+        ),
+        Outcome::Nothing => ("uia_watches.outcome_nothing", "nothing follows"),
+        Outcome::Entered => ("uia_watches.outcome_entered", "in your inbox"),
+        Outcome::Proposed => (
+            "uia_watches.outcome_proposed",
+            "waiting for you as a suggestion",
+        ),
+        Outcome::ListFull => (
+            "uia_watches.outcome_list_full",
+            "not suggested, too many suggestions are open",
+        ),
+        Outcome::Dropped => (
+            "uia_watches.outcome_dropped",
+            "dropped, the decisions no longer applied",
+        ),
+        Outcome::NotDelivered => (
+            "uia_watches.outcome_not_delivered",
+            "could not be delivered",
+        ),
+    };
+    tr_for(language, key, english)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +757,56 @@ mod tests {
                     GapReason::SourceUnavailable,
                 ]
                 .map(|item| gap(language, item)),
+            );
+            words.extend(
+                [
+                    Wait::AnotherDevice,
+                    Wait::OwnerChanged,
+                    Wait::HostedElsewhere,
+                    Wait::Paused,
+                    Wait::Policy,
+                    Wait::QuietHours,
+                    Wait::NewWorkPaused,
+                    Wait::Access,
+                    Wait::ModelChanged,
+                    Wait::DailyLimit,
+                    Wait::Unknown,
+                ]
+                .map(|item| wait(language, item)),
+            );
+            words.extend(
+                [
+                    Decided::Observe,
+                    Decided::Answer,
+                    Decided::Plan,
+                    Decided::Delegate,
+                    Decided::Ask,
+                    Decided::Wait,
+                ]
+                .map(|item| decision(language, item)),
+            );
+            words.extend(
+                [
+                    Missing::NotSent,
+                    Missing::Timeout,
+                    Missing::NoAnswer,
+                    Missing::InvalidAnswer,
+                ]
+                .map(|item| missing(language, item)),
+            );
+            words.extend(
+                [
+                    Outcome::Asking,
+                    Outcome::Interrupted,
+                    Outcome::Pending,
+                    Outcome::Nothing,
+                    Outcome::Entered,
+                    Outcome::Proposed,
+                    Outcome::ListFull,
+                    Outcome::Dropped,
+                    Outcome::NotDelivered,
+                ]
+                .map(|item| outcome(language, item)),
             );
             words
         };
@@ -632,7 +880,11 @@ mod tests {
                 return Err("no draft");
             };
             assert_eq!(review, "review");
-            assert!(target.source(None, "one").is_some_and(|source| source == draft.source));
+            assert!(
+                target
+                    .source(None, "one")
+                    .is_some_and(|source| source == draft.source)
+            );
         }
         let job = Target::Job.source(None, "nightly").ok_or("job")?;
         let mut draft = Draft::new(job, None);
@@ -654,6 +906,56 @@ mod tests {
                 .finish("laptop")
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_quiet_time_is_two_different_times_of_a_day() -> TestResult {
+        for known in [0, 5, 8 * 60, 22 * 60, 23 * 60 + 59] {
+            assert_eq!(minute(&clock(known)), Some(known));
+        }
+        assert!(USUAL_LIMITS.valid());
+        let limits = Limits {
+            per_day: 9,
+            ..USUAL_LIMITS
+        };
+        let mut input = Input::quiet(limits, "review".into());
+        let mut draft = Zeroizing::new(String::new());
+        input.open(&mut draft);
+        assert_eq!(draft.as_str(), "22:00-08:00");
+        assert!(draft.len() <= input.limit());
+        for (typed, from, until) in [
+            (draft.as_str(), 22 * 60, 8 * 60),
+            (" 01:05 - 06:30 ", 65, 6 * 60 + 30),
+        ] {
+            let Some(Command::Domain(Domain::Watches(Action::Limits { limits, review }))) =
+                input.finish(typed)
+            else {
+                return Err("no limits");
+            };
+            assert_eq!(review, "review");
+            assert_eq!(
+                (
+                    limits.per_day,
+                    limits.quiet_from_minute,
+                    limits.quiet_until_minute
+                ),
+                (9, from, until)
+            );
+        }
+        for wrong in [
+            "",
+            "22:00",
+            "22:00-",
+            "22:00-24:00",
+            "22:00-08:60",
+            "22:00-8:00",
+            "22:00-22:00",
+            "22:00-08:00-09:00",
+            "+2:00-08:00",
+        ] {
+            assert!(input.finish(wrong).is_none(), "{wrong}");
+        }
         Ok(())
     }
 }

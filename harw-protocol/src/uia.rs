@@ -356,11 +356,16 @@ pub use turn_live::{
 };
 mod watches;
 pub use watches::{
-    ASSISTANT_MAX_WATCHES, ASSISTANT_WATCH_MIN_POLL_SECS, ASSISTANT_WATCHES_PAGE,
-    AssistantWatchChange, AssistantWatchEvent, AssistantWatchField, AssistantWatchFreshness,
-    AssistantWatchGap, AssistantWatchGapReason, AssistantWatchPredicate, AssistantWatchRow,
-    AssistantWatchSource, AssistantWatchStatus, AssistantWatchesAction, AssistantWatchesReply,
-    AssistantWatchesRequest, AssistantWatchesResult,
+    ASSISTANT_MAX_WATCHES, ASSISTANT_WATCH_DECISIONS_PER_DAY, ASSISTANT_WATCH_DECISIONS_SHOWN,
+    ASSISTANT_WATCH_MIN_POLL_SECS, ASSISTANT_WATCHES_PAGE, AssistantWatchChange,
+    AssistantWatchDecisionKind, AssistantWatchDecisionLimits, AssistantWatchDecisionMissing,
+    AssistantWatchDecisionOutcome, AssistantWatchDecisionRow, AssistantWatchDecisionsAction,
+    AssistantWatchDecisionsChange, AssistantWatchDecisionsResult, AssistantWatchDecisionsStatus,
+    AssistantWatchDecisionsSwitch, AssistantWatchDecisionsTerms, AssistantWatchDecisionsWait,
+    AssistantWatchEvent, AssistantWatchField, AssistantWatchFreshness, AssistantWatchGap,
+    AssistantWatchGapReason, AssistantWatchPredicate, AssistantWatchRow, AssistantWatchSource,
+    AssistantWatchStatus, AssistantWatchesAction, AssistantWatchesReply, AssistantWatchesRequest,
+    AssistantWatchesResult,
 };
 mod work_control;
 pub use work_control::{

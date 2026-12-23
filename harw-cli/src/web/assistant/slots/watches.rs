@@ -12,9 +12,12 @@ use std::{
 
 use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
-    ASSISTANT_WATCHES_PAGE, AssistantWatchChange as Change, AssistantWatchPredicate as Predicate,
-    AssistantWatchRow, AssistantWatchSource as Source, AssistantWatchesAction as Call,
-    AssistantWatchesRequest, AssistantWatchesResult as Outcome,
+    ASSISTANT_WATCHES_PAGE, AssistantWatchChange as Change,
+    AssistantWatchDecisionsAction as Decide, AssistantWatchDecisionsChange as Switch,
+    AssistantWatchDecisionsResult as Decided, AssistantWatchDecisionsStatus as DecisionsStatus,
+    AssistantWatchDecisionsTerms, AssistantWatchPredicate as Predicate, AssistantWatchRow,
+    AssistantWatchSource as Source, AssistantWatchesAction as Call, AssistantWatchesReply,
+    AssistantWatchesRequest, AssistantWatchesResult as Outcome, SdkError,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
@@ -30,6 +33,8 @@ pub(super) const SLOT: Slot = Slot {
 };
 
 const LEASE: Duration = Duration::from_secs(90);
+/// The list does not wait longer for the decisions beside it.
+const DECISIONS_TIME: Duration = Duration::from_secs(20);
 const MAX_DAYS: u16 = 365;
 
 /// `sharing` and every revision are the exact values of the answer before.
@@ -66,6 +71,10 @@ enum Wanted {
         id: String,
         expected: String,
     },
+    /// The switch for the decisions after an event.
+    Decisions {
+        change: Switch,
+    },
 }
 
 /// The change of the review, sent back without any difference.
@@ -83,6 +92,10 @@ enum Exact {
         id: String,
         expected: String,
     },
+    /// The switch for the decisions after an event.
+    Decisions {
+        change: Switch,
+    },
 }
 
 impl Operation {
@@ -96,7 +109,7 @@ impl Operation {
                 },
             ),
             Self::Preview { sharing, change } => {
-                let change = match change {
+                let call = match change {
                     Wanted::Create {
                         source,
                         predicate,
@@ -104,17 +117,24 @@ impl Operation {
                         max_events,
                     } => {
                         let random = token()?;
-                        Change::Create {
-                            id: format!("watch-{}", random.get(..32).ok_or(Failure::Offline)?),
-                            source,
-                            predicate,
-                            expires_at: Some(ends_at(clock, days)?),
-                            max_events,
+                        Call::Preview {
+                            change: Change::Create {
+                                id: format!("watch-{}", random.get(..32).ok_or(Failure::Offline)?),
+                                source,
+                                predicate,
+                                expires_at: Some(ends_at(clock, days)?),
+                                max_events,
+                            },
                         }
                     }
-                    Wanted::Remove { id, expected } => removal(id, &expected)?,
+                    Wanted::Remove { id, expected } => Call::Preview {
+                        change: removal(id, &expected)?,
+                    },
+                    Wanted::Decisions { change } => Call::Decisions {
+                        action: Decide::Preview { change },
+                    },
                 };
-                (Some(revision(&sharing)?), Call::Preview { change })
+                (Some(revision(&sharing)?), call)
             }
             Self::Apply {
                 sharing,
@@ -137,6 +157,14 @@ impl Operation {
                         max_events,
                     },
                     Exact::Remove { id, expected } => removal(id, &expected)?,
+                    Exact::Decisions { change } => {
+                        let action = Decide::Apply {
+                            change,
+                            review,
+                            review_until: time(&review_until)?,
+                        };
+                        return Ok((Some(revision(&sharing)?), Call::Decisions { action }));
+                    }
                 };
                 (
                     Some(revision(&sharing)?),
@@ -208,18 +236,24 @@ fn run<'a>(
 }
 
 async fn visit(session: &mut Session, home: &Path, operation: Value) -> Result<Value> {
-    let operation =
-        serde_json::from_value::<Operation>(operation).map_err(|_| Failure::Invalid)?;
+    let operation = serde_json::from_value::<Operation>(operation).map_err(|_| Failure::Invalid)?;
     let permissions = session.permissions.as_ref().ok_or(Failure::Unsupported)?;
     let grant = permissions.grant_revision;
     let (sharing, call) = operation.call(permissions.checked_at)?;
     let writes = call.writes();
+    let first = matches!(call, Call::Page { after: None, .. });
     let change = match &call {
         Call::Preview { change } | Call::Apply { change, .. } => Some(change.clone()),
-        Call::Page { .. } => None,
+        Call::Page { .. } | Call::Decisions { .. } => None,
+    };
+    let switch = match &call {
+        Call::Decisions {
+            action: Decide::Preview { change } | Decide::Apply { change, .. },
+        } => Some(change.clone()),
+        _ => None,
     };
     // An open message must be settled before another change.
-    if change.is_some() && session.chat.pending() {
+    if (change.is_some() || switch.is_some()) && session.chat.pending() {
         return Err(Failure::Unknown);
     }
     let label = session.selection.presentation().ok_or(Failure::Changed)?;
@@ -233,18 +267,11 @@ async fn visit(session: &mut Session, home: &Path, operation: Value) -> Result<V
     }
     .validate()
     .map_err(|_| Failure::Invalid)?;
+    if lapsed(&call, Timestamp::now()) {
+        return Ok(status("decisions_conflict"));
+    }
     let start = Instant::now();
-    let reply = session
-        .client
-        .watches_if_current(&session.selection, grant, sharing, call, || {
-            session.source.verify().is_ok()
-                && session.binding.current(home)
-                && session.expires > Instant::now()
-                && session
-                    .grant_until
-                    .is_some_and(|until| until > Instant::now())
-        })
-        .await;
+    let reply = ask(session, home, grant, sharing, call).await;
     let reply = match reply {
         Ok(reply) => reply,
         Err(error) => {
@@ -258,14 +285,36 @@ async fn visit(session: &mut Session, home: &Path, operation: Value) -> Result<V
         }
     };
     let sharing = reply.sharing_revision.to_string();
-    let left = |until| lease(session, reply.checked_at, until, start);
-    match &reply.result {
-        Outcome::Page { rows, next, total } => Ok(json!({
-            "status":"watches", "valid_ms":left(reply.expires_at)?, "writable":reply.writable,
+    if let Outcome::Page { rows, next, total } = &reply.result {
+        let left = lease(session, reply.checked_at, reply.expires_at, start)?;
+        let (decisions, end) = if first {
+            // The list has to outlast this second read.
+            let within = u64::try_from(left / 2).map_or(DECISIONS_TIME, Duration::from_millis);
+            let within = within.min(DECISIONS_TIME);
+            read_decisions(session, home, (grant, reply.sharing_revision), within).await
+        } else {
+            (Value::Null, None)
+        };
+        let left = lease(session, reply.checked_at, reply.expires_at, start)?;
+        // The second read took time, and its answer may end earlier.
+        let (decisions, valid) = match end.map(|(checked, expires, start)| {
+            lease(session, checked, expires, start).map(|end| end.min(left))
+        }) {
+            Some(Ok(valid)) => (decisions, valid),
+            Some(Err(_)) => (json!("unread"), left),
+            None => (decisions, left),
+        };
+        return Ok(json!({
+            "status":"watches", "valid_ms":valid, "writable":reply.writable,
             "sharing":sharing, "rows":rows.iter().map(show_row).collect::<Vec<_>>(),
             // Null means that the host does not know the total.
-            "next":next, "total":total,
-        })),
+            "next":next, "total":total, "decisions":decisions,
+        }));
+    }
+    let left = |until| lease(session, reply.checked_at, until, start);
+    match &reply.result {
+        // Answered above.
+        Outcome::Page { .. } => Err(Failure::Changed),
         Outcome::Review {
             review,
             review_until,
@@ -284,6 +333,91 @@ async fn visit(session: &mut Session, home: &Path, operation: Value) -> Result<V
         Outcome::LimitReached => Ok(status("limit_reached")),
         Outcome::Conflict => Ok(status("conflict")),
         Outcome::Protected => Ok(status("protected")),
+        Outcome::Decisions { result } => match &**result {
+            Decided::Review {
+                review,
+                review_until,
+                terms,
+            } => {
+                let change = switch.ok_or(Failure::Changed)?;
+                Ok(json!({
+                    "status":"decisions_review",
+                    "valid_ms":left(reply.expires_at.min(*review_until))?, "sharing":sharing,
+                    "change":show_switch(&change), "terms":terms.as_ref().map(show_terms),
+                    "review":review, "review_until":review_until.to_string(),
+                }))
+            }
+            Decided::Applied { status: applied } => {
+                Ok(json!({"status":"decisions_applied", "decisions":show_decisions(applied)}))
+            }
+            Decided::Conflict {} => Ok(status("decisions_conflict")),
+            Decided::Protected {} => Ok(status("decisions_protected")),
+            // Only the first page asks for it.
+            Decided::Status { .. } => Err(Failure::Changed),
+        },
+    }
+}
+
+/// One request while this login, its grant and its device still hold.
+async fn ask(
+    session: &mut Session,
+    home: &Path,
+    grant: NonZeroU64,
+    sharing: Option<NonZeroU64>,
+    call: Call,
+) -> std::result::Result<AssistantWatchesReply, SdkError> {
+    session
+        .client
+        .watches_if_current(&session.selection, grant, sharing, call, || {
+            session.source.verify().is_ok()
+                && session.binding.current(home)
+                && session.expires > Instant::now()
+                && session
+                    .grant_until
+                    .is_some_and(|until| until > Instant::now())
+        })
+        .await
+}
+
+/// The client library checks the end of a review only for the change of a
+/// watch. Before the call it is certain that nothing was changed.
+fn lapsed(call: &Call, now: Timestamp) -> bool {
+    matches!(
+        call,
+        Call::Decisions { action: Decide::Apply { review_until, .. } } if now >= *review_until
+    )
+}
+
+/// The decisions beside the first page. An older host gives null and any other
+/// failure "unread", which is never shown as switched off. Neither one reaches
+/// the list, the grant or the login.
+async fn read_decisions(
+    session: &mut Session,
+    home: &Path,
+    (grant, sharing): (NonZeroU64, NonZeroU64),
+    within: Duration,
+) -> (Value, Option<(Timestamp, Timestamp, Instant)>) {
+    let call = Call::Decisions {
+        action: Decide::Status {},
+    };
+    let start = Instant::now();
+    let reply = tokio::time::timeout(within, ask(session, home, grant, Some(sharing), call))
+        .await
+        .map(|reply| reply.map_err(Failure::from));
+    match reply {
+        Ok(Ok(reply)) => match &reply.result {
+            Outcome::Decisions { result } => match &**result {
+                Decided::Status { status } => {
+                    let mut shown = show_decisions(status);
+                    shown["writable"] = json!(reply.writable);
+                    (shown, Some((reply.checked_at, reply.expires_at, start)))
+                }
+                _ => (json!("unread"), None),
+            },
+            _ => (json!("unread"), None),
+        },
+        Ok(Err(Failure::Unsupported)) => (Value::Null, None),
+        Ok(Err(_)) | Err(_) => (json!("unread"), None),
     }
 }
 
@@ -328,6 +462,33 @@ fn show_change(change: &Change) -> Value {
             "kind":"remove", "id":id, "expected":expected.to_string(),
         }),
     }
+}
+
+/// Exactly what `apply` expects again.
+fn show_switch(change: &Switch) -> Value {
+    json!({"kind":"decisions", "change":change})
+}
+
+fn show_terms(terms: &AssistantWatchDecisionsTerms) -> Value {
+    json!({
+        "time_zone":terms.time_zone, "provider":terms.model.provider,
+        "model":terms.model.model, "effort":terms.model.effort,
+    })
+}
+
+/// A switch of null is off. An unknown use stays null and is never zero. The
+/// ID of a watch and the time of the next decision stay here.
+fn show_decisions(status: &DecisionsStatus) -> Value {
+    json!({
+        "switch":status.switch.as_ref().map(|switch| json!({
+            "limits":switch.limits, "time_zone":switch.time_zone,
+            "used_today":switch.used_today, "waits_for":switch.waits_for,
+        })),
+        "recent":status.recent.iter().map(|row| json!({
+            "at":row.at.to_string(), "kind":row.kind, "reason":row.reason,
+            "missing":row.missing, "outcome":row.outcome,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// The milliseconds that remain for one answer.
@@ -388,18 +549,27 @@ mod tests {
     fn revisions_and_operations_are_strict() {
         assert!(matches!(
             parse(json!({"op":"page","sharing":null,"after":null})),
-            Ok((None, Call::Page { after: None, limit: ASSISTANT_WATCHES_PAGE }))
+            Ok((
+                None,
+                Call::Page {
+                    after: None,
+                    limit: ASSISTANT_WATCHES_PAGE
+                }
+            ))
         ));
         assert!(matches!(
             parse(json!({"op":"page","sharing":"3","after":"next"})),
             Ok((Some(sharing), Call::Page { after: Some(_), .. })) if sharing.get() == 3
         ));
-        let remove = |expected: Value| {
-            json!({"op":"preview","sharing":"3","change":{"kind":"remove","id":"one","expected":expected}})
-        };
+        let remove = |expected: Value| json!({"op":"preview","sharing":"3","change":{"kind":"remove","id":"one","expected":expected}});
         assert!(matches!(
             parse(remove(json!("4"))),
-            Ok((_, Call::Preview { change: Change::Remove { expected: 4, .. } }))
+            Ok((
+                _,
+                Call::Preview {
+                    change: Change::Remove { expected: 4, .. }
+                }
+            ))
         ));
         for invalid in [
             json!({"op":"page","sharing":"03","after":null}),
@@ -467,10 +637,7 @@ mod tests {
             ));
             let mut other = shown.clone();
             other["expires_at"] = json!(wrong);
-            assert!(matches!(
-                parse(apply(other, exact)),
-                Err(Failure::Invalid)
-            ));
+            assert!(matches!(parse(apply(other, exact)), Err(Failure::Invalid)));
         }
         for operation in [apply(shown, exact), json!({"op":"preview"}), Value::Null] {
             assert!(!(SLOT.needs_device)(&operation));
@@ -507,10 +674,132 @@ mod tests {
         let shown = show_row(&row);
         assert_eq!(shown["revision"], "9007199254740993");
         assert_eq!(shown["events"], 0);
-        for unknown in ["label", "last_verified_at", "gap", "last_event_at", "expires_at"] {
+        for unknown in [
+            "label",
+            "last_verified_at",
+            "gap",
+            "last_event_at",
+            "expires_at",
+        ] {
             assert!(shown[unknown].is_null());
         }
         assert!(!shown.to_string().contains("private-handle"));
+        Ok(())
+    }
+
+    fn on() -> Value {
+        json!({
+            "kind":"on",
+            "limits":{"per_day":4,"quiet_from_minute":1320,"quiet_until_minute":480},
+        })
+    }
+
+    #[test]
+    fn a_switch_is_read_strictly_and_never_asked_for_by_the_page() {
+        let preview = |change: Value| {
+            parse(json!({
+                "op":"preview", "sharing":"3", "change":{"kind":"decisions","change":change},
+            }))
+        };
+        assert!(matches!(
+            preview(on()),
+            Ok((Some(_), Call::Decisions {
+                action: Decide::Preview { change: Switch::On { limits } },
+            })) if limits.valid() && limits.per_day == 4
+        ));
+        assert!(matches!(
+            preview(json!({"kind":"off"})),
+            Ok((
+                _,
+                Call::Decisions {
+                    action: Decide::Preview {
+                        change: Switch::Off {}
+                    },
+                }
+            ))
+        ));
+        let mut unknown = on();
+        unknown["always"] = json!(true);
+        for invalid in [
+            json!({"kind":"on"}),
+            json!({"kind":"on","limits":{"per_day":4}}),
+            json!({"kind":"off","limits":on()["limits"]}),
+            json!({"kind":"status"}),
+            unknown,
+            Value::Null,
+        ] {
+            assert!(matches!(preview(invalid), Err(Failure::Invalid)));
+        }
+    }
+
+    #[test]
+    fn a_confirmed_switch_repeats_the_review_and_needs_no_device_code() {
+        let until = "2026-05-01T10:01:00.123456789Z";
+        for shown in [on(), json!({"kind":"off"})] {
+            let Ok((_, call)) = parse(json!({
+                "op":"preview", "sharing":"3", "change":{"kind":"decisions","change":shown},
+            })) else {
+                panic!("a switch must be previewed");
+            };
+            assert!(!call.writes());
+            let Call::Decisions {
+                action: Decide::Preview { change },
+            } = call
+            else {
+                panic!("a switch must be previewed");
+            };
+            let operation = json!({
+                "op":"apply", "sharing":"3", "change":show_switch(&change),
+                "review":"ab".repeat(32), "review_until":until,
+            });
+            assert!(!(SLOT.needs_device)(&operation));
+            let Ok((Some(_), call)) = parse(operation) else {
+                panic!("a review must be confirmed");
+            };
+            assert!(call.writes());
+            let Ok(end) = until.parse::<Timestamp>() else {
+                panic!("the end is a time");
+            };
+            assert!(lapsed(&call, end) && !lapsed(&call, Timestamp::UNIX_EPOCH));
+            assert!(matches!(
+                call,
+                Call::Decisions {
+                    action: Decide::Apply { change: sent, review_until, .. },
+                } if sent == change && review_until == end
+            ));
+        }
+        let status = Call::Decisions {
+            action: Decide::Status {},
+        };
+        assert!(!status.writes() && !lapsed(&status, Timestamp::MAX));
+    }
+
+    #[test]
+    fn an_unknown_use_is_null_and_a_switch_of_null_is_off()
+    -> std::result::Result<(), serde_json::Error> {
+        let show = |used: Option<u8>| -> std::result::Result<Value, serde_json::Error> {
+            let mut switch = json!({
+                "limits":on()["limits"], "time_zone":"Europe/Berlin", "since":EXACT,
+            });
+            if let Some(used) = used {
+                switch["used_today"] = json!(used);
+            }
+            let status = serde_json::from_value(json!({
+                "switch":switch, "recent":[{"watch":"private-watch","at":EXACT,"outcome":"asking"}],
+            }))?;
+            Ok(show_decisions(&status))
+        };
+        let unknown = show(None)?;
+        assert!(unknown["switch"]["used_today"].is_null());
+        assert!(unknown["switch"]["waits_for"].is_null());
+        assert_eq!(show(Some(0))?["switch"]["used_today"], 0);
+        for absent in ["kind", "reason", "missing"] {
+            assert!(unknown["recent"][0][absent].is_null());
+        }
+        assert_eq!(unknown["recent"][0]["at"], EXACT);
+        assert!(!unknown.to_string().contains("private-watch"));
+        let off = show_decisions(&serde_json::from_value(json!({"recent":[]}))?);
+        assert!(off["switch"].is_null());
         Ok(())
     }
 }

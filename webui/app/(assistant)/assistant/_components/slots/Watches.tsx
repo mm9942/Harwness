@@ -24,6 +24,19 @@ type GapReason = (typeof gapReasons)[number];
 const named = ["session", "project", "job", "goal"] as const;
 type Named = (typeof named)[number];
 type Kind = Named | "approvals" | "work" | "node";
+const waits = [
+  "another_device", "owner_changed", "hosted_elsewhere", "paused", "policy", "quiet_hours", "new_work_paused",
+  "access", "model_changed", "daily_limit", "unknown",
+] as const;
+type Wait = (typeof waits)[number];
+const decidedKinds = ["observe", "answer", "plan", "delegate", "ask", "wait"] as const;
+type Decided = (typeof decidedKinds)[number];
+const missingAnswers = ["not_sent", "timeout", "no_answer", "invalid_answer"] as const;
+type Missing = (typeof missingAnswers)[number];
+const followed = [
+  "asking", "interrupted", "pending", "nothing", "entered", "proposed", "list_full", "dropped", "not_delivered",
+] as const;
+type Followed = (typeof followed)[number];
 
 type Source =
   | { kind: "approvals" | "work" }
@@ -40,26 +53,58 @@ type Row = {
 type Change =
   | { kind: "create"; source: Source; predicate: Predicate; expires_at: string; max_events: number | null }
   | { kind: "remove"; id: string; expected: string };
+/** Local minutes after midnight. */
+type Limits = { per_day: number; quiet_from_minute: number; quiet_until_minute: number };
+type DecisionRow = {
+  at: string;
+  /** Null exactly while the outcome of the request is open. */
+  kind: Decided | null;
+  /** Text of a model. */
+  reason: string | null; missing: Missing | null; outcome: Followed;
+};
+type Decisions = {
+  /** Null is off. An unknown use is null, too, and never zero. */
+  switch: { limits: Limits; time_zone: string; used_today: number | null; waits_for: Wait | null } | null;
+  recent: DecisionRow[];
+};
+/** Null means that the host does not offer them, "unread" that they could not be read now. */
+type ShownDecisions = Decisions & { writable: boolean } | "unread" | null;
+type Terms = { time_zone: string; provider: string; model: string; effort: string | null };
 type Listed = {
   status: "watches"; valid_ms: number; writable: boolean; sharing: string; rows: Row[]; next: string | null;
   /** Null means that the host does not know it. */
-  total: number | null;
+  total: number | null; decisions: ShownDecisions;
 };
 type Review = {
   status: "review"; valid_ms: number; sharing: string; change: Change; label: string | null;
   /** Exactly what the bridge sent. The confirmation repeats it unchanged. */
   exact: unknown; review: string; review_until: string;
 };
+type DecisionsReview = {
+  status: "decisions_review"; valid_ms: number; sharing: string;
+  /** Null switches them off. */
+  limits: Limits | null; terms: Terms | null;
+  /** Exactly what the bridge sent. The confirmation repeats it unchanged. */
+  exact: unknown; review: string; review_until: string;
+};
 type Answer =
   | Listed
   | Review
+  | DecisionsReview
   | { status: "created"; row: Row }
-  | { status: "removed" | "limit_reached" | "conflict" | "protected" | "uncertain" | "unavailable" };
+  | { status: "decisions_applied"; decisions: Decisions }
+  | {
+    status: "removed" | "limit_reached" | "conflict" | "protected" | "uncertain" | "unavailable"
+      | "decisions_conflict" | "decisions_protected";
+  };
 
 const SCOPE_BYTES = 192;
 const DAYS = [1, 7, 30, 90];
 const INTERVALS = [60, 300, 3_600, 86_400];
 const MIN_INTERVAL = 60;
+const MAX_DECISIONS = 24;
+const DAY_MINUTES = 1_440;
+const USUAL_LIMITS: Limits = { per_day: 4, quiet_from_minute: 22 * 60, quiet_until_minute: 8 * 60 };
 
 const de = {
   tab: "Beobachtungen",
@@ -106,6 +151,34 @@ const de = {
   draftExpired: "Deine Angaben sind noch da. Lade die Liste neu, bevor du fortfährst.",
   discardQuestion: "Ungespeicherte Angaben verwerfen?",
   discard: "Verwerfen",
+  decisions: "Entscheidungen nach einem Ereignis",
+  decisionsEffect: "Nach einem Ereignis einer Beobachtung trifft der Assistent höchstens eine kurze Entscheidung. "
+    + "Er nutzt keine Werkzeuge und startet nichts. Vorschläge warten auf dich.",
+  decisionsOn: "Eingeschaltet",
+  decisionsOff: "Ausgeschaltet",
+  decisionsUnread: "Die Entscheidungen nach einem Ereignis können gerade nicht gelesen werden.",
+  decisionsRecent: "Letzte Entscheidungen",
+  decisionsNone: "Noch keine Entscheidungen.",
+  decisionHidden: "Der Grund kann nicht angezeigt werden.",
+  switchOn: "Entscheidungen einschalten",
+  changeLimits: "Grenzen ändern",
+  switchOff: "Entscheidungen ausschalten",
+  limitsDraft: "Entwurf. Noch ist nichts umgeschaltet.",
+  perDay: "Höchstens am Tag",
+  quietFrom: "Ruhezeit von",
+  quietUntil: "Ruhezeit bis",
+  quietRule: "Gib zwei verschiedene Uhrzeiten für die Ruhezeit an.",
+  checkLimits: "Diese Grenzen prüfen",
+  switchOnTitle: "Entscheidungen mit diesen Grenzen einschalten?",
+  switchOffTitle: "Entscheidungen ausschalten?",
+  turnsOff: "Schaltet die Entscheidungen aus. Was noch offen ist, entfällt.",
+  decisionsData: "Zustand und Zeiten der Beobachtung, neue Ergebnisse aus dem Notizbuch und Forschungsthemen gehen an "
+    + "dieses Modell. Erinnerungen nicht.",
+  decisionsLasting: "Sie bleiben an, bis du sie ausschaltest.",
+  confirmOn: "Mit diesen Grenzen einschalten",
+  confirmOff: "Jetzt ausschalten",
+  switchedOn: "Die Entscheidungen sind eingeschaltet.",
+  switchedOff: "Die Entscheidungen sind ausgeschaltet.",
 };
 
 const outcomes = {
@@ -117,6 +190,33 @@ const outcomes = {
   protected: "Das ist für dieses Gerät nicht erlaubt. Es wurde nichts geändert.",
   uncertain: "Das Ergebnis ist unbekannt. Lade neu, bevor du etwas änderst.",
   unavailable: "Diese Ansicht ist auf dem Server nicht freigegeben oder wird nicht unterstützt.",
+  decisions_conflict: "Die Entscheidungen oder ihre Bedingungen haben sich inzwischen geändert. "
+    + "Es wurde nichts geändert. Lade die Liste neu.",
+  decisions_protected: "Das ist für dieses Gerät nicht erlaubt, oder dem Assistenten fehlt ein nutzbares Modell. "
+    + "Es wurde nichts geändert.",
+};
+const waitNames: Record<Wait, string> = {
+  another_device: "von einem anderen Gerät eingeschaltet",
+  owner_changed: "dieses Gerät oder der Assistent wurde neu eingerichtet",
+  hosted_elsewhere: "der Assistent läuft auf einem anderen Server", paused: "der Assistent ist pausiert",
+  policy: "die Regeln für den Hintergrund erlauben es nicht", quiet_hours: "es ist Ruhezeit",
+  new_work_paused: "neue Arbeit ist pausiert", access: "die Freigabe für die Beobachtungen fehlt",
+  model_changed: "das Modell hat sich geändert, schalte es erneut ein",
+  daily_limit: "die Tagesgrenze ist erreicht", unknown: "der Grund ist gerade nicht bekannt",
+};
+const decidedNames: Record<Decided, string> = {
+  observe: "Weiter beobachten", answer: "Nachricht an dich", plan: "Vorgeschlagener Plan",
+  delegate: "Vorgeschlagener Auftrag", ask: "Frage an dich", wait: "Abwarten",
+};
+const missingNames: Record<Missing, string> = {
+  not_sent: "Die Anfrage wurde nicht gesendet.", timeout: "Das Modell hat nicht rechtzeitig geantwortet.",
+  no_answer: "Das Modell hat nicht geantwortet.", invalid_answer: "Die Antwort war nicht verwendbar.",
+};
+const followedNames: Record<Followed, string> = {
+  asking: "das Modell wird gerade gefragt", interrupted: "unbekannt, die Anfrage wird nicht wiederholt",
+  pending: "entschieden, dir noch nicht zugestellt", nothing: "es folgt nichts", entered: "in deinem Eingang",
+  proposed: "wartet als Vorschlag auf dich", list_full: "nicht vorgeschlagen, zu viele Vorschläge sind offen",
+  dropped: "entfallen, die Entscheidungen galten nicht mehr", not_delivered: "konnte nicht zugestellt werden",
 };
 const kindNames: Record<Kind, string> = {
   approvals: "Offene Freigaben dieses Assistenten", work: "Eintrag aus der Aktivitätsliste", session: "Sitzung",
@@ -255,6 +355,74 @@ function readChange(value: unknown): Change {
   };
 }
 
+function readLimits(value: unknown): Limits {
+  const limits = fields(value);
+  const per_day = count(limits.per_day, MAX_DECISIONS);
+  const quiet_from_minute = count(limits.quiet_from_minute, DAY_MINUTES - 1);
+  const quiet_until_minute = count(limits.quiet_until_minute, DAY_MINUTES - 1);
+  check(per_day > 0 && quiet_from_minute !== quiet_until_minute);
+  return { per_day, quiet_from_minute, quiet_until_minute };
+}
+
+function readDecision(value: unknown): DecisionRow {
+  const row = fields(value);
+  const outcome = one(followed, row.outcome);
+  const kind = maybe(row.kind, item => one(decidedKinds, item));
+  check((kind === null) === (outcome === "asking" || outcome === "interrupted"));
+  return {
+    at: date(row.at), kind, reason: maybe(row.reason, filled),
+    missing: maybe(row.missing, item => one(missingAnswers, item)), outcome,
+  };
+}
+
+function readDecisions(value: unknown): Decisions {
+  const status = fields(value);
+  return {
+    switch: maybe(status.switch, item => {
+      const on = fields(item);
+      return {
+        limits: readLimits(on.limits), time_zone: filled(on.time_zone),
+        used_today: maybe(on.used_today, used => count(used, MAX_DECISIONS)),
+        waits_for: maybe(on.waits_for, reason => one(waits, reason)),
+      };
+    }),
+    recent: rows(status.recent, 16, readDecision),
+  };
+}
+
+/** Whatever is wrong with the decisions never makes the list unreadable. */
+function readShown(value: unknown): ShownDecisions {
+  if (value === null) return null;
+  try {
+    return { ...readDecisions(value), writable: flag(fields(value).writable) };
+  } catch {
+    return "unread";
+  }
+}
+
+function readTerms(value: unknown): Terms {
+  const terms = fields(value);
+  return {
+    time_zone: filled(terms.time_zone), provider: filled(terms.provider), model: filled(terms.model),
+    effort: maybe(terms.effort, filled),
+  };
+}
+
+function readDecisionsReview(answer: Fields): DecisionsReview {
+  const outer = fields(answer.change);
+  check(outer.kind === "decisions");
+  const change = fields(outer.change);
+  check(change.kind === "on" || change.kind === "off");
+  const limits = change.kind === "on" ? readLimits(change.limits) : null;
+  const terms = maybe(answer.terms, readTerms);
+  // Without its terms nobody can judge what is switched on.
+  check((limits === null) === (terms === null));
+  return {
+    status: "decisions_review", valid_ms: count(answer.valid_ms, 90_000), sharing: digits(answer.sharing), limits,
+    terms, exact: answer.change, review: token(answer.review), review_until: date(answer.review_until),
+  };
+}
+
 /** `undefined` means unreadable. This never throws. */
 export function readWatches(data: unknown): Answer | undefined {
   try {
@@ -266,6 +434,8 @@ export function readWatches(data: unknown): Answer | undefined {
       case "protected":
       case "uncertain":
       case "unavailable":
+      case "decisions_conflict":
+      case "decisions_protected":
         return { status: answer.status };
       case "created": return { status: "created", row: readRow(answer.row) };
       case "watches": {
@@ -275,8 +445,12 @@ export function readWatches(data: unknown): Answer | undefined {
           status: "watches", valid_ms: count(answer.valid_ms, 90_000), writable: flag(answer.writable),
           sharing: digits(answer.sharing), rows: list, next: maybe(answer.next, filled),
           total: maybe(answer.total, item => count(item, 32)),
+          // An older bridge does not send them.
+          decisions: readShown(answer.decisions ?? null),
         };
       }
+      case "decisions_review": return readDecisionsReview(answer);
+      case "decisions_applied": return { status: "decisions_applied", decisions: readDecisions(answer.decisions) };
       case "review": return {
         status: "review", valid_ms: count(answer.valid_ms, 90_000), sharing: digits(answer.sharing),
         change: readChange(answer.change), label: maybe(answer.label, filled), exact: answer.change,
@@ -351,6 +525,35 @@ export function wantedWatch(draft: Draft): Fields | undefined {
     kind: "create", source,
     predicate: polling ? { kind: "change", fields: changed, poll_seconds: draft.poll_seconds } : { kind: "events", on },
     days: draft.days, max_events: draft.once ? 1 : null,
+  };
+}
+
+/** Local minutes after midnight as HH:MM. */
+function clock(minute: number): string {
+  return [Math.floor(minute / 60), minute % 60].map(part => String(part).padStart(2, "0")).join(":");
+}
+
+function minuteOf(text: string): number | undefined {
+  const found = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(text);
+  return found ? Number(found[1]) * 60 + Number(found[2]) : undefined;
+}
+
+type LimitsDraft = { per_day: number; from: string; until: string };
+
+export function startLimits(limits: Limits = USUAL_LIMITS): LimitsDraft {
+  return {
+    per_day: limits.per_day, from: clock(limits.quiet_from_minute), until: clock(limits.quiet_until_minute),
+  };
+}
+
+/** The switch for the decisions, or undefined while an entry is not valid. */
+export function wantedLimits({ per_day, from, until }: LimitsDraft): Fields | undefined {
+  const quiet_from_minute = minuteOf(from);
+  const quiet_until_minute = minuteOf(until);
+  if (!Number.isInteger(per_day) || per_day < 1 || per_day > MAX_DECISIONS || quiet_from_minute === undefined
+    || quiet_until_minute === undefined || quiet_from_minute === quiet_until_minute) return undefined;
+  return {
+    kind: "decisions", change: { kind: "on", limits: { per_day, quiet_from_minute, quiet_until_minute } },
   };
 }
 
@@ -544,6 +747,96 @@ function WatchEditor({ draft, sources, ready, picker, onDraft, onPreview }: {
   </>;
 }
 
+function LimitFacts({ limits, time_zone }: { limits: Limits; time_zone: string }) {
+  return <>
+    <div><dt>Ruhezeit</dt><dd>{`${clock(limits.quiet_from_minute)} bis ${clock(limits.quiet_until_minute)}`}</dd></div>
+    <div><dt>Zeitzone</dt><dd><bdi>{time_zone}</bdi></dd></div>
+  </>;
+}
+
+/** Off has no numbers, and an unknown use is not zero. */
+function SwitchView({ decisions }: { decisions: Decisions }) {
+  const on = decisions.switch;
+  if (on === null) return <p>{de.decisionsOff}</p>;
+  const limit = on.limits.per_day;
+  return <>
+    <p>{de.decisionsOn}</p>
+    <dl className="assistant-facts">
+      <div><dt>Heute</dt><dd>
+        {on.used_today === null ? `unbekannt, höchstens ${limit}` : `${on.used_today} von ${limit}`}
+      </dd></div>
+      <LimitFacts limits={on.limits} time_zone={on.time_zone} />
+      {on.waits_for !== null && <div><dt>Wartet</dt><dd>{waitNames[on.waits_for]}</dd></div>}
+    </dl>
+  </>;
+}
+
+/** The reason is text of a model and only ever rendered as text. */
+function DecisionView({ row }: { row: DecisionRow }) {
+  return <dl className="assistant-facts">
+    <div><dt>Zeit</dt><dd><Time value={row.at} /></dd></div>
+    {row.kind !== null && <>
+      <div><dt>Entscheidung</dt><dd>{decidedNames[row.kind]}</dd></div>
+      <div><dt>Grund</dt><dd>
+        {row.missing !== null ? missingNames[row.missing]
+          : row.reason === null ? de.decisionHidden : <bdi>{row.reason}</bdi>}
+      </dd></div>
+    </>}
+    <div><dt>Ergebnis</dt><dd>{followedNames[row.outcome]}</dd></div>
+  </dl>;
+}
+
+/** The block below the watches. Without an offer it is not there at all, and
+ * a failed read is only named if the decisions were shown before. */
+function DecisionsView({ decisions, seen, writable, wait, onLimits, onOff }: {
+  decisions: ShownDecisions; seen: boolean; writable: boolean; wait: boolean;
+  onLimits: (limits: Limits) => void; onOff: () => void;
+}) {
+  if (decisions === null) return null;
+  if (decisions === "unread") return seen ? <p role="status">{de.decisionsUnread}</p> : null;
+  const on = decisions.switch;
+  return <section aria-label={de.decisions}>
+    <h3>{de.decisions}</h3>
+    <p>{de.decisionsEffect}</p>
+    <SwitchView decisions={decisions} />
+    {writable && decisions.writable && <div className="assistant-bar">
+      <button disabled={wait} onClick={() => onLimits(on?.limits ?? USUAL_LIMITS)}>
+        {on === null ? de.switchOn : de.changeLimits}
+      </button>
+      {on !== null && <button disabled={wait} onClick={onOff}>{de.switchOff}</button>}
+    </div>}
+    <h4>{de.decisionsRecent}</h4>
+    {decisions.recent.length === 0 && <p>{de.decisionsNone}</p>}
+    {decisions.recent.map((row, index) => <DecisionView key={`${index} ${row.at}`} row={row} />)}
+  </section>;
+}
+
+function LimitsEditor({ draft, ready, onDraft, onPreview }: {
+  draft: LimitsDraft; ready: boolean; onDraft: (draft: LimitsDraft) => void; onPreview: (change: Fields) => void;
+}) {
+  const wanted = wantedLimits(draft);
+  return <>
+    <h3>{de.decisions}</h3>
+    <p>{de.limitsDraft}</p>
+    <label>{de.perDay}
+      <select value={draft.per_day} onChange={event => onDraft({ ...draft, per_day: Number(event.target.value) })}>
+        {Array.from({ length: MAX_DECISIONS }, (_, index) => index + 1)
+          .map(number => <option key={number} value={number}>{number}</option>)}
+      </select>
+    </label>
+    <label>{de.quietFrom}
+      <input type="time" value={draft.from} onChange={event => onDraft({ ...draft, from: event.target.value })} />
+    </label>
+    <label>{de.quietUntil}
+      <input type="time" value={draft.until} onChange={event => onDraft({ ...draft, until: event.target.value })} />
+    </label>
+    <p>{de.decisionsEffect}</p>
+    {!wanted && <p role="status">{de.quietRule}</p>}
+    <button className="primary" disabled={!ready || !wanted}
+      onClick={() => { if (wanted) onPreview(wanted); }}>{de.checkLimits}</button>
+  </>;
+}
+
 function changed(draft: Draft): boolean {
   return JSON.stringify(draft) !== JSON.stringify(startWatch("approvals"));
 }
@@ -557,8 +850,15 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
   // The list behind the preview of an end.
   const [listed, setListed] = useState<Listed>();
   const [draft, setDraft] = useState<Draft>();
+  // The form for the decisions with the entries it started with.
+  const [limits, setLimits] = useState<{ start: LimitsDraft; draft: LimitsDraft }>();
+  // Whether this view already showed the decisions.
+  const [seen, setSeen] = useState(false);
   const [leaving, setLeaving] = useState(false);
   if (answer?.status === "watches" && listed !== answer) setListed(answer);
+  if (!seen && answer?.status === "watches" && answer.decisions !== null && answer.decisions !== "unread") {
+    setSeen(true);
+  }
   const valid = answer && "valid_ms" in answer ? answer.valid_ms : undefined;
   useEffect(() => {
     if (valid === undefined) return;
@@ -589,7 +889,9 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
     <div className="assistant-bar">
       <button onClick={() => {
         setLeaving(false);
+        // Only one of the two forms is ever open.
         setDraft(undefined);
+        setLimits(undefined);
       }}>{de.discard}</button>
       <button onClick={() => setLeaving(false)}>{de.back}</button>
     </div>
@@ -613,6 +915,21 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
     </>);
   }
 
+  if (limits && data !== spent && (open || !fresh || !answer)) {
+    const { decisions } = open ?? { decisions: null };
+    const ready = decisions !== null && decisions !== "unread" && decisions.writable;
+    return shown(<>
+      {!ready && <>
+        <p role="status">{de.draftExpired}</p>
+        {toList(de.reload)}
+      </>}
+      <LimitsEditor draft={limits.draft} ready={ready && !wait} onDraft={next => setLimits({ ...limits, draft: next })}
+        onPreview={change => { if (open && ready) send({ op: "preview", sharing: open.sharing, change }); }} />
+      <button onClick={() => JSON.stringify(limits.draft) !== JSON.stringify(limits.start) ? setLeaving(true)
+        : setLimits(undefined)}>{de.back}</button>
+    </>);
+  }
+
   if (data === undefined) return shown(busy ? <p role="status">{de.loading}</p> : toList(de.show));
   if (!answer) return notice(de.unreadable);
   // A confirmation is sent once. Whatever happened to its answer, only a new
@@ -623,8 +940,43 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
     <RowView row={answer.row} />
     <div className="assistant-bar">{toList(de.list)}</div>
   </>);
-  if (answer.status !== "watches" && answer.status !== "review") return notice(outcomes[answer.status]);
+  if (answer.status === "decisions_applied") return shown(<>
+    <p role="status">{answer.decisions.switch === null ? de.switchedOff : de.switchedOn}</p>
+    {answer.decisions.switch !== null && <SwitchView decisions={answer.decisions} />}
+    <div className="assistant-bar">{toList(de.list)}</div>
+  </>);
+  if (answer.status !== "watches" && answer.status !== "review" && answer.status !== "decisions_review") {
+    return notice(outcomes[answer.status]);
+  }
   if (!fresh) return notice(de.expired);
+
+  if (answer.status === "decisions_review") {
+    const { sharing, exact, review, review_until, terms } = answer;
+    const title = answer.limits === null ? de.switchOffTitle : de.switchOnTitle;
+    return shown(<div role="group" aria-label={title}>
+      <h3>{title}</h3>
+      {answer.limits === null || terms === null ? <p>{de.turnsOff}</p> : <>
+        <dl className="assistant-facts">
+          <div><dt>{de.perDay}</dt><dd>{answer.limits.per_day}</dd></div>
+          <LimitFacts limits={answer.limits} time_zone={terms.time_zone} />
+          <div><dt>Modell</dt><dd>
+            <bdi>{terms.provider}</bdi>, <bdi>{terms.model}</bdi>{terms.effort !== null && ` · ${terms.effort}`}
+          </dd></div>
+        </dl>
+        <p>{de.decisionsData}</p>
+        <p>{de.decisionsLasting}</p>
+        <p>{de.decisionsEffect}</p>
+      </>}
+      <div className="assistant-bar">
+        <button className="primary" disabled={wait} onClick={() => {
+          setSpent(data);
+          setLimits(undefined);
+          send({ op: "apply", sharing, change: exact, review, review_until });
+        }}>{answer.limits === null ? de.confirmOff : de.confirmOn}</button>
+        {toList(de.back)}
+      </div>
+    </div>);
+  }
 
   if (answer.status === "review") {
     const words = describe(answer, listed);
@@ -657,6 +1009,14 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
         op: "preview", sharing: answer.sharing, change: { kind: "remove", id: row.id, expected: row.revision },
       })}>{de.remove}</button>}
     </article>)}
+    <DecisionsView decisions={answer.decisions} seen={seen} writable={answer.writable} wait={wait}
+      onLimits={start => {
+        const draft = startLimits(start);
+        setLimits({ start: draft, draft });
+      }}
+      onOff={() => send({
+        op: "preview", sharing: answer.sharing, change: { kind: "decisions", change: { kind: "off" } },
+      })} />
     <div className="assistant-bar">
       {answer.next !== null && <button disabled={wait} onClick={() => send({
         op: "page", sharing: answer.sharing, after: answer.next,

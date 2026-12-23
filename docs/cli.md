@@ -328,6 +328,8 @@ harw uia notebook --device D --instance UIA decisions off
 
 `on` first shows a preview and applies it with `--confirm`. `status` lists the last decisions with their reason. No event is decided twice, also after a crash.
 
+A device with the release for watches can also read and change this switch. A switch set by a device waits as soon as you withdraw that release. A switch set here does not depend on it.
+
 ### Look back once a day
 
 Once a day the assistant can look back over your conversation and report what it noticed. This is off by default. Run it on the gateway for an owner device.

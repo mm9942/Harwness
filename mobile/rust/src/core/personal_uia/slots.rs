@@ -159,10 +159,12 @@ pub use transcript::{
     MobilePersonalUiaTranscriptMessage, MobilePersonalUiaTranscriptStep,
 };
 pub use watches::{
-    MobileWatchChange, MobileWatchEvent, MobileWatchField, MobileWatchFreshness, MobileWatchGap,
-    MobileWatchGapReason, MobileWatchPredicate, MobileWatchRow, MobileWatchSource,
-    MobileWatchStatus, MobileWatchesCommand, MobileWatchesPage, MobileWatchesResult,
-    MobileWatchesReview,
+    MobileWatchChange, MobileWatchDecisionKind, MobileWatchDecisionLimits,
+    MobileWatchDecisionMissing, MobileWatchDecisionOutcome, MobileWatchDecisionRow,
+    MobileWatchDecisions, MobileWatchDecisionsSwitch, MobileWatchDecisionsWait, MobileWatchEvent,
+    MobileWatchField, MobileWatchFreshness, MobileWatchGap, MobileWatchGapReason,
+    MobileWatchPredicate, MobileWatchRow, MobileWatchSource, MobileWatchStatus,
+    MobileWatchesCommand, MobileWatchesPage, MobileWatchesResult, MobileWatchesReview,
 };
 pub use work_control::{
     MobileWorkControlCommand, MobileWorkControlJob, MobileWorkControlOperation,

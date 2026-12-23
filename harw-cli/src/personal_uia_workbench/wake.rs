@@ -2,7 +2,8 @@
 //! A wake is one occurrence of a reviewed schedule with at most one model call.
 //! The other form is a single decision after an event of a watch, see
 //! [`decision`]. It has its own switch and its own sealed [`journal`], and no
-//! schedule.
+//! schedule. The local command and the watches review of a device reach the
+//! same switch.
 //!
 //! [`gather`] reads recorded results under the notebook lock. It never opens a
 //! memory and never contacts anything. [`think`] runs without any lock, reads
@@ -54,7 +55,7 @@ use crate::{
 
 use super::{Owner, Session, authorized_owner, jobs::Attempt, store::State, unavailable};
 
-pub(super) use decision::{Args, manage, retire};
+pub(super) use decision::{Args, Pending, Seat, manage, retire, visit};
 
 /// Reserved wall time of one wake, equal to its lease in `jobs.rs`.
 pub(super) const WALL: Duration = Duration::from_secs(90);

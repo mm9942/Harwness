@@ -52,6 +52,14 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkKind as WorkKind
 import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkList
 import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkRow
 import uniffi.harw_mobile_ffi.MobileWatchChange as WatchChange
+import uniffi.harw_mobile_ffi.MobileWatchDecisionKind as DecisionKind
+import uniffi.harw_mobile_ffi.MobileWatchDecisionLimits as Limits
+import uniffi.harw_mobile_ffi.MobileWatchDecisionMissing as MissingAnswer
+import uniffi.harw_mobile_ffi.MobileWatchDecisionOutcome as DecisionOutcome
+import uniffi.harw_mobile_ffi.MobileWatchDecisionRow as DecisionRow
+import uniffi.harw_mobile_ffi.MobileWatchDecisions as Decisions
+import uniffi.harw_mobile_ffi.MobileWatchDecisionsSwitch as DecisionsSwitch
+import uniffi.harw_mobile_ffi.MobileWatchDecisionsWait as DecisionsWait
 import uniffi.harw_mobile_ffi.MobileWatchEvent as WatchEvent
 import uniffi.harw_mobile_ffi.MobileWatchField as WatchField
 import uniffi.harw_mobile_ffi.MobileWatchFreshness as Freshness
@@ -69,6 +77,9 @@ private const val ScopeBytes = 192
 private val WatchDays = listOf(1, 7, 30, 90)
 private val WatchIntervals = listOf(60u, 300u, 3_600u, 86_400u)
 private val JobId = Regex("[A-Za-z0-9_-]{1,128}")
+private val DailyLimits = listOf(1, 2, 4, 8, 12, 24)
+/** Four decisions a day, quiet from 22:00 to 08:00. */
+private val UsualLimits = Limits(4.toUByte(), 1_320.toUShort(), 480.toUShort())
 
 internal val personalUiaWatchesSlot = PersonalUiaSlot(management = { PersonalUiaWatches(it) })
 
@@ -113,7 +124,12 @@ internal enum class WatchKind(@StringRes val label: Int) {
 private fun validScopeId(id: String) = validOwnerText(id, ScopeBytes, multiline = false) && id == id.trim()
 
 /** One answer with the time before its read. It owns the review of the next step. */
-private class WatchesPage(val reply: MobileWatchesPage, val result: WatchesResult, private val started: Long) {
+private class WatchesPage(val reply: MobileWatchesPage, private val started: Long, first: Boolean = false) {
+    /** Null if the answer is about the decisions. */
+    val result: WatchesResult? = reply.result
+    val decisions: Decisions? = reply.decisions
+    /** The decisions are read once, beside the first page of the list. */
+    var reads = first && result is WatchesResult.Watches
     fun remaining() = remainingPersonalUiaGrant(started, reply.validForMillis, SystemClock.elapsedRealtime())
     fun live() = remaining() > 0L
     fun close() { reply.review?.close() }
@@ -188,8 +204,38 @@ private class WatchDraft {
     }
 }
 
+/** Unsaved limits of the decisions. They outlive their page and are only checked on a fresh one. */
+private class LimitsDraft(limits: Limits) {
+    var perDay by mutableStateOf(limits.perDay.toInt())
+    var from by mutableStateOf(quietMinuteLabel(limits.quietFromMinute.toInt()))
+    var until by mutableStateOf(quietMinuteLabel(limits.quietUntilMinute.toInt()))
+    /** The current value stays a choice, also an unusual one. */
+    val choices = (DailyLimits + limits.perDay.toInt()).distinct().sorted()
+    private val initial = entries()
+    val changed get() = entries() != initial
+
+    private fun entries() = listOf<Any>(perDay, from, until)
+
+    /** Null while a time is not valid or both are the same. */
+    fun command(): WatchesCommand? {
+        val start = parseQuietMinute(from) ?: return null
+        val end = parseQuietMinute(until) ?: return null
+        if (start == end) return null
+        return WatchesCommand.SwitchDecisionsOn(Limits(perDay.toUByte(), start.toUShort(), end.toUShort()))
+    }
+}
+
 private class WatchesWindow {
     var page by mutableStateOf<WatchesPage?>(null)
+    /** The decisions beside the list. They have an own review. */
+    var decisions by mutableStateOf<WatchesPage?>(null)
+    /** Reads the decisions while the list stays visible. */
+    var reading by mutableStateOf<Job?>(null)
+    /** Whether this window already showed the decisions. */
+    var decided by mutableStateOf(false)
+    /** They were shown before, but the last read of them failed. */
+    var unread by mutableStateOf(false)
+    var limits by mutableStateOf<LimitsDraft?>(null)
     var choices by mutableStateOf<WorkChoices?>(null)
     /** False after the coordinator refused its activity list. */
     var workOffered by mutableStateOf(true)
@@ -201,19 +247,29 @@ private class WatchesWindow {
     var leaving by mutableStateOf<(() -> Unit)?>(null)
 
     fun drop() {
-        page?.close()
+        val shown = page
+        val beside = decisions
+        val reader = reading
         page = null
+        decisions = null
+        reading = null
+        unread = false
         choices = null
+        beside?.close()
+        // A running read still uses the review of the page and closes it at its end.
+        if (reader == null) shown?.close() else reader.cancel()
     }
 }
 
 private fun WatchesCommand.changes() = when (this) {
-    is WatchesCommand.Create, is WatchesCommand.Remove, WatchesCommand.Confirm -> true
-    WatchesCommand.Load, WatchesCommand.Next -> false
+    is WatchesCommand.Create, is WatchesCommand.Remove, WatchesCommand.Confirm,
+    is WatchesCommand.SwitchDecisionsOn, WatchesCommand.SwitchDecisionsOff -> true
+    WatchesCommand.Load, WatchesCommand.Next, WatchesCommand.Decisions -> false
 }
 
-/** Shows, creates and ends watches. A watch only reads. No saved state,
- * automatic retry or background refresh. */
+/** Shows, creates and ends watches and switches the decisions after their
+ * events. A watch only reads. No saved state, automatic retry or background
+ * refresh. */
 @Composable
 private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
     val access = props.access
@@ -229,6 +285,7 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
         active = null
         window.running?.cancel()
         window.draft = null
+        window.limits = null
         window.drop()
     }
     DisposableEffect(access, entry.slot, entry.reference, lifecycle) {
@@ -246,10 +303,14 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
         }
     }
 
-    // Each step uses the review of `expected` once. A confirmation is sent
-    // once, and a lost answer stays unconfirmed.
+    // Each step uses the review of `expected` once: of the page or of the
+    // decisions beside it. A confirmation is sent once, and a lost answer
+    // stays unconfirmed.
     fun step(window: WatchesWindow, command: WatchesCommand, expected: WatchesPage?) {
-        if (active !== window || window.running != null || window.page !== expected ||
+        val shown = window.page
+        val beside = window.decisions
+        val known = if (expected == null) shown == null else expected === shown || expected === beside
+        if (active !== window || window.running != null || window.reading != null || !known ||
             !latest.current() || !latest.idle()) return
         val listing = command == WatchesCommand.Load
         val writing = command == WatchesCommand.Confirm
@@ -257,9 +318,14 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
         if (!listing && (expected?.reply?.review == null || !expected.live())) return
         val review = expected?.reply?.review?.takeIf { !listing }
         window.page = null
+        window.decisions = null
+        window.unread = false
         window.choices = null
         window.notice = null
         window.writing = writing
+        // Nothing can follow the other answer any more.
+        val other = if (expected === beside) shown else beside
+        other?.close()
         val unread = if (writing) R.string.uia_management_unconfirmed else R.string.uia_management_unavailable
         val started = SystemClock.elapsedRealtime()
         val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -275,16 +341,17 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
                 }
                 when (val status = reply.status) {
                     Status.READY -> {
-                        val result = reply.result
                         // A stored answer is final, also after its page ended.
-                        val page = result?.let { WatchesPage(reply, it, started) }
+                        val page = WatchesPage(reply, started, listing)
+                            .takeIf { it.result != null || it.decisions != null }
                         when {
                             page == null -> window.notice = unread
                             !page.live() && !writing -> window.notice = R.string.uia_watches_expired
                             else -> {
                                 window.page = page
                                 pending = null
-                                if (result is WatchesResult.Created) window.draft = null
+                                if (page.result is WatchesResult.Created) window.draft = null
+                                if (page.decisions is Decisions.Applied) window.limits = null
                             }
                         }
                     }
@@ -305,6 +372,7 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
                     Status.UNSUPPORTED -> {
                         refused = true
                         window.draft = null
+                        window.limits = null
                         window.notice = R.string.uia_watches_unsupported
                     }
                     Status.BUSY, Status.UNAVAILABLE -> window.notice = managementNotice(status, null)
@@ -317,8 +385,11 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
             } finally {
                 pending?.review?.close()
                 expected?.close()
-                // A watch that may already exist is not offered for creation again.
-                if (window.notice == R.string.uia_management_unconfirmed) window.draft = null
+                // Whatever may already have taken effect is not offered again.
+                if (window.notice == R.string.uia_management_unconfirmed) {
+                    window.draft = null
+                    window.limits = null
+                }
                 window.writing = false
                 window.running = null
             }
@@ -326,9 +397,49 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
         if (job.isActive) window.running = job
     }
 
+    // One read beside the list. It does not use up the review of the page, and
+    // whatever goes wrong with it leaves the list as it is.
+    fun readDecisions(window: WatchesWindow, page: WatchesPage) {
+        if (!page.reads || active !== window || window.page !== page || window.running != null ||
+            window.reading != null || !latest.current() || !latest.idle()) return
+        page.reads = false
+        val started = SystemClock.elapsedRealtime()
+        val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
+            var pending: MobileWatchesPage? = null
+            try {
+                val reply = access.watches(entry, WatchesCommand.Decisions, page.reply.review)
+                pending = reply
+                ensureActive()
+                if (active !== window || window.page !== page || !latest.current()) return@launch
+                if (reply == null || reply.status != Status.READY) return@launch
+                val answer = WatchesPage(reply, started)
+                if (answer.decisions is Decisions.Status && answer.live()) {
+                    window.decisions = answer
+                    window.decided = true
+                    pending = null
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Below, the decisions are only unread.
+            } finally {
+                pending?.review?.close()
+                if (window.page === page) {
+                    window.unread = window.decided && window.decisions == null
+                    window.reading = null
+                } else {
+                    // The window dropped the page during the read.
+                    page.close()
+                }
+            }
+        }
+        if (job.isActive) window.reading = job
+    }
+
     // The activity list is an own read. It leaves the page of the watches as it is.
     fun choose(window: WatchesWindow, after: String?) {
-        if (active !== window || window.running != null || !latest.current() || !latest.idle()) return
+        if (active !== window || window.running != null || window.reading != null ||
+            !latest.current() || !latest.idle()) return
         window.choices = null
         window.notice = null
         val started = SystemClock.elapsedRealtime()
@@ -377,7 +488,23 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
     val window = active ?: return
     if (!props.current()) return
     val page = window.page
+    val beside = window.decisions
     val choices = window.choices
+    val idle = props.idle()
+    LaunchedEffect(window, page, idle) {
+        if (page != null) readDecisions(window, page)
+    }
+    LaunchedEffect(window, beside) {
+        while (beside != null && window.decisions === beside) {
+            val remaining = beside.remaining()
+            if (remaining == 0L) {
+                window.drop()
+                window.notice = R.string.uia_watches_expired
+                break
+            }
+            delay(minOf(1_000L, remaining))
+        }
+    }
     LaunchedEffect(window, page) {
         // A result without a next step stays readable. Nothing depends on it.
         while (page != null && window.page === page &&
@@ -404,12 +531,18 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
 
     val result = page?.result
     val draft = window.draft
-    val review = result as? WatchesResult.Review
-    val enabled = props.idle() && window.running == null
+    val limits = window.limits
+    val status = beside?.decisions as? Decisions.Status
+    val switching = page?.decisions as? Decisions.Review
+    val reviewing = result is WatchesResult.Review || switching != null
+    val enabled = idle && window.running == null && window.reading == null
     val canChange = enabled && props.canChange() && page?.reply?.review != null
+    val canSwitch = enabled && props.canChange() && beside?.reply?.review != null
     fun send(command: WatchesCommand) = step(window, command, page)
+    fun switch(command: WatchesCommand) = step(window, command, beside)
     fun leave(action: () -> Unit) {
-        if (window.draft?.changed == true) window.leaving = action else action()
+        val changed = window.draft?.changed == true || window.limits?.changed == true
+        if (changed) window.leaving = action else action()
     }
     fun dismiss() {
         if (window.writing) return
@@ -421,7 +554,7 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
             onDismissRequest = ::dismiss,
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
             title = {
-                Text(stringResource(if (review == null) R.string.uia_watches_title else R.string.uia_watches_review_title))
+                Text(stringResource(if (reviewing) R.string.uia_watches_review_title else R.string.uia_watches_title))
             },
             text = {
                 // The dialog installs its own registry. No draft may reach it.
@@ -462,9 +595,26 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
                             } }) { Text(stringResource(R.string.common_back)) }
                             return@Column
                         }
+                        if (limits != null && (result is WatchesResult.Watches || page == null)) {
+                            if (status?.writable != true && window.reading == null) {
+                                Text(stringResource(R.string.uia_watches_draft_waiting))
+                                OutlinedButton(enabled = enabled, onClick = { send(WatchesCommand.Load) }) {
+                                    Text(stringResource(R.string.uia_watches_reload))
+                                }
+                            }
+                            LimitsEditor(limits, canSwitch, ::switch)
+                            TextButton(onClick = { leave { window.limits = null } }) {
+                                Text(stringResource(R.string.common_back))
+                            }
+                            return@Column
+                        }
                         when (result) {
-                            is WatchesResult.Watches -> WatchList(result, enabled, canChange, ::send) {
-                                window.draft = WatchDraft()
+                            is WatchesResult.Watches -> {
+                                WatchList(result, enabled, canChange, ::send) { window.draft = WatchDraft() }
+                                if (status != null) DecisionsBlock(
+                                    status, canSwitch, onLimits = { window.limits = LimitsDraft(it) },
+                                    onOff = { switch(WatchesCommand.SwitchDecisionsOff) },
+                                ) else if (window.unread) Text(stringResource(R.string.uia_watches_decisions_unread))
                             }
                             is WatchesResult.Review -> ChangeView(result)
                             is WatchesResult.Created -> {
@@ -477,7 +627,22 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
                             WatchesResult.Protected -> Text(stringResource(R.string.uia_watches_protected))
                             null -> Unit
                         }
-                        if (review == null && result !is WatchesResult.Watches && !refused) {
+                        when (val decisions = page?.decisions) {
+                            is Decisions.Review -> SwitchReview(decisions)
+                            is Decisions.Applied -> {
+                                val on = decisions.switch
+                                Text(stringResource(
+                                    if (on == null) R.string.uia_watches_decisions_switched_off
+                                    else R.string.uia_watches_decisions_switched_on,
+                                ))
+                                if (on != null) SwitchFacts(on)
+                            }
+                            Decisions.Conflict -> Text(stringResource(R.string.uia_watches_decisions_conflict))
+                            Decisions.Protected -> Text(stringResource(R.string.uia_watches_decisions_protected))
+                            // Only the read beside the list asks for it.
+                            is Decisions.Status, null -> Unit
+                        }
+                        if (!reviewing && result !is WatchesResult.Watches && !refused) {
                             TextButton(enabled = enabled, onClick = { send(WatchesCommand.Load) }) {
                                 Text(stringResource(R.string.uia_watches_to_list))
                             }
@@ -489,16 +654,23 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
                 if (leaving != null) TextButton(onClick = {
                     window.leaving = null
                     window.draft = null
+                    window.limits = null
                     leaving()
                 }) { Text(stringResource(R.string.uia_notes_discard)) }
-                else if (review != null) TextButton(
+                else if (reviewing) TextButton(
                     enabled = canChange, onClick = { send(WatchesCommand.Confirm) },
-                ) { Text(stringResource(R.string.uia_watches_confirm)) }
+                ) {
+                    Text(stringResource(when {
+                        switching == null -> R.string.uia_watches_confirm
+                        switching.limits == null -> R.string.uia_watches_decisions_confirm_off
+                        else -> R.string.uia_watches_decisions_confirm_on
+                    }))
+                }
             },
             dismissButton = {
                 if (leaving != null) TextButton(onClick = { window.leaving = null }) {
                     Text(stringResource(R.string.common_back))
-                } else if (review != null) TextButton(enabled = enabled, onClick = { send(WatchesCommand.Load) }) {
+                } else if (reviewing) TextButton(enabled = enabled, onClick = { send(WatchesCommand.Load) }) {
                     Text(stringResource(R.string.common_back))
                 } else TextButton(enabled = !window.writing, onClick = ::dismiss) {
                     Text(stringResource(R.string.review_close))
@@ -531,6 +703,119 @@ private fun WatchList(
     if (page.writable) OutlinedButton(enabled = canChange, onClick = onNew) {
         Text(stringResource(R.string.uia_watches_new))
     }
+}
+
+/** The switch and the last decisions. Without an offer of the host it is not there at all. */
+@Composable
+private fun DecisionsBlock(
+    status: Decisions.Status, canSwitch: Boolean, onLimits: (Limits) -> Unit, onOff: () -> Unit,
+) {
+    val on = status.switch
+    HorizontalDivider()
+    Text(stringResource(R.string.uia_watches_decisions_title), style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.uia_watches_decisions_effect))
+    if (on == null) Text(stringResource(R.string.uia_watches_decisions_off)) else {
+        Text(stringResource(R.string.uia_watches_decisions_on))
+        SwitchFacts(on)
+    }
+    if (status.writable) {
+        OutlinedButton(enabled = canSwitch, onClick = { onLimits(on?.limits ?: UsualLimits) }) {
+            Text(stringResource(
+                if (on == null) R.string.uia_watches_decisions_switch_on else R.string.uia_watches_decisions_change,
+            ))
+        }
+        if (on != null) OutlinedButton(enabled = canSwitch, onClick = onOff) {
+            Text(stringResource(R.string.uia_watches_decisions_switch_off))
+        }
+    }
+    Text(stringResource(R.string.uia_watches_decisions_recent), style = MaterialTheme.typography.titleSmall)
+    if (status.recent.isEmpty()) Text(stringResource(R.string.uia_watches_decisions_none))
+    status.recent.forEach { DecisionView(it) }
+}
+
+/** An unknown use is said in words. It is not zero. */
+@Composable
+private fun SwitchFacts(on: DecisionsSwitch) {
+    val limit = on.limits.perDay.toString()
+    Text(on.usedToday?.let { stringResource(R.string.uia_watches_decisions_used, it.toString(), limit) }
+        ?: stringResource(R.string.uia_watches_decisions_used_unknown, limit))
+    Text(quietWords(on.limits))
+    Text(stringResource(R.string.uia_watches_decisions_zone, on.timeZone))
+    on.waitsFor?.let {
+        Text(stringResource(R.string.uia_watches_decisions_waits, stringResource(it.watchLabel())))
+    }
+}
+
+@Composable
+private fun quietWords(limits: Limits): String = stringResource(
+    R.string.uia_watches_decisions_quiet,
+    quietMinuteLabel(limits.quietFromMinute.toInt()), quietMinuteLabel(limits.quietUntilMinute.toInt()),
+)
+
+/** The reason is text of a model and only ever shown as text. */
+@Composable
+private fun DecisionView(row: DecisionRow) {
+    val kind = row.kind
+    val missing = row.missing
+    val reason = row.reason
+    Text(personalUiaTimestamp(row.at), style = MaterialTheme.typography.labelMedium)
+    // Without a kind the outcome of the request is still open.
+    if (kind != null) {
+        Text(stringResource(kind.watchLabel()))
+        Text(when {
+            missing != null -> stringResource(missing.watchLabel())
+            reason != null -> stringResource(R.string.uia_watches_decisions_reason, reason)
+            else -> stringResource(R.string.uia_watches_decisions_hidden)
+        })
+    }
+    Text(stringResource(R.string.uia_watches_decisions_outcome, stringResource(row.outcome.watchLabel())))
+}
+
+@Composable
+private fun LimitsEditor(draft: LimitsDraft, canPreview: Boolean, onPreview: (WatchesCommand) -> Unit) {
+    Text(stringResource(R.string.uia_watches_decisions_title), style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.uia_watches_decisions_draft))
+    Text(stringResource(R.string.uia_watches_decisions_per_day_label), style = MaterialTheme.typography.titleSmall)
+    Choices(draft.choices, draft.perDay, true, words = { it.toString() }) { draft.perDay = it }
+    ClockField(R.string.uia_watches_decisions_from, draft.from) { draft.from = it }
+    ClockField(R.string.uia_watches_decisions_until, draft.until) { draft.until = it }
+    Text(stringResource(R.string.uia_watches_decisions_effect))
+    val command = draft.command()
+    if (command == null) Text(stringResource(R.string.uia_watches_decisions_rule))
+    OutlinedButton(enabled = canPreview && command != null, onClick = { draft.command()?.let(onPreview) }) {
+        Text(stringResource(R.string.uia_watches_decisions_check))
+    }
+}
+
+@Composable
+private fun ClockField(@StringRes label: Int, value: String, onValue: (String) -> Unit) {
+    OutlinedTextField(
+        value = value, onValueChange = onValue, singleLine = true, label = { Text(stringResource(label)) },
+        isError = parseQuietMinute(value) == null, modifier = Modifier.fillMaxWidth(),
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+    )
+}
+
+/** Everything the owner confirms, from the answer of the core and not from the form. */
+@Composable
+private fun SwitchReview(review: Decisions.Review) {
+    val limits = review.limits
+    if (limits == null) {
+        Text(stringResource(R.string.uia_watches_decisions_turns_off))
+        return
+    }
+    Text(stringResource(R.string.uia_watches_decisions_turns_on), style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.uia_watches_decisions_per_day, limits.perDay.toString()))
+    Text(quietWords(limits))
+    // The core shows no such review without its time zone and model.
+    review.timeZone?.let { Text(stringResource(R.string.uia_watches_decisions_zone, it)) }
+    val model = stringResource(
+        R.string.uia_watches_decisions_model, review.provider.orEmpty(), review.model.orEmpty(),
+    )
+    Text(review.effort?.let { "$model · $it" } ?: model)
+    Text(stringResource(R.string.uia_watches_decisions_data))
+    Text(stringResource(R.string.uia_watches_decisions_lasting))
+    Text(stringResource(R.string.uia_watches_decisions_effect))
 }
 
 @Composable
@@ -789,4 +1074,46 @@ private fun GapReason.watchLabel() = when (this) {
     GapReason.CURSOR_LOST -> R.string.uia_watches_gap_lost
     GapReason.CURSOR_RESET -> R.string.uia_watches_gap_reset
     GapReason.SOURCE_UNAVAILABLE -> R.string.uia_watches_gap_unavailable
+}
+
+private fun DecisionsWait.watchLabel() = when (this) {
+    DecisionsWait.ANOTHER_DEVICE -> R.string.uia_watches_wait_another_device
+    DecisionsWait.OWNER_CHANGED -> R.string.uia_watches_wait_owner_changed
+    DecisionsWait.HOSTED_ELSEWHERE -> R.string.uia_watches_wait_hosted_elsewhere
+    DecisionsWait.PAUSED -> R.string.uia_watches_wait_paused
+    DecisionsWait.POLICY -> R.string.uia_watches_wait_policy
+    DecisionsWait.QUIET_HOURS -> R.string.uia_watches_wait_quiet
+    DecisionsWait.NEW_WORK_PAUSED -> R.string.uia_watches_wait_new_work
+    DecisionsWait.ACCESS -> R.string.uia_watches_wait_access
+    DecisionsWait.MODEL_CHANGED -> R.string.uia_watches_wait_model
+    DecisionsWait.DAILY_LIMIT -> R.string.uia_watches_wait_limit
+    DecisionsWait.UNKNOWN -> R.string.uia_watches_wait_unknown
+}
+
+private fun DecisionKind.watchLabel() = when (this) {
+    DecisionKind.OBSERVE -> R.string.uia_watches_decided_observe
+    DecisionKind.ANSWER -> R.string.uia_watches_decided_answer
+    DecisionKind.PLAN -> R.string.uia_watches_decided_plan
+    DecisionKind.DELEGATE -> R.string.uia_watches_decided_delegate
+    DecisionKind.ASK -> R.string.uia_watches_decided_ask
+    DecisionKind.WAIT -> R.string.uia_watches_decided_wait
+}
+
+private fun MissingAnswer.watchLabel() = when (this) {
+    MissingAnswer.NOT_SENT -> R.string.uia_watches_missing_not_sent
+    MissingAnswer.TIMEOUT -> R.string.uia_watches_missing_timeout
+    MissingAnswer.NO_ANSWER -> R.string.uia_watches_missing_no_answer
+    MissingAnswer.INVALID_ANSWER -> R.string.uia_watches_missing_invalid
+}
+
+private fun DecisionOutcome.watchLabel() = when (this) {
+    DecisionOutcome.ASKING -> R.string.uia_watches_outcome_asking
+    DecisionOutcome.INTERRUPTED -> R.string.uia_watches_outcome_interrupted
+    DecisionOutcome.PENDING -> R.string.uia_watches_outcome_pending
+    DecisionOutcome.NOTHING -> R.string.uia_watches_outcome_nothing
+    DecisionOutcome.ENTERED -> R.string.uia_watches_outcome_entered
+    DecisionOutcome.PROPOSED -> R.string.uia_watches_outcome_proposed
+    DecisionOutcome.LIST_FULL -> R.string.uia_watches_outcome_list_full
+    DecisionOutcome.DROPPED -> R.string.uia_watches_outcome_dropped
+    DecisionOutcome.NOT_DELIVERED -> R.string.uia_watches_outcome_not_delivered
 }

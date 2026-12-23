@@ -29,7 +29,9 @@
 //!    `Job` is the ID of a stored job. `Goal` is the goal ID of a driven goal.
 //!    `Work` is a handle of the work list, only of jobs and cycles. Schedules
 //!    and their runs already reach the inbox themselves. `Approvals` is the
-//!    work of this assistant which waits for a decision.
+//!    work of this assistant which waits for a decision. A session or project
+//!    with its own memory is no source: a new watch of it is `Protected` and
+//!    an existing one loses its access.
 //! 8. Events: `Waiting` needs an input or an approval. `Completed` means that
 //!    a job, goal or work was reported finished. For a session it only means
 //!    that it stopped working and is ready, never that its turn succeeded.
@@ -51,6 +53,20 @@
 //! 11. Inbox: one entry per event, also after a restart. Jobs, goals, work and
 //!     approvals share the entry of the work notice. Losing the source ends
 //!     the watch as `AccessLost` with one entry, which `events` does not count.
+//! 12. Decisions: the assistant may decide once per event of a watch. One
+//!     switch per assistant allows it, with a daily limit and a quiet window.
+//!     It needs the right of rule 1, as every change here, and it has no end:
+//!     it stays on until it is switched off. `Off` is allowed for the switch
+//!     of another device, and `On` takes that switch over. A switch from a
+//!     device decides only while that device keeps its right.
+//! 13. A `Review` of decisions is bound to the stored switch, the model, the
+//!     time zone and the limits, not to decisions made meanwhile. If one of
+//!     them changed it is a `Conflict`. Repeating an applied change answers
+//!     the same and changes nothing. `On` without a usable model is
+//!     `Protected`. The status is readable while the switch is off.
+//! 14. `AssistantWatchesResult::Decisions` answers only the action of the same
+//!     name, so a peer that never asked never receives it. An older host
+//!     refuses the action and nothing happens. No other result changed.
 
 use std::{
     collections::HashSet,
@@ -62,8 +78,8 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AssistantInstanceRef, DefinitionRef, UiaProtocolError,
-    notices::{cursor, label, page, reviewable, token, unique},
+    AssistantInstanceRef, AssistantModelChoice, DefinitionRef, UiaProtocolError,
+    notices::{cursor, label, page, reviewable, token, unique, zone},
     scope_id,
     work_list::work_handle,
     workbench::id_valid,
@@ -72,6 +88,11 @@ use super::{
 pub const ASSISTANT_WATCHES_PAGE: u8 = 16;
 pub const ASSISTANT_MAX_WATCHES: usize = 32;
 pub const ASSISTANT_WATCH_MIN_POLL_SECS: u32 = 60;
+/// Highest daily limit of the switch for decisions.
+pub const ASSISTANT_WATCH_DECISIONS_PER_DAY: u8 = 24;
+/// Decisions in one answer, the newest first.
+pub const ASSISTANT_WATCH_DECISIONS_SHOWN: usize = 16;
+const DAY_MINUTES: u16 = 24 * 60;
 const MAX_POLL_SECS: u32 = 86_400;
 const HORIZON_HOURS: i64 = 366 * 24;
 
@@ -336,6 +357,299 @@ impl AssistantWatchChange {
     }
 }
 
+/// Local minutes after midnight. The quiet window may span midnight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantWatchDecisionLimits {
+    pub per_day: u8,
+    pub quiet_from_minute: u16,
+    pub quiet_until_minute: u16,
+}
+
+impl AssistantWatchDecisionLimits {
+    /// Whether the limits fit the wire.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        (1..=ASSISTANT_WATCH_DECISIONS_PER_DAY).contains(&self.per_day)
+            && self.quiet_from_minute < DAY_MINUTES
+            && self.quiet_until_minute < DAY_MINUTES
+            && self.quiet_from_minute != self.quiet_until_minute
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantWatchDecisionsChange {
+    /// Stays on until it is switched off.
+    On {
+        limits: AssistantWatchDecisionLimits,
+    },
+    Off {},
+}
+
+impl AssistantWatchDecisionsChange {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::On { limits } => limits.valid(),
+            Self::Off {} => true,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantWatchDecisionsAction {
+    /// Also answered while the switch is off.
+    Status {},
+    Preview {
+        change: AssistantWatchDecisionsChange,
+    },
+    Apply {
+        change: AssistantWatchDecisionsChange,
+        review: String,
+        review_until: Timestamp,
+    },
+}
+
+impl AssistantWatchDecisionsAction {
+    fn valid(&self, shared: bool) -> bool {
+        match self {
+            Self::Status {} => true,
+            Self::Preview { change } => shared && change.valid(),
+            Self::Apply { change, review, .. } => shared && change.valid() && token(review),
+        }
+    }
+}
+
+/// Why the assistant decides nothing now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantWatchDecisionsWait {
+    /// Another device of the owner switched it on.
+    AnotherDevice,
+    /// The enrollment or the assistant changed since.
+    OwnerChanged,
+    HostedElsewhere,
+    Paused,
+    /// The background policy does not allow it.
+    Policy,
+    QuietHours,
+    NewWorkPaused,
+    /// The device lost its right.
+    Access,
+    ModelChanged,
+    DailyLimit,
+    /// The host cannot tell now.
+    Unknown,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantWatchDecisionsSwitch {
+    pub limits: AssistantWatchDecisionLimits,
+    pub time_zone: String,
+    pub since: Timestamp,
+    /// None is unknown, never zero. It may exceed a limit which was lowered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_today: Option<u8>,
+    /// None means that nothing holds a decision back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<AssistantWatchDecisionsWait>,
+}
+
+impl AssistantWatchDecisionsSwitch {
+    fn valid(&self, checked_at: Timestamp) -> bool {
+        self.limits.valid()
+            && zone(&self.time_zone)
+            && self.since <= checked_at
+            && self
+                .used_today
+                .is_none_or(|used| used <= ASSISTANT_WATCH_DECISIONS_PER_DAY)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantWatchDecisionKind {
+    Observe,
+    Answer,
+    Plan,
+    Delegate,
+    Ask,
+    Wait,
+}
+
+/// Why there was no usable answer. The decision then is to wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantWatchDecisionMissing {
+    NotSent,
+    Timeout,
+    NoAnswer,
+    InvalidAnswer,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantWatchDecisionOutcome {
+    /// The one request is running.
+    Asking,
+    /// The outcome of the request is unknown. It is never sent again.
+    Interrupted,
+    /// Decided, but what follows has not happened yet.
+    Pending,
+    /// Observe and wait: nothing follows.
+    Nothing,
+    /// The answer or question is in the inbox.
+    Entered,
+    /// Only a proposal, which the owner has to confirm.
+    Proposed,
+    /// There were too many open proposals.
+    ListFull,
+    /// The switch went off before anything followed.
+    Dropped,
+    NotDelivered,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantWatchDecisionRow {
+    /// ID of the watch, which may be gone.
+    pub watch: String,
+    pub at: Timestamp,
+    /// None exactly for `Asking` and `Interrupted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<AssistantWatchDecisionKind>,
+    /// One short untrusted line of the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<AssistantWatchDecisionMissing>,
+    pub outcome: AssistantWatchDecisionOutcome,
+    /// The next decision needs a new event of the same watch and comes no
+    /// earlier. None if this watch can give no further event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_not_before: Option<Timestamp>,
+}
+
+impl AssistantWatchDecisionRow {
+    fn valid(&self, checked_at: Timestamp) -> bool {
+        use AssistantWatchDecisionKind as K;
+        use AssistantWatchDecisionOutcome as O;
+        let decided = !matches!(self.outcome, O::Asking | O::Interrupted);
+        id_valid(&self.watch)
+            && self.at <= checked_at
+            && self.kind.is_some() == decided
+            && matches!(self.kind, Some(K::Observe | K::Wait)) == (self.outcome == O::Nothing)
+            && self
+                .reason
+                .as_deref()
+                .is_none_or(|text| decided && label(text))
+            && (self.missing.is_none() || self.kind == Some(K::Wait) && self.reason.is_none())
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantWatchDecisionsStatus {
+    /// None means off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<AssistantWatchDecisionsSwitch>,
+    /// Newest first, also while the switch is off.
+    pub recent: Vec<AssistantWatchDecisionRow>,
+}
+
+impl AssistantWatchDecisionsStatus {
+    fn valid(&self, checked_at: Timestamp) -> bool {
+        self.switch
+            .as_ref()
+            .is_none_or(|switch| switch.valid(checked_at))
+            && self.recent.len() <= ASSISTANT_WATCH_DECISIONS_SHOWN
+            && self.recent.iter().all(|row| row.valid(checked_at))
+    }
+
+    fn follows(&self, change: &AssistantWatchDecisionsChange) -> bool {
+        match (change, &self.switch) {
+            (AssistantWatchDecisionsChange::On { limits }, Some(switch)) => {
+                switch.limits == *limits
+                    && switch.waits_for != Some(AssistantWatchDecisionsWait::AnotherDevice)
+            }
+            (AssistantWatchDecisionsChange::Off {}, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// What the owner confirms besides the limits.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantWatchDecisionsTerms {
+    pub time_zone: String,
+    /// The model that receives the state of a watch and recent results.
+    pub model: AssistantModelChoice,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantWatchDecisionsResult {
+    Status {
+        status: AssistantWatchDecisionsStatus,
+    },
+    Review {
+        review: String,
+        review_until: Timestamp,
+        /// Present exactly for `On`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terms: Option<AssistantWatchDecisionsTerms>,
+    },
+    Applied {
+        status: AssistantWatchDecisionsStatus,
+    },
+    /// The switch or its terms changed in the meantime. Nothing was changed.
+    Conflict {},
+    Protected {},
+}
+
+impl AssistantWatchDecisionsResult {
+    fn answers(
+        &self,
+        action: &AssistantWatchDecisionsAction,
+        checked_at: Timestamp,
+        current: impl Fn(Timestamp) -> bool,
+    ) -> bool {
+        use AssistantWatchDecisionsAction as A;
+        match (action, self) {
+            (A::Status {}, Self::Status { status }) => status.valid(checked_at),
+            (
+                A::Preview { change },
+                Self::Review {
+                    review,
+                    review_until,
+                    terms,
+                },
+            ) => {
+                current(*review_until)
+                    && token(review)
+                    && terms.is_some() == matches!(change, AssistantWatchDecisionsChange::On { .. })
+                    && terms.as_ref().is_none_or(|terms| {
+                        zone(&terms.time_zone) && terms.model.validate().is_ok()
+                    })
+            }
+            (
+                A::Apply {
+                    change,
+                    review_until,
+                    ..
+                },
+                Self::Applied { status },
+            ) => current(*review_until) && status.valid(checked_at) && status.follows(change),
+            (A::Preview { .. } | A::Apply { .. }, Self::Conflict {} | Self::Protected {}) => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantWatchesAction {
@@ -352,12 +666,22 @@ pub enum AssistantWatchesAction {
         review: String,
         review_until: Timestamp,
     },
+    /// The switch for decisions after an event. An older host refuses it.
+    Decisions {
+        action: AssistantWatchDecisionsAction,
+    },
 }
 
 impl AssistantWatchesAction {
     #[must_use]
     pub fn writes(&self) -> bool {
-        matches!(self, Self::Apply { .. })
+        matches!(
+            self,
+            Self::Apply { .. }
+                | Self::Decisions {
+                    action: AssistantWatchDecisionsAction::Apply { .. }
+                }
+        )
     }
 }
 
@@ -368,8 +692,8 @@ pub struct AssistantWatchesRequest {
     pub definition: DefinitionRef,
     pub config_revision: NonZeroU64,
     pub grant_revision: NonZeroU64,
-    /// Obtain the local owner's sharing revision on the first page, then bind
-    /// it to each further page and change.
+    /// Obtain the local owner's sharing revision on the first page or status,
+    /// then bind it to each further page and change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sharing_revision: Option<NonZeroU64>,
     pub action: AssistantWatchesAction,
@@ -388,6 +712,7 @@ impl AssistantWatchesRequest {
             }
             Preview { change } => shared && change.valid(),
             Apply { change, review, .. } => shared && change.valid() && token(review),
+            Decisions { action } => action.valid(shared),
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -422,6 +747,10 @@ pub enum AssistantWatchesResult {
     /// The watch changed in the meantime. Nothing was changed.
     Conflict,
     Protected,
+    /// Only the answer to `AssistantWatchesAction::Decisions`.
+    Decisions {
+        result: Box<AssistantWatchDecisionsResult>,
+    },
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -520,6 +849,9 @@ impl AssistantWatchesReply {
                 matches!(change, C::Create { .. })
             }
             (A::Preview { .. } | A::Apply { .. }, R::Conflict | R::Protected) => true,
+            (A::Decisions { action }, R::Decisions { result }) => {
+                result.answers(action, self.checked_at, current)
+            }
             _ => false,
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
@@ -815,6 +1147,367 @@ mod tests {
                 total: Some(32),
             },
         )?;
+        answer.validate_for(&request)?;
+        fits(&answer)
+    }
+
+    const LIMITS: AssistantWatchDecisionLimits = AssistantWatchDecisionLimits {
+        per_day: 4,
+        quiet_from_minute: 22 * 60,
+        quiet_until_minute: 8 * 60,
+    };
+
+    fn ask(action: AssistantWatchDecisionsAction) -> TestResult<AssistantWatchesRequest> {
+        select(AssistantWatchesAction::Decisions { action })
+    }
+
+    fn told(
+        request: &AssistantWatchesRequest,
+        result: AssistantWatchDecisionsResult,
+    ) -> TestResult<AssistantWatchesReply> {
+        reply(
+            request,
+            AssistantWatchesResult::Decisions {
+                result: Box::new(result),
+            },
+        )
+    }
+
+    fn on(limits: AssistantWatchDecisionLimits) -> AssistantWatchDecisionsChange {
+        AssistantWatchDecisionsChange::On { limits }
+    }
+
+    fn switch(change: AssistantWatchDecisionsChange) -> TestResult<AssistantWatchesRequest> {
+        ask(AssistantWatchDecisionsAction::Apply {
+            change,
+            review: "cd".repeat(32),
+            review_until: at(150)?,
+        })
+    }
+
+    fn decision() -> TestResult<AssistantWatchDecisionRow> {
+        Ok(AssistantWatchDecisionRow {
+            watch: "build".into(),
+            at: at(90)?,
+            kind: Some(AssistantWatchDecisionKind::Answer),
+            reason: Some("The build failed.".into()),
+            missing: None,
+            outcome: AssistantWatchDecisionOutcome::Entered,
+            next_not_before: Some(at(990)?),
+        })
+    }
+
+    fn switched() -> TestResult<AssistantWatchDecisionsStatus> {
+        Ok(AssistantWatchDecisionsStatus {
+            switch: Some(AssistantWatchDecisionsSwitch {
+                limits: LIMITS,
+                time_zone: "Europe/Berlin".into(),
+                since: at(10)?,
+                used_today: Some(1),
+                waits_for: Some(AssistantWatchDecisionsWait::QuietHours),
+            }),
+            recent: vec![decision()?],
+        })
+    }
+
+    #[test]
+    fn the_status_of_decisions_is_exact_and_readable_while_off() -> TestResult {
+        let request = ask(AssistantWatchDecisionsAction::Status {})?;
+        assert!(!request.action.writes());
+        let told = |status| told(&request, AssistantWatchDecisionsResult::Status { status });
+        let answer = told(switched()?)?;
+        round(&request)?;
+        round(&answer)?;
+        strict(&request, &["", "/action", "/action/action"])?;
+        strict(
+            &answer,
+            &[
+                "",
+                "/result",
+                "/result/result",
+                "/result/result/status",
+                "/result/result/status/switch",
+                "/result/result/status/switch/limits",
+                "/result/result/status/recent/0",
+            ],
+        )?;
+        bindings(&answer, |value: Value| {
+            serde_json::from_value::<AssistantWatchesReply>(value)
+                .is_ok_and(|reply| reply.validate_for(&request).is_ok())
+        })?;
+
+        let mut off = switched()?;
+        off.switch = None;
+        let off = told(off)?;
+        off.validate_for(&request)?;
+        round(&off)?;
+        assert!(serde_json::to_value(&off)?["result"]["result"]["status"]["switch"].is_null());
+
+        // Unknown use stays absent and is not zero.
+        let mut unknown = switched()?;
+        let mut unused = unknown.clone();
+        if let (Some(left), Some(right)) = (&mut unknown.switch, &mut unused.switch) {
+            left.used_today = None;
+            right.used_today = Some(0);
+        }
+        assert!(unknown != unused);
+        let text = serde_json::to_string(&unknown)?;
+        assert!(!text.contains("used_today"));
+        assert!(serde_json::to_string(&unused)?.contains("\"used_today\":0"));
+        told(unknown)?.validate_for(&request)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_decision_names_its_kind_and_outcome_together() -> TestResult {
+        use AssistantWatchDecisionKind as K;
+        use AssistantWatchDecisionMissing as M;
+        use AssistantWatchDecisionOutcome as O;
+        let request = ask(AssistantWatchDecisionsAction::Status {})?;
+        for (kind, reason, missing, outcome, valid) in [
+            (None, None, None, O::Asking, true),
+            (None, None, None, O::Interrupted, true),
+            (None, None, None, O::Entered, false),
+            (None, Some("Why"), None, O::Asking, false),
+            (Some(K::Ask), None, None, O::Interrupted, false),
+            (Some(K::Plan), Some("Why"), None, O::Pending, true),
+            (Some(K::Plan), Some("Why"), None, O::Nothing, false),
+            (Some(K::Delegate), None, None, O::Proposed, true),
+            (Some(K::Observe), Some("Why"), None, O::Nothing, true),
+            (Some(K::Wait), Some("Why"), None, O::Dropped, false),
+            (Some(K::Wait), None, Some(M::Timeout), O::Nothing, true),
+            (
+                Some(K::Wait),
+                Some("Why"),
+                Some(M::Timeout),
+                O::Nothing,
+                false,
+            ),
+            (Some(K::Observe), None, Some(M::NoAnswer), O::Nothing, false),
+            (Some(K::Ask), Some("a\nb"), None, O::Entered, false),
+        ] {
+            let mut status = switched()?;
+            status.recent = vec![AssistantWatchDecisionRow {
+                kind,
+                reason: reason.map(str::to_owned),
+                missing,
+                outcome,
+                ..decision()?
+            }];
+            let answer = told(&request, AssistantWatchDecisionsResult::Status { status })?;
+            assert_eq!(answer.validate_for(&request).is_ok(), valid, "{outcome:?}");
+        }
+        let mut late = switched()?;
+        late.recent[0].at = at(101)?;
+        let mut long = switched()?;
+        long.recent = vec![decision()?; ASSISTANT_WATCH_DECISIONS_SHOWN + 1];
+        let mut future = switched()?;
+        let mut many = switched()?;
+        if let (Some(future), Some(many)) = (&mut future.switch, &mut many.switch) {
+            future.since = at(101)?;
+            many.used_today = Some(ASSISTANT_WATCH_DECISIONS_PER_DAY + 1);
+        }
+        for status in [late, long, future, many] {
+            let answer = told(&request, AssistantWatchDecisionsResult::Status { status })?;
+            assert!(answer.validate_for(&request).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decisions_never_meet_a_peer_that_did_not_ask() -> TestResult {
+        let page = select(list())?;
+        let status = ask(AssistantWatchDecisionsAction::Status {})?;
+        let preview = ask(AssistantWatchDecisionsAction::Preview { change: on(LIMITS) })?;
+        let answer = AssistantWatchDecisionsResult::Status {
+            status: switched()?,
+        };
+        assert!(told(&page, answer).is_ok_and(|reply| reply.validate_for(&page).is_err()));
+        let rows = || -> TestResult<AssistantWatchesResult> {
+            Ok(AssistantWatchesResult::Page {
+                rows: vec![row("build")?],
+                next: None,
+                total: Some(1),
+            })
+        };
+        assert!(reply(&status, rows()?)?.validate_for(&status).is_err());
+        for outer in [
+            AssistantWatchesResult::Conflict,
+            AssistantWatchesResult::Protected,
+            AssistantWatchesResult::LimitReached,
+        ] {
+            assert!(reply(&preview, outer)?.validate_for(&preview).is_err());
+        }
+        let refused = told(&status, AssistantWatchDecisionsResult::Conflict {})?;
+        assert!(refused.validate_for(&status).is_err());
+
+        // The answers which an older peer knows kept every key.
+        let keys = |value: &Value| -> TestResult<Vec<String>> {
+            let object = value.as_object().ok_or("object")?;
+            Ok(object.keys().cloned().collect())
+        };
+        let shown = serde_json::to_value(reply(&page, rows()?)?)?;
+        let mut found = keys(&shown["result"])?;
+        found.sort();
+        assert_eq!(found, ["kind", "rows", "total"]);
+        let mut found = keys(&shown["result"]["rows"][0])?;
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "events",
+                "expires_at",
+                "freshness",
+                "id",
+                "label",
+                "predicate",
+                "revision",
+                "source",
+                "status"
+            ]
+        );
+        let review = serde_json::to_value(AssistantWatchesResult::Review {
+            review: "cd".repeat(32),
+            review_until: at(150)?,
+            label: None,
+        })?;
+        let mut found = keys(&review)?;
+        found.sort();
+        assert_eq!(found, ["kind", "review", "review_until"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_switch_needs_bounded_limits_and_its_own_review() -> TestResult {
+        let daily = |per_day| AssistantWatchDecisionLimits { per_day, ..LIMITS };
+        for (limits, valid) in [
+            (daily(4), true),
+            (daily(0), false),
+            (daily(24), true),
+            (daily(25), false),
+            (
+                AssistantWatchDecisionLimits {
+                    quiet_until_minute: LIMITS.quiet_from_minute,
+                    ..LIMITS
+                },
+                false,
+            ),
+            (
+                AssistantWatchDecisionLimits {
+                    quiet_until_minute: 1440,
+                    ..LIMITS
+                },
+                false,
+            ),
+        ] {
+            let request = ask(AssistantWatchDecisionsAction::Preview { change: on(limits) })?;
+            assert_eq!(request.validate().is_ok(), valid);
+        }
+        let preview = ask(AssistantWatchDecisionsAction::Preview { change: on(LIMITS) })?;
+        for (mut request, valid) in [
+            (ask(AssistantWatchDecisionsAction::Status {})?, true),
+            (preview.clone(), false),
+            (switch(AssistantWatchDecisionsChange::Off {})?, false),
+        ] {
+            request.sharing_revision = None;
+            assert_eq!(request.validate().is_ok(), valid);
+        }
+
+        let off = ask(AssistantWatchDecisionsAction::Preview {
+            change: AssistantWatchDecisionsChange::Off {},
+        })?;
+        let terms = || AssistantWatchDecisionsTerms {
+            time_zone: "UTC".into(),
+            model: AssistantModelChoice {
+                provider: "provider".into(),
+                model: "model".into(),
+                effort: None,
+            },
+        };
+        for (request, until, terms, valid) in [
+            (&preview, 190, Some(terms()), true),
+            (&preview, 191, Some(terms()), false),
+            (&preview, 100, Some(terms()), false),
+            (&preview, 190, None, false),
+            (&off, 190, None, true),
+            (&off, 190, Some(terms()), false),
+        ] {
+            let answer = told(
+                request,
+                AssistantWatchDecisionsResult::Review {
+                    review: "cd".repeat(32),
+                    review_until: at(until)?,
+                    terms,
+                },
+            )?;
+            round(&answer)?;
+            assert_eq!(answer.validate_for(request).is_ok(), valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_applied_switch_matches_its_change() -> TestResult {
+        let applied = |status| AssistantWatchDecisionsResult::Applied { status };
+        let set = switch(on(LIMITS))?;
+        assert!(set.action.writes());
+        strict(
+            &set,
+            &[
+                "/action/action",
+                "/action/action/change",
+                "/action/action/change/limits",
+            ],
+        )?;
+        let mut answer = told(&set, applied(switched()?))?;
+        answer.validate_for(&set)?;
+        answer.writable = false;
+        assert!(answer.validate_for(&set).is_err());
+
+        let mut off = switched()?;
+        off.switch = None;
+        let unset = switch(AssistantWatchDecisionsChange::Off {})?;
+        for (request, status) in [(&set, off.clone()), (&unset, switched()?)] {
+            let answer = told(request, applied(status))?;
+            assert!(answer.validate_for(request).is_err());
+        }
+        let mut other = switched()?;
+        let mut foreign = switched()?;
+        if let (Some(other), Some(foreign)) = (&mut other.switch, &mut foreign.switch) {
+            other.limits.per_day = 5;
+            foreign.waits_for = Some(AssistantWatchDecisionsWait::AnotherDevice);
+        }
+        for wrong in [other, foreign] {
+            assert!(told(&set, applied(wrong))?.validate_for(&set).is_err());
+        }
+
+        told(&unset, applied(off))?.validate_for(&unset)?;
+        for refusal in [
+            AssistantWatchDecisionsResult::Conflict {},
+            AssistantWatchDecisionsResult::Protected {},
+        ] {
+            told(&unset, refusal)?.validate_for(&unset)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_status_of_decisions_fits_one_message() -> TestResult {
+        let action = AssistantWatchesAction::Decisions {
+            action: AssistantWatchDecisionsAction::Status {},
+        };
+        let request: AssistantWatchesRequest =
+            serde_json::from_value(wide(request(Some(7), &action)))?;
+        let mut status = switched()?;
+        status.recent = vec![
+            AssistantWatchDecisionRow {
+                watch: "w".repeat(80),
+                reason: Some("\"".repeat(256)),
+                ..decision()?
+            };
+            ASSISTANT_WATCH_DECISIONS_SHOWN
+        ];
+        let answer = told(&request, AssistantWatchDecisionsResult::Status { status })?;
         answer.validate_for(&request)?;
         fits(&answer)
     }

@@ -40,6 +40,7 @@ pub(super) fn install(mount: &Mount<'_>) -> Result<(), HostError> {
         mount.remote_dir,
         mount.remote,
         mount.profile_name,
+        Arc::clone(mount.catalog),
         JobStore::new(mount.profile),
         instances.into_iter(),
     )

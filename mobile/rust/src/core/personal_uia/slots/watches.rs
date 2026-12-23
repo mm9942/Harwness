@@ -12,10 +12,15 @@ use {
     super::super::{PersonalUiaReader, valid_interval},
     harw_protocol::uia::{
         ASSISTANT_WATCHES_PAGE, AssistantCapability, AssistantPermissionsRequest,
-        AssistantWatchChange, AssistantWatchEvent, AssistantWatchField, AssistantWatchFreshness,
-        AssistantWatchGap, AssistantWatchGapReason, AssistantWatchPredicate, AssistantWatchRow,
-        AssistantWatchSource, AssistantWatchStatus, AssistantWatchesAction, AssistantWatchesReply,
-        AssistantWatchesRequest, AssistantWatchesResult,
+        AssistantWatchChange, AssistantWatchDecisionKind, AssistantWatchDecisionLimits,
+        AssistantWatchDecisionMissing, AssistantWatchDecisionOutcome, AssistantWatchDecisionRow,
+        AssistantWatchDecisionsAction, AssistantWatchDecisionsChange,
+        AssistantWatchDecisionsResult, AssistantWatchDecisionsStatus,
+        AssistantWatchDecisionsSwitch, AssistantWatchDecisionsWait, AssistantWatchEvent,
+        AssistantWatchField, AssistantWatchFreshness, AssistantWatchGap, AssistantWatchGapReason,
+        AssistantWatchPredicate, AssistantWatchRow, AssistantWatchSource, AssistantWatchStatus,
+        AssistantWatchesAction, AssistantWatchesReply, AssistantWatchesRequest,
+        AssistantWatchesResult,
     },
     harw_types::{NodeId, SessionId, WorkId},
     jiff::{SignedDuration, Timestamp},
@@ -178,6 +183,120 @@ pub enum MobileWatchChange {
     },
 }
 
+/// Local minutes after midnight. The quiet time may span midnight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileWatchDecisionLimits {
+    pub per_day: u8,
+    pub quiet_from_minute: u16,
+    pub quiet_until_minute: u16,
+}
+
+/// Why the assistant decides nothing now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileWatchDecisionsWait {
+    /// Another device of the owner switched it on.
+    AnotherDevice,
+    /// This device or the assistant was set up again.
+    OwnerChanged,
+    HostedElsewhere,
+    Paused,
+    Policy,
+    QuietHours,
+    NewWorkPaused,
+    /// The release for the watches is missing.
+    Access,
+    ModelChanged,
+    DailyLimit,
+    /// The host cannot tell now.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileWatchDecisionKind {
+    Observe,
+    Answer,
+    Plan,
+    Delegate,
+    Ask,
+    Wait,
+}
+
+/// Why there was no usable answer of the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileWatchDecisionMissing {
+    NotSent,
+    Timeout,
+    NoAnswer,
+    InvalidAnswer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileWatchDecisionOutcome {
+    Asking,
+    /// Unknown. The request is never sent again.
+    Interrupted,
+    Pending,
+    Nothing,
+    /// The answer or question is in the inbox.
+    Entered,
+    /// Only a proposal, which the owner has to confirm.
+    Proposed,
+    ListFull,
+    /// The switch went off before anything followed.
+    Dropped,
+    NotDelivered,
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileWatchDecisionsSwitch {
+    pub limits: MobileWatchDecisionLimits,
+    pub time_zone: String,
+    /// None is unknown, never zero. It may exceed a lowered limit.
+    pub used_today: Option<u8>,
+    /// None means that nothing holds a decision back.
+    pub waits_for: Option<MobileWatchDecisionsWait>,
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileWatchDecisionRow {
+    pub at: String,
+    /// None while the outcome of the request is open.
+    pub kind: Option<MobileWatchDecisionKind>,
+    /// Untrusted text of a model.
+    pub reason: Option<String>,
+    pub missing: Option<MobileWatchDecisionMissing>,
+    pub outcome: MobileWatchDecisionOutcome,
+}
+
+/// The decisions of the assistant after an event of a watch.
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileWatchDecisions {
+    Status {
+        /// None means off.
+        switch: Option<MobileWatchDecisionsSwitch>,
+        /// Newest first, also while the switch is off.
+        recent: Vec<MobileWatchDecisionRow>,
+        /// False if this device may only read them.
+        writable: bool,
+    },
+    Review {
+        /// None switches them off. Then the other fields are absent, too.
+        limits: Option<MobileWatchDecisionLimits>,
+        time_zone: Option<String>,
+        provider: Option<String>,
+        model: Option<String>,
+        /// Absent if the model has no effort to choose.
+        effort: Option<String>,
+    },
+    Applied {
+        switch: Option<MobileWatchDecisionsSwitch>,
+        recent: Vec<MobileWatchDecisionRow>,
+    },
+    /// The switch or its terms changed in the meantime. Nothing was changed.
+    Conflict,
+    Protected,
+}
+
 /// Every position refers to the page of the passed review.
 #[derive(Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileWatchesCommand {
@@ -196,6 +315,14 @@ pub enum MobileWatchesCommand {
     },
     /// Sends exactly the previewed change once.
     Confirm,
+    /// Reads the decisions beside a listed page and leaves its review as it
+    /// is.
+    Decisions,
+    /// Previews the switch of the decisions or its new limits.
+    SwitchDecisionsOn {
+        limits: MobileWatchDecisionLimits,
+    },
+    SwitchDecisionsOff,
 }
 
 #[derive(Clone, PartialEq, Eq, uniffi::Enum)]
@@ -239,12 +366,17 @@ pub struct MobileWatchesPage {
     pub result: Option<MobileWatchesResult>,
     /// Absent if nothing can follow, for example after a final result.
     pub review: Option<Arc<MobileWatchesReview>>,
+    /// Only the answer to a command about the decisions. Then `result` is
+    /// absent.
+    #[uniffi(default = None)]
+    pub decisions: Option<MobileWatchDecisions>,
 }
 
 #[uniffi::export]
 impl MobilePersonalUiaVisit {
-    /// Only `Load` starts without a review. Any other command consumes the
-    /// review of the page before, even if it fails.
+    /// `Load` starts without a review. `Decisions` reads beside the listed page
+    /// of a review without using it up, or starts without one. Any other
+    /// command consumes the review of the page before, even if it fails.
     pub async fn watches(
         &self,
         command: MobileWatchesCommand,
@@ -265,6 +397,7 @@ impl MobilePersonalUiaVisit {
             valid_for_millis: 0,
             result: None,
             review: None,
+            decisions: None,
         }
     }
 }
@@ -275,6 +408,27 @@ struct Authority {
     sharing: NonZeroU64,
     until: Instant,
     state: Bound,
+}
+
+#[cfg(feature = "onion")]
+impl MobileWatchesReview {
+    /// Single use.
+    fn take(&self, now: Instant) -> Option<Authority> {
+        self.page
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .filter(|saved| now < saved.until)
+    }
+
+    /// Grant, release and end of a listed page for one more read. Its own next
+    /// step stays possible.
+    fn beside(&self, now: Instant) -> Option<(NonZeroU64, NonZeroU64, Instant)> {
+        let slot = self.page.lock().ok()?;
+        slot.as_ref()
+            .filter(|saved| now < saved.until && matches!(saved.state, Bound::Listed { .. }))
+            .map(|saved| (saved.grant, saved.sharing, saved.until))
+    }
 }
 
 /// What the next command can refer to.
@@ -291,11 +445,22 @@ enum Bound {
         review: String,
         review_until: Timestamp,
     },
+    /// The shown decisions, which this device may switch.
+    Deciding,
+    Switching {
+        change: AssistantWatchDecisionsChange,
+        review: String,
+        review_until: Timestamp,
+    },
 }
 
-/// A previewed change and what the app shows of it.
+/// A previewed change.
 #[cfg(feature = "onion")]
-type Previewed = (AssistantWatchChange, MobileWatchChange);
+enum Previewed {
+    /// Also what the app shows of it.
+    Watch(Box<(AssistantWatchChange, MobileWatchChange)>),
+    Decisions(AssistantWatchDecisionsChange),
+}
 
 #[cfg(feature = "onion")]
 impl Bound {
@@ -372,6 +537,30 @@ impl Bound {
                 },
                 None,
             )),
+            (Self::Deciding, MobileWatchesCommand::SwitchDecisionsOn { limits }) => {
+                let limits = limits.into();
+                switching(AssistantWatchDecisionsChange::On { limits })
+            }
+            (Self::Deciding, MobileWatchesCommand::SwitchDecisionsOff) => {
+                switching(AssistantWatchDecisionsChange::Off {})
+            }
+            (
+                Self::Switching {
+                    change,
+                    review,
+                    review_until,
+                },
+                MobileWatchesCommand::Confirm,
+            ) => Ok((
+                AssistantWatchesAction::Decisions {
+                    action: AssistantWatchDecisionsAction::Apply {
+                        change,
+                        review,
+                        review_until,
+                    },
+                },
+                None,
+            )),
             _ => Err(Status::RefreshRequired),
         }
     }
@@ -394,8 +583,32 @@ fn previewing(
         AssistantWatchesAction::Preview {
             change: change.clone(),
         },
-        Some((change, shown)),
+        Some(Previewed::Watch(Box::new((change, shown)))),
     )
+}
+
+/// Asks the host what this switch means. Limits it cannot accept stay here.
+#[cfg(feature = "onion")]
+fn switching(
+    change: AssistantWatchDecisionsChange,
+) -> Result<(AssistantWatchesAction, Option<Previewed>), Status> {
+    if !change.valid() {
+        return Err(Status::Denied);
+    }
+    let action = AssistantWatchDecisionsAction::Preview {
+        change: change.clone(),
+    };
+    Ok((
+        AssistantWatchesAction::Decisions { action },
+        Some(Previewed::Decisions(change)),
+    ))
+}
+
+#[cfg(feature = "onion")]
+fn decisions() -> AssistantWatchesAction {
+    AssistantWatchesAction::Decisions {
+        action: AssistantWatchDecisionsAction::Status {},
+    }
 }
 
 /// Whole seconds from the time of the host, never from the clock of the phone.
@@ -439,7 +652,10 @@ fn project(
             review_until,
             label,
         } => {
-            let (change, shown) = previewed.ok_or(Status::Unavailable)?;
+            let Some(Previewed::Watch(previewed)) = previewed else {
+                return Err(Status::Unavailable);
+            };
+            let (change, shown) = *previewed;
             (
                 MobileWatchesResult::Review {
                     change: shown,
@@ -462,6 +678,93 @@ fn project(
         AssistantWatchesResult::LimitReached => (MobileWatchesResult::LimitReached, None, expires),
         AssistantWatchesResult::Conflict => (MobileWatchesResult::Conflict, None, expires),
         AssistantWatchesResult::Protected => (MobileWatchesResult::Protected, None, expires),
+        // It has its own projection.
+        AssistantWatchesResult::Decisions { .. } => return Err(Status::Unavailable),
+    })
+}
+
+/// The same for an answer about the decisions.
+#[cfg(feature = "onion")]
+fn project_decisions(
+    result: AssistantWatchDecisionsResult,
+    expires: Timestamp,
+    writable: bool,
+    previewed: Option<Previewed>,
+) -> Result<(MobileWatchDecisions, Option<Bound>, Timestamp), Status> {
+    let shown = |status: AssistantWatchDecisionsStatus| {
+        (
+            status.switch.map(MobileWatchDecisionsSwitch::from),
+            status
+                .recent
+                .into_iter()
+                .map(MobileWatchDecisionRow::from)
+                .collect::<Vec<_>>(),
+        )
+    };
+    Ok(match result {
+        AssistantWatchDecisionsResult::Status { status } => {
+            let (switch, recent) = shown(status);
+            (
+                MobileWatchDecisions::Status {
+                    switch,
+                    recent,
+                    writable,
+                },
+                writable.then_some(Bound::Deciding),
+                expires,
+            )
+        }
+        AssistantWatchDecisionsResult::Review {
+            review,
+            review_until,
+            terms,
+        } => {
+            let Some(Previewed::Decisions(change)) = previewed else {
+                return Err(Status::Unavailable);
+            };
+            let limits = match &change {
+                AssistantWatchDecisionsChange::On { limits } => Some((*limits).into()),
+                AssistantWatchDecisionsChange::Off {} => None,
+            };
+            // Without its terms nobody can judge what is switched on.
+            if limits.is_some() != terms.is_some() {
+                return Err(Status::Unavailable);
+            }
+            let (time_zone, model) = terms.map(|terms| (terms.time_zone, terms.model)).unzip();
+            let (provider, model, effort) = match model {
+                Some(choice) => (Some(choice.provider), Some(choice.model), choice.effort),
+                None => (None, None, None),
+            };
+            (
+                MobileWatchDecisions::Review {
+                    limits,
+                    time_zone,
+                    provider,
+                    model,
+                    effort,
+                },
+                Some(Bound::Switching {
+                    change,
+                    review,
+                    review_until,
+                }),
+                expires.min(review_until),
+            )
+        }
+        AssistantWatchDecisionsResult::Applied { status } => {
+            let (switch, recent) = shown(status);
+            (
+                MobileWatchDecisions::Applied { switch, recent },
+                None,
+                expires,
+            )
+        }
+        AssistantWatchDecisionsResult::Conflict {} => {
+            (MobileWatchDecisions::Conflict, None, expires)
+        }
+        AssistantWatchDecisionsResult::Protected {} => {
+            (MobileWatchDecisions::Protected, None, expires)
+        }
     })
 }
 
@@ -490,7 +793,11 @@ impl MobilePersonalUiaVisit {
             return Err(Status::RefreshRequired);
         }
         let (grant_revision, sharing_revision, until, action, previewed) = match reviewed {
-            None if command == MobileWatchesCommand::Load => {
+            None if matches!(
+                command,
+                MobileWatchesCommand::Load | MobileWatchesCommand::Decisions
+            ) =>
+            {
                 let permissions = self
                     .exchange_permissions(
                         AssistantPermissionsRequest {
@@ -507,19 +814,25 @@ impl MobilePersonalUiaVisit {
                     permissions.grant_revision,
                     None,
                     started + Duration::from_millis(budget),
-                    list(None),
+                    if command == MobileWatchesCommand::Load {
+                        list(None)
+                    } else {
+                        decisions()
+                    },
                     None,
                 )
             }
+            Some(review)
+                if review.reader.ptr_eq(&Arc::downgrade(&self.reader))
+                    && command == MobileWatchesCommand::Decisions =>
+            {
+                let (grant, sharing, until) =
+                    review.beside(started).ok_or(Status::RefreshRequired)?;
+                (grant, Some(sharing), until, decisions(), None)
+            }
             Some(review) if review.reader.ptr_eq(&Arc::downgrade(&self.reader)) => {
                 // Single use. Taken before any suspension.
-                let saved = review
-                    .page
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take())
-                    .filter(|saved| started < saved.until)
-                    .ok_or(Status::RefreshRequired)?;
+                let saved = review.take(started).ok_or(Status::RefreshRequired)?;
                 let (action, previewed) = saved.state.action(command)?;
                 (
                     saved.grant,
@@ -553,8 +866,18 @@ impl MobilePersonalUiaVisit {
             .exchange_watches(request, (writing, Some(until)))
             .await
             .map_err(|status| refused(status, writing, sharing_revision.is_some()))?;
-        let (result, next, expires) =
-            project(result, (checked_at, expires_at), writable, previewed)?;
+        let (result, decisions, next, expires) = match result {
+            AssistantWatchesResult::Decisions { result } => {
+                let (shown, next, expires) =
+                    project_decisions(*result, expires_at, writable, previewed)?;
+                (None, Some(shown), next, expires)
+            }
+            result => {
+                let (shown, next, expires) =
+                    project(result, (checked_at, expires_at), writable, previewed)?;
+                (Some(shown), None, next, expires)
+            }
+        };
         let valid_for_millis = valid_interval(checked_at, expires).min(LEASE_MILLIS);
         let until = started + Duration::from_millis(valid_for_millis);
         if Instant::now() >= until || !self.reader.current() {
@@ -578,8 +901,9 @@ impl MobilePersonalUiaVisit {
         Ok(MobileWatchesPage {
             status: Status::Ready,
             valid_for_millis,
-            result: Some(result),
+            result,
             review,
+            decisions,
         })
     }
 }
@@ -687,6 +1011,103 @@ same_variants!(
 );
 #[cfg(feature = "onion")]
 same_variants!(AssistantWatchField, MobileWatchField, State, Title);
+#[cfg(feature = "onion")]
+same_variants!(
+    AssistantWatchDecisionsWait,
+    MobileWatchDecisionsWait,
+    AnotherDevice,
+    OwnerChanged,
+    HostedElsewhere,
+    Paused,
+    Policy,
+    QuietHours,
+    NewWorkPaused,
+    Access,
+    ModelChanged,
+    DailyLimit,
+    Unknown
+);
+#[cfg(feature = "onion")]
+same_variants!(
+    AssistantWatchDecisionKind,
+    MobileWatchDecisionKind,
+    Observe,
+    Answer,
+    Plan,
+    Delegate,
+    Ask,
+    Wait
+);
+#[cfg(feature = "onion")]
+same_variants!(
+    AssistantWatchDecisionMissing,
+    MobileWatchDecisionMissing,
+    NotSent,
+    Timeout,
+    NoAnswer,
+    InvalidAnswer
+);
+#[cfg(feature = "onion")]
+same_variants!(
+    AssistantWatchDecisionOutcome,
+    MobileWatchDecisionOutcome,
+    Asking,
+    Interrupted,
+    Pending,
+    Nothing,
+    Entered,
+    Proposed,
+    ListFull,
+    Dropped,
+    NotDelivered
+);
+
+#[cfg(feature = "onion")]
+impl From<AssistantWatchDecisionLimits> for MobileWatchDecisionLimits {
+    fn from(item: AssistantWatchDecisionLimits) -> Self {
+        Self {
+            per_day: item.per_day,
+            quiet_from_minute: item.quiet_from_minute,
+            quiet_until_minute: item.quiet_until_minute,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<MobileWatchDecisionLimits> for AssistantWatchDecisionLimits {
+    fn from(item: MobileWatchDecisionLimits) -> Self {
+        Self {
+            per_day: item.per_day,
+            quiet_from_minute: item.quiet_from_minute,
+            quiet_until_minute: item.quiet_until_minute,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantWatchDecisionsSwitch> for MobileWatchDecisionsSwitch {
+    fn from(item: AssistantWatchDecisionsSwitch) -> Self {
+        Self {
+            limits: item.limits.into(),
+            time_zone: item.time_zone,
+            used_today: item.used_today,
+            waits_for: item.waits_for.map(Into::into),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantWatchDecisionRow> for MobileWatchDecisionRow {
+    fn from(item: AssistantWatchDecisionRow) -> Self {
+        Self {
+            at: item.at.to_string(),
+            kind: item.kind.map(Into::into),
+            reason: item.reason,
+            missing: item.missing.map(Into::into),
+            outcome: item.outcome.into(),
+        }
+    }
+}
 
 #[cfg(feature = "onion")]
 impl From<AssistantWatchPredicate> for MobileWatchPredicate {
@@ -947,8 +1368,7 @@ mod tests {
             label: None,
         };
         let span = (Timestamp::UNIX_EPOCH, Timestamp::MAX);
-        let (shown, next, until) =
-            project(review.clone(), span, true, previewed).map_err(text)?;
+        let (shown, next, until) = project(review.clone(), span, true, previewed).map_err(text)?;
         assert_eq!(until, Timestamp::UNIX_EPOCH);
         assert!(matches!(
             shown,
@@ -1022,5 +1442,291 @@ mod tests {
         );
         assert_eq!(refused(Status::Revoked, false, false), Status::Unavailable);
         assert_eq!(refused(Status::Denied, false, true), Status::Denied);
+    }
+
+    const LIMITS: MobileWatchDecisionLimits = MobileWatchDecisionLimits {
+        per_day: 4,
+        quiet_from_minute: 1320,
+        quiet_until_minute: 480,
+    };
+
+    fn status(switched: bool) -> AssistantWatchDecisionsStatus {
+        AssistantWatchDecisionsStatus {
+            switch: switched.then(|| AssistantWatchDecisionsSwitch {
+                limits: LIMITS.into(),
+                time_zone: "Europe/Berlin".into(),
+                since: Timestamp::UNIX_EPOCH,
+                used_today: None,
+                waits_for: Some(AssistantWatchDecisionsWait::AnotherDevice),
+            }),
+            recent: vec![AssistantWatchDecisionRow {
+                watch: "private-watch".into(),
+                at: Timestamp::UNIX_EPOCH,
+                kind: None,
+                reason: None,
+                missing: None,
+                outcome: AssistantWatchDecisionOutcome::Interrupted,
+                next_not_before: None,
+            }],
+        }
+    }
+
+    fn reviewing(switched: bool) -> Result<AssistantWatchDecisionsResult, serde_json::Error> {
+        let mut result = serde_json::json!({
+            "kind": "review", "review": "token", "review_until": Timestamp::UNIX_EPOCH,
+        });
+        if switched {
+            result["terms"] = serde_json::json!({
+                "time_zone": "Europe/Berlin", "model": {"provider": "local", "model": "small"},
+            });
+        }
+        serde_json::from_value(result)
+    }
+
+    #[test]
+    fn decisions_only_permit_a_reviewed_switch() {
+        let on = |limits| MobileWatchesCommand::SwitchDecisionsOn { limits };
+        assert!(matches!(
+            Bound::Deciding.action(on(LIMITS)),
+            Ok((
+                AssistantWatchesAction::Decisions {
+                    action: AssistantWatchDecisionsAction::Preview {
+                        change: AssistantWatchDecisionsChange::On { limits },
+                    },
+                },
+                Some(Previewed::Decisions(_)),
+            )) if MobileWatchDecisionLimits::from(limits) == LIMITS
+        ));
+        assert!(matches!(
+            Bound::Deciding.action(MobileWatchesCommand::SwitchDecisionsOff),
+            Ok((AssistantWatchesAction::Decisions { .. }, Some(_)))
+        ));
+        for wrong in [
+            MobileWatchDecisionLimits {
+                per_day: 0,
+                ..LIMITS
+            },
+            MobileWatchDecisionLimits {
+                per_day: 25,
+                ..LIMITS
+            },
+            MobileWatchDecisionLimits {
+                quiet_from_minute: 480,
+                ..LIMITS
+            },
+            MobileWatchDecisionLimits {
+                quiet_until_minute: 1440,
+                ..LIMITS
+            },
+        ] {
+            assert!(matches!(
+                Bound::Deciding.action(on(wrong)),
+                Err(Status::Denied)
+            ));
+        }
+        for command in [
+            MobileWatchesCommand::Load,
+            MobileWatchesCommand::Next,
+            MobileWatchesCommand::Remove { index: 0 },
+            MobileWatchesCommand::Confirm,
+            MobileWatchesCommand::Decisions,
+            create(DAY_SECONDS, None),
+        ] {
+            assert!(matches!(
+                Bound::Deciding.action(command),
+                Err(Status::RefreshRequired)
+            ));
+        }
+        let switching = || Bound::Switching {
+            change: AssistantWatchDecisionsChange::Off {},
+            review: "token".into(),
+            review_until: Timestamp::UNIX_EPOCH,
+        };
+        for command in [
+            MobileWatchesCommand::Next,
+            MobileWatchesCommand::Decisions,
+            MobileWatchesCommand::SwitchDecisionsOff,
+            on(LIMITS),
+        ] {
+            assert!(matches!(
+                switching().action(command),
+                Err(Status::RefreshRequired)
+            ));
+        }
+        for command in [on(LIMITS), MobileWatchesCommand::SwitchDecisionsOff] {
+            assert!(matches!(
+                listed(None, true).action(command),
+                Err(Status::RefreshRequired)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_confirmation_repeats_the_previewed_switch() -> TestResult {
+        for command in [
+            MobileWatchesCommand::SwitchDecisionsOn { limits: LIMITS },
+            MobileWatchesCommand::SwitchDecisionsOff,
+        ] {
+            let switched = command != MobileWatchesCommand::SwitchDecisionsOff;
+            let (action, previewed) = Bound::Deciding.action(command).map_err(text)?;
+            assert!(!action.writes());
+            let AssistantWatchesAction::Decisions {
+                action: AssistantWatchDecisionsAction::Preview { change },
+            } = action
+            else {
+                return Err("no preview".into());
+            };
+            let (shown, next, until) =
+                project_decisions(reviewing(switched)?, Timestamp::MAX, true, previewed)
+                    .map_err(text)?;
+            assert_eq!(until, Timestamp::UNIX_EPOCH);
+            let MobileWatchDecisions::Review {
+                limits,
+                time_zone,
+                provider,
+                model,
+                effort: None,
+            } = shown
+            else {
+                return Err("no review".into());
+            };
+            assert_eq!(limits, switched.then_some(LIMITS));
+            assert_eq!(time_zone.is_some(), switched);
+            assert_eq!((provider.is_some(), model.is_some()), (switched, switched));
+            let (action, previewed) = next
+                .ok_or("no review")?
+                .action(MobileWatchesCommand::Confirm)
+                .map_err(text)?;
+            assert!(action.writes() && previewed.is_none());
+            assert!(matches!(
+                action,
+                AssistantWatchesAction::Decisions {
+                    action: AssistantWatchDecisionsAction::Apply { change: sent, review, .. },
+                } if sent == change && review == "token"
+            ));
+            assert!(matches!(
+                project_decisions(reviewing(switched)?, Timestamp::MAX, true, None),
+                Err(Status::Unavailable)
+            ));
+        }
+        // A review of a watch never confirms a switch.
+        let (_, previewed) = listed(None, true)
+            .action(create(DAY_SECONDS, None))
+            .map_err(text)?;
+        assert!(project_decisions(reviewing(true)?, Timestamp::MAX, true, previewed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_only_status_binds_nothing_and_an_unknown_use_stays_unknown() -> TestResult {
+        for writable in [false, true] {
+            let result = AssistantWatchDecisionsResult::Status {
+                status: status(true),
+            };
+            let (shown, next, _) =
+                project_decisions(result, Timestamp::MAX, writable, None).map_err(text)?;
+            assert_eq!(matches!(next, Some(Bound::Deciding)), writable);
+            assert!(matches!(
+                shown,
+                MobileWatchDecisions::Status { switch: Some(switch), recent, writable: found }
+                    if found == writable
+                        && switch.used_today.is_none()
+                        && switch.waits_for == Some(MobileWatchDecisionsWait::AnotherDevice)
+                        && recent[0].kind.is_none()
+            ));
+        }
+        for result in [
+            AssistantWatchDecisionsResult::Applied {
+                status: status(false),
+            },
+            AssistantWatchDecisionsResult::Conflict {},
+            AssistantWatchDecisionsResult::Protected {},
+        ] {
+            let (_, next, _) =
+                project_decisions(result, Timestamp::MAX, true, None).map_err(text)?;
+            assert!(next.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reading_the_decisions_leaves_the_listed_page_usable() {
+        let now = Instant::now();
+        let review = |state| MobileWatchesReview {
+            reader: Weak::new(),
+            page: Mutex::new(Some(Authority {
+                grant: NonZeroU64::MIN,
+                sharing: NonZeroU64::MIN,
+                until: now + Duration::from_secs(1),
+                state,
+            })),
+        };
+        let page = review(listed(None, true));
+        for _ in 0..2 {
+            assert!(page.beside(now).is_some());
+        }
+        assert!(page.beside(now + Duration::from_secs(1)).is_none());
+        assert!(page.take(now).is_some_and(|saved| {
+            saved
+                .state
+                .action(MobileWatchesCommand::Remove { index: 0 })
+                .is_ok()
+        }));
+        assert!(page.beside(now).is_none() && page.take(now).is_none());
+        assert!(review(Bound::Deciding).beside(now).is_none());
+    }
+
+    #[test]
+    fn a_word_of_the_decisions_survives_both_directions() {
+        for item in [
+            MobileWatchDecisionsWait::AnotherDevice,
+            MobileWatchDecisionsWait::OwnerChanged,
+            MobileWatchDecisionsWait::HostedElsewhere,
+            MobileWatchDecisionsWait::Paused,
+            MobileWatchDecisionsWait::Policy,
+            MobileWatchDecisionsWait::QuietHours,
+            MobileWatchDecisionsWait::NewWorkPaused,
+            MobileWatchDecisionsWait::Access,
+            MobileWatchDecisionsWait::ModelChanged,
+            MobileWatchDecisionsWait::DailyLimit,
+            MobileWatchDecisionsWait::Unknown,
+        ] {
+            let wire = AssistantWatchDecisionsWait::from(item);
+            assert_eq!(MobileWatchDecisionsWait::from(wire), item);
+        }
+        for item in [
+            MobileWatchDecisionKind::Observe,
+            MobileWatchDecisionKind::Answer,
+            MobileWatchDecisionKind::Plan,
+            MobileWatchDecisionKind::Delegate,
+            MobileWatchDecisionKind::Ask,
+            MobileWatchDecisionKind::Wait,
+        ] {
+            let wire = AssistantWatchDecisionKind::from(item);
+            assert_eq!(MobileWatchDecisionKind::from(wire), item);
+        }
+        for item in [
+            MobileWatchDecisionMissing::NotSent,
+            MobileWatchDecisionMissing::Timeout,
+            MobileWatchDecisionMissing::NoAnswer,
+            MobileWatchDecisionMissing::InvalidAnswer,
+        ] {
+            let wire = AssistantWatchDecisionMissing::from(item);
+            assert_eq!(MobileWatchDecisionMissing::from(wire), item);
+        }
+        for item in [
+            MobileWatchDecisionOutcome::Asking,
+            MobileWatchDecisionOutcome::Interrupted,
+            MobileWatchDecisionOutcome::Pending,
+            MobileWatchDecisionOutcome::Nothing,
+            MobileWatchDecisionOutcome::Entered,
+            MobileWatchDecisionOutcome::Proposed,
+            MobileWatchDecisionOutcome::ListFull,
+            MobileWatchDecisionOutcome::Dropped,
+            MobileWatchDecisionOutcome::NotDelivered,
+        ] {
+            let wire = AssistantWatchDecisionOutcome::from(item);
+            assert_eq!(MobileWatchDecisionOutcome::from(wire), item);
+        }
     }
 }

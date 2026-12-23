@@ -21,7 +21,7 @@ use harw_fsutil::{
     ensure_private_regular, entry_type_at, open_beneath, same_file_at, write_atomic_at_checked,
 };
 use harw_ops::workbench::watch::MAX_WATCHES;
-use harw_protocol::uia::AssistantInstanceKey;
+use harw_protocol::uia::{ASSISTANT_WATCH_DECISIONS_PER_DAY, AssistantInstanceKey};
 use harw_session_host::HostError;
 use harw_types::{ContentDigest, DeviceId, WorkId};
 use jiff::{
@@ -43,7 +43,8 @@ const MAX_PLAINTEXT: usize = 512 * 1024;
 /// The sealed form writes each byte as a number.
 const MAX_CIPHERTEXT: u64 = 2 * 1024 * 1024 + 64 * 1024;
 pub(super) const MAX_ROWS: usize = 64;
-pub(super) const MAX_PER_DAY: u8 = 24;
+/// The same bound as on the wire.
+pub(super) const MAX_PER_DAY: u8 = ASSISTANT_WATCH_DECISIONS_PER_DAY;
 pub(super) const DEFAULT_PER_DAY: u8 = 4;
 /// Shortest distance between two decisions about the same watch.
 pub(super) const DISTANCE: SignedDuration = SignedDuration::from_mins(15);
@@ -76,6 +77,10 @@ pub(super) struct Approval {
     pub(super) quiet_until: Time,
     pub(super) per_day: u8,
     pub(super) at: Timestamp,
+    /// Switched on through a device grant. It decides only while that device
+    /// still holds the release for watches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) granted: bool,
 }
 
 impl Approval {
@@ -694,6 +699,7 @@ mod tests {
             quiet_until: Time::new(8, 0, 0, 0)?,
             per_day,
             at: at(0),
+            granted: false,
         })
     }
 
@@ -760,6 +766,19 @@ mod tests {
         fs::write(root.path().join(FILE), b"broken")?;
         assert!(read(&dir, &key).is_err());
         assert!(Writer::begin(&dir, &key)?.read().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_approval_from_before_device_grants_keeps_its_form() -> TestResult {
+        let mut approval = approval(4)?;
+        let stored = serde_json::to_value(&approval)?;
+        assert!(stored.get("granted").is_none());
+        assert!(serde_json::from_value::<Approval>(stored)? == approval);
+        approval.granted = true;
+        let stored = serde_json::to_value(&approval)?;
+        assert_eq!(stored["granted"], true);
+        assert!(serde_json::from_value::<Approval>(stored)?.granted);
         Ok(())
     }
 
