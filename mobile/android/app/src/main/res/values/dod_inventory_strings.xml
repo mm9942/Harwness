@@ -2,5 +2,7 @@
 <resources>
     <string name="dod_inventory_count">Expected sensor reports · %1$d of %2$d present</string>
     <string name="dod_inventory_missing">Missing report · %1$s</string>
-    <string name="session_query_upgrade">The Onion service for session lists is unavailable. Check your connection and whether the server supports isolated session queries.</string>
+    <string name="session_query_server_older">This server is older than the app and does not know this list yet. Run harw update on the server. The app itself is fine.</string>
+    <string name="session_query_unreachable">The server cannot be reached for this list right now. Check your internet connection and try again in a moment.</string>
+    <string name="session_query_unclear">This list could not be loaded over Onion. Possible reasons: the server cannot be reached right now, or it is older than the app and needs harw update.</string>
 </resources>

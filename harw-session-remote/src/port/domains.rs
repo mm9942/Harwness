@@ -207,9 +207,9 @@ impl RemotePort {
                 move |channel, scope, options, deadline, cancel| {
                     let visit = acquire(channel, scope.purpose(), options, deadline, cancel);
                     Box::pin(async move {
-                        visit.await.map_err(|_| {
-                            PortError::Transport("isolated service unavailable".into())
-                        })
+                        visit
+                            .await
+                            .map_err(|failure| crate::conn::isolated_service_error(&failure))
                     })
                 },
             ));

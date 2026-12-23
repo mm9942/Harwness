@@ -2,5 +2,7 @@
 <resources>
     <string name="dod_inventory_count">Erwartete Sensorberichte · %1$d von %2$d vorhanden</string>
     <string name="dod_inventory_missing">Fehlender Bericht · %1$s</string>
-    <string name="session_query_upgrade">Der Onion-Dienst für Sitzungslisten ist nicht erreichbar. Prüfe die Verbindung und ob der Server getrennte Sitzungsabfragen unterstützt.</string>
+    <string name="session_query_server_older">Dieser Server ist älter als die App und kennt diese Liste noch nicht. Führe auf dem Server harw update aus. Die App selbst ist in Ordnung.</string>
+    <string name="session_query_unreachable">Der Server ist für diese Liste gerade nicht erreichbar. Prüfe deine Internetverbindung und versuche es gleich noch einmal.</string>
+    <string name="session_query_unclear">Diese Liste konnte nicht über Onion geladen werden. Mögliche Gründe: Der Server ist gerade nicht erreichbar, oder er ist älter als die App und braucht harw update.</string>
 </resources>

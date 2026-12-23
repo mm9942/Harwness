@@ -51,8 +51,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import uniffi.harw_mobile_ffi.ConnectionRoute
+import uniffi.harw_mobile_ffi.MobileException
+import uniffi.harw_mobile_ffi.MobileListFailure
 import uniffi.harw_mobile_ffi.MobileSessionPage
 import uniffi.harw_mobile_ffi.MobileSessionRow
+import uniffi.harw_mobile_ffi.mobileListFailure
 
 internal const val SessionHomePageSize = 50
 private const val SessionHomeMaxRows = 500
@@ -293,14 +297,13 @@ internal fun SessionHomeScreen(
             }
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        val listNotice = error?.let { stringResource(it) }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(start = 14.dp, top = 5.dp, end = 14.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            error?.let { label -> item(key = "refresh-error") {
-                StatusMessage(stringResource(label), error = true)
-            } }
+            listNotice?.let { message -> item(key = "refresh-error") { StatusMessage(message, error = true) } }
             pinNotice?.let { note -> item(key = "pin-notice") { StatusMessage(note, error = true) } }
             if (legacy) item(key = "legacy-note") {
                 Text(stringResource(R.string.unified_home_warning), style = MaterialTheme.typography.bodySmall)
@@ -327,9 +330,10 @@ internal fun SessionHomeScreen(
                 item(key = "new-project") {
                     TextButton(enabled = state.online, onClick = projectLinks.create) { Text(stringResource(R.string.unified_home_new_project)) }
                 }
-                state.projectsError?.let { _ -> item(key = "project-error") {
-                    StatusMessage(stringResource(R.string.unified_home_project_error), error = true)
-                } }
+                // Both lists usually fail for the same reason; say it once.
+                state.projectsError?.takeUnless { it == listNotice }?.let { message ->
+                    item(key = "project-error") { StatusMessage(message, error = true) }
+                }
                 projectLinks.suggestion?.let { suggestion ->
                     item(key = "project-suggestion") {
                         Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -432,7 +436,21 @@ internal fun homeStateLabel(state: MobileSessionState): Int = when (state) {
     MobileSessionState.CLOSED -> R.string.unified_home_closed
 }
 
-internal fun sessionQueryNotice(route: uniffi.harw_mobile_ffi.ConnectionRoute?, error: Throwable): Int =
-    if (route == uniffi.harw_mobile_ffi.ConnectionRoute.ONION && error is uniffi.harw_mobile_ffi.MobileException.Transport) {
-        R.string.session_query_upgrade
-    } else R.string.unified_home_page_error
+/** What the Onion route knows about a list that did not arrive; null when the failure says nothing about the server. */
+internal fun onionListNotice(
+    route: ConnectionRoute?,
+    error: Throwable,
+    classify: (String) -> MobileListFailure = ::mobileListFailure,
+): Int? = when {
+    route != ConnectionRoute.ONION -> null
+    error is MobileException.Disconnected -> R.string.session_query_unreachable
+    error is MobileException.Transport -> when (classify(error.detail)) {
+        MobileListFailure.SERVER_OLDER -> R.string.session_query_server_older
+        MobileListFailure.UNREACHABLE -> R.string.session_query_unreachable
+        MobileListFailure.UNKNOWN -> R.string.session_query_unclear
+    }
+    else -> null
+}
+
+internal fun sessionQueryNotice(route: ConnectionRoute?, error: Throwable): Int =
+    onionListNotice(route, error) ?: R.string.unified_home_page_error

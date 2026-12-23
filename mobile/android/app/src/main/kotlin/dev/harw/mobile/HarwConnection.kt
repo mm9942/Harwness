@@ -2618,7 +2618,10 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == gate.generation) {
-                    change { it.copy(projectsError = labelledError(statusText(R.string.connection_status_label_load_projects), error)) }
+                    val notice = statusText(
+                        onionListNotice(state.value.activeRoute, error) ?: R.string.unified_home_project_error,
+                    )
+                    change { it.copy(projectsError = notice) }
                 }
             }
         }
@@ -2705,8 +2708,10 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == gate.generation) {
+                    val message = onionListNotice(state.value.activeRoute, error)?.let { statusText(it) }
+                        ?: error.displayMessage()
                     change {
-                        it.copy(projectView = it.projectView?.copy(loading = false, error = error.displayMessage()))
+                        it.copy(projectView = it.projectView?.copy(loading = false, error = message))
                     }
                 }
             }

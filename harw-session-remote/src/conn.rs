@@ -794,6 +794,25 @@ pub(crate) type PinnedDomains = Arc<
         + Sync,
 >;
 
+/// Why an isolated service did not open, as a fixed text without the source,
+/// which may name the endpoint. The phone matches these texts exactly
+/// (`mobile_list_failure`). Only a 404 of the verified server proves that it
+/// does not know the service.
+#[cfg(feature = "onion-files")]
+pub(crate) fn isolated_service_error(failure: &crate::ConnectFailure) -> PortError {
+    use crate::{ConnectFailureKind, ConnectStage};
+    let detail = match (failure.stage(), failure.kind()) {
+        (ConnectStage::Upgrade, ConnectFailureKind::UnsupportedRoute) => {
+            "isolated service not offered by this server"
+        }
+        (_, ConnectFailureKind::Unavailable | ConnectFailureKind::Timeout) => {
+            "isolated service unreachable"
+        }
+        _ => "isolated service unavailable",
+    };
+    PortError::Transport(detail.into())
+}
+
 /// An upgraded, hello-completed connection. Owned by [`crate::RemotePort`].
 pub struct RemoteConnection {
     // Set only by the authenticated, dedicated Client Onion upgrade.
@@ -864,7 +883,7 @@ impl RemoteConnection {
                 Box::pin(async move {
                     visit
                         .await
-                        .map_err(|_| PortError::Transport("isolated service unavailable".into()))
+                        .map_err(|failure| isolated_service_error(&failure))
                 })
             },
         ));
@@ -2079,6 +2098,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Literal texts on purpose: the phone matches them exactly.
+    #[cfg(feature = "onion-files")]
+    #[test]
+    fn only_an_upgrade_404_says_that_the_server_lacks_the_service() {
+        use crate::{ConnectFailure, ConnectFailureKind as Kind, ConnectStage as Stage};
+        let detail = |stage, kind| match isolated_service_error(&ConnectFailure::new(stage, kind)) {
+            PortError::Transport(detail) => detail,
+            other => other.to_string(),
+        };
+        assert_eq!(
+            detail(Stage::Upgrade, Kind::UnsupportedRoute),
+            "isolated service not offered by this server"
+        );
+        for (stage, kind) in [
+            (Stage::TorBootstrap, Kind::Timeout),
+            (Stage::Dial, Kind::Unavailable),
+            (Stage::Upgrade, Kind::Unavailable),
+        ] {
+            assert_eq!(detail(stage, kind), "isolated service unreachable");
+        }
+        for (stage, kind) in [
+            (Stage::Configuration, Kind::UnsupportedRoute),
+            (Stage::SessionHello, Kind::UnsupportedRoute),
+            (Stage::RolloverProbe, Kind::UnsupportedRoute),
+            (Stage::Upgrade, Kind::AuthorityDenied),
+            (Stage::Upgrade, Kind::PinMismatch),
+            (Stage::Upgrade, Kind::Protocol),
+            (Stage::Dial, Kind::Cancelled),
+        ] {
+            assert_eq!(detail(stage, kind), "isolated service unavailable");
+        }
+    }
 
     #[test]
     fn uia_models_opt_in_preserves_caps_and_does_not_request_global_stepup() {

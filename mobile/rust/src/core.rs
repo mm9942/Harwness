@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use harw_mobile_core::ApprovalRequestIdentity;
 use harw_node_transport::{LocalNode, NodeBody, empty_body};
+use harw_protocol::channel::DOMAIN_WIRE_MINOR;
 use harw_protocol::session_wire::{
     ApprovalRespondParams, ArchiveParams, AttachAck, AttachParams, ClientCaps, CreateInParams,
     CreateParams, Cursor, DEFAULT_TAIL_ITEMS, ForkFrom, FrameEnvelope, HolderInfo, HolderKind,
@@ -80,6 +81,12 @@ const MAX_HOLDERS: usize = 4096;
 const NO_PROJECTS_DETAIL: &str = "Server kennt keine Projekte";
 /// Label of the pseudo project that collects sessions without a project.
 const NO_PROJECT_LABEL: &str = "Ohne Projekt";
+/// Fixed details of `harw-session-remote` for a refused isolated service. Any
+/// other text says nothing certain about the server.
+const LIST_SERVICE_MISSING: &str = "isolated service not offered by this server";
+const LIST_SERVER_UNREACHABLE: &str = "isolated service unreachable";
+/// Same text for the shorter limit here and the one of `harw-session-remote`.
+const ISOLATED_DEADLINE: &str = "isolated request deadline exceeded";
 const MAX_SUBMISSION_BYTES: usize = 256 * 1024;
 const MAX_PROCESS_SUBMISSIONS: usize = 8192;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -134,6 +141,27 @@ pub enum MobileInterruptOutcome {
     NotActive,
     /// This host or this device cannot stop the turn.
     Refused,
+}
+
+/// What is known about a session or project list that did not arrive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileListFailure {
+    /// The verified server answered and does not know the list service.
+    ServerOlder,
+    /// No answer arrived: no Tor route, no connection or a timeout.
+    Unreachable,
+    /// Either is possible.
+    Unknown,
+}
+
+/// Classifies the detail of a transport error of a session or project list.
+#[uniffi::export]
+pub fn mobile_list_failure(detail: String) -> MobileListFailure {
+    match detail.as_str() {
+        LIST_SERVICE_MISSING => MobileListFailure::ServerOlder,
+        LIST_SERVER_UNREACHABLE | ISOLATED_DEADLINE => MobileListFailure::Unreachable,
+        _ => MobileListFailure::Unknown,
+    }
 }
 
 /// Single-use decision bound to the exact request and attachment displayed before authentication.
@@ -483,6 +511,25 @@ impl Link {
             .await
     }
 
+    /// `domain_request` for session and project lists. On an isolated route
+    /// the error keeps apart an older server and a lost connection.
+    async fn list_request<T>(
+        &self,
+        request: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<T, MobileError> {
+        let result = self.domain_request(request).await;
+        if self.backend.isolated_anchor().is_none() {
+            return result;
+        }
+        result.map_err(|error| {
+            list_error(
+                error,
+                self.backend.ack().wire_minor,
+                self.stop.is_cancelled(),
+            )
+        })
+    }
+
     /// SessionQuery, Attachments, Library and Job domains have independently
     /// retired sockets. Only a failure of the actual Session bearer can
     /// retire the Chat link. Direct and local hosts retain their old policy.
@@ -498,7 +545,7 @@ impl Link {
             biased;
             () = self.stop.cancelled() => return Err(MobileError::Disconnected),
             result = tokio::time::timeout(timeout, request) => result
-                .unwrap_or_else(|_| Err(PortError::Transport("isolated request deadline exceeded".into()))),
+                .unwrap_or_else(|_| Err(PortError::Transport(ISOLATED_DEADLINE.into()))),
         };
         if let Err(error) = anchor.check_session_link(SESSION_SILENCE) {
             self.fail(if anchor.peer_revoked() {
@@ -885,7 +932,7 @@ impl MobileCore {
         let link = self.shared.state().active()?;
         self.run(async move {
             Ok(link
-                .domain_request(link.backend.port().list())
+                .list_request(link.backend.port().list())
                 .await?
                 .into_iter()
                 .map(Into::into)
@@ -915,7 +962,7 @@ impl MobileCore {
         self.run(async move {
             if !link_supports_projects(&link) {
                 let sessions: Vec<MobileSession> = link
-                    .domain_request(link.backend.port().list())
+                    .list_request(link.backend.port().list())
                     .await?
                     .into_iter()
                     .map(Into::into)
@@ -923,7 +970,7 @@ impl MobileCore {
                 return Ok(legacy_project_page(&sessions));
             }
             let result = link
-                .domain_request(link.backend.port().projects(ProjectsParams {
+                .list_request(link.backend.port().projects(ProjectsParams {
                     query,
                     limit,
                     cursor,
@@ -997,7 +1044,7 @@ impl MobileCore {
             if !link_supports_projects(&link) {
                 let steer = link.backend.granted().steer;
                 let sessions: Vec<MobileSession> = link
-                    .domain_request(link.backend.port().list())
+                    .list_request(link.backend.port().list())
                     .await?
                     .into_iter()
                     .map(Into::into)
@@ -1005,7 +1052,7 @@ impl MobileCore {
                 return Ok(legacy_session_page(sessions, project_key.as_deref(), steer));
             }
             let result = link
-                .domain_request(link.backend.port().page(PageParams {
+                .list_request(link.backend.port().page(PageParams {
                     project_key,
                     query,
                     include_archived,
@@ -3945,6 +3992,19 @@ fn link_supports_projects(link: &Link) -> bool {
         .any(|feature| feature == features::PROJECTS)
 }
 
+/// Below the isolated services' schema the client refuses a list before any
+/// dial, so that refusal always means an older server.
+fn list_error(error: MobileError, wire_minor: u32, link_ended: bool) -> MobileError {
+    let detail = match &error {
+        MobileError::Denied { .. } if wire_minor < DOMAIN_WIRE_MINOR => LIST_SERVICE_MISSING,
+        MobileError::Transport { .. } if link_ended => LIST_SERVER_UNREACHABLE,
+        _ => return error,
+    };
+    MobileError::Transport {
+        detail: detail.into(),
+    }
+}
+
 fn remember_holder(state: &mut CoreState, id: SessionId, holder: Option<HolderInfo>) {
     if state.holders.len() >= MAX_HOLDERS && !state.holders.contains_key(&id) {
         state.holders.clear();
@@ -6721,6 +6781,96 @@ mod projects_tests {
                 .sessions
                 .is_empty()
         );
+    }
+
+    // Literal texts on purpose: they are the contract with harw-session-remote.
+    #[test]
+    fn list_failure_names_an_older_server_only_for_its_exact_answer() {
+        assert_eq!(
+            mobile_list_failure("isolated service not offered by this server".into()),
+            MobileListFailure::ServerOlder
+        );
+        for detail in [
+            "isolated service unreachable",
+            "isolated request deadline exceeded",
+        ] {
+            assert_eq!(
+                mobile_list_failure(detail.into()),
+                MobileListFailure::Unreachable,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "isolated service unavailable",
+            "",
+            "connection closed",
+            "isolated service not offered by this server: x",
+        ] {
+            assert_eq!(
+                mobile_list_failure(detail.into()),
+                MobileListFailure::Unknown,
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_error_translates_only_the_local_refusal_and_a_lost_link() {
+        let denied = || MobileError::Denied {
+            detail: "a current observation is required".into(),
+        };
+        let transport = |detail: &str| MobileError::Transport {
+            detail: detail.into(),
+        };
+        let class = |error: MobileError| match error {
+            MobileError::Transport { detail } => Some(mobile_list_failure(detail)),
+            _ => None,
+        };
+        let current = DOMAIN_WIRE_MINOR;
+
+        assert_eq!(
+            class(list_error(denied(), 4, false)),
+            Some(MobileListFailure::ServerOlder)
+        );
+        assert_eq!(
+            class(list_error(transport("connection closed"), current, true)),
+            Some(MobileListFailure::Unreachable)
+        );
+        assert_eq!(
+            class(list_error(
+                transport("isolated service not offered by this server"),
+                current,
+                false
+            )),
+            Some(MobileListFailure::ServerOlder)
+        );
+        assert!(matches!(
+            list_error(transport("isolated service unavailable"), current, false),
+            MobileError::Transport { detail } if detail == "isolated service unavailable"
+        ));
+        for ended in [false, true] {
+            assert!(matches!(
+                list_error(denied(), current, ended),
+                MobileError::Denied { detail } if detail == "a current observation is required"
+            ));
+            for minor in [4, current] {
+                assert!(matches!(
+                    list_error(MobileError::Revoked, minor, ended),
+                    MobileError::Revoked
+                ));
+                assert!(matches!(
+                    list_error(MobileError::Disconnected, minor, ended),
+                    MobileError::Disconnected
+                ));
+                let busy = MobileError::Busy {
+                    detail: "later".into(),
+                };
+                assert!(matches!(
+                    list_error(busy, minor, ended),
+                    MobileError::Busy { detail } if detail == "later"
+                ));
+            }
+        }
     }
 
     #[test]
