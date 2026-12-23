@@ -549,6 +549,8 @@ pub struct SessionIngress {
     shutdown: watch::Sender<bool>,
     task: JoinHandle<Result<(), DaemonError>>,
     socket: PathBuf,
+    /// The host behind the socket.
+    pub(crate) host: harw_session_host::SessionHost,
 }
 
 impl SessionIngress {
@@ -597,11 +599,12 @@ pub(crate) async fn start_shared(
         .map_err(|error| error.to_string())?
         .with_local_dod(local_dod);
     let (shutdown, rx) = watch::channel(false);
-    let task = tokio::spawn(server.run(host, rx));
+    let task = tokio::spawn(server.run(host.clone(), rx));
     Ok(SessionIngress {
         shutdown,
         task,
         socket: config.socket.clone(),
+        host,
     })
 }
 
@@ -659,12 +662,14 @@ pub async fn start_with_driver(
     .await
     .map_err(|error| format!("session ingress {}: {error}", config.socket.display()))?
     .with_local_dod(config.local_dod(uid, None));
+    let host = daemon.host().clone();
     let (shutdown, rx) = watch::channel(false);
     let task = tokio::spawn(daemon.run(rx));
     Ok(SessionIngress {
         shutdown,
         task,
         socket: config.socket.clone(),
+        host,
     })
 }
 

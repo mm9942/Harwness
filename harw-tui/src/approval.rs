@@ -1510,6 +1510,19 @@ impl ApprovalDriver {
             }
         }
 
+        // Die letzte erlaubte Wiederaufnahme kann den Turn beendet haben; nur
+        // eine weitere Pause überschreitet die Grenze.
+        if matches!(
+            outcome,
+            TurnOutcome::Completed
+                | TurnOutcome::Cancelled { .. }
+                | TurnOutcome::Truncated
+                | TurnOutcome::Refused { .. }
+                | TurnOutcome::Failed { .. }
+        ) {
+            return Ok(outcome);
+        }
+
         // Grenze erreicht. Nicht weiterdrehen: der Turn wird ausdrücklich als
         // fehlgeschlagen markiert, damit die Session nicht dauerhaft in
         // `WaitingForApproval`/`WaitingForChild` stehenbleibt (dort würde jeder
@@ -2810,6 +2823,73 @@ mod tests {
             2,
             "both approved writes must run"
         );
+        Ok(())
+    }
+
+    /// Endet der Turn genau mit der letzten erlaubten Wiederaufnahme, gilt
+    /// sein Ausgang und nicht die Grenze.
+    #[tokio::test]
+    async fn test_turn_that_ends_with_the_last_allowed_resume_is_completed() -> TestResult {
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (handler, mut prompts) = TuiApprovalHandler::with_scope(ApprovalScope::AllTools);
+        let mut session = test_session(&handler, &executions)?;
+        let store = InMemoryStateStore::new();
+        let model = ScriptedModel::new(vec![
+            ScriptedModel::tool_response(WRITE_TOOL, write_call("first.txt")),
+            ScriptedModel::tool_response(WRITE_TOOL, write_call("second.txt")),
+            ModelResponse::text("both files written"),
+        ]);
+        let driver = ApprovalDriver::with_max_resumes(Arc::clone(&handler), 2);
+
+        let Ok(outcome) =
+            run_turn(&mut session, &model, &store, TurnInput::user("write both")).await
+        else {
+            return Err(TestError::Unexpected(
+                "the first turn leg must reach the approval pause".into(),
+            ));
+        };
+
+        let (result, asked) = drive_answering(
+            &driver,
+            &mut session,
+            &model,
+            &store,
+            &mut prompts,
+            vec![
+                Some(ApprovalResolution::Approve),
+                Some(ApprovalResolution::Approve),
+            ],
+            outcome,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Ok(TurnOutcome::Completed)),
+            "a turn finished by the last resume must not count as failed"
+        );
+        assert_eq!(asked, 2);
+        assert_eq!(executions.load(Ordering::SeqCst), 2);
+        // `try_start_turn` würde eine gescheiterte Session still
+        // wiederherstellen; deshalb zuerst der Zustand selbst.
+        assert!(matches!(session.state(), harw_core::SessionState::Idle));
+        assert!(session.try_start_turn().is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_finished_outcome_needs_no_resume() -> TestResult {
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (handler, _prompts) = TuiApprovalHandler::with_scope(ApprovalScope::AllTools);
+        let mut session = test_session(&handler, &executions)?;
+        let store = InMemoryStateStore::new();
+        let model = ScriptedModel::new(Vec::new());
+        let driver = ApprovalDriver::with_max_resumes(Arc::clone(&handler), 0);
+
+        let result = driver
+            .drive_to_completion(&mut session, &model, &store, None, TurnOutcome::Completed)
+            .await;
+
+        assert!(matches!(result, Ok(TurnOutcome::Completed)));
         Ok(())
     }
 

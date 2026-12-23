@@ -44,6 +44,13 @@ pub enum JobTransition {
         /// Server time of the heartbeat.
         now: Timestamp,
     },
+    /// Heartbeat of an owner that was paused together with the machine: extend
+    /// the lease by its TTL from `now` even if it expired, as long as nobody
+    /// took the job over (same token and fencing epoch, still `Running`).
+    RenewLapsed {
+        /// Server time of the heartbeat.
+        now: Timestamp,
+    },
     /// Record the terminal (or blocked) outcome and drop the lease.
     Complete {
         /// Server time of completion.
@@ -79,7 +86,8 @@ pub trait JobRecordStore {
     ///
     /// # Errors
     /// [`StoreError::StaleLease`] for a lost/superseded/expired lease
-    /// (nothing is written), [`StoreError::Conflict`], I/O.
+    /// (nothing is written; [`JobTransition::RenewLapsed`] accepts an expired
+    /// one), [`StoreError::Conflict`], I/O.
     fn transition(&self, claim: &JobClaim, transition: JobTransition) -> StoreResult<StoredJob>;
 
     /// Every `Running` job whose lease is held by `runner` — the set a
@@ -230,6 +238,9 @@ impl JobRecordStore for FsJobRecordStore {
             match transition {
                 JobTransition::Renew { now } => {
                     mechanics::renew(record, &claim.token, now)?;
+                }
+                JobTransition::RenewLapsed { now } => {
+                    mechanics::renew_lapsed(record, &claim.token, now)?;
                 }
                 JobTransition::Complete {
                     completed_at,

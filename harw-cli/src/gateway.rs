@@ -20,8 +20,10 @@
 //!   Ausführungszustand, den er danach fortsetzen könnte.
 //! - **Knowledge/Dream** — ein idle-getriggerter, **governter** Traum-Scheduler
 //!   (via [`harw_job_runtime::Job`] + [`harw_job_runtime::Budget`]): schläft die
-//!   KI (keine Channel-Aktivität), konsolidiert sie in einem budgetierten
-//!   Reflexions-Turn und schreibt einen **review-gated** [`DreamReport`].
+//!   KI (seit der letzten Nachricht eines Nutzers, ohne eine solche seit dem
+//!   Start, ist die Idle-Zeit vergangen), konsolidiert sie in einem
+//!   budgetierten Reflexions-Turn und schreibt einen **review-gated**
+//!   [`DreamReport`].
 //!
 //! Der Grund, dass Workbench/Dream hier leben: `harw-knowledge` liefert nur die
 //! Datentypen und delegiert File-Watching (Workbench) und Job-Scheduling (Dream)
@@ -345,6 +347,8 @@ fn is_telegram_pairing_command(text: &str) -> bool {
 struct GatewayTelegramConsumer {
     commands: TelegramCommandHandler,
     sessions: TelegramSessionDispatcher,
+    /// Siehe [`note_user_message`].
+    activity: ActivityClock,
 }
 
 impl AdmittedEventConsumer for GatewayTelegramConsumer {
@@ -354,14 +358,14 @@ impl AdmittedEventConsumer for GatewayTelegramConsumer {
             tracing::warn!(channel = %key.channel, peer = %key.peer, "Telegram event has neither text nor attachments for runtime handoff");
             return;
         }
-        if let Some(text) = text.as_deref() {
-            if is_telegram_pairing_command(text) {
-                tracing::debug!(channel = %key.channel, peer = %key.peer, "Telegram pairing command consumed outside model runtime");
-                return;
-            }
-            if self.commands.handle(&key, &event, text) == CommandDisposition::Handled {
-                return;
-            }
+        if !note_user_message(&self.activity, text.as_deref()) {
+            tracing::debug!(channel = %key.channel, peer = %key.peer, "Telegram pairing command consumed outside model runtime");
+            return;
+        }
+        if let Some(text) = text.as_deref()
+            && self.commands.handle(&key, &event, text) == CommandDisposition::Handled
+        {
+            return;
         }
         self.sessions.dispatch(key, event);
     }
@@ -372,7 +376,10 @@ impl AdmittedEventConsumer for GatewayTelegramConsumer {
 /// (`harw_ops::dream_run::DreamSettings`).
 const DREAM_TICK: Duration = Duration::from_secs(60);
 
-/// Ein Zeitstempel-Griff für die Idle-Erkennung des Traum-Schedulers.
+/// Ein Zeitstempel-Griff für die Idle-Erkennung des Traum-Schedulers: der
+/// Zeitpunkt der letzten Nachricht eines Nutzers, ohne eine solche der Start
+/// des Gateways. Ein beendeter Traumlauf stellt sie ebenfalls neu; andere
+/// automatische Arbeit nie.
 type ActivityClock = Arc<Mutex<Instant>>;
 
 /// Startet den Gateway-Daemon (blockiert bis SIGINT/SIGTERM).
@@ -446,6 +453,7 @@ pub fn run(
     // re-opens the configured secret store each tick instead of holding one).
     let config = Arc::clone(assemblies.dream.config());
     let session_model = Arc::clone(assemblies.dream.model());
+    let activity: ActivityClock = Arc::new(Mutex::new(Instant::now()));
     let providers = GatewayProviders {
         telegram: assemblies
             .telegram
@@ -453,6 +461,7 @@ pub fn run(
             .map(|entry| (entry.binding_id.clone(), Arc::clone(entry.assembly.model())))
             .collect(),
         dream: Arc::clone(assemblies.dream.model()),
+        activity: Arc::clone(&activity),
     };
 
     let telemetry_sinks = crate::observe::build(&home, &telemetry, &config.harness.retention)?;
@@ -559,6 +568,7 @@ pub fn run(
                     dod_watch.clone(),
                 )
                 .await?;
+                watch_user_messages(&ingress.host, &activity)?;
                 if let Some(addr) = ingress.addr() {
                     eprintln!("  session listener: {addr}");
                 } else {
@@ -601,7 +611,12 @@ pub fn run(
                         crate::session_serve::start_shared(&config, remote.host.clone(), tenant)
                             .await?
                     }
-                    _ => crate::session_serve::start(&config, model).await?,
+                    // Der Host von `start_shared` meldet Nachrichten schon.
+                    _ => {
+                        let ingress = crate::session_serve::start(&config, model).await?;
+                        watch_user_messages(&ingress.host, &activity)?;
+                        ingress
+                    }
                 };
                 eprintln!("  session socket : {}", ingress.socket().display());
                 Some(ingress)
@@ -690,8 +705,8 @@ struct TelegramAssembly {
     assembly: harw_runtime::RuntimeAssembly,
 }
 
-/// Die Wurzel-Modelle der Gateway-Montagen, gebündelt für
-/// [`supervise`] (hält dessen Parameterliste unter der
+/// Die Wurzel-Modelle der Gateway-Montagen und die Aktivitätsuhr, gebündelt
+/// für [`supervise`] (hält dessen Parameterliste unter der
 /// `clippy::too_many_arguments`-Schwelle, ohne `#[allow]`).
 struct GatewayProviders {
     /// Modell je Telegram-Bindung (`GatewayAssemblies::telegram`, Schlüssel =
@@ -700,6 +715,8 @@ struct GatewayProviders {
     /// Modell der **eigenen** Dream-Montage (`GatewayAssemblies::dream`,
     /// Befunde G1/G3); geht an [`dream_scheduler`].
     dream: Arc<dyn ModelProvider>,
+    /// Uhr der letzten Nutzernachricht; [`dream_scheduler`] liest sie.
+    activity: ActivityClock,
 }
 
 /// Lehnt den Start in einem Projekt mit eigenem Gedächtnis ab: Dream, Telegram
@@ -1022,14 +1039,14 @@ async fn supervise(
         eprintln!("  mcp            : aktiviert in Config (separat via `harw serve`)");
     }
 
-    // Gemeinsame Aktivitätsuhr: Dream liest sie. Eine Telegram-Bindung
-    // startet erst, nachdem Transport-, Identity-Pinning-, Credential- und
+    // Gemeinsame Aktivitätsuhr: jede Bindung stellt sie bei einer Nachricht
+    // eines Nutzers, Dream liest sie. Eine Telegram-Bindung startet erst,
+    // nachdem Transport-, Identity-Pinning-, Credential- und
     // Admitted-Event-Handoff-Gates für genau diese Bindung bestanden sind.
-    let activity: ActivityClock = Arc::new(Mutex::new(Instant::now()));
-
     let GatewayProviders {
         telegram: mut telegram_providers,
         dream: dream_provider,
+        activity,
     } = providers;
     let telegram_profile = roots.profile.clone();
     // Ein einziger `WorkRequestStore` für alle Bindungen: er serialisiert
@@ -1067,6 +1084,7 @@ async fn supervise(
                     home,
                     &plan.binding,
                     &telegram_profile,
+                    &activity,
                 ) {
                     Ok(services) => services,
                     Err(reason) => {
@@ -1957,6 +1975,8 @@ struct TelegramBindingServices {
     unknown_command_fallback: UnknownCommandFallback,
     /// Alias des Workspaces mit `default = true`, falls vorhanden.
     default_workspace_alias: Option<String>,
+    /// Uhr der letzten Nutzernachricht, geteilt mit [`dream_scheduler`].
+    activity: ActivityClock,
 }
 
 /// Baut die bindungsbezogenen Dienste aus der Konfiguration.
@@ -1970,6 +1990,7 @@ fn telegram_binding_services(
     home: &Path,
     binding: &TelegramChannelToml,
     profile: &Path,
+    activity: &ActivityClock,
 ) -> Result<TelegramBindingServices, String> {
     let registrations = binding
         .workspaces
@@ -2016,6 +2037,7 @@ fn telegram_binding_services(
         admin_sender_ids,
         unknown_command_fallback,
         default_workspace_alias,
+        activity: Arc::clone(activity),
     })
 }
 
@@ -2171,6 +2193,7 @@ async fn start_telegram_binding(
             default_workspace_alias: services.default_workspace_alias.clone(),
         },
         sessions,
+        activity: Arc::clone(&services.activity),
     });
     let (ingress_tx, ingress_rx) = mpsc::sync_channel(128);
     let (throttle_tx, throttle_rx) = mpsc::channel::<ThrottleNotice>();
@@ -2477,6 +2500,32 @@ fn touch_activity(activity: &ActivityClock) {
     }
 }
 
+/// Vermerkt eine zugelassene Nachricht eines Nutzers (`text` ist `None` bei
+/// reinen Anhängen). `false` für `/pair`, das nie zu einem Gespräch gehört
+/// (auch als Wiederholung) und die Uhr nicht berührt.
+fn note_user_message(activity: &ActivityClock, text: Option<&str>) -> bool {
+    if text.is_some_and(is_telegram_pairing_command) {
+        return false;
+    }
+    touch_activity(activity);
+    true
+}
+
+/// Lässt jede Nachricht eines Nutzers an diesen Session-Host die Uhr stellen.
+fn watch_user_messages(
+    host: &harw_session_host::SessionHost,
+    activity: &ActivityClock,
+) -> Result<(), String> {
+    host.install_user_activity(activity_hook(activity))
+        .map_err(|error| error.to_string())
+}
+
+/// Der Rückruf hinter [`watch_user_messages`].
+fn activity_hook(activity: &ActivityClock) -> Arc<dyn Fn() + Send + Sync> {
+    let activity = Arc::clone(activity);
+    Arc::new(move || touch_activity(&activity))
+}
+
 /// Liefert die vergangene Zeit seit der letzten Aktivität.
 fn idle_for(activity: &ActivityClock) -> Duration {
     activity
@@ -2697,6 +2746,69 @@ mod tests {
         assert!(idle_for(&clock) < Duration::from_secs(1));
         touch_activity(&clock);
         assert!(idle_for(&clock) < Duration::from_secs(1));
+    }
+
+    /// Eine Uhr, die seit zwei Sekunden niemand berührt hat.
+    fn two_seconds_idle() -> TestResult<ActivityClock> {
+        let earlier = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .ok_or(TestError::Missing("earlier instant"))?;
+        Ok(Arc::new(Mutex::new(earlier)))
+    }
+
+    #[test]
+    fn user_message_restarts_the_idle_time_before_a_dream() -> TestResult {
+        use harw_ops::dream_run::{
+            DreamSettings, DreamTrigger, SchedulerDecision, scheduler_decision,
+        };
+
+        let clock = two_seconds_idle()?;
+        let settings = DreamSettings {
+            idle: Duration::from_secs(1),
+            ..DreamSettings::from_config(&ResolvedConfig::default())
+        };
+        let state = harw_knowledge::DreamSchedulerState::default();
+        let decide =
+            || scheduler_decision(&settings, &state, Some(idle_for(&clock)), Timestamp::now());
+
+        let before = decide();
+        assert!(
+            matches!(before, SchedulerDecision::Due(DreamTrigger::Idle { .. })),
+            "{before:?}"
+        );
+
+        assert!(note_user_message(&clock, Some("hello")));
+
+        let after = decide();
+        assert!(
+            matches!(
+                after,
+                SchedulerDecision::AwaitingIdle { remaining: Some(_) }
+            ),
+            "{after:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_to_the_session_host_touches_the_idle_clock() -> TestResult {
+        let clock = two_seconds_idle()?;
+        activity_hook(&clock)();
+        assert!(idle_for(&clock) < Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[test]
+    fn pairing_command_does_not_touch_the_idle_clock() -> TestResult {
+        let clock = two_seconds_idle()?;
+
+        assert!(!note_user_message(&clock, Some("/pair Y2GQ-DEYE")));
+        assert!(idle_for(&clock) >= Duration::from_secs(1));
+
+        // Nur ein Anhang, kein Text.
+        assert!(note_user_message(&clock, None));
+        assert!(idle_for(&clock) < Duration::from_secs(1));
+        Ok(())
     }
 
     #[test]
@@ -3229,8 +3341,10 @@ default = true
             &[("HARW_GW_TEST_SERVICES_TOKEN", "444:token")],
         )?;
         let binding = first_telegram_binding(&config)?;
-        let services = telegram_binding_services(home.path(), binding, home.path())
+        let activity: ActivityClock = Arc::new(Mutex::new(Instant::now()));
+        let services = telegram_binding_services(home.path(), binding, home.path(), &activity)
             .map_err(TestError::Unexpected)?;
+        assert!(Arc::ptr_eq(&services.activity, &activity));
         assert_eq!(services.default_workspace_alias.as_deref(), Some("ops"));
         assert!(services.admin_sender_ids.contains("42"));
         assert_eq!(services.admin_sender_ids.len(), 1);
@@ -3247,6 +3361,7 @@ default = true
     #[test]
     fn telegram_binding_services_fail_closed_on_unresolvable_workspace_or_fallback() -> TestResult {
         let home = tempfile::tempdir().map_err(ctx("temp home"))?;
+        let activity: ActivityClock = Arc::new(Mutex::new(Instant::now()));
         let missing_root = telegram_test_config(
             r#"
 [[channel.telegram]]
@@ -3265,7 +3380,8 @@ root = "does-not-exist"
             telegram_binding_services(
                 home.path(),
                 first_telegram_binding(&missing_root)?,
-                home.path()
+                home.path(),
+                &activity
             )
             .is_err()
         );
@@ -3285,7 +3401,8 @@ unknown_command_fallback = "bogus"
             telegram_binding_services(
                 home.path(),
                 first_telegram_binding(&bogus_fallback)?,
-                home.path()
+                home.path(),
+                &activity
             )
             .is_err()
         );

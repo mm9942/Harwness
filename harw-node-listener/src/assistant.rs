@@ -1179,6 +1179,7 @@ impl AssistantPresentationPort for Reader {
             // Register first: a busy slot must not spend the proof.
             let running = self.stops.register(&request)?;
             let horizon = self.submit_proof.consume(&request)?;
+            self.connection.note_user_message();
             // After consumption even an error can represent a partial durable
             // outcome. This path never invokes the composer a second time.
             let outcome = mount
@@ -1238,6 +1239,7 @@ impl AssistantPresentationPort for Reader {
                 &request.request_id,
             )?;
             let horizon = self.submit_proof.consume_v2(&request)?;
+            self.connection.note_user_message();
             // After consumption even an error can represent a partial durable
             // outcome. This path never hands the message over a second time.
             let outcome = self

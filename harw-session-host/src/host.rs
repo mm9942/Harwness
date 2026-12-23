@@ -508,6 +508,9 @@ struct HostInner {
         std::sync::OnceLock<Arc<dyn owner_relay::DirectOwnerPlacementAuthority>>,
     fleet_turns: std::sync::OnceLock<fleet_turn::HostedFleetTurns>,
     persistent_uia: std::sync::OnceLock<persistent_uia::MountedAssistantAuthority>,
+    /// Called for each message of a person; empty until
+    /// [`SessionHost::install_user_activity`].
+    user_activity: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     owner_observation_reservations: owner_relay::reservation::OwnerObservationReservations,
     /// Taken before a slot lock by controls of an assistant.
     session_control: session_control::Gate,
@@ -639,6 +642,7 @@ impl SessionHost {
                 direct_owner_placement: std::sync::OnceLock::new(),
                 fleet_turns: std::sync::OnceLock::new(),
                 persistent_uia: std::sync::OnceLock::new(),
+                user_activity: std::sync::OnceLock::new(),
                 owner_observation_reservations: Default::default(),
                 session_control: session_control::Gate::default(),
             }),
@@ -879,6 +883,22 @@ impl SessionHost {
             .overview
             .set(overview)
             .map_err(|_| HostError::Protocol("overview already installed".into()))
+    }
+
+    /// Install a callback that runs for each message of a person to a hosted
+    /// session or an assistant, never for automatic work. It gets no content
+    /// and must not block.
+    ///
+    /// # Errors
+    /// Installing twice is refused.
+    pub fn install_user_activity(
+        &self,
+        note: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), HostError> {
+        self.inner
+            .user_activity
+            .set(note)
+            .map_err(|_| HostError::Protocol("user activity already installed".into()))
     }
 
     /// Let sessions continue with results that their child agents left before
@@ -3082,6 +3102,16 @@ impl HostConnection {
         !self.host.is_revoked(&self.identity)
     }
 
+    /// Report a message of a person to the installed activity callback.
+    /// Connections of agents never count.
+    pub fn note_user_message(&self) {
+        if self.identity.agent.is_none()
+            && let Some(note) = self.host.user_activity.get()
+        {
+            note();
+        }
+    }
+
     /// Retire the exact read-only agent socket and cancel its admitted calls.
     #[cfg(feature = "read-only-workspace-tools")]
     pub fn retire_workspace_tool_transport(&self) {
@@ -5142,6 +5172,9 @@ impl HostConnection {
                 .release_lease(&params.session_id, &mut state, false);
         }
         drop(state);
+        if matches!(result, SubmitResult::Accepted { .. }) {
+            self.note_user_message();
+        }
         Ok((result, run.then_some(slot)))
     }
 
@@ -7895,6 +7928,7 @@ impl SessionPort for HostConnection {
     ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
+            self.note_user_message();
             store.submit(grant, params).await.map_err(PortError::from)
         })
     }
@@ -7910,6 +7944,7 @@ impl SessionPort for HostConnection {
                     HostError::Denied("Cloud Assistant recall not negotiated".into()).into(),
                 );
             }
+            self.note_user_message();
             store
                 .submit_with_recall(grant, params)
                 .await
@@ -7945,6 +7980,7 @@ impl SessionPort for HostConnection {
                 )
                 .into());
             }
+            self.note_user_message();
             store
                 .submit_model(grant, params)
                 .await
@@ -7958,6 +7994,12 @@ impl SessionPort for HostConnection {
     ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSharedSnapshotV1> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_shared_owner().await?;
+            if matches!(
+                input,
+                harw_protocol::session_wire::CloudAssistantSharedCommandV1::Submit { .. }
+            ) {
+                self.note_user_message();
+            }
             store
                 .shared_command(grant, input)
                 .await
