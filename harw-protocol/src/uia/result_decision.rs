@@ -6,13 +6,14 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
-use harw_types::{ContentDigest, WorkId};
+use harw_types::{ContentDigest, NodeId, WorkId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AssistantContributionResult, AssistantInstanceId, AssistantInstanceRef, DefinitionRef,
-    UiaProtocolError, activity_work_id,
+    ASSISTANT_CONTRIBUTION_CRITERIA, ASSISTANT_TASK_RECIPIENTS, AssistantCheckOutcome,
+    AssistantContributionKind, AssistantContributionResult, AssistantInstanceId,
+    AssistantInstanceRef, AssistantWorkState, DefinitionRef, UiaProtocolError, activity_work_id,
     notebook2::{digest_set, distinct, filled, fresh, token},
     scope_id,
 };
@@ -49,17 +50,50 @@ pub enum AssistantResultTarget {
     Cycle { trigger: WorkId, work: WorkId },
     /// One contribution received from another assistant of the same owner.
     Contribution { work: WorkId },
+    /// One analysis or review that an assistant on another server did for
+    /// this one.
+    Peer { work: WorkId },
 }
 
 impl AssistantResultTarget {
+    /// Whether an older client can read this target. A list names any other
+    /// one only for a client that asks for it.
+    #[must_use]
+    pub const fn in_first_view(&self) -> bool {
+        !matches!(self, Self::Peer { .. })
+    }
+
     fn valid(&self) -> bool {
         match self {
             Self::Cycle { trigger, work } => {
                 scope_id(trigger.as_str()) && activity_work_id(work.as_str())
             }
-            Self::Contribution { work } => activity_work_id(work.as_str()),
+            Self::Contribution { work } | Self::Peer { work } => activity_work_id(work.as_str()),
         }
     }
+
+    /// The server is named exactly for a result from another one.
+    fn server_valid(&self, server: Option<&NodeId>) -> bool {
+        server.is_some() == matches!(self, Self::Peer { .. })
+            && server.is_none_or(|server| scope_id(server.as_str()))
+    }
+}
+
+/// Why work has no readable result. None of these is an empty result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantResultGap {
+    /// This host has no such request, or no text for its confirmed result.
+    Missing,
+    /// The stored text does not match its receipt.
+    Damaged,
+    /// The other server did not confirm an outcome.
+    Unconfirmed,
+    /// Not finished yet.
+    Open,
+    Failed,
+    /// Declined or cancelled.
+    Cancelled,
 }
 
 /// The verified result as the host stored it, not a claim about its content.
@@ -109,7 +143,15 @@ impl AssistantResultDecisionChange {
 pub enum AssistantResultDecisionAction {
     /// The newest verified results, those without a decision first.
     List {},
+    /// Like `list`, and also with results from other servers, which an older
+    /// client cannot read. An older host refuses it.
+    ListAll {},
     Inspect {
+        target: AssistantResultTarget,
+    },
+    /// The answers to the task of this contribution, next to each other. An
+    /// older host refuses it.
+    Compare {
         target: AssistantResultTarget,
     },
     Preview {
@@ -137,7 +179,8 @@ pub struct AssistantResultDecisionRequest {
     pub definition: DefinitionRef,
     pub config_revision: NonZeroU64,
     pub grant_revision: NonZeroU64,
-    /// Obtained by a List or Inspect, then bound to every other action.
+    /// Obtained by a list, Inspect or Compare, then bound to every other
+    /// action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sharing_revision: Option<NonZeroU64>,
     pub action: AssistantResultDecisionAction,
@@ -150,8 +193,11 @@ impl AssistantResultDecisionRequest {
         self.definition.validate()?;
         let bound = self.sharing_revision.is_some();
         let valid = match &self.action {
-            A::List {} => true,
+            A::List {} | A::ListAll {} => true,
             A::Inspect { target } => target.valid(),
+            A::Compare { target } => {
+                target.valid() && !matches!(target, AssistantResultTarget::Cycle { .. })
+            }
             A::Preview { change } => bound && change.valid(),
             A::Apply { change, review, .. } => bound && change.valid() && token(review),
         };
@@ -192,6 +238,10 @@ pub struct AssistantDecidableResult {
     /// The other assistant that made the contribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<AssistantInstanceId>,
+    /// The other server that did the work, exactly for a result from one.
+    /// Assistants on two servers can have the same ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<NodeId>,
     pub updated_at: Timestamp,
     pub requires_owner_acceptance: bool,
 }
@@ -203,6 +253,7 @@ impl AssistantDecidableResult {
                 .title
                 .as_deref()
                 .is_none_or(|title| filled(title, TITLE_BYTES, false))
+            && self.target.server_valid(self.server.as_ref())
             && self.updated_at <= checked_at
     }
 }
@@ -225,6 +276,18 @@ pub enum AssistantResultContent {
         /// was verified.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<Box<AssistantContributionResult>>,
+    },
+    Peer {
+        from: AssistantInstanceId,
+        server: NodeId,
+        work_kind: AssistantContributionKind,
+        state: AssistantWorkState,
+        /// The receipt of the other server that this text belongs to.
+        receipt: ContentDigest,
+        /// Untrusted text of the other assistant. None if the host could not
+        /// show the text. Never empty text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        untrusted_output: Option<Box<AssistantContributionResult>>,
     },
 }
 
@@ -249,9 +312,94 @@ impl AssistantResultContent {
             (Self::Contribution { output, .. }, AssistantResultTarget::Contribution { .. }) => {
                 output.as_ref().is_none_or(|output| output.valid())
             }
+            (
+                Self::Peer {
+                    server,
+                    work_kind,
+                    state,
+                    receipt,
+                    untrusted_output,
+                    ..
+                },
+                AssistantResultTarget::Peer { .. },
+            ) => {
+                *work_kind != AssistantContributionKind::VerifyArtifact
+                    && *state == AssistantWorkState::Completed
+                    && digest_set(receipt)
+                    && scope_id(server.as_str())
+                    && untrusted_output
+                        .as_ref()
+                        .is_none_or(|output| output.valid())
+            }
             _ => false,
         }
     }
+}
+
+/// One answer to a task, also if there is no result.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantComparedResult {
+    pub target: AssistantResultTarget,
+    pub from: AssistantInstanceId,
+    /// The other server that did the work, exactly for a result from one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<NodeId>,
+    /// One entry for each criterion in the order of the task, exactly if
+    /// there is a result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<AssistantCheckOutcome>,
+    /// None without a gap means that the text did not fit here. Inspect
+    /// shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted_output: Option<Box<AssistantContributionResult>>,
+    /// Present exactly if there is no result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<AssistantResultGap>,
+}
+
+impl AssistantComparedResult {
+    fn valid(&self, criteria: &[String]) -> bool {
+        let answers = if self.gap.is_none() {
+            criteria.len()
+        } else {
+            0
+        };
+        self.target.valid()
+            && !matches!(self.target, AssistantResultTarget::Cycle { .. })
+            && self.target.server_valid(self.server.as_ref())
+            && self.outcomes.len() == answers
+            && self.untrusted_output.as_ref().is_none_or(|output| {
+                self.gap.is_none()
+                    && output.valid()
+                    && output.checks.len() == criteria.len()
+                    && criteria
+                        .iter()
+                        .zip(&self.outcomes)
+                        .all(|(criterion, outcome)| {
+                            output.checks.iter().any(|check| {
+                                check.criterion == *criterion && check.outcome == *outcome
+                            })
+                        })
+            })
+    }
+}
+
+fn comparison_valid(
+    asked: &AssistantResultTarget,
+    criteria: &[String],
+    rows: &[AssistantComparedResult],
+) -> bool {
+    criteria.len() <= ASSISTANT_CONTRIBUTION_CRITERIA
+        && criteria
+            .iter()
+            .all(|text| filled(text, CRITERION_BYTES, false))
+        && distinct(criteria)
+        && (1..=ASSISTANT_TASK_RECIPIENTS).contains(&rows.len())
+        && rows.iter().enumerate().all(|(index, row)| {
+            row.valid(criteria) && !rows[..index].iter().any(|other| other.target == row.target)
+        })
+        && rows.iter().any(|row| row.target == *asked)
 }
 
 fn view_valid(
@@ -304,6 +452,19 @@ pub enum AssistantResultDecisionResult {
     /// There is no verified result to decide on. This is not a rejection.
     Unavailable {
         target: AssistantResultTarget,
+        /// Present exactly for a result from another server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<AssistantResultGap>,
+    },
+    /// The answers to one task. Untrusted statements of their authors.
+    Compared {
+        target: AssistantResultTarget,
+        /// Criteria of the task in its order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        criteria: Vec<String>,
+        rows: Vec<AssistantComparedResult>,
+        /// More answers exist, or some could not be read.
+        partial: bool,
     },
     Review {
         review: String,
@@ -360,10 +521,11 @@ impl AssistantResultDecisionReply {
             return Err(UiaProtocolError::Capabilities);
         }
         let valid = match (&request.action, &self.result) {
-            (A::List {}, R::List { rows, .. }) => {
+            (list @ (A::List {} | A::ListAll {}), R::List { rows, .. }) => {
                 rows.len() <= ASSISTANT_DECISION_PAGE
                     && rows.iter().enumerate().all(|(index, row)| {
                         row.valid(self.checked_at)
+                            && (row.target.in_first_view() || matches!(list, A::ListAll {}))
                             && !rows[..index].iter().any(|other| other.target == row.target)
                     })
             }
@@ -390,7 +552,22 @@ impl AssistantResultDecisionReply {
                         self.checked_at,
                     )
             }
-            (A::Inspect { target }, R::Unavailable { target: found }) => found == target,
+            (
+                A::Inspect { target } | A::Compare { target },
+                R::Unavailable {
+                    target: found,
+                    reason,
+                },
+            ) => found == target && reason.is_some() != target.in_first_view(),
+            (
+                A::Compare { target },
+                R::Compared {
+                    target: found,
+                    criteria,
+                    rows,
+                    ..
+                },
+            ) => found == target && comparison_valid(target, criteria, rows),
             (
                 A::Preview { .. },
                 R::Review {
@@ -622,7 +799,10 @@ mod tests {
             let answer = result(&request, conflict(current, revision))?;
             assert_eq!(answer.validate_for(&request).is_ok(), accepted);
         }
-        let missing = AssistantResultDecisionResult::Unavailable { target: target()? };
+        let missing = AssistantResultDecisionResult::Unavailable {
+            target: target()?,
+            reason: None,
+        };
         assert!(
             result(&request, missing.clone())?
                 .validate_for(&request)
@@ -701,6 +881,7 @@ mod tests {
                 },
                 title: None,
                 from: Some(AssistantInstanceId::parse("other")?),
+                server: None,
                 updated_at: Timestamp::UNIX_EPOCH,
                 requires_owner_acceptance: true,
             })
@@ -801,6 +982,294 @@ mod tests {
         let mut injected = json!(cycle("Read", &["a"]));
         injected["read_targets"] = json!(["/private"]);
         assert!(serde_json::from_value::<AssistantResultContent>(injected).is_err());
+        Ok(())
+    }
+
+    fn received(work: &str) -> TestResult<AssistantResultTarget> {
+        Ok(AssistantResultTarget::Contribution {
+            work: WorkId::try_from_str(work)?,
+        })
+    }
+
+    fn peer(work: &str) -> TestResult<AssistantResultTarget> {
+        Ok(AssistantResultTarget::Peer {
+            work: WorkId::try_from_str(work)?,
+        })
+    }
+
+    #[test]
+    fn results_of_other_servers_reach_only_clients_that_ask_for_them() -> TestResult {
+        use AssistantResultDecisionAction as A;
+        let row = |target, server: Option<&str>| -> TestResult<AssistantDecidableResult> {
+            Ok(AssistantDecidableResult {
+                target,
+                title: None,
+                from: Some(AssistantInstanceId::parse("other")?),
+                server: server.map(|name| NodeId::try_from_str(name)).transpose()?,
+                updated_at: Timestamp::UNIX_EPOCH,
+                requires_owner_acceptance: true,
+            })
+        };
+        let accepted = |action, rows| -> TestResult<bool> {
+            let mut request = select(action)?;
+            let list = AssistantResultDecisionResult::List {
+                rows,
+                partial: false,
+            };
+            let answer = result(&request, list)?;
+            // Like the first list, this needs no earlier revision.
+            request.sharing_revision = None;
+            request.validate()?;
+            assert!(!request.action.writes());
+            Ok(answer.validate_for(&request).is_ok())
+        };
+        let foreign = || row(peer("work:1")?, Some("second-server"));
+        assert!(!accepted(A::List {}, vec![foreign()?])?);
+        assert!(accepted(A::ListAll {}, vec![foreign()?])?);
+        let local = || row(received("work:1")?, None);
+        assert!(accepted(A::List {}, vec![local()?])?);
+        assert!(accepted(A::ListAll {}, vec![local()?, foreign()?])?);
+        // The server is named exactly for work of another one.
+        for wrong in [
+            row(peer("work:1")?, None)?,
+            row(peer("work:1")?, Some("two\nlines"))?,
+            row(received("work:1")?, Some("second-server"))?,
+        ] {
+            assert!(!accepted(A::ListAll {}, vec![wrong])?);
+        }
+        assert_eq!(
+            json!(local()?),
+            json!({
+                "target": {"kind": "contribution", "work": "work:1"}, "from": "other",
+                "updated_at": Timestamp::UNIX_EPOCH, "requires_owner_acceptance": true,
+            })
+        );
+        assert_eq!(json!(A::ListAll {}), json!({"kind": "list_all"}));
+        let action = json!({"kind":"list_all","query":"text"});
+        assert!(serde_json::from_value::<A>(action).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_result_is_named_only_for_another_server() -> TestResult {
+        use AssistantResultDecisionAction as A;
+        let accepted = |action, target, reason| -> TestResult<bool> {
+            let request = select(action)?;
+            let answer = AssistantResultDecisionResult::Unavailable { target, reason };
+            Ok(result(&request, answer)?.validate_for(&request).is_ok())
+        };
+        for gap in [
+            AssistantResultGap::Missing,
+            AssistantResultGap::Damaged,
+            AssistantResultGap::Unconfirmed,
+            AssistantResultGap::Open,
+            AssistantResultGap::Failed,
+            AssistantResultGap::Cancelled,
+        ] {
+            let target = peer("work:1")?;
+            for action in [
+                A::Inspect {
+                    target: target.clone(),
+                },
+                A::Compare {
+                    target: target.clone(),
+                },
+            ] {
+                assert!(accepted(action.clone(), target.clone(), Some(gap))?);
+                assert!(!accepted(action.clone(), target.clone(), None)?);
+                assert!(!accepted(action, peer("work:2")?, Some(gap))?);
+            }
+        }
+        for target in [target()?, received("work:1")?] {
+            let inspect = A::Inspect {
+                target: target.clone(),
+            };
+            assert!(accepted(inspect.clone(), target.clone(), None)?);
+            assert!(!accepted(
+                inspect,
+                target.clone(),
+                Some(AssistantResultGap::Missing)
+            )?);
+            // An older client reads exactly the answer that it knows.
+            assert_eq!(
+                json!(AssistantResultDecisionResult::Unavailable {
+                    target: target.clone(),
+                    reason: None,
+                }),
+                json!({"kind": "unavailable", "target": target})
+            );
+        }
+        let cycle = select(A::Compare { target: target()? })?;
+        assert!(cycle.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_of_another_server_shows_its_sender_state_and_receipt() -> TestResult {
+        let accepted =
+            |target: AssistantResultTarget, changes: serde_json::Value| -> TestResult<bool> {
+                let request = select(AssistantResultDecisionAction::Inspect {
+                    target: target.clone(),
+                })?;
+                let mut content = json!({
+                    "kind": "peer", "from": "other", "server": "second-server",
+                    "work_kind": "analysis", "state": "completed",
+                    "receipt": ContentDigest::of(b"receipt"),
+                    "untrusted_output": {"findings": ["One finding"]},
+                });
+                for (name, value) in changes.as_object().ok_or("changes")? {
+                    content[name] = value.clone();
+                }
+                let content: AssistantResultContent = serde_json::from_value(content)?;
+                let answer = result(
+                    &request,
+                    AssistantResultDecisionResult::View {
+                        target,
+                        result: reference(b"result"),
+                        requires_owner_acceptance: true,
+                        current: None,
+                        history: vec![],
+                        content: Some(content),
+                    },
+                )?;
+                let wire = serde_json::to_string(&answer)?;
+                assert!(serde_json::from_str::<AssistantResultDecisionReply>(&wire)? == answer);
+                Ok(answer.validate_for(&request).is_ok())
+            };
+        assert!(accepted(peer("work:1")?, json!({}))?);
+        assert!(accepted(
+            peer("work:1")?,
+            json!({"untrusted_output": null})
+        )?);
+        for wrong in [
+            json!({"state": "outcome_unknown"}),
+            json!({"work_kind": "verify_artifact"}),
+            json!({"server": " second-server"}),
+            json!({"receipt": "00".repeat(32)}),
+            json!({"untrusted_output": {"findings": ["\u{202e}reversed"]}}),
+            json!({"untrusted_output": {"findings": ["a".repeat(1025)]}}),
+        ] {
+            assert!(!accepted(peer("work:1")?, wrong)?);
+        }
+        assert!(!accepted(received("work:1")?, json!({}))?);
+        assert!(accepted(peer("work:1")?, json!({"path": "/private"})).is_err());
+
+        let request = select(AssistantResultDecisionAction::Inspect {
+            target: peer("work:1")?,
+        })?;
+        let local = AssistantResultDecisionResult::View {
+            target: peer("work:1")?,
+            result: reference(b"result"),
+            requires_owner_acceptance: true,
+            current: None,
+            history: vec![],
+            content: Some(contribution(None)?),
+        };
+        assert!(result(&request, local)?.validate_for(&request).is_err());
+        assert_eq!(
+            json!(contribution(None)?),
+            json!({"kind": "contribution", "from": "other"})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_comparison_names_every_author_server_and_missing_result() -> TestResult {
+        let rows = json!([
+            {
+                "target": {"kind": "contribution", "work": "work:1"}, "from": "other",
+                "outcomes": ["met"],
+                "untrusted_output": {
+                    "findings": ["One finding"],
+                    "checks": [{"criterion": "Times fit", "outcome": "met"}],
+                },
+            },
+            {
+                "target": {"kind": "peer", "work": "work:1"}, "from": "other",
+                "server": "second-server", "outcomes": ["not_met"],
+            },
+            {
+                "target": {"kind": "peer", "work": "work:2"}, "from": "other",
+                "server": "third-server", "gap": "damaged",
+            },
+        ]);
+        let request = select(AssistantResultDecisionAction::Compare {
+            target: peer("work:1")?,
+        })?;
+        let mut unbound = request.clone();
+        unbound.sharing_revision = None;
+        unbound.validate()?;
+        assert!(!unbound.action.writes());
+        let accepted =
+            |criteria: serde_json::Value, rows: &serde_json::Value| -> TestResult<bool> {
+                let compared: AssistantResultDecisionResult = serde_json::from_value(json!({
+                    "kind": "compared", "target": {"kind": "peer", "work": "work:1"},
+                    "criteria": criteria, "rows": rows, "partial": false,
+                }))?;
+                let answer = result(&request, compared)?;
+                let wire = serde_json::to_string(&answer)?;
+                assert!(serde_json::from_str::<AssistantResultDecisionReply>(&wire)? == answer);
+                Ok(answer.validate_for(&request).is_ok())
+            };
+        let criteria = || json!(["Times fit"]);
+        assert!(accepted(criteria(), &rows)?);
+        for (pointer, value) in [
+            // A gap has neither outcomes nor a text, and a result has all.
+            ("/1/outcomes", json!([])),
+            ("/2/outcomes", json!(["met"])),
+            ("/2/untrusted_output", json!({"findings": ["One finding"]})),
+            // The text and the outcomes say the same.
+            ("/0/outcomes", json!(["not_met"])),
+            ("/0/untrusted_output/checks", json!([])),
+            ("/0/server", json!("second-server")),
+            ("/1/server", json!(null)),
+            // One target twice, and the asked one missing.
+            ("/2/target/work", json!("work:1")),
+            ("/1/target/work", json!("work:3")),
+            (
+                "/0/target",
+                json!({"kind": "cycle", "trigger": "daily", "work": "work:1"}),
+            ),
+        ] {
+            let mut wrong = rows.clone();
+            let (parent, name) = pointer.rsplit_once('/').ok_or("pointer")?;
+            wrong.pointer_mut(parent).ok_or("field")?[name] = value;
+            assert!(!accepted(criteria(), &wrong)?, "{pointer}");
+        }
+        for wrong in [
+            json!([]),
+            json!([" "]),
+            json!(["Times fit", "Times fit"]),
+            json!(["a".repeat(CRITERION_BYTES + 1)]),
+        ] {
+            assert!(!accepted(wrong, &rows)?);
+        }
+        assert!(!accepted(criteria(), &json!([]))?);
+        let many: Vec<_> = (1..=ASSISTANT_TASK_RECIPIENTS + 1)
+            .map(|index| {
+                json!({
+                    "target": {"kind": "peer", "work": format!("work:{index}")},
+                    "from": "other", "server": "second-server", "gap": "open",
+                })
+            })
+            .collect();
+        assert!(accepted(
+            criteria(),
+            &json!(many[..ASSISTANT_TASK_RECIPIENTS])
+        )?);
+        assert!(!accepted(criteria(), &json!(many))?);
+        let mut injected = rows.clone();
+        injected[0]["brief"] = json!("Compare both routes");
+        assert!(accepted(criteria(), &injected).is_err());
+
+        let other = select(AssistantResultDecisionAction::Compare {
+            target: peer("work:9")?,
+        })?;
+        let compared: AssistantResultDecisionResult = serde_json::from_value(json!({
+            "kind": "compared", "target": {"kind": "peer", "work": "work:1"},
+            "criteria": ["Times fit"], "rows": rows, "partial": false,
+        }))?;
+        assert!(result(&other, compared)?.validate_for(&other).is_err());
         Ok(())
     }
 

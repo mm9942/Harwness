@@ -18,7 +18,7 @@ use harw_protocol::{
     internal_probe::peer_work::{
         Action, PeerAncestor, Receipt, State, TextReview, Ticket, WorkUse,
     },
-    uia::{AssistantInstanceKey, AssistantScope},
+    uia::{AssistantInstanceKey, AssistantResultGap as Gap, AssistantScope},
 };
 use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
 use harw_types::{ContentDigest, DeviceId, WorkId};
@@ -488,6 +488,50 @@ pub(super) fn stored(base: &Path, owner: &AssistantScope) -> TeamResult<Option<L
         return Err(TeamError::Conflict);
     }
     Ok(Some(ledger))
+}
+
+/// The stored results of one owner, read without a lock. Creates nothing.
+pub(super) struct Results(Option<RecordStore<()>>);
+
+/// Open them after the ledger. [`Journal::record`] writes a text before its
+/// receipt, so a receipt from [`stored`] already has its text.
+pub(super) fn results(base: &Path, owner: &AssistantScope) -> TeamResult<Results> {
+    let root = owner_root(base, owner)?;
+    match open_private(&root) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Results(None)),
+        Err(_) => return Err(TeamError::Evidence),
+    }
+    Ok(Results(RecordStore::open_existing_ambient(&root)?))
+}
+
+impl Results {
+    /// The untrusted text that this origin received.
+    pub fn read(&self, entry: &Entry) -> Result<ContributionResult, Gap> {
+        let text = match &self.0 {
+            Some(store) => store
+                .read_sidecar(RESULTS, &entry.ticket.operation.to_string())
+                .map_err(|_| Gap::Damaged)?,
+            None => None,
+        };
+        checked_result(entry, text)
+    }
+}
+
+/// `text` is what is stored, and only exactly what the receipt names passes.
+fn checked_result(entry: &Entry, text: Option<Vec<u8>>) -> Result<ContributionResult, Gap> {
+    let (State::Completed { result, bytes, .. }, Some(spec)) = (entry.status(), entry.grant.work())
+    else {
+        return Err(Gap::Missing);
+    };
+    let text = text.ok_or(Gap::Missing)?;
+    if u32::try_from(text.len()) != Ok(bytes) || ContentDigest::of(&text) != result {
+        return Err(Gap::Damaged);
+    }
+    serde_json::from_slice(&text)
+        .ok()
+        .filter(|output| check_result(spec, output))
+        .ok_or(Gap::Damaged)
 }
 
 pub(super) fn belongs(entry: &Entry, instance: &AssistantInstanceKey) -> bool {
@@ -1034,20 +1078,18 @@ impl Journal {
     /// The untrusted text that the origin received. None if there is none.
     pub fn result(&self, index: usize) -> TeamResult<Option<ContributionResult>> {
         let entry = self.entry(index)?;
-        let State::Completed { result, bytes, .. } = entry.status() else {
+        if !matches!(entry.status(), State::Completed { .. }) {
             return Ok(None);
-        };
+        }
         if entry.side != Side::Origin {
             return Err(TeamError::Denied);
         }
         let text = self
             .store
-            .read_sidecar(RESULTS, &entry.ticket.operation.to_string())?
-            .filter(|text| {
-                u32::try_from(text.len()) == Ok(bytes) && ContentDigest::of(text) == result
-            })
-            .ok_or(TeamError::Evidence)?;
-        Ok(Some(serde_json::from_slice(&text)?))
+            .read_sidecar(RESULTS, &entry.ticket.operation.to_string())?;
+        checked_result(entry, text)
+            .map(Some)
+            .map_err(|_| TeamError::Evidence)
     }
 
     pub fn evidence(&self, index: usize, create: bool) -> TeamResult<File> {

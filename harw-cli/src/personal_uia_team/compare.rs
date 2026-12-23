@@ -3,11 +3,13 @@
 //!
 //! An answer belongs to a task by the stored request itself, so nothing else is
 //! recorded. Every answer stays visible with its author and state, also one
-//! that failed or was cancelled. No answer is preferred, and no result is
-//! handed to another assistant here: a critique needs its own owner grant,
-//! which is only drafted as a file.
+//! that failed or was cancelled. Answers from other servers stand next to the
+//! local ones and always name their server. No answer is preferred, and no
+//! result is handed to another assistant here: a critique needs its own owner
+//! grant, which is only drafted as a file.
 
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions},
     io::Write as _,
     num::{NonZeroU32, NonZeroU64},
@@ -23,25 +25,30 @@ use harw_plan_bridge::team_contribution::{
 };
 use harw_protocol::uia::{
     ASSISTANT_COOPERATION_PAGE, ASSISTANT_TASK_RECIPIENTS, AssistantCheckOutcome,
-    AssistantComparedTask, AssistantComparisonRow, AssistantContribution,
+    AssistantComparedResult, AssistantComparedTask, AssistantComparisonRow, AssistantContribution,
     AssistantContributionKind as Kind, AssistantContributionState as State,
     AssistantCooperationChange as Change, AssistantCooperationGrant, AssistantInstanceId,
-    AssistantInstanceRef, AssistantResultComparison, CoordinatorRef,
+    AssistantInstanceRef, AssistantResultComparison, AssistantResultDecisionResult as Compared,
+    AssistantResultGap as Gap, AssistantResultTarget as Target, AssistantScope, CoordinatorRef,
 };
 use harw_session_host::{HostError, record::RecordStore, uia_catalog::PersonalUiaRecord};
-use harw_types::{ContentDigest, DeviceId};
+use harw_types::{ContentDigest, DeviceId, NodeId};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::{
     TeamOperation, WORK_PAUSED,
     groups::{
-        Decision, Owner, Parts, Rows, Use, confirmed, digest, invalid, message, open_target, print,
-        requested_all,
+        Book, Decision, Owner, Parts, Rows, Use, confirmed, digest, invalid, message, mounted,
+        open_target, print, requested_all,
     },
     perform, read_spec, with_team_epoch,
 };
-use crate::cli::GlobalArgs;
+use crate::{
+    cli::GlobalArgs,
+    personal_uia_result::{shown, shown_output},
+    personal_uia_workbench::setup::Source,
+};
 
 /// Leaves room for the rest of the reply in one review message of 64 KiB.
 const MAX_COMPARISON_BYTES: usize = 52 * 1024;
@@ -65,7 +72,8 @@ enum CompareCommand {
     /// Show every answer to the task of one contribution, with the criteria on
     /// which the assistants differ.
     Show {
-        /// Handle of any one of the contributions.
+        /// Handle of any one of the contributions, or the `operation` of a
+        /// request to another server.
         #[arg(long)]
         contribution: String,
     },
@@ -191,7 +199,10 @@ pub(super) fn comparison(
     let results: Vec<_> = answers
         .iter()
         .map(|(row, used)| {
-            let result = used.output.as_ref().filter(|_| row.state == State::Completed)?;
+            let result = used
+                .output
+                .as_ref()
+                .filter(|_| row.state == State::Completed)?;
             Some((result, outcomes(spec, result)?))
         })
         .collect();
@@ -230,6 +241,180 @@ pub(super) fn comparison(
         }
     }
     Ok(found)
+}
+
+/// Server and gap of each answer from another one, by its handle.
+type Remotes = BTreeMap<String, (NodeId, Option<Gap>)>;
+
+/// Add the work that assistants on other servers did for this owner. On an
+/// error nothing was added. The caller has proven the owner.
+#[cfg(feature = "onion-internal-probe")]
+fn add_remotes(
+    rows: &mut Rows,
+    book: &Book,
+    remote: &Path,
+    owner: &AssistantScope,
+) -> Result<Remotes, HostError> {
+    let mut remotes = Remotes::new();
+    for row in super::peer::results(remote, owner)? {
+        let id = row.operation.to_string();
+        if rows.uses.contains_key(&id) {
+            continue;
+        }
+        let state = match &row.result {
+            Ok(_) | Err(Gap::Missing | Gap::Damaged) => State::Completed,
+            Err(Gap::Unconfirmed) => State::OutcomeUnknown,
+            Err(Gap::Open) => State::Admitted,
+            Err(Gap::Failed) => State::Failed,
+            Err(Gap::Cancelled) => State::Cancelled,
+        };
+        let gap = row.result.as_ref().err().copied();
+        remotes.insert(id.clone(), (row.server().clone(), gap));
+        rows.contributions.push(AssistantContribution {
+            id: id.clone(),
+            revision: NonZeroU64::MIN,
+            group: book
+                .group_of(&row.request.team_id)
+                .map(|team| team.id.clone()),
+            issuer: row.request.issuer.instance.key.instance_id.clone(),
+            recipient: row.from().clone(),
+            kind: row.kind(),
+            step: Some(row.request.step.as_str().to_owned()),
+            state,
+            blocked: None,
+            stale: None,
+            result: row
+                .result
+                .as_ref()
+                .ok()
+                .and_then(|output| digest(output).ok()),
+            updated_at: row.updated_at.filter(|at| *at <= rows.checked_at),
+            can_cancel: false,
+            work: Some(row.work),
+        });
+        rows.origins.insert(id.clone(), row.request.team_id.clone());
+        rows.uses.insert(
+            id,
+            Use {
+                tokens: row.used.and_then(|used| used.tokens),
+                wall_secs: row.used.map(|used| used.wall_secs),
+                output: row.result.ok(),
+                request: row.request,
+            },
+        );
+    }
+    Ok(remotes)
+}
+
+/// This build has no work with other servers, and refuses to say so while
+/// another build may have left some.
+#[cfg(not(feature = "onion-internal-probe"))]
+fn add_remotes(
+    _rows: &mut Rows,
+    _book: &Book,
+    remote: &Path,
+    _owner: &AssistantScope,
+) -> Result<Remotes, HostError> {
+    crate::personal_uia_result::require_no_peers(remote)?;
+    Ok(Remotes::new())
+}
+
+/// Every answer to the task of this contribution, for the owner's own device.
+/// The caller has proven that it is the approving one. Neither the brief nor a
+/// grant or a team is part of it, because teams have their own release.
+pub(crate) fn compared(
+    source: &Source,
+    target: &Target,
+    now: Timestamp,
+) -> Result<Compared, HostError> {
+    let (work, foreign) = match target {
+        Target::Peer { work } => (work, true),
+        Target::Contribution { work } => (work, false),
+        Target::Cycle { .. } => return Err(HostError::Revoked),
+    };
+    let owner = mounted(source);
+    let book = owner.book()?;
+    let mut rows = Rows::build(&book, &owner.views(now)?, now, false, &|_| None);
+    let (remotes, partial) = match add_remotes(&mut rows, &book, &source.remote, owner.scope) {
+        Ok(remotes) => (remotes, false),
+        Err(error) if foreign => return Err(error),
+        Err(_) => (Remotes::new(), true),
+    };
+    let asked = rows.contributions.iter().find(|row| {
+        row.work.as_ref() == Some(work)
+            && remotes.contains_key(&row.id) == foreign
+            && rows
+                .uses
+                .get(&row.id)
+                .is_some_and(|used| used.request.issuer.instance.key == source.instance.key)
+    });
+    let found = asked.map_or(Err(HostError::NotFound), |row| comparison(&rows, &row.id));
+    match found {
+        Ok(found) => answers(target, found, &remotes, partial),
+        Err(HostError::NotFound) => Ok(Compared::Unavailable {
+            target: target.clone(),
+            reason: foreign.then_some(Gap::Missing),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// The comparison in the form of the result review.
+fn answers(
+    target: &Target,
+    found: AssistantResultComparison,
+    remotes: &Remotes,
+    mut partial: bool,
+) -> Result<Compared, HostError> {
+    partial |= found.limited;
+    let criteria = found
+        .task
+        .criteria
+        .iter()
+        .map(|criterion| shown(criterion, 256, false))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    let mut rows = Vec::with_capacity(found.rows.len());
+    for row in found.rows {
+        let contribution = row.contribution;
+        let remote = remotes.get(&contribution.id);
+        let Some(work) = contribution.work else {
+            // Without a job no target can name it.
+            partial = true;
+            continue;
+        };
+        let answered = row.output.is_some() || row.omitted;
+        rows.push(AssistantComparedResult {
+            target: match remote {
+                Some(_) => Target::Peer { work },
+                None => Target::Contribution { work },
+            },
+            from: contribution.recipient,
+            server: remote.map(|(server, _)| server.clone()),
+            outcomes: row.outcomes,
+            untrusted_output: row.output.as_ref().and_then(shown_output).map(Box::new),
+            gap: remote
+                .and_then(|(_, gap)| *gap)
+                .or_else(|| (!answered).then(|| unanswered(contribution.state))),
+        });
+    }
+    Ok(Compared::Compared {
+        target: target.clone(),
+        criteria,
+        rows,
+        partial,
+    })
+}
+
+/// Why a contribution in this state has no result.
+const fn unanswered(state: State) -> Gap {
+    match state {
+        State::Blocked | State::Admitted | State::Running => Gap::Open,
+        State::OutcomeUnknown => Gap::Unconfirmed,
+        State::Completed => Gap::Missing,
+        State::Failed => Gap::Failed,
+        State::Cancelled | State::CancelledBeforeStart => Gap::Cancelled,
+    }
 }
 
 fn encoded(value: &impl serde::Serialize) -> Result<usize, HostError> {
@@ -279,8 +464,8 @@ pub(super) fn execute(
     let instance = args.instance.as_deref();
     match args.command {
         CompareCommand::Show { contribution } => {
-            let output = with_owner(home, profile, device, instance, |owner| {
-                show(owner, &contribution)
+            let output = with_owner(home, profile, device, instance, |owner, remote| {
+                show(owner, remote, &contribution)
             })?;
             print(global, output)
         }
@@ -289,7 +474,7 @@ pub(super) fn execute(
             if !matches!(change, Change::AssignTask { .. }) || change.validate().is_err() {
                 return Err("The specification is not a valid task for several assistants.".into());
             }
-            let (output, parts) = with_owner(home, profile, device, instance, |owner| {
+            let (output, parts) = with_owner(home, profile, device, instance, |owner, _| {
                 assign(owner, &change, confirm.as_deref())
             })?;
             let Some(parts) = parts else {
@@ -315,7 +500,7 @@ pub(super) fn execute(
         CompareCommand::Critique(args) => {
             let recipient =
                 AssistantInstanceId::parse(&args.recipient).map_err(|_| "Invalid recipient.")?;
-            let (grant, result) = with_owner(home, profile, device, instance, |owner| {
+            let (grant, result) = with_owner(home, profile, device, instance, |owner, _| {
                 critique(owner, &args, &recipient)
             })?;
             let draft = serde_json::to_vec_pretty(&grant).map_err(|error| error.to_string())?;
@@ -335,13 +520,14 @@ pub(super) fn execute(
     }
 }
 
-/// The local owner at the current epoch, as for the shared plan.
+/// The local owner at the current epoch, as for the shared plan, and the
+/// directory of its records.
 fn with_owner<T>(
     home: &Path,
     profile: &str,
     device: &DeviceId,
     instance: Option<&str>,
-    operation: impl FnOnce(&Owner<'_>) -> Result<T, HostError>,
+    operation: impl FnOnce(&Owner<'_>, &Path) -> Result<T, HostError>,
 ) -> Result<T, String> {
     let target = open_target(home, profile, device, instance)?;
     target
@@ -349,7 +535,8 @@ fn with_owner<T>(
             let records = RecordStore::new(&target.remote_dir().join("host"));
             let epoch = records.durable_epoch()?;
             with_team_epoch(target.remote_dir(), &records, epoch, false, || {
-                operation(&Owner::local(home, &target, record, epoch)?)
+                let owner = Owner::local(home, &target, record, epoch)?;
+                operation(&owner, target.remote_dir())
             })
         })
         .map_err(message)
@@ -359,16 +546,22 @@ fn denied(text: &str) -> HostError {
     HostError::Denied(text.into())
 }
 
-fn show(owner: &Owner<'_>, contribution: &str) -> Result<Value, HostError> {
-    let rows = owner.rows(&owner.book()?, Timestamp::now(), false)?;
-    let found = comparison(&rows, contribution).map_err(|error| match error {
-        HostError::NotFound => denied(NO_ANSWER),
-        other => other,
-    })?;
-    Ok(described(&found))
+fn show(owner: &Owner<'_>, remote: &Path, contribution: &str) -> Result<Value, HostError> {
+    let book = owner.book()?;
+    let mut rows = owner.rows(&book, Timestamp::now(), false)?;
+    let remotes = add_remotes(&mut rows, &book, remote, owner.scope);
+    let found = match comparison(&rows, contribution) {
+        // The handle may name an answer that could not be read.
+        Err(HostError::NotFound) => {
+            return Err(remotes.err().unwrap_or_else(|| denied(NO_ANSWER)));
+        }
+        found => found?,
+    };
+    Ok(described(&found, remotes.as_ref().ok()))
 }
 
-fn described(found: &AssistantResultComparison) -> Value {
+/// `remotes` is None if the work with other servers could not be read.
+fn described(found: &AssistantResultComparison, remotes: Option<&Remotes>) -> Value {
     let criteria = |wanted: &dyn Fn(usize) -> bool| -> Vec<&String> {
         let named = found.task.criteria.iter().enumerate();
         named
@@ -376,9 +569,20 @@ fn described(found: &AssistantResultComparison) -> Value {
             .map(|(_, criterion)| criterion)
             .collect()
     };
+    let other_servers: Vec<Value> = found
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let id = &row.contribution.id;
+            let (server, gap) = remotes?.get(id)?;
+            Some(json!({"contribution": id, "server": server, "gap": gap}))
+        })
+        .collect();
     json!({
         "task": found.task,
         "answers": found.rows,
+        "other_servers": other_servers,
+        "other_servers_unreadable": remotes.is_none(),
         // One assistant says met and another one says not met.
         "disagreements": criteria(&|index| found.disagreement(index)),
         "unresolved": criteria(&|index| found.unresolved(index)),
@@ -410,7 +614,11 @@ fn ordered(change: &Change, parts: Parts) -> Vec<Part> {
     let stored = parts.stored.into_iter().map(|request| part(request, true));
     let open = parts.open.into_iter().map(|open| part(open.request, false));
     let mut rows: Vec<Part> = stored.chain(open).collect();
-    rows.sort_by_key(|row| recipients.iter().position(|to| to.recipient == row.recipient));
+    rows.sort_by_key(|row| {
+        recipients
+            .iter()
+            .position(|to| to.recipient == row.recipient)
+    });
     rows
 }
 
@@ -439,7 +647,11 @@ fn assign(
         .iter()
         .filter(|view| view.team_id == *group)
         .flat_map(|view| &view.grants)
-        .find(|row| recipients.first().is_some_and(|to| row.id.to_string() == to.grant))
+        .find(|row| {
+            recipients
+                .first()
+                .is_some_and(|to| row.id.to_string() == to.grant)
+        })
         .map(|row| &row.grant.issuer.instance.key.instance_id)
         .ok_or_else(|| denied(NO_GRANT))?;
     let parts = requested_all(&book, &views, change, issuer, now).map_err(|decision| {
@@ -449,7 +661,10 @@ fn assign(
         })
     })?;
     let parts = ordered(change, parts);
-    let requests: Vec<_> = parts.iter().map(|part| (part.stored, &part.request)).collect();
+    let requests: Vec<_> = parts
+        .iter()
+        .map(|part| (part.stored, &part.request))
+        .collect();
     let review = digest(&(
         "harw.team.task.review/v1",
         owner.scope,
@@ -589,7 +804,15 @@ fn critique(
         max_tokens: args.max_tokens,
         wall_secs: args.wall_secs,
     };
-    draft(view, row, peer(issuer), peer(critic), terms, args.expires_at).map_err(denied)
+    draft(
+        view,
+        row,
+        peer(issuer),
+        peer(critic),
+        terms,
+        args.expires_at,
+    )
+    .map_err(denied)
 }
 
 fn draft(
@@ -698,6 +921,7 @@ mod tests {
     use clap::Parser as _;
     use harw_plan_bridge::team_contribution::ArtifactRead;
     use harw_protocol::uia::AssistantSharedItem;
+    use harw_types::WorkId;
 
     use super::{
         super::groups::tests::{
@@ -772,7 +996,11 @@ mod tests {
         let rows = build(&book()?, &[view("travel", vec![], rows)])?;
         let found = comparison(&rows, &id)?;
         assert_eq!(authors(&found), ["five", "four", "three", "two"]);
-        let states: Vec<_> = found.rows.iter().map(|row| row.contribution.state).collect();
+        let states: Vec<_> = found
+            .rows
+            .iter()
+            .map(|row| row.contribution.state)
+            .collect();
         assert_eq!(
             states,
             [
@@ -786,7 +1014,13 @@ mod tests {
         assert!(found.disagreement(0) && !found.unresolved(0) && !found.limited);
         assert_eq!(found.rows[3].tokens, None);
         assert!(found.rows[0].output.is_none() && !found.rows[0].omitted);
-        let shown = described(&found);
+        let shown = described(&found, Some(&Remotes::new()));
+        assert_eq!(shown["other_servers"], json!([]));
+        assert_eq!(shown["other_servers_unreadable"], json!(false));
+        assert_eq!(
+            described(&found, None)["other_servers_unreadable"],
+            json!(true)
+        );
         assert_eq!(shown["disagreements"], json!(["Times fit"]));
         assert_eq!(shown["unresolved"], json!([]));
 
@@ -794,6 +1028,154 @@ mod tests {
             comparison(&rows, &"12".repeat(32)),
             Err(HostError::NotFound)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_shown_comparison_names_each_gap_and_no_brief() -> TestResult {
+        let mut rows = vec![answered("two", 1, "met", "Both arrive at noon.")?];
+        for (occurrence, recipient, status) in [
+            (2, "three", ContributionStatus::Admitted),
+            (3, "four", ContributionStatus::Pending),
+            (4, "five", ContributionStatus::Failed),
+            (5, "six", ContributionStatus::Cancelled { started: true }),
+        ] {
+            let grant = review_by(recipient, occurrence)?;
+            rows.push(requested_row(&grant, &ask(&grant, json!({}))?, status)?);
+        }
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.work = Some(WorkId::try_from_str(format!("work:{index}"))?);
+        }
+        let id = rows[0].id.to_string();
+        let compared = |rows: Vec<TeamContributionRow>| -> TestResult<Value> {
+            let rows = build(&book()?, &[view("travel", vec![], rows)])?;
+            let target = Target::Contribution {
+                work: WorkId::try_from_str("work:0")?,
+            };
+            let found = comparison(&rows, &id)?;
+            Ok(json!(answers(&target, found, &Remotes::new(), false)?))
+        };
+        let shown = compared(rows.clone())?;
+        assert_eq!(shown["criteria"], json!(["Times fit"]));
+        assert_eq!(shown["partial"], json!(false));
+        let mut gaps = Vec::new();
+        for row in shown["rows"].as_array().ok_or("rows")? {
+            assert_eq!(row.get("server"), None);
+            assert_eq!(row["target"]["kind"], json!("contribution"));
+            let result = row["from"] == "two";
+            assert_eq!(row.get("outcomes").is_some(), result);
+            assert_eq!(row.get("untrusted_output").is_some(), result);
+            gaps.push((row["from"].clone(), row["gap"].clone()));
+        }
+        assert_eq!(
+            json!(gaps),
+            json!([
+                ["five", "failed"],
+                ["four", "unconfirmed"],
+                ["six", "cancelled"],
+                ["three", "open"],
+                ["two", null],
+            ])
+        );
+        assert!(!shown.to_string().contains("Compare both routes"));
+
+        // An answer that no target can name is not left out silently.
+        rows[1].work = None;
+        let shown = compared(rows)?;
+        assert_eq!(shown["rows"].as_array().map(Vec::len), Some(4));
+        assert_eq!(shown["partial"], json!(true));
+        Ok(())
+    }
+
+    #[cfg(feature = "onion-internal-probe")]
+    #[test]
+    fn answers_from_other_servers_stand_next_to_the_local_one() -> TestResult {
+        use super::super::peer::{results, varied_fixture};
+
+        let temp = tempfile::tempdir()?;
+        let remote = temp.path().join("remote");
+        let issuer = review_by("two", 1)?.issuer.instance.key;
+        // The first one has the ID of the local assistant.
+        let same = varied_fixture(&remote, &issuer, "two", "One date differs", |_| {})?;
+        let lost = varied_fixture(&remote, &issuer, "three", "Never shown", |_| {})?;
+        for (recipient, change) in [("four", "request_id"), ("five", "brief"), ("six", "team")] {
+            varied_fixture(&remote, &issuer, recipient, "Another task", |request| {
+                if change == "team" {
+                    request.team_id = "elsewhere".into();
+                } else if let Some(spec) = &mut request.work {
+                    match change {
+                        "brief" => spec.brief = "Something else".into(),
+                        _ => spec.request_id = "ask-9".into(),
+                    }
+                }
+            })?;
+        }
+        let peers = results(&remote, &issuer.scope)?;
+        assert_eq!(peers.len(), 5);
+        let asked = peers.iter().find(|row| row.work == same).ok_or("asked")?;
+        let damaged = peers.iter().find(|row| row.work == lost).ok_or("lost")?;
+        let id = asked.operation.to_string();
+        // A local answer to exactly this request.
+        let mut local = answered("two", 1, "not_met", "Both arrive at noon.")?;
+        let recipient = local.receipt.request.recipient.clone();
+        local.receipt.request = asked.request.clone();
+        local.receipt.request.recipient = recipient;
+        let mut directories = vec![remote.clone()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else if path.ends_with(format!("results/{}.json", damaged.operation)) {
+                    std::fs::write(path, "{}")?;
+                }
+            }
+        }
+
+        let (book, scope) = (book()?, &issuer.scope);
+        let team = view("travel", vec![], vec![local.clone()]);
+        let mut rows = build(&book, &[team])?;
+        let remotes = add_remotes(&mut rows, &book, &remote, scope)?;
+        assert_eq!(remotes.len(), 5);
+        let found = comparison(&rows, &id)?;
+        assert_eq!(authors(&found), ["three", "two", "two"]);
+        assert!(comparison(&rows, &local.id.to_string())? == found);
+        let shown = described(&found, Some(&remotes));
+        let servers = shown["other_servers"].as_array().ok_or("servers")?;
+        assert_eq!(servers.len(), 2);
+        assert!(servers.contains(&json!({
+            "contribution": damaged.operation.to_string(),
+            "server": "server-three", "gap": "damaged",
+        })));
+        assert!(servers.contains(&json!({
+            "contribution": id, "server": "server-two", "gap": null,
+        })));
+        assert_eq!(shown["disagreements"], json!(["Times fit"]));
+
+        let target = Target::Peer { work: same };
+        let Compared::Compared { rows, partial, .. } = answers(&target, found, &remotes, false)?
+        else {
+            return Err("compared".into());
+        };
+        assert!(!partial && rows.len() == 3);
+        for row in &rows {
+            let server = row.server.as_ref().map(NodeId::as_str);
+            if row.target == target {
+                assert_eq!((server, row.gap), (Some("server-two"), None));
+                assert_eq!(row.outcomes, [AssistantCheckOutcome::Met]);
+                let output = row.untrusted_output.as_ref().ok_or("text")?;
+                assert_eq!(output.findings, ["One date differs"]);
+            } else if row.target == (Target::Peer { work: lost.clone() }) {
+                assert_eq!(
+                    (server, row.gap),
+                    (Some("server-three"), Some(Gap::Damaged))
+                );
+                assert!(row.outcomes.is_empty() && row.untrusted_output.is_none());
+            } else {
+                assert_eq!((server, row.gap), (None, None));
+                assert_eq!(row.outcomes, [AssistantCheckOutcome::NotMet]);
+            }
+        }
         Ok(())
     }
 
@@ -905,7 +1287,10 @@ mod tests {
         };
         let (grant, bytes) = drafted(&done, &critic)??;
         assert_eq!(grant.artifact.digest, ContentDigest::of(&bytes));
-        assert_eq!(usize::try_from(grant.artifact.max_bytes.get())?, bytes.len());
+        assert_eq!(
+            usize::try_from(grant.artifact.max_bytes.get())?,
+            bytes.len()
+        );
         assert_eq!((grant.occurrence.get(), grant.revision.get()), (5, 1));
         assert!(!grant.revoked && grant.artifacts().count() == 1);
         assert_eq!(grant.team_bytes, team.grants[0].grant.team_bytes);
@@ -934,10 +1319,15 @@ mod tests {
             })
         };
         let parts = || {
-            [("two", true), ("three", false), ("four", false), ("five", false)]
-                .into_iter()
-                .map(|(recipient, stored)| part(recipient, stored))
-                .collect::<TestResult<Vec<_>>>()
+            [
+                ("two", true),
+                ("three", false),
+                ("four", false),
+                ("five", false),
+            ]
+            .into_iter()
+            .map(|(recipient, stored)| part(recipient, stored))
+            .collect::<TestResult<Vec<_>>>()
         };
         for (error, state) in [("lost", "unconfirmed"), (WORK_PAUSED, "not_submitted")] {
             let mut calls = 0;

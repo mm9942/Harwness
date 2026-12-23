@@ -1,15 +1,22 @@
 //! Durable teams of the owner's own assistants. A team only describes
 //! intended work. Membership grants no read, work or memory right. The
 //! pairwise grants of the ledger stay authoritative and are only listed under
-//! the team with exactly their name. Requests under a standing permission lie
-//! in reserved ledgers of their team, and count against its limits as well.
+//! the team with exactly their name. Requests under a standing permission and
+//! work without a plan step lie in reserved ledgers of their team, and count
+//! against its limits as well.
 //!
 //! A device sees and changes teams only after a local release for exactly that
-//! device and assistant. Nothing here creates a grant. A device with the
-//! right to manage can request the analysis or review that an existing grant
-//! describes, and only within the limits of the grant and of the team. A task
-//! for several assistants is one such request for each of them. Together they
-//! have to fit the same limits.
+//! device and assistant. A device with the right to manage can request the
+//! analysis or review that an existing grant describes, and only within the
+//! limits of the grant and of the team. A task for several assistants is one
+//! such request for each of them. Together they have to fit the same limits.
+//!
+//! Such a device can also create a grant for one use, if its release was
+//! confirmed with this right. It names the assistant, the text, finished
+//! results of the same team and the limits, see [`draft`]. The host fills in
+//! the rest, shows the whole grant and writes exactly the one that was
+//! confirmed. That starts nothing. Only the acceptance of a wish, see
+//! `requests`, also submits the one piece of work that its grant is for.
 //!
 //! The shared plan of a team is described in `planning`. Its proposals and the
 //! records of linked results are part of the same file.
@@ -19,7 +26,7 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{ErrorKind, Read},
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, PoisonError},
@@ -33,13 +40,16 @@ use harw_fsutil::{
 };
 use harw_home::{TrustStatus, project_key, project_trust_status, trust::TrustStore};
 use harw_job_store::StoreError;
-use harw_plan::FilePlanStore;
+use harw_plan::{FilePlanStore, PlanId, RevisionId, TaskId};
 use harw_plan_bridge::{
     team_contribution::{
-        ContributionApproval, ContributionRequest, ContributionResult, ContributionSpec,
-        ContributionStatus, INCIDENT_TEAM, PeerReadGrant, ReturnSchema, TeamAuthority,
-        TeamContributionRow, TeamContributionStore, TeamError, TeamHandle, TeamLedgerView,
-        TeamLimit, TeamPeer, TeamResult, asking_group, contribution_handle,
+        ApprovedArtifact, ApprovedArtifactReader as _, ArtifactRead, ContributionApproval,
+        ContributionRequest, ContributionResult, ContributionSpec, ContributionStatus,
+        INCIDENT_TEAM, MAX_ARTIFACT_BYTES, MAX_ASKS_PER_LEDGER, MAX_INCIDENT_REVIEWS,
+        MAX_TEAM_BYTES, MAX_WORK_TOKENS, MAX_WORK_WALL_SECS, PeerReadGrant, ReturnSchema,
+        TeamAuthority, TeamContributionRow, TeamContributionStore, TeamError, TeamHandle,
+        TeamLedgerView, TeamLimit, TeamPeer, TeamResult, WorkTerms, asking_group,
+        contribution_handle,
     },
     team_plan::PROPOSAL_PREFIX,
 };
@@ -52,10 +62,11 @@ use harw_protocol::{
         AssistantContributionState as State, AssistantCooperationAction as Action,
         AssistantCooperationChange as Change, AssistantCooperationGrant,
         AssistantCooperationReply as Reply, AssistantCooperationRequest as Request,
-        AssistantCooperationResult as Outcome, AssistantGroup, AssistantGroupContent,
-        AssistantGroupRole, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
-        AssistantRequestGrant, AssistantScope, AssistantSharedItem, AssistantStepEvidence,
-        AssistantStepProposal, AssistantTaskOutcome, CoordinatorRef,
+        AssistantCooperationResult as Outcome, AssistantGrantPreview, AssistantGroup,
+        AssistantGroupContent, AssistantGroupRole, AssistantInstanceId, AssistantInstanceKey,
+        AssistantInstanceRef, AssistantRequestGrant, AssistantScope, AssistantSharedItem,
+        AssistantStepEvidence, AssistantStepProposal, AssistantTaskOutcome, AssistantWorkGrant,
+        AssistantWorkWish, CoordinatorRef,
     },
 };
 use harw_session_host::{
@@ -71,11 +82,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    TeamSelection, TeamStorage, check_plan_step, compare,
-    contribution::{Launch, Submission, launch, shared, submit_contribution},
-    existing_ledger, matches_record, open_plan_at, open_team_directory, owner_root, owner_storage,
-    planning::{self, LinkRecord, StoredProposal},
-    read_spec, requested_asking, requests, require_pinned, with_team_epoch,
+    EvidenceDirectory, TeamSelection, TeamStorage, WORKING, check_plan_step, compare,
+    contribution::{Launch, Submission, all_leave_room, launch, shared, submit_contribution},
+    existing_ledger, matches_record, open_plan_at, open_private_plan, open_team_directory,
+    owner_digest, owner_plan, owner_root, owner_storage,
+    planning::{self, LinkRecord, Place, StoredProposal, peer_at},
+    read_spec, requested_asking, requests, require_pinned, with_team_epoch, work_group, work_owner,
+    work_pair, work_project, work_team,
 };
 use crate::{
     cli::GlobalArgs,
@@ -94,6 +107,14 @@ const MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Archived teams included.
 const MAX_GROUPS: usize = 64;
 const MAX_SHARES: usize = 32;
+/// Every ledger refuses more entries.
+const MAX_ROWS: usize = MAX_INCIDENT_REVIEWS;
+/// For one reserved ledger of work without a plan step, as for the requests
+/// under a standing permission.
+const MAX_WORK_PER_LEDGER: usize = MAX_ASKS_PER_LEDGER;
+/// Begins the occurrences that follow from a request ID. Those that are counted
+/// up may go on above one in the same ledger. The 52 bits leave room for that.
+const DERIVED: u64 = 1 << 52;
 /// Before accepted work without a worker is tried again.
 const RESUME_PAUSE: SignedDuration = SignedDuration::from_mins(10);
 
@@ -233,6 +254,10 @@ struct Share {
     expires_at: Timestamp,
     revision: NonZeroU64,
     writable: bool,
+    /// Whether the owner confirmed that this device can create grants. False
+    /// for a release from before that right existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    creates: bool,
 }
 
 impl Book {
@@ -252,15 +277,23 @@ impl Book {
         self.groups.iter().find(|team| team.id == id)
     }
 
-    /// The team that this ledger belongs to, by its exact name or by the name
-    /// reserved for its standing permissions.
+    /// The team that this ledger belongs to, by its exact name or by a name
+    /// reserved for its standing permissions or its work without a plan step.
     pub(super) fn group_of(&self, ledger: &str) -> Option<&Team> {
-        let Some((group, _)) = asking_group(ledger) else {
+        let Some((group, _)) = asking_group(ledger).or_else(|| work_group(ledger)) else {
             return self.team(ledger);
         };
         self.groups
             .iter()
             .find(|team| group_digest(&self.owner, &team.id).is_ok_and(|found| found == group))
+    }
+
+    /// Whether this ledger holds grants that the owner wrote for this team.
+    pub(super) fn granted_in(&self, ledger: &str, group: &str) -> bool {
+        ledger != INCIDENT_TEAM
+            && (ledger == group
+                || (work_group(ledger).is_some()
+                    && self.group_of(ledger).is_some_and(|team| team.id == group)))
     }
 
     fn involving(&self, instance: &AssistantInstanceId) -> Involvement {
@@ -335,7 +368,7 @@ pub(super) fn digest(value: &impl Serialize) -> Result<ContentDigest, HostError>
         .map_err(|_| invalid())
 }
 
-/// The team in the name of a ledger for its standing permissions.
+/// The team in the reserved name of a ledger.
 pub(super) fn group_digest(owner: &AssistantScope, id: &str) -> Result<ContentDigest, HostError> {
     digest(&("harw.team.request.group/v1", owner, id))
 }
@@ -495,6 +528,11 @@ pub(super) struct Rows {
     pub(super) slots: BTreeMap<String, String>,
     /// The exact terms of these used grants, by their ID.
     used_terms: BTreeMap<String, PeerReadGrant>,
+    /// Ledger team of each grant. A reserved one is listed under its group.
+    grant_ledgers: BTreeMap<String, String>,
+    /// The grants with a derived occurrence, by their group and occurrence.
+    derived: BTreeMap<(String, u64), String>,
+    owner: Option<AssistantScope>,
     ledger_teams: Vec<String>,
     /// Filled by `planning::fill`, like the two below.
     pub(super) proposals: Vec<AssistantStepProposal>,
@@ -508,6 +546,8 @@ pub(super) struct Rows {
     /// What an assistant may ask for by itself, see `requests`. None if the
     /// permissions cannot be read.
     requests: Option<Vec<AssistantRequestGrant>>,
+    /// What assistants would like to ask for, read together with these.
+    wishes: Option<Vec<AssistantWorkWish>>,
 }
 
 impl Rows {
@@ -520,16 +560,29 @@ impl Rows {
     ) -> Self {
         let mut rows = Self {
             checked_at: now,
+            owner: Some(book.owner.clone()),
             ..Self::default()
         };
         for view in views {
-            // The one permission stands for all grants of a reserved ledger.
-            let reserved = asking_group(&view.team_id).is_some();
-            if !reserved {
+            // The one permission stands for all grants of its reserved ledgers.
+            let asking = asking_group(&view.team_id).is_some();
+            let stepless = work_group(&view.team_id).is_some();
+            if !asking && !stepless {
                 rows.ledger_teams.push(view.team_id.clone());
             }
             let group = book.group_of(&view.team_id).map(|team| team.id.clone());
-            for row in view.grants.iter().filter(|_| !reserved) {
+            // The reserved name of work without a step means nothing to the
+            // owner, so its grants are listed under their team or not at all.
+            let named = if stepless {
+                group.clone()
+            } else {
+                (!asking).then(|| view.team_id.clone())
+            };
+            for (row, team) in view
+                .grants
+                .iter()
+                .filter_map(|row| Some((row, named.clone()?)))
+            {
                 let grant = &row.grant;
                 let terms = grant.work.as_ref();
                 let used = contribution_handle(grant)
@@ -540,10 +593,16 @@ impl Rows {
                         .insert(row.id.to_string(), contribution.to_string());
                     rows.used_terms.insert(row.id.to_string(), grant.clone());
                 }
+                rows.grant_ledgers
+                    .insert(row.id.to_string(), view.team_id.clone());
+                if let Some(group) = group.as_ref().filter(|_| grant.occurrence.get() >= DERIVED) {
+                    rows.derived
+                        .insert((group.clone(), grant.occurrence.get()), row.id.to_string());
+                }
                 rows.grants.push(AssistantCooperationGrant {
                     id: row.id.to_string(),
                     revision: grant.revision,
-                    team: view.team_id.clone(),
+                    team,
                     group: group.clone(),
                     issuer: grant.issuer.instance.key.instance_id.clone(),
                     recipient: grant.recipient.instance.key.instance_id.clone(),
@@ -636,14 +695,18 @@ impl Rows {
         if self.contended {
             return Err(busy());
         }
-        digest(&(
+        let state = digest(&(
             &self.groups,
             &self.grants,
             &self.contributions,
             &self.proposals,
             &self.evidence,
             &self.requests,
-        ))
+        ))?;
+        match &self.wishes {
+            Some(wishes) if !wishes.is_empty() => digest(&(state, wishes)),
+            _ => Ok(state),
+        }
     }
 
     /// Refuse the answer to a change of the shared plan while the plan is in
@@ -677,6 +740,22 @@ impl Rows {
         let row = self.requested(grant)?;
         let request = assignment(self.used_terms.get(grant)?, part)?;
         (row.work.is_some() && self.uses.get(&row.id)?.request == request).then_some(row)
+    }
+
+    /// The grant that a request of a device created.
+    fn created(&self, change: &Change) -> Option<&AssistantCooperationGrant> {
+        let Change::CreateGrant { grant } = change else {
+            return None;
+        };
+        let (group, request) = (&grant.group, &grant.request_id);
+        let owner = self.owner.as_ref()?;
+        let occurrence = occurrence_of(owner, GrantOrigin::Device, group, request).ok()?;
+        let id = self.derived.get(&(group.clone(), occurrence.get()))?;
+        self.grants.iter().find(|row| row.id == *id)
+    }
+
+    fn wish(&self, id: &str) -> Option<&AssistantWorkWish> {
+        self.wishes.iter().flatten().find(|row| row.id == *id)
     }
 
     /// The present revision of the object that a change names. For a change of
@@ -718,6 +797,10 @@ impl Rows {
                 .flatten()
                 .find(|row| row.id == *id)
                 .map(|row| row.revision),
+            Change::CreateGrant { .. } => self.created(change).map(|row| row.revision),
+            Change::AcceptWish { id, .. } | Change::DeclineWish { id, .. } => {
+                self.wish(id).map(|row| row.revision)
+            }
         }
         .map(NonZeroU64::get)
     }
@@ -816,6 +899,24 @@ impl Rows {
                 .find(|row| row.id == *id)
                 .cloned()
                 .map(|grant| Outcome::RequestsSaved { grant, replay }),
+            Change::CreateGrant { .. } => self
+                .created(change)
+                .cloned()
+                .map(|grant| Outcome::GrantCreated { grant, replay }),
+            Change::AcceptWish { id, .. } => {
+                let accepted = self.wish(id).and_then(|row| row.contribution.as_ref());
+                accepted
+                    .and_then(|id| self.contributions.iter().find(|row| row.id == *id))
+                    .cloned()
+                    .map(|contribution| Outcome::ContributionSaved {
+                        contribution,
+                        replay,
+                    })
+            }
+            Change::DeclineWish { id, .. } => self
+                .wish(id)
+                .cloned()
+                .map(|wish| Outcome::WishDeclined { wish, replay }),
         }
         .ok_or(HostError::Revoked)
     }
@@ -836,10 +937,17 @@ impl Rows {
                 let (rows, next_offset) = page(listed, *offset);
                 Outcome::Grants { rows, next_offset }
             }
-            Action::Requests { offset } => {
+            Action::Requests { offset, ask_first } => {
                 let listed = self.requests.as_ref().ok_or_else(invalid)?;
-                let (rows, next_offset) = page(listed.iter(), *offset);
+                // A client that does not know this kind could read no row.
+                let known = listed.iter().filter(|row| *ask_first || !row.ask_first);
+                let (rows, next_offset) = page(known, *offset);
                 Outcome::Requests { rows, next_offset }
+            }
+            Action::Wishes { offset } => {
+                let listed = self.wishes.as_ref().ok_or_else(invalid)?;
+                let (rows, next_offset) = page_of(listed.iter(), *offset, ASSISTANT_PROPOSAL_PAGE);
+                Outcome::Wishes { rows, next_offset }
             }
             Action::Contributions { group, offset } => {
                 let listed = self
@@ -923,9 +1031,8 @@ fn contribution(
             .work
             .as_ref()
             .map_or(AssistantContributionKind::VerifyArtifact, |spec| spec.kind),
-        // The reserved step of a standing permission is in no shared plan.
-        step: asking_group(&request.team_id)
-            .is_none()
+        // The step of a reserved ledger is in no shared plan.
+        step: (asking_group(&request.team_id).is_none() && work_group(&request.team_id).is_none())
             .then(|| request.step.as_str().to_owned()),
         state,
         blocked,
@@ -1042,6 +1149,7 @@ fn decide(
             }
             None => {
                 asking_group(id).is_none()
+                    && work_group(id).is_none()
                     && book.groups.len() < MAX_GROUPS
                     && content.deadline > now
                     && members(content)?
@@ -1104,7 +1212,10 @@ fn decide(
         | Change::ProposeSteps { .. }
         | Change::LinkEvidence { .. }
         | Change::AllowRequests { .. }
-        | Change::WithdrawRequests { .. } => false,
+        | Change::WithdrawRequests { .. }
+        | Change::CreateGrant { .. }
+        | Change::AcceptWish { .. }
+        | Change::DeclineWish { .. } => false,
     };
     Ok(if allowed {
         Decision::Ready
@@ -1153,7 +1264,7 @@ pub(super) fn requested(
     };
     let named = views
         .iter()
-        .filter(|view| view.team_id == *group)
+        .filter(|view| book.granted_in(&view.team_id, group))
         .find_map(|view| {
             let row = view
                 .grants
@@ -1266,7 +1377,9 @@ pub(super) fn requested_all(
 }
 
 /// Whether the new parts also fit the limits of the team in sum. Each one was
-/// only compared with them on its own.
+/// only compared with them on its own. Their grants can lie in several ledgers
+/// of the team. The limit of the first one leaves out what the others used, so
+/// with its own rows it covers the whole team.
 fn fit_together(views: &[TeamLedgerView], open: &[Assignment]) -> bool {
     let mut new = open.iter().filter(|part| !part.counted);
     let Some(first) = new.next() else {
@@ -1292,6 +1405,471 @@ fn fit_together(views: &[TeamLedgerView], open: &[Assignment]) -> bool {
         .iter()
         .find(|view| view.team_id == first.request.team_id)
         .is_some_and(|view| first.limit.admits(&view.contributions, &sum))
+}
+
+/// Who asked for a new grant. Their request IDs never meet.
+#[derive(Clone, Copy)]
+pub(super) enum GrantOrigin {
+    /// A device that manages the team.
+    Device,
+    /// An assistant whose wish the owner accepts.
+    Wish,
+}
+
+/// What the owner decides about a new grant.
+pub(super) struct GrantTerms<'a> {
+    pub(super) origin: GrantOrigin,
+    pub(super) request_id: &'a str,
+    pub(super) group: &'a str,
+    pub(super) recipient: &'a AssistantInstanceId,
+    pub(super) kind: AssistantContributionKind,
+    /// The primary artifact.
+    pub(super) text: &'a str,
+    /// What the recipient is asked to do.
+    pub(super) brief: &'a str,
+    pub(super) step: Option<&'a str>,
+    /// Finished contributions of the same team.
+    pub(super) results: &'a [String],
+    pub(super) max_tokens: NonZeroU64,
+    pub(super) wall_secs: NonZeroU32,
+    pub(super) expires_at: Timestamp,
+}
+
+impl<'a> From<&'a AssistantWorkGrant> for GrantTerms<'a> {
+    fn from(grant: &'a AssistantWorkGrant) -> Self {
+        Self {
+            origin: GrantOrigin::Device,
+            request_id: &grant.request_id,
+            group: &grant.group,
+            recipient: &grant.recipient,
+            kind: grant.kind,
+            text: &grant.brief,
+            brief: &grant.brief,
+            step: grant.step.as_deref(),
+            results: &grant.results,
+            max_tokens: grant.max_tokens,
+            wall_secs: grant.wall_secs,
+            expires_at: grant.expires_at,
+        }
+    }
+}
+
+/// The same request always has the same place in a ledger, so repeating it
+/// finds its grant again.
+pub(super) fn occurrence_of(
+    owner: &AssistantScope,
+    origin: GrantOrigin,
+    group: &str,
+    request_id: &str,
+) -> Result<NonZeroU64, HostError> {
+    let origin = match origin {
+        GrantOrigin::Device => "created",
+        GrantOrigin::Wish => "wish",
+    };
+    let named = digest(&("harw.team.work-grant/v1", origin, owner, group, request_id))?;
+    let mut head = [0; 8];
+    head.copy_from_slice(&named.as_bytes()[..8]);
+    NonZeroU64::new(DERIVED | (u64::from_be_bytes(head) >> 12)).ok_or_else(invalid)
+}
+
+/// An approved artifact and exactly the bytes behind it.
+type Part = (ApprovedArtifact, Vec<u8>);
+
+fn part(bytes: Vec<u8>) -> Option<Part> {
+    let size = u32::try_from(bytes.len()).ok().and_then(NonZeroU32::new)?;
+    let artifact = ApprovedArtifact {
+        digest: ContentDigest::of(&bytes),
+        max_bytes: size,
+    };
+    (size.get() <= MAX_ARTIFACT_BYTES).then_some((artifact, bytes))
+}
+
+/// A new grant as it would be written, or the one that its request has already.
+pub(super) struct Drafted {
+    /// For a new grant without a plan step the plan revision is still open,
+    /// because its private plan may not exist yet.
+    grant: PeerReadGrant,
+    /// Whether the ledger has this grant.
+    stored: bool,
+    parts: Vec<Part>,
+    issuer: PersonalUiaRecord,
+    recipient: PersonalUiaRecord,
+    group: String,
+    brief: String,
+    /// What its ledger can use of the limits of the team.
+    limit: TeamLimit,
+}
+
+pub(super) enum Draft {
+    Settled(Decision),
+    /// The ledger accepts no such request, or the texts leave no room for an
+    /// answer.
+    Unfit,
+    Stored(Box<Drafted>),
+    Open(Box<Drafted>),
+}
+
+/// A finished result by its handle, as far as the ledgers have it.
+fn finished<'v>(
+    views: &'v [TeamLedgerView],
+    id: &str,
+) -> Option<(&'v TeamLedgerView, &'v TeamContributionRow, ArtifactRead)> {
+    views.iter().find_map(|view| {
+        let mut rows = view.contributions.iter();
+        let row = rows.find(|row| row.id.to_string() == id)?;
+        match row.receipt.status {
+            ContributionStatus::Verified { evidence } => Some((view, row, evidence)),
+            _ => None,
+        }
+    })
+}
+
+/// The stored result, if it is exactly its verified evidence.
+fn result_part(row: &TeamContributionRow, evidence: ArtifactRead) -> Option<Part> {
+    let (artifact, bytes) = part(serde_json::to_vec(row.output.as_deref()?).ok()?)?;
+    (artifact.digest == evidence.digest && artifact.max_bytes.get() == evidence.bytes)
+        .then_some((artifact, bytes))
+}
+
+/// A result that the recipient of these terms may read. Another team, the
+/// review of an incident and a revoked approval refuse it, and nobody reviews
+/// an own result.
+fn shareable(
+    book: &Book,
+    views: &[TeamLedgerView],
+    terms: &GrantTerms<'_>,
+    id: &str,
+) -> Option<Part> {
+    let (view, row, evidence) = finished(views, id)?;
+    let author = &row.receipt.request.recipient.instance.key.instance_id;
+    let allowed = view.team_id != INCIDENT_TEAM
+        && book
+            .group_of(&view.team_id)
+            .is_some_and(|team| team.id == terms.group)
+        && !matches!(
+            row.approval,
+            ContributionApproval::Revoked | ContributionApproval::Missing
+        )
+        && (terms.kind != AssistantContributionKind::Review || author != terms.recipient);
+    if !allowed {
+        return None;
+    }
+    result_part(row, evidence)
+}
+
+/// Whether the stored grant of this request has these terms.
+fn repeats(
+    stored: &PeerReadGrant,
+    views: &[TeamLedgerView],
+    terms: &GrantTerms<'_>,
+    issuer: &AssistantInstanceId,
+) -> bool {
+    let named: Option<Vec<ContentDigest>> =
+        std::iter::once(Some(ContentDigest::of(terms.text.as_bytes())))
+            .chain(
+                terms
+                    .results
+                    .iter()
+                    .map(|id| finished(views, id).map(|(_, _, evidence)| evidence.digest)),
+            )
+            .collect();
+    let placed = match terms.step {
+        Some(step) => stored.team_id == terms.group && stored.step.as_str() == step,
+        None => work_group(&stored.team_id).is_some(),
+    };
+    placed
+        && stored.issuer.instance.key.instance_id == *issuer
+        && stored.recipient.instance.key.instance_id == *terms.recipient
+        && stored.expires_at == terms.expires_at
+        && stored.work.as_ref().is_some_and(|work| {
+            work.kind == terms.kind
+                && work.max_tokens == terms.max_tokens
+                && work.wall_secs == terms.wall_secs
+        })
+        && named.is_some_and(|named| stored.artifacts().map(|artifact| artifact.digest).eq(named))
+}
+
+/// Whether a ledger can take one more grant for this many bytes.
+fn has_room(view: &TeamLedgerView, rows: usize, team_bytes: NonZeroU64, new: u64) -> bool {
+    let reserved = view
+        .contributions
+        .iter()
+        .map(|row| u64::from(row.receipt.reserved_bytes))
+        .fold(new, u64::saturating_add);
+    view.grants.len().max(view.contributions.len()) < rows && reserved <= team_bytes.get()
+}
+
+/// The ledger of a grant for a plan step, with its fixed byte limit. None if
+/// it belongs to another plan or a later revision, or if it is full.
+fn step_ledger(
+    views: &[TeamLedgerView],
+    group: &str,
+    place: &Place,
+    new: u64,
+) -> Option<(String, NonZeroU64)> {
+    let standard = NonZeroU64::new(MAX_TEAM_BYTES)?;
+    let Some(view) = views.iter().find(|view| view.team_id == group) else {
+        return Some((group.to_owned(), standard));
+    };
+    let granted = view.grants.iter().map(|row| {
+        let grant = &row.grant;
+        (&grant.project, &grant.plan_id, grant.plan_revision)
+    });
+    let worked = view.contributions.iter().map(|row| {
+        let request = &row.receipt.request;
+        (&request.project, &request.plan_id, request.plan_revision)
+    });
+    let follows = granted.chain(worked).all(|(project, plan, revision)| {
+        *project == place.project && *plan == place.plan && revision <= place.revision
+    });
+    let limit = view
+        .grants
+        .first()
+        .map_or(standard, |row| row.grant.team_bytes);
+    (follows && has_room(view, MAX_ROWS, limit, new)).then(|| (group.to_owned(), limit))
+}
+
+/// The ledger for the next grant of this group without a plan step. None if no
+/// further one can be started.
+fn stepless_ledger(
+    owner: &AssistantScope,
+    views: &[TeamLedgerView],
+    group: &str,
+    new: u64,
+) -> Result<Option<(String, NonZeroU64)>, HostError> {
+    let group = group_digest(owner, group)?;
+    let limit = NonZeroU64::new(MAX_TEAM_BYTES).ok_or_else(invalid)?;
+    let newest = views
+        .iter()
+        .filter_map(|view| {
+            let (found, series) = work_group(&view.team_id)?;
+            (found == group).then_some((series, view))
+        })
+        .max_by_key(|(series, _)| *series);
+    let series = match newest {
+        Some((_, view)) if has_room(view, MAX_WORK_PER_LEDGER, limit, new) => {
+            return Ok(Some((view.team_id.clone(), limit)));
+        }
+        Some((series, _)) => series.checked_add(1),
+        None => Some(0),
+    };
+    Ok(series
+        .filter(|_| views.len() < requests::MAX_LEDGERS)
+        .map(|series| (work_team(group, series), limit)))
+}
+
+/// Everything that a new grant would contain. `place` is the step that the
+/// terms name, if the plan has it. Nothing is written or reserved.
+pub(super) fn draft(
+    book: &Book,
+    views: &[TeamLedgerView],
+    terms: &GrantTerms<'_>,
+    (issuer, recipient): (&PersonalUiaRecord, &PersonalUiaRecord),
+    epoch: NonZeroU64,
+    place: Option<Place>,
+    now: Timestamp,
+) -> Result<Draft, HostError> {
+    let protected = || Ok(Draft::Settled(Decision::Protected));
+    let own = &issuer.instance.instance_id;
+    let occurrence = occurrence_of(&book.owner, terms.origin, terms.group, terms.request_id)?;
+    let Some(team) = book.team(terms.group) else {
+        return protected();
+    };
+    let ledgers = || {
+        views
+            .iter()
+            .filter(|view| book.granted_in(&view.team_id, terms.group))
+    };
+    let drafted = |grant: PeerReadGrant, stored: bool, parts: Vec<Part>| {
+        Box::new(Drafted {
+            limit: limit_left(team, book, views, &grant.team_id),
+            grant,
+            stored,
+            parts,
+            issuer: issuer.clone(),
+            recipient: recipient.clone(),
+            group: terms.group.to_owned(),
+            brief: terms.brief.to_owned(),
+        })
+    };
+    let mut granted = ledgers().flat_map(|view| &view.grants);
+    if let Some(row) = granted.find(|row| row.grant.occurrence == occurrence) {
+        if !repeats(&row.grant, views, terms, own) {
+            let revision = row.grant.revision.get();
+            return Ok(Draft::Settled(Decision::Conflict(Some(revision))));
+        }
+        let results = terms
+            .results
+            .iter()
+            .filter_map(|id| finished(views, id))
+            .filter_map(|(_, row, evidence)| result_part(row, evidence));
+        let parts = part(terms.text.as_bytes().to_vec())
+            .into_iter()
+            .chain(results)
+            .collect();
+        return Ok(Draft::Stored(drafted(row.grant.clone(), true, parts)));
+    }
+    // Its plan revision may be gone with the grant, but the work is not.
+    let mut worked = ledgers().flat_map(|view| &view.contributions);
+    if let Some(row) = worked.find(|row| row.receipt.request.occurrence == occurrence) {
+        let revision = row.revision.get();
+        return Ok(Draft::Settled(Decision::Conflict(Some(revision))));
+    }
+    let member = |record: &PersonalUiaRecord| {
+        let mut members = team.content.members.iter();
+        record.is_active() && members.any(|member| member.instance == record.instance.instance_id)
+    };
+    let allowed = !team.archived
+        && team.content.deadline > now
+        && issuer.instance != recipient.instance
+        && recipient.instance.instance_id == *terms.recipient
+        && member(issuer)
+        && member(recipient)
+        && recipient.model_route.is_some()
+        && terms.expires_at > now
+        && terms.expires_at <= team.content.deadline
+        && terms.step.is_some() == place.is_some();
+    if !allowed {
+        return protected();
+    }
+    let parts: Option<Vec<Part>> = std::iter::once(part(terms.text.as_bytes().to_vec()))
+        .chain(
+            terms
+                .results
+                .iter()
+                .map(|id| shareable(book, views, terms, id)),
+        )
+        .collect();
+    let Some(parts) = parts else {
+        return protected();
+    };
+    let distinct = parts.iter().enumerate().all(|(index, (artifact, _))| {
+        !parts[..index]
+            .iter()
+            .any(|(other, _)| other.digest == artifact.digest)
+    });
+    let Some(((artifact, _), others)) = parts.split_first().filter(|_| distinct) else {
+        return protected();
+    };
+    let new: u64 = parts
+        .iter()
+        .map(|(artifact, _)| u64::from(artifact.max_bytes.get()))
+        .sum();
+    let (ledger, place) = match place {
+        Some(place) => (step_ledger(views, terms.group, &place, new), place),
+        None => {
+            let owner = owner_digest(&book.owner).map_err(host_error)?;
+            let place = Place {
+                project: work_project(owner),
+                plan: PlanId::new(WORKING.plan),
+                revision: RevisionId::new(0),
+                step: TaskId::new(WORKING.step),
+            };
+            let ledger = stepless_ledger(&book.owner, views, terms.group, new)?;
+            (ledger, place)
+        }
+    };
+    let Some((team_id, team_bytes)) = ledger else {
+        return protected();
+    };
+    let grant = PeerReadGrant {
+        team_id,
+        project: place.project,
+        plan_id: place.plan,
+        plan_revision: place.revision,
+        step: place.step,
+        contribution_revision: NonZeroU64::MIN,
+        occurrence,
+        issuer: peer_at(epoch, issuer),
+        recipient: peer_at(epoch, recipient),
+        artifact: *artifact,
+        revision: NonZeroU64::MIN,
+        expires_at: terms.expires_at,
+        team_bytes,
+        revoked: false,
+        work: Some(WorkTerms {
+            kind: terms.kind,
+            artifacts: others.iter().map(|(artifact, _)| *artifact).collect(),
+            max_tokens: terms.max_tokens,
+            wall_secs: terms.wall_secs,
+        }),
+    };
+    // The largest request that this grant is meant for.
+    let texts: Option<Vec<&str>> = parts
+        .iter()
+        .map(|(_, bytes)| std::str::from_utf8(bytes).ok())
+        .collect();
+    let request = requests::derived_request(&grant, terms.request_id.to_owned(), terms.brief);
+    let (Some(texts), Some(request)) = (texts, request) else {
+        return Ok(Draft::Unfit);
+    };
+    let bounded =
+        terms.max_tokens.get() <= MAX_WORK_TOKENS && terms.wall_secs.get() <= MAX_WORK_WALL_SECS;
+    if !bounded || !requests::well_formed(&grant, &request) || !all_leave_room(&request, &texts) {
+        return Ok(Draft::Unfit);
+    }
+    let mut ledger = views.iter().filter(|view| view.team_id == grant.team_id);
+    let rows = ledger
+        .next()
+        .map(|view| view.contributions.as_slice())
+        .unwrap_or_default();
+    let drafted = drafted(grant, false, parts);
+    let fits = request
+        .work
+        .as_deref()
+        .is_some_and(|spec| drafted.limit.admits(rows, spec));
+    if !fits {
+        return protected();
+    }
+    Ok(Draft::Open(drafted))
+}
+
+impl Drafted {
+    /// Whether the grant belongs to no step of a shared plan.
+    fn stepless(&self) -> bool {
+        work_group(&self.grant.team_id).is_some()
+    }
+
+    /// Whether a stored grant still allows its work.
+    fn holds(&self, epoch: NonZeroU64, now: Timestamp) -> bool {
+        let grant = &self.grant;
+        !grant.revoked
+            && grant.expires_at > now
+            && grant.issuer == peer_at(epoch, &self.issuer)
+            && grant.recipient == peer_at(epoch, &self.recipient)
+    }
+
+    /// None if the recipient has no model.
+    fn preview(&self) -> Option<AssistantGrantPreview> {
+        let grant = &self.grant;
+        let terms = grant.work.as_ref()?;
+        let route = self.recipient.model_route.as_ref()?;
+        let planned = !self.stepless();
+        Some(AssistantGrantPreview {
+            group: self.group.clone(),
+            issuer: grant.issuer.instance.key.instance_id.clone(),
+            recipient: grant.recipient.instance.key.instance_id.clone(),
+            kind: terms.kind,
+            brief: self.brief.clone(),
+            project: planned.then(|| grant.project.clone()),
+            plan: planned.then(|| grant.plan_id.as_str().to_owned()),
+            plan_revision: planned.then(|| grant.plan_revision.value()),
+            step: planned.then(|| grant.step.as_str().to_owned()),
+            // The limit of each artifact is its exact size.
+            shared: grant
+                .artifacts()
+                .map(|artifact| AssistantSharedItem {
+                    digest: artifact.digest,
+                    bytes: Some(artifact.max_bytes.get()),
+                })
+                .collect(),
+            max_tokens: terms.max_tokens,
+            wall_secs: terms.wall_secs,
+            expires_at: grant.expires_at,
+            recipient_provider: route.provider.as_str().to_owned(),
+            recipient_model: route.model.as_str().to_owned(),
+        })
+    }
 }
 
 /// The stored form of a request under this grant. None if it names another
@@ -1567,6 +2145,34 @@ impl<'a> Owner<'a> {
             .map_err(host_error)
     }
 
+    /// The private plan for work without a plan step, created on first use.
+    fn working_plan(&self) -> Result<(FilePlanStore, RevisionId), HostError> {
+        owner_plan(self.remote_dir, self.identity, self.scope, &WORKING).map_err(host_error)
+    }
+
+    /// Where the worker of this request runs. Work without a plan step belongs
+    /// to no project.
+    fn work_root(&self, request: &ContributionRequest) -> Option<PathBuf> {
+        if work_pair(&request.team_id, &request.project).ok()? {
+            Some(self.remote_dir.to_owned())
+        } else {
+            project_root(self.home, &request.project)
+        }
+    }
+
+    /// The existing plan behind this request.
+    fn work_plans(&self, request: &ContributionRequest) -> Option<FilePlanStore> {
+        let project = &request.project;
+        if work_pair(&request.team_id, project).ok()? {
+            let owner = owner_digest(self.scope).ok()?;
+            return (work_owner(project) == Some(owner))
+                .then(|| open_private_plan(self.home, self.profile, owner, &WORKING).ok())
+                .flatten();
+        }
+        let root = project_root(self.home, project)?;
+        open_plan_at(self.home, self.profile, &root, project).ok()
+    }
+
     pub(super) fn views(&self, now: Timestamp) -> Result<Vec<TeamLedgerView>, HostError> {
         match self.ledger()? {
             Some(store) => store.ledgers(self.scope, now).map_err(host_error),
@@ -1587,7 +2193,7 @@ impl<'a> Owner<'a> {
                 .or_else(|| waiting_reason(row, now))
         });
         planning::fill(self, book, &views, now, &mut rows)?;
-        rows.requests = requests::listed(self, &views, now).ok();
+        (rows.requests, rows.wishes) = requests::listed(self, &views, now).ok().unzip();
         Ok(rows)
     }
 
@@ -1973,7 +2579,7 @@ fn release(home: &Path, target: &Target, args: &ShareArgs) -> Result<Value, Host
                     .and_then(NonZeroU64::new)
                     .ok_or_else(invalid)?;
                 let review = digest(&(
-                    "harw.team.cooperation.grant/v1",
+                    "harw.team.cooperation.grant/v2",
                     binding,
                     revision,
                     args.access,
@@ -1997,6 +2603,7 @@ fn release(home: &Path, target: &Target, args: &ShareArgs) -> Result<Value, Host
                     expires_at: grant.expires_at,
                     revision,
                     writable: args.access == Access::Manage,
+                    creates: args.access == Access::Manage,
                 };
                 book.sharing.retain(|row| {
                     row.expires_at > now
@@ -2022,12 +2629,14 @@ fn release(home: &Path, target: &Target, args: &ShareArgs) -> Result<Value, Host
                 "disclosure": [
                     "teams", "members", "goals", "budgets", "grants", "contribution_states",
                     "contribution_results", "plan_steps", "step_evidence", "request_permissions",
+                    "work_proposals",
                 ],
                 "changes": if args.access == Access::Manage {
                     json!([
                         "teams", "revoke_grant", "stop_contribution", "request_contribution",
                         "propose_steps", "link_evidence", "allow_requests",
-                        "withdraw_requests",
+                        "withdraw_requests", "create_grant", "accept_work_proposal",
+                        "decline_work_proposal",
                     ])
                 } else {
                     json!([])
@@ -2173,7 +2782,7 @@ pub(crate) fn resume(source: &Source, device: &DeviceId, now: Timestamp) -> Resu
             continue;
         }
         let root = match requested_asking(request) {
-            Ok(None) => project_root(owner.home, &request.project),
+            Ok(None) => owner.work_root(request),
             Ok(Some(usage)) => requests::stands_for(&owner, &catalog, request, &usage, now)
                 .then(|| source.remote.clone()),
             Err(_) => None,
@@ -2236,7 +2845,7 @@ pub(super) fn team_limit(target: &Target, id: &str) -> Result<Option<TeamLimit>,
             };
             Ok(Some(limit_left(team, &book, &views, id)))
         }
-        None if asking_group(id).is_some() => Err(HostError::Revoked),
+        None if asking_group(id).is_some() || work_group(id).is_some() => Err(HostError::Revoked),
         None => Ok(None),
     }
 }
@@ -2279,13 +2888,113 @@ struct Prepared {
     shared: Vec<AssistantSharedItem>,
 }
 
-/// What belongs to the decision about a request for work. Only a task for
-/// several assistants can have both kinds of parts.
+/// What belongs to the decision about a request for work or for a grant. Only
+/// a task for several assistants can have both kinds of parts.
 #[derive(Default)]
 struct Requested {
     prepared: Vec<Prepared>,
     /// The same request is stored, and its worker may be missing.
     stored: Vec<ContributionRequest>,
+    /// The grant of `CreateGrant` or `AcceptWish`, whose review covers it.
+    drafted: Option<Box<Drafted>>,
+}
+
+/// Whether the review of this change has to cover a whole new grant.
+fn creates_grant(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::CreateGrant { .. } | Change::AcceptWish { .. }
+    )
+}
+
+/// A written grant with everything that its use needs.
+struct Granted {
+    grant: PeerReadGrant,
+    plans: FilePlanStore,
+    storage: TeamStorage,
+}
+
+/// The authenticated owner for one confirmed grant and its artifacts. As with
+/// [`HostedOwner`], the host already holds the membership and the epoch. It
+/// can write exactly this grant, and neither admit nor settle any work.
+struct GrantingOwner<'a> {
+    catalog: &'a PersonalUiaCatalog,
+    grant: &'a PeerReadGrant,
+    records: [&'a PersonalUiaRecord; 2],
+    plans: &'a FilePlanStore,
+    live: &'a dyn Fn() -> bool,
+}
+
+impl TeamAuthority for GrantingOwner<'_> {
+    fn with_current_owner<T>(
+        &self,
+        grant: &PeerReadGrant,
+        operation: impl FnOnce(&dyn Clock) -> TeamResult<T>,
+    ) -> TeamResult<T> {
+        if grant != self.grant || !(self.live)() {
+            return Err(TeamError::Denied);
+        }
+        let selection = TeamSelection::from(grant);
+        self.catalog
+            .with_exact_records(&self.records, || {
+                self.plans
+                    .with_exact_revision(&selection.plan, selection.revision, |plan| {
+                        check_plan_step(plan, &selection, false)?;
+                        operation(&SystemClock)
+                    })
+                    .map_err(|_| HostError::Revoked)
+            })
+            .map_err(|_| TeamError::Denied)?
+    }
+
+    fn with_current_peer<T>(
+        &self,
+        _: &ContributionRequest,
+        _: impl FnOnce(&dyn Clock) -> TeamResult<T>,
+    ) -> TeamResult<T> {
+        Err(TeamError::Denied)
+    }
+
+    fn with_settling_owner<T>(
+        &self,
+        _: &PeerReadGrant,
+        _: impl FnOnce(&dyn Clock) -> TeamResult<T>,
+    ) -> TeamResult<T> {
+        Err(TeamError::Denied)
+    }
+
+    fn with_running_peer<T>(
+        &self,
+        _: &ContributionRequest,
+        _: impl FnOnce(&dyn Clock) -> TeamResult<T>,
+    ) -> TeamResult<T> {
+        Err(TeamError::Denied)
+    }
+}
+
+/// Write the grant unless the ledger has it, then every artifact that is not
+/// there yet. Repeating this has no second effect.
+fn write_grant(
+    authority: &GrantingOwner<'_>,
+    storage: &TeamStorage,
+    drafted: &Drafted,
+) -> TeamResult<()> {
+    let store = &storage.store;
+    if !drafted.stored {
+        store.replace_grant(authority, None, authority.grant)?;
+    }
+    let evidence = EvidenceDirectory::new(&storage.evidence)?;
+    for (artifact, bytes) in &drafted.parts {
+        if evidence.verify(artifact).is_err() {
+            store.with_granted_artifact_checked(
+                authority,
+                authority.grant,
+                &artifact.digest,
+                |artifact, current| evidence.publish_bytes(artifact, bytes, current),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// The authenticated owner for one submission. The host already holds the
@@ -2420,6 +3129,18 @@ impl Visit<'_> {
         now: Timestamp,
     ) -> Result<(Decision, Requested), HostError> {
         let nothing = Requested::default();
+        if let Change::CreateGrant { grant } = change {
+            let views = owner.views(now)?;
+            let terms = GrantTerms::from(&**grant);
+            let (decision, drafted) = self.draft(owner, book, &views, &terms, now)?;
+            return Ok((decision, Requested { drafted, ..nothing }));
+        }
+        if matches!(
+            change,
+            Change::AcceptWish { .. } | Change::DeclineWish { .. }
+        ) {
+            return self.decide_wish(owner, book, change, now);
+        }
         if matches!(
             change,
             Change::AllowRequests { .. } | Change::WithdrawRequests { .. }
@@ -2468,7 +3189,96 @@ impl Visit<'_> {
         } else {
             Decision::Ready
         };
-        Ok((decision, Requested { prepared, stored }))
+        Ok((
+            decision,
+            Requested {
+                prepared,
+                stored,
+                drafted: None,
+            },
+        ))
+    }
+
+    /// The grant for these terms over this assistant. `Done` comes with the one
+    /// that the same request has already.
+    fn draft(
+        &self,
+        owner: &Owner<'_>,
+        book: &Book,
+        views: &[TeamLedgerView],
+        terms: &GrantTerms<'_>,
+        now: Timestamp,
+    ) -> Result<(Decision, Option<Box<Drafted>>), HostError> {
+        let records = owner.assistants(std::iter::once(terms.recipient))?;
+        let Some(recipient) = records.and_then(|records| records.into_iter().next()) else {
+            return Ok((Decision::Protected, None));
+        };
+        let place = match (terms.step, book.team(terms.group)) {
+            (Some(step), Some(team)) => {
+                let issuer = peer_at(owner.epoch, self.record);
+                let pair = (&issuer, &peer_at(owner.epoch, &recipient));
+                planning::grant_step(owner, team, step, pair)?
+            }
+            _ => None,
+        };
+        let pair = (self.record, &recipient);
+        Ok(
+            match draft(book, views, terms, pair, owner.epoch, place, now)? {
+                Draft::Settled(decision) => (decision, None),
+                Draft::Unfit => (Decision::Protected, None),
+                Draft::Stored(drafted) => (Decision::Done, Some(drafted)),
+                Draft::Open(drafted) => (Decision::Ready, Some(drafted)),
+            },
+        )
+    }
+
+    /// A wish and the grant that its acceptance would use. The grant can exist
+    /// already after an interrupted acceptance, which then goes on with it.
+    fn decide_wish(
+        &self,
+        owner: &Owner<'_>,
+        book: &Book,
+        change: &Change,
+        now: Timestamp,
+    ) -> Result<(Decision, Requested), HostError> {
+        let nothing = Requested::default();
+        let views = owner.views(now)?;
+        let (decision, wish) =
+            requests::decide_wish(owner, book, self.record, change, &views, now)?;
+        let Some(wish) = wish.filter(|_| matches!(change, Change::AcceptWish { .. })) else {
+            return Ok((decision, nothing));
+        };
+        if decision == Decision::Done {
+            let Some(request) = wish.accepted(&views) else {
+                return Ok((decision, nothing));
+            };
+            let spec = request.work.as_deref();
+            let brief = spec.map_or("", |spec| spec.brief.as_str());
+            let (_, drafted) = self.draft(owner, book, &views, &wish.terms(brief), now)?;
+            return Ok((
+                decision,
+                Requested {
+                    drafted: drafted.filter(|drafted| drafted.stored),
+                    stored: vec![request],
+                    ..nothing
+                },
+            ));
+        }
+        let Some(brief) = wish.brief() else {
+            return Ok((Decision::Protected, nothing));
+        };
+        let drafted = match self.draft(owner, book, &views, &wish.terms(brief), now)? {
+            (Decision::Ready, Some(drafted)) => drafted,
+            (Decision::Done, Some(drafted)) if drafted.holds(owner.epoch, now) => drafted,
+            _ => return Ok((Decision::Protected, nothing)),
+        };
+        Ok((
+            Decision::Ready,
+            Requested {
+                drafted: Some(drafted),
+                ..nothing
+            },
+        ))
     }
 
     /// None if one of the assistants, the plan or an artifact does not allow
@@ -2497,9 +3307,7 @@ impl Visit<'_> {
         if issuer != *self.record || recipient.model_route.is_none() {
             return Ok(None);
         }
-        let Some(plans) = project_root(owner.home, &request.project).and_then(|root| {
-            open_plan_at(owner.home, &self.source.profile, &root, &request.project).ok()
-        }) else {
+        let Some(plans) = owner.work_plans(&request) else {
             return Ok(None);
         };
         let selection = TeamSelection::from(&request);
@@ -2536,9 +3344,7 @@ impl Visit<'_> {
     /// The worker checks the grant, both assistants and the plan again. The
     /// state of the contribution shows whether it began.
     fn start_worker(&self, owner: &Owner<'_>, request: &ContributionRequest) {
-        let (Ok(Some(store)), Some(root)) =
-            (owner.ledger(), project_root(owner.home, &request.project))
-        else {
+        let (Ok(Some(store)), Some(root)) = (owner.ledger(), owner.work_root(request)) else {
             tracing::warn!("team contribution stays admitted without a worker");
             return;
         };
@@ -2596,9 +3402,27 @@ impl Visit<'_> {
             section
         } else {
             match &request.action {
+                // Confirmed before a release could create grants.
+                Action::Preview { change } | Action::Apply { change, .. }
+                    if creates_grant(change) && !share.creates =>
+                {
+                    Outcome::Protected {}
+                }
                 Action::Preview { change } => {
                     let (decision, work) = self.decide(&owner, &locked.book, &rows, change, now)?;
                     match decision {
+                        Decision::Ready if creates_grant(change) => {
+                            let drafted = work.drafted.ok_or(HostError::Revoked)?;
+                            let review = grant_review(&share, change, &drafted, until)?;
+                            match drafted.preview() {
+                                Some(preview) => Outcome::GrantReview {
+                                    review: review.to_hex().to_string(),
+                                    review_until: until,
+                                    preview: Box::new(preview),
+                                },
+                                None => Outcome::Protected {},
+                            }
+                        }
                         Decision::Ready => Outcome::Review {
                             review: review(&share, change, until)?.to_hex().to_string(),
                             review_until: until,
@@ -2622,13 +3446,35 @@ impl Visit<'_> {
                     review_until,
                 } => {
                     // Checked before anything about an earlier change is told.
-                    if !reviewed(&share, change, *review_until, given)? {
-                        Outcome::Protected {}
+                    // The review of a grant covers the grant itself, which has
+                    // to be drafted again for that.
+                    let decide = || self.decide(&owner, &locked.book, &rows, change, now);
+                    let decided = if creates_grant(change) {
+                        let (decision, work) = decide()?;
+                        let same = match &work.drafted {
+                            Some(drafted) => {
+                                let expected = grant_review(&share, change, drafted, *review_until);
+                                same_review(expected?, given)
+                            }
+                            None => false,
+                        };
+                        same.then_some((decision, work))
+                    } else if reviewed(&share, change, *review_until, given)? {
+                        Some(decide()?)
                     } else {
-                        let (decision, work) =
-                            self.decide(&owner, &locked.book, &rows, change, now)?;
+                        None
+                    };
+                    if let Some((decision, mut work)) = decided {
                         match decision {
                             Decision::Done => {
+                                let missing = work.drafted.take().filter(|drafted| {
+                                    matches!(change, Change::CreateGrant { .. })
+                                        && drafted.holds(owner.epoch, now)
+                                });
+                                if let Some(drafted) = missing {
+                                    let live = || attached() && self.current().is_ok();
+                                    self.store_grant(&owner, &drafted, &live)?;
+                                }
                                 for request in &work.stored {
                                     self.start_worker(&owner, request);
                                 }
@@ -2643,6 +3489,17 @@ impl Visit<'_> {
                                 };
                                 let written = if matches!(change, Change::AssignTask { .. }) {
                                     self.assign(&owner, &work, &live)?
+                                } else if let Some(drafted) = work.drafted.take() {
+                                    if matches!(change, Change::AcceptWish { .. }) {
+                                        let accepted =
+                                            self.accept(&owner, change, &drafted, now, &live)?;
+                                        // Its worker is started below.
+                                        work.stored.extend(accepted);
+                                        work.stored.len()
+                                    } else {
+                                        let granted = self.store_grant(&owner, &drafted, &live)?;
+                                        usize::from(granted.is_some())
+                                    }
                                 } else {
                                     let part = work.prepared.first();
                                     usize::from(self.write(
@@ -2679,6 +3536,8 @@ impl Visit<'_> {
                             Decision::Ready => Outcome::Protected {},
                             other => refused(other),
                         }
+                    } else {
+                        Outcome::Protected {}
                     }
                 }
                 _ => return Err(HostError::Revoked),
@@ -2733,6 +3592,9 @@ impl Visit<'_> {
         ) {
             return requests::write(owner, self.record, change, Timestamp::now(), live);
         }
+        if matches!(change, Change::DeclineWish { .. }) {
+            return requests::decline(owner, self.record, change, Timestamp::now(), live);
+        }
         if matches!(
             change,
             Change::ProposeSteps { .. } | Change::LinkEvidence { .. }
@@ -2742,8 +3604,8 @@ impl Visit<'_> {
         }
         let (id, expected, team) = match change {
             Change::RevokeGrant { id, expected } => {
-                let row = rows.grants.iter().find(|row| row.id == *id);
-                (id, expected, row.map(|row| &row.team))
+                // The listed team can stand for a reserved ledger.
+                (id, expected, rows.grant_ledgers.get(id))
             }
             Change::CancelContribution { id, expected } => (id, expected, rows.origins.get(id)),
             _ => return owner.save_group(locked, change, live).map(|()| true),
@@ -2770,6 +3632,76 @@ impl Visit<'_> {
             Err(TeamError::Conflict) => Ok(false),
             Err(error) => Err(host_error(error)),
         }
+    }
+
+    /// Write the confirmed grant and its artifacts. None if the ledger or the
+    /// plan moved on meanwhile and nothing was written.
+    fn store_grant(
+        &self,
+        owner: &Owner<'_>,
+        drafted: &Drafted,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Option<Granted>, HostError> {
+        let storage = owner_storage(owner.remote_dir, owner.identity, owner.scope, true)
+            .map_err(host_error)?;
+        let mut grant = drafted.grant.clone();
+        let plans = if drafted.stepless() {
+            let (plans, revision) = owner.working_plan()?;
+            if !drafted.stored {
+                grant.plan_revision = revision;
+            }
+            plans
+        } else {
+            let request = ContributionRequest::for_grant(&grant, None);
+            owner.work_plans(&request).ok_or(HostError::Revoked)?
+        };
+        let catalog = owner.catalog()?;
+        let authority = GrantingOwner {
+            catalog: &catalog,
+            grant: &grant,
+            records: [&drafted.issuer, &drafted.recipient],
+            plans: &plans,
+            live,
+        };
+        match write_grant(&authority, &storage, drafted) {
+            Ok(()) => Ok(Some(Granted {
+                grant,
+                plans,
+                storage,
+            })),
+            Err(TeamError::Conflict | TeamError::Budget) => Ok(None),
+            Err(error) => Err(host_error(error)),
+        }
+    }
+
+    /// Write the grant of a wish and submit its one request. The wish stays
+    /// locked until both are done. None if something moved on meanwhile and no
+    /// work was accepted.
+    fn accept(
+        &self,
+        owner: &Owner<'_>,
+        change: &Change,
+        drafted: &Drafted,
+        now: Timestamp,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Option<ContributionRequest>, HostError> {
+        requests::accept(owner, self.record, change, now, &mut |request_id: &str| {
+            let Some(granted) = self.store_grant(owner, drafted, live)? else {
+                return Ok(None);
+            };
+            let request =
+                requests::derived_request(&granted.grant, request_id.to_owned(), &drafted.brief);
+            let work = Prepared {
+                request: request.ok_or(HostError::Revoked)?,
+                limit: drafted.limit,
+                issuer: drafted.issuer.clone(),
+                recipient: drafted.recipient.clone(),
+                plans: granted.plans,
+                storage: granted.storage,
+                shared: Vec::new(),
+            };
+            Ok(self.submit(owner, &work, live)?.then_some(work.request))
+        })
     }
 
     /// Admit the open parts of a task one after another and return how many
@@ -2859,15 +3791,49 @@ fn review(share: &Share, change: &Change, until: Timestamp) -> Result<blake3::Ha
     Ok(blake3::keyed_hash(review_key()?, &bytes))
 }
 
-/// The hashes are compared in constant time.
+/// As [`review`], for a change whose grant is the subject of the review. A
+/// stored grant counts as it was written, so that a repeated request fits its
+/// own review. The revision of the private plan is no term of the owner.
+fn grant_review(
+    share: &Share,
+    change: &Change,
+    drafted: &Drafted,
+    until: Timestamp,
+) -> Result<blake3::Hash, HostError> {
+    let mut grant = PeerReadGrant {
+        revision: NonZeroU64::MIN,
+        revoked: false,
+        ..drafted.grant.clone()
+    };
+    if drafted.stepless() {
+        grant.plan_revision = RevisionId::new(0);
+    }
+    let bytes = serde_json::to_vec(&(
+        "harw.team.cooperation.grant-review/v1",
+        share.binding,
+        share.revision,
+        change,
+        digest(&grant)?,
+        &drafted.brief,
+        &drafted.recipient.model_route,
+        until,
+    ))
+    .map_err(|_| invalid())?;
+    Ok(blake3::keyed_hash(review_key()?, &bytes))
+}
+
 fn reviewed(
     share: &Share,
     change: &Change,
     until: Timestamp,
     given: &str,
 ) -> Result<bool, HostError> {
-    let expected = review(share, change, until)?;
-    Ok(blake3::Hash::from_hex(given).is_ok_and(|given| given == expected))
+    Ok(same_review(review(share, change, until)?, given))
+}
+
+/// The hashes are compared in constant time.
+fn same_review(expected: blake3::Hash, given: &str) -> bool {
+    blake3::Hash::from_hex(given).is_ok_and(|given| given == expected)
 }
 
 fn fresh(started: Instant, checked: Timestamp, until: Timestamp) -> bool {
@@ -2918,16 +3884,14 @@ impl AssistantNotebookWitness for Witness {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::{num::NonZeroU32, os::unix::fs::PermissionsExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
 
     use clap::Parser as _;
-    use harw_plan::{PlanId, RevisionId, TaskId};
-    use harw_plan_bridge::team_contribution::{
-        ApprovedArtifact, ArtifactRead, ContributionReceipt, TeamGrantRow, WorkTerms, asking_team,
-    };
+    use harw_plan_bridge::team_contribution::{ContributionReceipt, TeamGrantRow, asking_team};
     use harw_types::{TenantId, WorkId};
 
     use super::*;
+    use crate::personal_uia_team::requests::tests::record;
 
     pub(in crate::personal_uia_team) type TestResult<T = ()> =
         Result<T, Box<dyn std::error::Error>>;
@@ -3929,6 +4893,471 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// `book` with a budget that leaves room for an answer, and more time.
+    pub(in crate::personal_uia_team) fn funded_book() -> TestResult<Book> {
+        let mut book = book()?;
+        let mut content = content("one")?;
+        content.budget = serde_json::from_value(json!({
+            "max_tokens": 100_000, "wall_secs": 7200,
+        }))?;
+        content.deadline = at(1_000_000)?;
+        advance(&mut book, &update(1, content))?;
+        Ok(book)
+    }
+
+    /// What a device sends for a new grant without a plan step.
+    fn work_grant(changes: Value) -> TestResult<AssistantWorkGrant> {
+        let mut grant = json!({
+            "request_id": "new-1", "group": "travel", "recipient": "two",
+            "contribution_kind": "analysis", "brief": "Compare both routes",
+            "max_tokens": 20_000, "wall_secs": 600, "expires_at": at(400)?,
+        });
+        for (name, value) in changes.as_object().ok_or("changes")? {
+            grant[name] = value.clone();
+        }
+        Ok(serde_json::from_value(grant)?)
+    }
+
+    /// The draft of `one` at second 10.
+    fn drafted(
+        book: &Book,
+        views: &[TeamLedgerView],
+        grant: &AssistantWorkGrant,
+        place: Option<Place>,
+    ) -> TestResult<Draft> {
+        let pair = (&record("one")?, &record(grant.recipient.as_str())?);
+        let terms = GrantTerms::from(grant);
+        Ok(draft(
+            book,
+            views,
+            &terms,
+            pair,
+            NonZeroU64::MIN,
+            place,
+            at(10)?,
+        )?)
+    }
+
+    fn opened(draft: Draft) -> TestResult<Drafted> {
+        match draft {
+            Draft::Open(drafted) => Ok(*drafted),
+            _ => Err("no new grant".into()),
+        }
+    }
+
+    /// The grant that this draft would write.
+    pub(in crate::personal_uia_team) fn new_grant(draft: Draft) -> TestResult<PeerReadGrant> {
+        Ok(opened(draft)?.grant)
+    }
+
+    fn protected(draft: &Draft) -> bool {
+        matches!(draft, Draft::Settled(Decision::Protected))
+    }
+
+    /// A finished review under this grant, with a stored result.
+    fn completed(grant: &PeerReadGrant) -> TestResult<TeamContributionRow> {
+        let output: ContributionResult = serde_json::from_value(json!({
+            "findings": ["Both arrive at noon."],
+            "checks": [{"criterion": "Times fit", "outcome": "met"}],
+        }))?;
+        let bytes = serde_json::to_vec(&output)?;
+        let evidence = ArtifactRead {
+            digest: ContentDigest::of(&bytes),
+            bytes: u32::try_from(bytes.len())?,
+        };
+        let status = ContributionStatus::Verified { evidence };
+        let mut row = requested_row(grant, &ask(grant, json!({}))?, status)?;
+        row.output = Some(Box::new(output));
+        Ok(row)
+    }
+
+    #[test]
+    fn a_new_grant_has_the_terms_of_the_owner_and_nothing_else() -> TestResult {
+        let book = funded_book()?;
+        let asked = work_grant(json!({}))?;
+        let new = opened(drafted(&book, &[], &asked, None)?)?;
+        let grant = &new.grant;
+        let terms = grant.work.as_ref().ok_or("terms")?;
+        assert_eq!(
+            grant.team_id,
+            work_team(group_digest(&scope()?, "travel")?, 0)
+        );
+        assert_eq!(grant.project, work_project(owner_digest(&scope()?)?));
+        assert_eq!(
+            grant.artifact.digest,
+            ContentDigest::of(asked.brief.as_bytes())
+        );
+        assert_eq!(grant.artifact.max_bytes.get(), 19);
+        assert!(terms.artifacts.is_empty() && terms.kind == asked.kind);
+        assert_eq!(
+            (terms.max_tokens, terms.wall_secs, grant.expires_at),
+            (asked.max_tokens, asked.wall_secs, asked.expires_at)
+        );
+        assert!(!grant.revoked && grant.revision == NonZeroU64::MIN && !new.stored);
+        let shown = new.preview().ok_or("preview")?;
+        assert!(shown.step.is_none() && shown.project.is_none() && shown.plan.is_none());
+        assert_eq!(shown.brief, asked.brief);
+        assert_eq!(shown.shared.len(), 1);
+        assert_eq!(shown.recipient_provider, "fixture-provider");
+        assert_eq!(shown.recipient_model, "fixture-model");
+
+        for changes in [
+            json!({"recipient": "one"}),
+            json!({"recipient": "three"}),
+            json!({"group": "attic"}),
+            json!({"expires_at": at(10)?}),
+            json!({"expires_at": at(1_000_001)?}),
+            json!({"max_tokens": 100_001}),
+            json!({"step": "routes"}),
+            json!({"results": ["12".repeat(32)]}),
+        ] {
+            let refused = drafted(&book, &[], &work_grant(changes.clone())?, None)?;
+            assert!(protected(&refused), "{changes}");
+        }
+        for changes in [
+            json!({"max_tokens": 500}),
+            json!({"wall_secs": 3601}),
+            json!({"brief": "Both\0routes"}),
+        ] {
+            let refused = drafted(&book, &[], &work_grant(changes)?, None)?;
+            assert!(matches!(refused, Draft::Unfit));
+        }
+
+        let mut silent = record("two")?;
+        silent.model_route = None;
+        let terms = GrantTerms::from(&asked);
+        let pair = (&record("one")?, &silent);
+        let refused = draft(&book, &[], &terms, pair, NonZeroU64::MIN, None, at(10)?)?;
+        assert!(protected(&refused));
+        let mut archived = funded_book()?;
+        advance(&mut archived, &archive(2))?;
+        for closed in [archived, Book::empty(&scope()?)] {
+            assert!(protected(&drafted(&closed, &[], &asked, None)?));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_finished_results_of_the_same_team_can_be_shared() -> TestResult {
+        let book = funded_book()?;
+        let done = completed(&review_grant(1, 500)?)?;
+        let id = done.id.to_string();
+        let listed = |team: &str, row: &TeamContributionRow| {
+            let rows = vec![row.clone()];
+            [view(team, vec![], rows)]
+        };
+        let analysis = work_grant(json!({"results": [id]}))?;
+        let new = opened(drafted(&book, &listed("travel", &done), &analysis, None)?)?;
+        let ContributionStatus::Verified { evidence } = done.receipt.status else {
+            return Err("evidence".into());
+        };
+        let shared: Vec<_> = new
+            .grant
+            .artifacts()
+            .map(|artifact| (artifact.digest, artifact.max_bytes.get()))
+            .collect();
+        assert_eq!(
+            shared,
+            [
+                (ContentDigest::of(analysis.brief.as_bytes()), 19),
+                (evidence.digest, evidence.bytes),
+            ]
+        );
+        // The exact bytes behind both are published with the grant.
+        for (artifact, bytes) in &new.parts {
+            assert_eq!(artifact.digest, ContentDigest::of(bytes));
+        }
+
+        // It was written by `two`, who cannot review it.
+        let review = work_grant(json!({"results": [id], "contribution_kind": "review"}))?;
+        let own = drafted(&book, &listed("travel", &done), &review, None)?;
+        assert!(protected(&own));
+        for team in ["Travel", INCIDENT_TEAM] {
+            let foreign = drafted(&book, &listed(team, &done), &analysis, None)?;
+            assert!(protected(&foreign), "{team}");
+        }
+        let mut withdrawn = done.clone();
+        withdrawn.approval = ContributionApproval::Revoked;
+        let mut unfinished = done.clone();
+        unfinished.receipt.status = ContributionStatus::Failed;
+        let mut missing = done.clone();
+        missing.output = None;
+        let mut altered = done;
+        altered.output = Some(Box::new(serde_json::from_value(json!({
+            "findings": ["Another result."],
+            "checks": [{"criterion": "Times fit", "outcome": "met"}],
+        }))?));
+        for row in [withdrawn, unfinished, missing, altered] {
+            let refused = drafted(&book, &listed("travel", &row), &analysis, None)?;
+            assert!(protected(&refused));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_request_never_creates_a_second_grant() -> TestResult {
+        let book = funded_book()?;
+        let asked = work_grant(json!({}))?;
+        let new = opened(drafted(&book, &[], &asked, None)?)?;
+        // The private plan has a revision only once the grant is written.
+        let mut written = new.grant.clone();
+        written.plan_revision = RevisionId::new(7);
+        let ledger = |grants: Vec<TeamGrantRow>| [view(&new.grant.team_id, grants, vec![])];
+        let views = ledger(vec![grant_row(written.clone())?]);
+        let Draft::Stored(found) = drafted(&book, &views, &asked, None)? else {
+            return Err("stored grant".into());
+        };
+        assert!(found.stored && found.grant == written);
+        assert!(found.holds(NonZeroU64::MIN, at(10)?));
+        assert!(!found.holds(NonZeroU64::MIN, at(400)?));
+        // A restart voids it.
+        assert!(!found.holds(revision(2)?, at(10)?));
+
+        for changes in [
+            json!({"brief": "Something else"}),
+            json!({"max_tokens": 20_001}),
+            json!({"wall_secs": 601}),
+            json!({"expires_at": at(401)?}),
+            json!({"contribution_kind": "review"}),
+            json!({"step": "routes"}),
+        ] {
+            let other = drafted(&book, &views, &work_grant(changes.clone())?, None)?;
+            let conflict = matches!(other, Draft::Settled(Decision::Conflict(Some(1))));
+            assert!(conflict, "{changes}");
+        }
+
+        // It stays the answer after its end, and is not created again.
+        let mut ended = written.clone();
+        ended.revoked = true;
+        ended.revision = revision(2)?;
+        let ended = ledger(vec![grant_row(ended)?]);
+        let Draft::Stored(found) = drafted(&book, &ended, &asked, None)? else {
+            return Err("revoked grant".into());
+        };
+        assert!(!found.holds(NonZeroU64::MIN, at(10)?));
+
+        // Another request gets its own place, in the next ledger if this one
+        // is full, and the first request still finds its grant.
+        let second = work_grant(json!({"request_id": "new-2"}))?;
+        let other = opened(drafted(&book, &views, &second, None)?)?;
+        assert_eq!(other.grant.team_id, written.team_id);
+        assert_ne!(other.grant.occurrence, written.occurrence);
+        let full = ledger(vec![grant_row(written)?; MAX_WORK_PER_LEDGER]);
+        let next = opened(drafted(&book, &full, &second, None)?)?;
+        assert_eq!(
+            next.grant.team_id,
+            work_team(group_digest(&scope()?, "travel")?, 1)
+        );
+        let repeated = drafted(&book, &full, &asked, None)?;
+        assert!(matches!(repeated, Draft::Stored(_)));
+        let [full] = full;
+        let mut many = vec![full];
+        many.resize_with(requests::MAX_LEDGERS, || view("Travel", vec![], vec![]));
+        assert!(protected(&drafted(&book, &many, &second, None)?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_grant_for_a_step_stays_with_the_plan_of_its_ledger() -> TestResult {
+        let book = funded_book()?;
+        let asked = work_grant(json!({"step": "routes"}))?;
+        let place = |project: &str, revision| -> TestResult<Option<Place>> {
+            Ok(Some(Place {
+                project: project.into(),
+                plan: PlanId::parse("p-1")?,
+                revision: RevisionId::new(revision),
+                step: TaskId::new("routes"),
+            }))
+        };
+        let new = opened(drafted(&book, &[], &asked, place("trip", 4)?)?)?;
+        assert_eq!(new.grant.team_id, "travel");
+        assert_eq!(new.grant.team_bytes.get(), MAX_TEAM_BYTES);
+        let shown = new.preview().ok_or("preview")?;
+        assert_eq!(shown.step.as_deref(), Some("routes"));
+        assert_eq!(shown.plan_revision, Some(4));
+
+        // The plan and the byte limit of the ledger were fixed before.
+        let present = grant("travel", 1, 500)?;
+        let mut views = [view("travel", vec![grant_row(present.clone())?], vec![])];
+        for revision in [4, 5] {
+            let new = opened(drafted(&book, &views, &asked, place("trip", revision)?)?)?;
+            assert_eq!(new.grant.team_bytes, present.team_bytes);
+        }
+        for other in [place("trip", 3)?, place("elsewhere", 4)?] {
+            assert!(protected(&drafted(&book, &views, &asked, other)?));
+        }
+        let mut row = work(&present, ContributionStatus::Failed, 2, Some(5))?;
+        row.receipt.reserved_bytes = 990;
+        views[0].contributions.push(row);
+        assert!(protected(&drafted(
+            &book,
+            &views,
+            &asked,
+            place("trip", 4)?
+        )?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_grant_is_listed_with_its_team_and_can_be_used_and_revoked() -> TestResult {
+        let book = funded_book()?;
+        let asked_for = work_grant(json!({}))?;
+        let granted = new_grant(drafted(&book, &[], &asked_for, None)?)?;
+        let ledger = granted.team_id.clone();
+        let views = [view(&ledger, vec![grant_row(granted.clone())?], vec![])];
+        let rows = build(&book, &views)?;
+        assert!(rows.ledger_teams.is_empty());
+        let [row] = rows.grants.as_slice() else {
+            return Err("one grant".into());
+        };
+        assert_eq!(
+            (row.team.as_str(), row.group.as_deref()),
+            ("travel", Some("travel"))
+        );
+        assert!(row.can_revoke && !row.has_step());
+        assert_eq!(rows.grant_ledgers.get(&row.id), Some(&ledger));
+        let revoke = Change::RevokeGrant {
+            id: row.id.clone(),
+            expected: 1,
+        };
+        assert_eq!(asked(&book, &rows, &revoke)?, Decision::Ready);
+
+        let create_grant = Change::CreateGrant {
+            grant: Box::new(asked_for),
+        };
+        create_grant.validate()?;
+        // The pure decision on listed rows never allows it.
+        assert_eq!(asked(&book, &rows, &create_grant)?, Decision::Protected);
+        assert_eq!(rows.revision(&create_grant), Some(1));
+        let request = request(Action::Apply {
+            change: create_grant.clone(),
+            review: "ab".repeat(32),
+            review_until: at(150)?,
+        })?;
+        Reply {
+            instance: request.instance.clone(),
+            definition: request.definition.clone(),
+            config_revision: request.config_revision,
+            grant_revision: request.grant_revision,
+            sharing_revision: revision(1)?,
+            checked_at: at(100)?,
+            expires_at: at(150)?,
+            writable: true,
+            snapshot: None,
+            result: rows.saved(&create_grant, false)?,
+        }
+        .validate_for(&request)?;
+        assert!(build(&book, &[])?.saved(&create_grant, false).is_err());
+
+        let change: Change = serde_json::from_value(json!({
+            "kind": "request_contribution", "request_id": "ask-1", "group": "travel",
+            "grant": row.id, "grant_revision": 1, "recipient": "two",
+            "contribution_kind": "analysis",
+            "spec": {
+                "brief": "Compare both routes", "artifacts": [granted.artifact.digest],
+                "max_tokens": 20_000, "wall_secs": 600, "deadline": at(400)?,
+            },
+        }))?;
+        change.validate()?;
+        let one = AssistantInstanceId::parse("one")?;
+        let Asked::Open(part) = requested(&book, &views, &change, &one, at(10)?) else {
+            return Err("open request".into());
+        };
+        // Its use counts against the limits of the team in every ledger.
+        let mut used = work(&granted, ContributionStatus::Pending, 2, Some(5))?;
+        used.receipt.request = part.request.clone();
+        let team = book.team("travel").ok_or("team")?;
+        let taken = [view(&ledger, vec![], vec![used])];
+        let left = limit_left(team, &book, &taken, "travel");
+        assert_eq!((left.max_tokens, left.wall_secs), (80_000, 6600));
+        assert!(build(&book, &taken)?.contributions[0].step.is_none());
+
+        // The reserved name of another team or owner belongs to nothing here,
+        // and no team can take one.
+        let foreign = work_team(ContentDigest::of(b"group"), 0);
+        assert!(book.group_of(&foreign).is_none());
+        let hidden = build(&book, &[view(&foreign, vec![grant_row(granted)?], vec![])])?;
+        assert!(hidden.grants.is_empty());
+        let taken = asked(&book, &Rows::default(), &create(&ledger)?)?;
+        assert_eq!(taken, Decision::Protected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_review_of_a_grant_covers_the_whole_grant() -> TestResult {
+        let book = funded_book()?;
+        let share = Share {
+            device: DeviceId::try_from_str("phone")?,
+            instance: AssistantInstanceId::parse("one")?,
+            binding: ContentDigest::of(b"binding"),
+            expires_at: at(900)?,
+            revision: revision(3)?,
+            writable: true,
+            creates: true,
+        };
+        let until = at(90)?;
+        let asked = work_grant(json!({}))?;
+        let change = Change::CreateGrant {
+            grant: Box::new(asked.clone()),
+        };
+        assert!(creates_grant(&change) && !creates_grant(&archive(1)));
+        let mut new = opened(drafted(&book, &[], &asked, None)?)?;
+        let given = grant_review(&share, &change, &new, until)?
+            .to_hex()
+            .to_string();
+        let covers = |share: &Share, drafted: &Drafted, until| -> TestResult<bool> {
+            let expected = grant_review(share, &change, drafted, until)?;
+            Ok(same_review(expected, &given))
+        };
+        assert!(covers(&share, &new, until)? && !covers(&share, &new, at(91)?)?);
+        // The review of another kind of change never fits.
+        assert!(!reviewed(&share, &change, until, &given)?);
+
+        // The stored grant still fits, also after it was revoked.
+        let mut written = new.grant.clone();
+        written.plan_revision = RevisionId::new(7);
+        written.revision = revision(2)?;
+        written.revoked = true;
+        let team = written.team_id.clone();
+        let views = [view(&team, vec![grant_row(written)?], vec![])];
+        let Draft::Stored(stored) = drafted(&book, &views, &asked, None)? else {
+            return Err("stored grant".into());
+        };
+        assert!(covers(&share, &stored, until)?);
+
+        // Another model, configuration or epoch needs a new review.
+        if let Some(route) = &mut new.recipient.model_route {
+            route.model = harw_types::ModelId::try_from_str("another-model")?;
+        }
+        assert!(!covers(&share, &new, until)?);
+        let mut new = opened(drafted(&book, &[], &asked, None)?)?;
+        new.grant.recipient.config_revision = revision(2)?;
+        assert!(!covers(&share, &new, until)?);
+        let mut new = opened(drafted(&book, &[], &asked, None)?)?;
+        new.grant.issuer.instance.coordinator.epoch = revision(2)?;
+        assert!(!covers(&share, &new, until)?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_release_loads_and_cannot_create_grants() -> TestResult {
+        let share = Share {
+            device: DeviceId::try_from_str("phone")?,
+            instance: AssistantInstanceId::parse("one")?,
+            binding: ContentDigest::of(b"binding"),
+            expires_at: at(900)?,
+            revision: revision(3)?,
+            writable: true,
+            creates: false,
+        };
+        let stored = json!(share);
+        assert!(stored.get("creates").is_none());
+        let read: Share = serde_json::from_value(stored.clone())?;
+        assert!(read.writable && !read.creates);
+        assert_eq!(json!(read), stored);
+        Ok(())
+    }
+
     #[test]
     fn only_accepted_own_work_of_an_earlier_start_is_resumed() -> TestResult {
         let grant = review_grant(1, 500)?;
@@ -4194,6 +5623,7 @@ pub(super) mod tests {
                 expires_at: at(900)?,
                 revision: revision(book.sharing_revision)?,
                 writable: instance == "two",
+                creates: false,
             });
         }
         for (instance, role, coordinator, device) in [
@@ -4226,6 +5656,7 @@ pub(super) mod tests {
             expires_at: at(900)?,
             revision: revision(3)?,
             writable: true,
+            creates: false,
         };
         let until = at(90)?;
         let given = review(&share, &archive(1), until)?.to_hex().to_string();

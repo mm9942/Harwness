@@ -365,3 +365,217 @@ async fn refuses_stale_status_substituted_checkpoint_and_substituted_outcome() -
     assert!(verified(&jobs, &fixture.status).is_err());
     Ok(())
 }
+
+/// Results from other servers, decided like those of this host.
+#[cfg(feature = "onion-internal-probe")]
+mod peers {
+    use super::{
+        super::{
+            tests::{Fixture, fixture},
+            *,
+        },
+        stored_bytes,
+    };
+    use crate::{
+        personal_uia_team::peer::finished_fixture,
+        test_support::{TestError, TestResult, ctx, some_or},
+    };
+    use std::{fs, path::PathBuf};
+
+    const FINDING: &str = "One date differs";
+
+    struct Peers {
+        fixture: Fixture,
+        remote: PathBuf,
+        work: WorkId,
+    }
+
+    fn peers() -> TestResult<Peers> {
+        let fixture = fixture()?;
+        let remote = fixture.home.path().join("remote");
+        let work = finished_fixture(&remote, &fixture.record.instance, FINDING)
+            .map_err(ctx("finished peer work"))?;
+        Ok(Peers {
+            fixture,
+            remote,
+            work,
+        })
+    }
+
+    impl Peers {
+        fn open(&self) -> TestResult<Result<Decidable, Gap>> {
+            peer_result(&self.remote, &self.fixture.record, &self.work).map_err(ctx("peer result"))
+        }
+
+        fn found(&self) -> TestResult<Decidable> {
+            self.open()?
+                .map_err(|gap| TestError::Unexpected(format!("{gap:?}")))
+        }
+
+        fn decide(
+            &self,
+            result: &AssistantResultReference,
+            expected: u64,
+            decision: AssistantResultDecision,
+            note: Option<&str>,
+        ) -> TestResult<Decided> {
+            let change = AssistantResultDecisionChange {
+                target: AssistantResultTarget::Peer {
+                    work: self.work.clone(),
+                },
+                result: result.clone(),
+                expected,
+                decision,
+                note: note.map(str::to_owned),
+            };
+            let instance_dir = self.fixture.home.path().join("instance");
+            let (jobs, record) = (&self.fixture.jobs, &self.fixture.record);
+            decide(&self.remote, &instance_dir, jobs, record, &change, &|| true)
+                .map_err(ctx("decide"))
+        }
+
+        fn accepted(&self) -> TestResult<Vec<AcceptedPeer>> {
+            let instance = &self.fixture.record.instance;
+            accepted_peers(&self.remote, &self.fixture.jobs, instance).map_err(ctx("accepted"))
+        }
+
+        /// The stored text of the one result.
+        fn text(&self) -> TestResult<PathBuf> {
+            let stored = stored_bytes(&self.remote).map_err(ctx("stored files"))?;
+            let text = stored.into_iter().find(|(path, bytes)| {
+                bytes.is_some()
+                    && path
+                        .parent()
+                        .is_some_and(|directory| directory.ends_with("results"))
+            });
+            Ok(self.remote.join(some_or(text, "stored text")?.0))
+        }
+    }
+
+    #[test]
+    fn a_result_of_another_server_is_opened_and_decided_without_touching_its_journal() -> TestResult
+    {
+        use AssistantResultDecision as D;
+        let peers = peers()?;
+        let before = stored_bytes(&peers.remote).map_err(ctx("snapshot"))?;
+        let found = peers.found()?;
+        let Some(AssistantResultContent::Peer {
+            from,
+            server,
+            work_kind,
+            state,
+            untrusted_output,
+            ..
+        }) = found.content
+        else {
+            return Err(TestError::Unexpected("content".into()));
+        };
+        assert_eq!(
+            (from.as_str(), server.as_str()),
+            ("second", "server-second")
+        );
+        assert_eq!(work_kind, AssistantContributionKind::Analysis);
+        assert_eq!(state, AssistantWorkState::Completed);
+        assert_eq!(some_or(untrusted_output, "text")?.findings, [FINDING]);
+        assert!(found.updated_at.is_some());
+        let listed = received_peers(&peers.remote, &peers.fixture.record).map_err(ctx("list"))?;
+        assert!(listed.results.len() == 1 && !listed.partial);
+
+        assert!(peers.accepted()?.is_empty());
+        for (expected, decision, note) in [
+            (0, D::Accepted, None),
+            (1, D::Rejected, None),
+            (2, D::ClarificationRequested, Some("Which date?")),
+            (3, D::Accepted, None),
+        ] {
+            let decided = peers.decide(&found.reference, expected, decision, note)?;
+            assert!(matches!(
+                decided,
+                Decided::Applied {
+                    current_revision,
+                    replay: false,
+                    ..
+                } if current_revision.get() == expected + 1
+            ));
+            // The conversation gets it only while it is accepted.
+            let accepted = peers.accepted()?;
+            assert_eq!(accepted.len(), usize::from(decision == D::Accepted));
+            for row in accepted {
+                assert!(row.reference == found.reference && row.work == peers.work);
+                assert_eq!(row.server.as_str(), "server-second");
+                assert_eq!(row.tokens, Some(1200));
+                assert_eq!(row.output.findings, [FINDING]);
+            }
+        }
+        // Repeating a change returns its receipt.
+        let again = peers.decide(&found.reference, 3, D::Accepted, None)?;
+        assert!(matches!(again, Decided::Applied { replay: true, .. }));
+        let after = stored_bytes(&peers.remote).map_err(ctx("compare"))?;
+        assert!(before == after);
+        assert!(!peers.fixture.home.path().join("instance").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_or_lost_text_is_named_and_no_longer_accepted() -> TestResult {
+        use AssistantResultDecision as D;
+        let peers = peers()?;
+        let found = peers.found()?;
+        peers.decide(&found.reference, 0, D::Accepted, None)?;
+        assert_eq!(peers.accepted()?.len(), 1);
+        let path = peers.text()?;
+        let text = fs::read_to_string(&path).map_err(ctx("read text"))?;
+        fs::write(&path, text.replace("One", "Two")).map_err(ctx("change text"))?;
+        for gap in [Gap::Damaged, Gap::Missing] {
+            assert!(peers.open()?.err() == Some(gap));
+            assert!(matches!(
+                peers.decide(&found.reference, 1, D::Rejected, None)?,
+                Decided::Conflict {
+                    result: None,
+                    decision_revision: 1,
+                }
+            ));
+            assert!(peers.accepted()?.is_empty());
+            let listed =
+                received_peers(&peers.remote, &peers.fixture.record).map_err(ctx("list"))?;
+            assert!(listed.results.is_empty() && listed.partial);
+            if gap == Gap::Damaged {
+                fs::remove_file(&path).map_err(ctx("remove text"))?;
+            }
+        }
+        // The same text is the same result, and its decision still holds.
+        fs::write(&path, text).map_err(ctx("restore text"))?;
+        assert!(peers.found()?.reference == found.reference);
+        assert_eq!(peers.accepted()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn another_assistant_of_the_owner_sees_nothing() -> TestResult {
+        let mut peers = peers()?;
+        let found = peers.found()?;
+        peers.decide(&found.reference, 0, AssistantResultDecision::Accepted, None)?;
+        peers.fixture.record.instance.instance_id =
+            AssistantInstanceId::parse("other").map_err(ctx("other assistant"))?;
+        assert!(peers.open()?.err() == Some(Gap::Missing));
+        let listed = received_peers(&peers.remote, &peers.fixture.record).map_err(ctx("list"))?;
+        assert!(listed.results.is_empty() && !listed.partial);
+        assert!(peers.accepted()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_decision_accepts_nothing() -> TestResult {
+        let peers = peers()?;
+        let found = peers.found()?;
+        peers.decide(&found.reference, 0, AssistantResultDecision::Accepted, None)?;
+        let directory = peers.fixture.jobs.root().join(DECISIONS);
+        for entry in fs::read_dir(directory).map_err(ctx("decisions"))? {
+            let path = entry.map_err(ctx("decision"))?.path();
+            fs::write(path, b"{}").map_err(ctx("damage decision"))?;
+        }
+        assert!(peers.accepted()?.is_empty());
+        assert!(peers.found()?.reference == found.reference);
+        Ok(())
+    }
+}

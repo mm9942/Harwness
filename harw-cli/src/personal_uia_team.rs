@@ -32,7 +32,8 @@ use harw_plan_bridge::team_contribution::{
     WorkTerms, asking, asking_owner, incident_owner, incident_project, incident_review,
 };
 use harw_protocol::uia::{
-    AssistantContributionKind, AssistantInstanceRef, AssistantScope, CoordinatorRef,
+    AssistantContributionKind, AssistantCooperationGrant, AssistantInstanceRef, AssistantScope,
+    CoordinatorRef,
 };
 use harw_session_host::{HostError, record::RecordStore, uia_catalog::PersonalUiaRecord};
 use harw_types::{ApprovalActor, Clock, ContentDigest, DeviceId, SystemClock, TenantId};
@@ -57,6 +58,11 @@ const RETRY_PAUSE: Duration = Duration::from_millis(250);
 const INCIDENT_PLANS: &str = "incidents";
 /// The one for requests under a standing permission, see `requests`.
 const ASKING_PLANS: &str = "requests";
+/// The one for work that the owner granted without a step of a shared plan.
+const WORK_PLANS: &str = "work";
+/// Begin the reserved names of such ledgers and of their project.
+const WORK_TEAM: &str = "harw-work-";
+const WORK_PROJECT: &str = "uia-work-";
 
 /// A private plan of one owner with a single fixed step. It belongs to no
 /// project.
@@ -92,7 +98,53 @@ const ASKING: PrivatePlan = PrivatePlan {
     missing: "There is no plan for requests between assistants.",
 };
 
-mod compare;
+/// This step never changes either, for the same reason.
+const WORKING: PrivatePlan = PrivatePlan {
+    directory: WORK_PLANS,
+    plan: AssistantCooperationGrant::FREE_PLAN,
+    step: "work",
+    kind: PlanNodeKind::Analysis,
+    goal: "Work between assistants that the owner granted once",
+    objective: "Answer one granted request from its brief and its artifacts",
+    missing: "There is no plan for work without a plan step.",
+};
+
+/// The reserved ledger for the work of one group without a plan step. A ledger
+/// never drops an entry, so a full one is followed by the next in the series.
+fn work_team(group: ContentDigest, series: u32) -> String {
+    format!("{WORK_TEAM}{group}-{series}")
+}
+
+/// The group and series in a name of [`work_team`]. None for every other name.
+fn work_group(team_id: &str) -> Option<(ContentDigest, u32)> {
+    let (group, series) = team_id.strip_prefix(WORK_TEAM)?.split_once('-')?;
+    let found: (ContentDigest, u32) = (group.parse().ok()?, series.parse().ok()?);
+    (work_team(found.0, found.1) == team_id).then_some(found)
+}
+
+/// The reserved project label for such work of one owner's assistants.
+fn work_project(owner: ContentDigest) -> String {
+    format!("{WORK_PROJECT}{owner}")
+}
+
+/// The owner in a label of [`work_project`]. None for every other label.
+fn work_owner(project: &str) -> Option<ContentDigest> {
+    let text = project.strip_prefix(WORK_PROJECT)?;
+    let owner: ContentDigest = text.parse().ok()?;
+    (owner.to_string() == text).then_some(owner)
+}
+
+/// Whether this is work without a plan step. The reserved team and the
+/// reserved project are only valid together.
+fn work_pair(team_id: &str, project: &str) -> TeamResult<bool> {
+    match (work_group(team_id).is_some(), work_owner(project).is_some()) {
+        (true, true) => Ok(true),
+        (false, false) => Ok(false),
+        _ => Err(TeamError::Denied),
+    }
+}
+
+pub(crate) mod compare;
 pub(crate) mod contribution;
 pub(crate) mod groups;
 #[cfg(feature = "onion-internal-probe")]
@@ -507,12 +559,15 @@ fn open_team_plan(
     required_project: &str,
 ) -> Result<FilePlanStore, String> {
     // Neither the review of an incident nor a request under a standing
-    // permission belongs to a project directory.
+    // permission nor work without a plan step belongs to a project directory.
     if let Some(owner) = incident_owner(required_project) {
         return open_private_plan(home, profile, owner, &REVIEWING);
     }
     if let Some(owner) = asking_owner(required_project) {
         return open_private_plan(home, profile, owner, &ASKING);
+    }
+    if let Some(owner) = work_owner(required_project) {
+        return open_private_plan(home, profile, owner, &WORKING);
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     open_plan_at(home, profile, &cwd, required_project)
@@ -698,6 +753,15 @@ impl LocalOwner<'_> {
         }
         Ok(())
     }
+
+    /// Work without a plan step needs the reserved project of this very owner.
+    fn require_work(&self, reserved: bool, project: &str) -> TeamResult<()> {
+        let scope = &self.selection.issuer.instance.key.scope;
+        if reserved && work_owner(project) != Some(owner_digest(scope)?) {
+            return Err(TeamError::Denied);
+        }
+        Ok(())
+    }
 }
 
 /// Whether neither assistant was restored or handed over after this epoch.
@@ -804,6 +868,10 @@ impl TeamAuthority for LocalOwner<'_> {
         if self.selection != TeamSelection::from(grant) {
             return Err(TeamError::Denied);
         }
+        // Only an owner device creates these grants, after its exact review.
+        if work_pair(&grant.team_id, &grant.project)? {
+            return Err(TeamError::Denied);
+        }
         let review = granted_review(grant)?;
         let asked = granted_asking(grant)?;
         self.with_current(false, || {
@@ -821,10 +889,12 @@ impl TeamAuthority for LocalOwner<'_> {
         if self.selection != TeamSelection::from(request) {
             return Err(TeamError::Denied);
         }
+        let reserved = work_pair(&request.team_id, &request.project)?;
         let review = requested_review(request)?;
         let asked = requested_asking(request)?;
         // This is the authenticated local owner acting for the selected pair.
         let operation = || {
+            self.require_work(reserved, &request.project)?;
             self.require_review(&request.project, review)?;
             self.require_asking(&request.project, asked)?;
             operation(&SystemClock)
@@ -857,6 +927,7 @@ impl TeamAuthority for LocalOwner<'_> {
         if self.selection != TeamSelection::from(request) {
             return Err(TeamError::Denied);
         }
+        let reserved = work_pair(&request.team_id, &request.project)?;
         let review = requested_review(request)?;
         let asked = requested_asking(request)?;
         // The lease proves the attempt. A restarted gateway or a plan step
@@ -867,6 +938,7 @@ impl TeamAuthority for LocalOwner<'_> {
             EpochRule::Accepted
         };
         self.with_epoch(false, epoch, || {
+            self.require_work(reserved, &request.project)?;
             self.require_review(&request.project, review)?;
             self.require_asking(&request.project, asked)?;
             operation(&SystemClock)
@@ -1326,8 +1398,17 @@ fn private_plan(target: &Target, fixed: &PrivatePlan) -> TeamResult<(FilePlanSto
         .directory_identity()
         .map_err(|_| TeamError::Evidence)?;
     let scope = &target.record().instance.scope;
-    let (root, path) =
-        owner_root(target.remote_dir(), identity, scope, true)?.ok_or(TeamError::Evidence)?;
+    owner_plan(target.remote_dir(), identity, scope, fixed)
+}
+
+/// As [`private_plan`], for an owner without an opened target.
+fn owner_plan(
+    remote_dir: &Path,
+    identity: (u64, u64),
+    scope: &AssistantScope,
+    fixed: &PrivatePlan,
+) -> TeamResult<(FilePlanStore, RevisionId)> {
+    let (root, path) = owner_root(remote_dir, identity, scope, true)?.ok_or(TeamError::Evidence)?;
     let directory = private_child(&root, fixed.directory).map_err(|_| TeamError::Evidence)?;
     let path = path.join(fixed.directory);
     require_pinned(&directory, &path)?;
@@ -2349,6 +2430,73 @@ mod tests {
         assert_eq!((plan.revision, plan.nodes.len()), (revision, 1));
         request.plan_id = plan.id.clone();
         request.step = TaskId::new(ASKING_STEP);
+        check_plan_step(&plan, &TeamSelection::from(&request), true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn work_without_a_step_has_its_own_plan_and_names() -> Result<(), Box<dyn std::error::Error>> {
+        let group = ContentDigest::of(b"group");
+        for series in [0, 1, u32::MAX] {
+            let team = work_team(group, series);
+            assert!(team.len() <= 96);
+            assert_eq!(work_group(&team), Some((group, series)));
+            assert_eq!(
+                harw_plan_bridge::team_contribution::asking_group(&team),
+                None
+            );
+        }
+        for other in [
+            format!("harw-work-{group}"),
+            format!("harw-work-{group}-01"),
+            format!("harw-work-{group}-+1"),
+            asking_team(group, 0),
+            "travel".into(),
+        ] {
+            assert_eq!(work_group(&other), None, "{other}");
+        }
+
+        let (_, mut request) = review(b"first note", b"second note")?;
+        let owner = owner_digest(&request.issuer.instance.key.scope)?;
+        let (team, project) = (work_team(group, 0), work_project(owner));
+        assert_eq!(work_owner(&project), Some(owner));
+        assert_eq!(work_owner(&asking_project(owner)), None);
+        // One reserved name alone is never valid.
+        assert!(work_pair(&team, &project)?);
+        assert!(!work_pair("travel", "trip")?);
+        assert!(matches!(work_pair(&team, "trip"), Err(TeamError::Denied)));
+        assert!(matches!(
+            work_pair("travel", &project),
+            Err(TeamError::Denied)
+        ));
+        // It is neither an incident review nor work under a permission.
+        request.team_id = team;
+        request.project.clone_from(&project);
+        assert!(requested_review(&request)?.is_none());
+        assert!(requested_asking(&request)?.is_none());
+
+        // The plan is found by its reserved name, and never created here.
+        let home = tempfile::tempdir()?;
+        assert!(open_team_plan(home.path(), "owner", &project).is_err());
+        assert_eq!(fs::read_dir(home.path())?.count(), 0);
+        let path = home
+            .path()
+            .join("profiles/owner/session-host/remote/personal-uia-teams")
+            .join(owner.to_string())
+            .join(WORK_PLANS);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)?;
+        let plans = FilePlanStore::with_config(&path, PlanToolConfig::enabled_defaults())?;
+        let tenant = TenantId::try_from_str("tenant")?;
+        let revision = ensure_step(&plans, &tenant, &WORKING)?;
+        assert_eq!(ensure_step(&plans, &tenant, &WORKING)?, revision);
+        let plan = open_team_plan(home.path(), "owner", &project)?
+            .plan_by_id(&PlanId::new(WORKING.plan))?;
+        assert_eq!((plan.revision, plan.nodes.len()), (revision, 1));
+        request.plan_id = plan.id.clone();
+        request.step = TaskId::new(WORKING.step);
         check_plan_step(&plan, &TeamSelection::from(&request), true)?;
         Ok(())
     }

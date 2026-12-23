@@ -97,6 +97,8 @@ struct AssistantRequests {
     target: AssistantInstanceId,
     purpose: AssistantContributionKind,
     mode: AssistantRequestMode,
+    /// The owner accepts or declines each request first.
+    ask_first: bool,
     remaining: u32,
     /// None means until the permission is withdrawn.
     expires_at: Option<jiff::Timestamp>,
@@ -108,6 +110,7 @@ impl From<Offer> for AssistantRequests {
             target: offer.target,
             purpose: offer.purpose,
             mode: offer.mode,
+            ask_first: offer.ask_first,
             remaining: offer.remaining,
             expires_at: offer.expires_at,
         }
@@ -121,7 +124,12 @@ impl AssistantRequests {
             None => "until it is withdrawn".to_owned(),
         };
         format!(
-            "May ask assistant {} for {}: {} left, {end}.",
+            "May {} assistant {} for {}: {} left, {end}.",
+            if self.ask_first {
+                "propose to the owner to ask"
+            } else {
+                "ask"
+            },
             self.target.as_str(),
             purpose_name(self.purpose),
             self.remaining

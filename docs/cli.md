@@ -726,6 +726,15 @@ grant. The budgets of all recipients together must fit the team limit. A
 critique of the answers starts only after `grant` and `publish` and a separate
 request.
 
+### Grant one piece of work from a device
+
+A device with `share --access manage` can create a grant for one use between two
+assistants of a team. It names the assistant, the text, analysis or review, an
+optional plan step, finished results of the same team and the limits, and shows
+everything before you confirm. A new grant starts nothing. Releases from before
+this version cannot create grants or accept proposals until you confirm
+`share --access manage` again.
+
 ### Let one assistant ask another
 
 ```text
@@ -742,6 +751,11 @@ is off by default.
   without a further grant, also after a gateway start, until you withdraw it or
   it expires. The other assistant gets the question alone. The budget and the
   deadline of the team still apply.
+- `--mode ask-first` takes the same options as `standing`, but each request only
+  becomes a proposal. Nothing starts until you accept exactly this proposal on
+  an owner device that manages the team. A proposal that you decline or leave for
+  seven days ends. `--max-requests` counts proposals in any 24 hours.
+  `request list` also shows the proposals.
 - `--mode one-task` allows a single request. It uses up one unused `grant` with
   `work` terms for the same two assistants, team and purpose.
 - A permission from before this version still needs such a grant for each

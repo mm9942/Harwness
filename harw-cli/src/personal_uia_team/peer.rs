@@ -17,17 +17,22 @@ use std::{
 use clap::{Args, Subcommand, ValueEnum};
 use harw_onion::OnionClient;
 use harw_plan::{FileGoalStore, GoalId};
-use harw_plan_bridge::team_contribution::{ContributionResult, TeamError, TeamResult};
-use harw_protocol::{
-    internal_probe::peer_work::{Action, Command, Receipt, State},
-    uia::AssistantInstanceId,
+use harw_plan_bridge::team_contribution::{
+    ContributionRequest, ContributionResult, TeamError, TeamResult,
 };
-use harw_session_host::uia_grants::UNTIL_REVOKED;
+use harw_protocol::{
+    internal_probe::peer_work::{Action, Command, Receipt, State, WorkUse},
+    uia::{
+        AssistantContributionKind, AssistantInstanceId, AssistantResultGap as Gap, AssistantScope,
+    },
+};
+use harw_session_host::{HostError, uia_grants::UNTIL_REVOKED};
 use harw_session_remote::{
     ConnectCancellation,
     internal_probe::{InternalProbeDialer, deliver_peer_work},
 };
-use harw_types::{ApprovalActor, DeviceId, NodeId, WorkId};
+use harw_types::{ApprovalActor, ContentDigest, DeviceId, NodeId, WorkId};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -55,6 +60,8 @@ pub(crate) use accept::Accept;
 pub(crate) use grant::{Destination, Endpoint};
 pub(crate) use outbox::{resume, stop, stop_outcome, stoppable};
 pub(crate) use receiver::Receiver;
+#[cfg(test)]
+pub(crate) use result_tests::{finished_fixture, varied_fixture};
 #[cfg(test)]
 pub(crate) use tests::recipient_receipt_fixture;
 pub(crate) use workbench::{PeerWork, recorded, with_receipts};
@@ -562,6 +569,102 @@ impl Local<'_> {
     }
 }
 
+/// One analysis or review that an assistant of this owner asked for on
+/// another server.
+pub(crate) struct PeerResult {
+    pub(crate) work: WorkId,
+    /// Names the exact request in the journal.
+    pub(crate) operation: ContentDigest,
+    pub(crate) request: ContributionRequest,
+    pub(crate) receipt: Option<ContentDigest>,
+    /// None if the time was not recorded.
+    pub(crate) updated_at: Option<Timestamp>,
+    /// None while the use is not known, which is distinct from zero.
+    pub(crate) used: Option<WorkUse>,
+    pub(crate) revoked: bool,
+    /// Untrusted text of the other assistant, or why there is none.
+    pub(crate) result: Result<ContributionResult, Gap>,
+}
+
+impl PeerResult {
+    /// The server of the assistant, as the work list names it. Assistants on
+    /// two servers can have the same ID.
+    pub(crate) fn server(&self) -> &NodeId {
+        &self.request.recipient.instance.coordinator.node
+    }
+
+    pub(crate) fn from(&self) -> &AssistantInstanceId {
+        &self.request.recipient.instance.key.instance_id
+    }
+
+    pub(crate) fn kind(&self) -> AssistantContributionKind {
+        self.request
+            .work
+            .as_ref()
+            .map_or(AssistantContributionKind::VerifyArtifact, |spec| spec.kind)
+    }
+}
+
+/// All of them, also without a result. The caller has proven the owner's
+/// approving device. Takes no lock, dispatches nothing. An unreadable ledger
+/// is an error, never an empty list.
+pub(crate) fn results(remote: &Path, owner: &AssistantScope) -> Result<Vec<PeerResult>, HostError> {
+    let Some(ledger) = journal::stored(remote, owner).map_err(journal::unavailable)? else {
+        return Ok(Vec::new());
+    };
+    let texts = journal::results(remote, owner).map_err(journal::unavailable)?;
+    let now = Timestamp::now();
+    Ok(ledger
+        .entries
+        .into_iter()
+        .filter(|row| row.side == Side::Origin && row.grant.work().is_some())
+        // A grant that was never used is no work.
+        .filter(|row| {
+            row.reserved || row.awaiting_receipt.is_some() || row.status() != State::Unseen
+        })
+        .map(|row| PeerResult {
+            result: match gap(&row, now) {
+                Some(gap) => Err(gap),
+                None => texts.read(&row),
+            },
+            used: row.used(),
+            receipt: row.receipt.as_ref().map(|receipt| receipt.digest),
+            updated_at: row.changed_at,
+            revoked: row.revoked,
+            work: row.ticket.work_id,
+            operation: row.ticket.operation,
+            request: row.grant.request,
+        })
+        .collect())
+}
+
+/// Why this work has no result, None if its receipt confirms one. As in the
+/// work list, an unresolved request or an expired lease proves no ongoing
+/// work.
+fn gap(row: &Entry, now: Timestamp) -> Option<Gap> {
+    let status = row.status();
+    if row.awaiting_receipt.is_some() || (row.cancel_requested && !status.terminal()) {
+        return Some(Gap::Unconfirmed);
+    }
+    match status {
+        State::Completed { .. } | State::Reviewed { .. } => None,
+        State::Waiting | State::Reserved => Some(Gap::Open),
+        State::Placed { placement } | State::Running { placement }
+            if now < placement.expires_at =>
+        {
+            Some(Gap::Open)
+        }
+        // The request may have been sent, and nobody confirmed it.
+        State::Unseen | State::Placed { .. } | State::Running { .. } | State::Uncertain { .. } => {
+            Some(Gap::Unconfirmed)
+        }
+        State::Failed { .. } => Some(Gap::Failed),
+        State::CancelledBeforeAdmission | State::Cancelled { .. } | State::Declined { .. } => {
+            Some(Gap::Cancelled)
+        }
+    }
+}
+
 const UNCERTAIN: &str =
     "Peer outcome unconfirmed. Keep the reservation and reconcile the same specification.";
 
@@ -617,4 +720,352 @@ pub(super) fn execute(
     };
     let text = serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?;
     Printer::new(global.output()).value(&text, output)
+}
+
+#[cfg(test)]
+mod result_tests {
+    use std::{
+        fs,
+        num::{NonZeroU32, NonZeroU64},
+        os::unix::fs::PermissionsExt as _,
+    };
+
+    use harw_plan::{PlanId, RevisionId, TaskId};
+    use harw_plan_bridge::team_contribution::{
+        ApprovedArtifact, ContributionSpec, ReturnSchema, TeamPeer,
+    };
+    use harw_protocol::{
+        internal_probe::peer_work::{DeclineReason, EgressTarget, PeerEgress, Placement},
+        uia::{AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef},
+    };
+    use harw_types::TenantId;
+    use jiff::SignedDuration;
+
+    use super::{
+        grant::{Purpose, WorkLimits},
+        journal::Binding,
+        *,
+    };
+    use crate::personal_uia_team::open_private;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    const TEXT: &[u8] = b"private line\n";
+
+    /// The coordinator of an assistant is always the issuer of its scope.
+    fn party(key: AssistantInstanceKey) -> TeamPeer {
+        TeamPeer {
+            instance: AssistantInstanceRef {
+                coordinator: CoordinatorRef {
+                    node: key.scope.issuer.clone(),
+                    key_fingerprint: key.scope.issuer_key_fingerprint,
+                    epoch: NonZeroU64::MIN,
+                },
+                key,
+            },
+            config_revision: NonZeroU64::MIN,
+        }
+    }
+
+    /// The assistant `name` of the same owner on the server `server-name`.
+    fn elsewhere(issuer: &AssistantInstanceKey, name: &str) -> TestResult<TeamPeer> {
+        let node = NodeId::try_from_str(format!("server-{name}"))?;
+        Ok(party(AssistantInstanceKey {
+            scope: AssistantScope {
+                issuer_key_fingerprint: *ContentDigest::of(node.as_str().as_bytes()).as_bytes(),
+                issuer: node,
+                ..issuer.scope.clone()
+            },
+            instance_id: AssistantInstanceId::parse(name)?,
+        }))
+    }
+
+    fn endpoint(name: &str) -> TestResult<Endpoint> {
+        Ok(Endpoint {
+            node: NodeId::try_from_str(name)?,
+            key_fingerprint: ContentDigest::of(name.as_bytes()),
+        })
+    }
+
+    fn analysis(
+        issuer: &AssistantInstanceKey,
+        recipient: &str,
+        occurrence: u64,
+    ) -> TestResult<Grant> {
+        let expires_at = Timestamp::now().checked_add(SignedDuration::from_secs(600))?;
+        Ok(Grant {
+            purpose: Purpose::AssistantWorkV1,
+            request: ContributionRequest {
+                team_id: "travel".into(),
+                project: "project".into(),
+                plan_id: PlanId::parse("release")?,
+                plan_revision: RevisionId::new(4),
+                step: TaskId::new("evidence"),
+                contribution_revision: NonZeroU64::MIN,
+                occurrence: NonZeroU64::new(occurrence).ok_or("occurrence")?,
+                issuer: party(issuer.clone()),
+                recipient: elsewhere(issuer, recipient)?,
+                grant_revision: NonZeroU64::MIN,
+                artifact: ApprovedArtifact {
+                    digest: ContentDigest::of(TEXT),
+                    max_bytes: NonZeroU32::new(64).ok_or("bytes")?,
+                },
+                work: Some(Box::new(ContributionSpec {
+                    request_id: "request-1".into(),
+                    kind: AssistantContributionKind::Analysis,
+                    return_schema: ReturnSchema::FindingsV1,
+                    brief: "Secret brief".into(),
+                    criteria: vec!["Times fit".into()],
+                    dependencies: Vec::new(),
+                    artifacts: Vec::new(),
+                    max_tokens: NonZeroU64::new(4000).ok_or("tokens")?,
+                    wall_secs: NonZeroU32::new(60).ok_or("wall")?,
+                    deadline: expires_at,
+                })),
+            },
+            source: endpoint("first-service")?,
+            destination: Destination {
+                identity: endpoint("second-service")?,
+                service: "test-internal".into(),
+                locator_generation: NonZeroU64::MIN,
+                locator_digest: ContentDigest::of(b"locator"),
+            },
+            recipient_grant_revision: NonZeroU64::MIN,
+            expires_at,
+            team_bytes: NonZeroU64::new(1024).ok_or("team bytes")?,
+            team_parallel: NonZeroU32::new(2).ok_or("parallelism")?,
+            allow_origin_cancel: true,
+            limits: Some(WorkLimits {
+                egress: PeerEgress {
+                    to: EgressTarget::RecipientModel,
+                    max_bytes: NonZeroU64::new(1000).ok_or("egress")?,
+                },
+                max_cost_micro_usd: None,
+                depth: 0,
+                ancestry: Vec::new(),
+            }),
+            goal: None,
+        })
+    }
+
+    fn approved(remote: &Path, grant: &Grant) -> TestResult<(Journal, usize)> {
+        fs::create_dir_all(remote)?;
+        fs::set_permissions(remote, fs::Permissions::from_mode(0o700))?;
+        let scope = &grant.request.issuer.instance.key.scope;
+        let mut journal = Journal::at(&open_private(remote)?, remote, scope, true)?;
+        let source = journal.root.join("shared.txt");
+        fs::write(&source, TEXT)?;
+        let owner = Binding {
+            device: DeviceId::try_from_str("owner-device")?,
+            membership_revision: 1,
+            device_key: [9; 32],
+        };
+        let index = journal.authorize(grant.clone(), Side::Origin, owner, &[source], &|| true)?;
+        Ok((journal, index))
+    }
+
+    fn placement(grant: &Grant) -> Placement {
+        Placement {
+            lease_epoch: NonZeroU64::MIN,
+            lease_commitment: ContentDigest::of(b"lease"),
+            expires_at: grant.expires_at,
+        }
+    }
+
+    /// The receipt of the other server with a text that meets each criterion.
+    fn completed(grant: &Grant, finding: &str) -> TestResult<Receipt> {
+        let criteria = &grant.work().ok_or("work")?.criteria;
+        let checks: Vec<Value> = criteria
+            .iter()
+            .map(|criterion| json!({"criterion": criterion, "outcome": "met"}))
+            .collect();
+        let output: ContributionResult =
+            serde_json::from_value(json!({"findings": [finding], "checks": checks}))?;
+        let bytes = serde_json::to_vec(&output)?;
+        let mut receipt = Receipt::new(
+            grant.ticket()?,
+            State::Completed {
+                placement: placement(grant),
+                result: ContentDigest::of(&bytes),
+                bytes: u32::try_from(bytes.len())?,
+                used: WorkUse {
+                    tokens: Some(1200),
+                    wall_secs: 7,
+                },
+            },
+        )?;
+        receipt.output = Some(Box::new(output));
+        Ok(receipt)
+    }
+
+    /// One finished analysis by the assistant `second` on another server.
+    pub(crate) fn finished_fixture(
+        remote: &Path,
+        issuer: &AssistantInstanceKey,
+        finding: &str,
+    ) -> TestResult<WorkId> {
+        varied_fixture(remote, issuer, "second", finding, |_| {})
+    }
+
+    /// As [`finished_fixture`], by another assistant or for another request.
+    pub(crate) fn varied_fixture(
+        remote: &Path,
+        issuer: &AssistantInstanceKey,
+        recipient: &str,
+        finding: &str,
+        change: impl FnOnce(&mut ContributionRequest),
+    ) -> TestResult<WorkId> {
+        let earlier =
+            journal::stored(remote, &issuer.scope)?.map_or(0, |ledger| ledger.entries.len());
+        let mut grant = analysis(issuer, recipient, u64::try_from(earlier)? + 1)?;
+        change(&mut grant.request);
+        let (mut journal, index) = approved(remote, &grant)?;
+        journal.prepare(index, Action::Admit, &|| true)?;
+        journal.record(index, completed(&grant, finding)?, &|| true)?;
+        Ok(grant.ticket()?.work_id)
+    }
+
+    fn issuer() -> TestResult<AssistantInstanceKey> {
+        Ok(AssistantInstanceKey {
+            scope: AssistantScope {
+                issuer: NodeId::try_from_str("coordinator")?,
+                issuer_key_fingerprint: [1; 32],
+                tenant: TenantId::try_from_str("tenant")?,
+                user_id: "owner".into(),
+            },
+            instance_id: AssistantInstanceId::parse("first")?,
+        })
+    }
+
+    fn only(remote: &Path) -> TestResult<PeerResult> {
+        let mut rows = results(remote, &issuer()?.scope)?;
+        assert_eq!(rows.len(), 1);
+        Ok(rows.remove(0))
+    }
+
+    /// Every file below this directory with its content.
+    fn files(directory: &Path) -> TestResult<Vec<(PathBuf, Vec<u8>)>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                found.extend(files(&path)?);
+            } else {
+                found.push((path.clone(), fs::read(&path)?));
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    #[test]
+    fn a_finished_text_is_read_with_its_sender_while_the_journal_is_locked() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let remote = temp.path().join("remote");
+        let work = finished_fixture(&remote, &issuer()?, "One date differs")?;
+        let locked = Journal::at(&open_private(&remote)?, &remote, &issuer()?.scope, false)?;
+        let before = files(&remote)?;
+        let row = only(&remote)?;
+        assert!(row.work == work && row.request.issuer.instance.key == issuer()?);
+        assert_eq!(row.server().as_str(), "server-second");
+        assert_eq!(row.from().as_str(), "second");
+        assert_eq!(row.kind(), AssistantContributionKind::Analysis);
+        assert!(row.receipt.is_some() && row.updated_at.is_some() && !row.revoked);
+        assert_eq!(row.used.and_then(|used| used.tokens), Some(1200));
+        let output = row.result.map_err(|gap| format!("{gap:?}"))?;
+        assert_eq!(output.findings, ["One date differs"]);
+        assert!(files(&remote)? == before);
+        drop(locked);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_and_a_changed_text_are_named_and_never_empty() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let remote = temp.path().join("remote");
+        finished_fixture(&remote, &issuer()?, "One date differs")?;
+        let (path, bytes) = files(&remote)?
+            .into_iter()
+            .find(|(path, _)| {
+                path.parent()
+                    .is_some_and(|directory| directory.ends_with("results"))
+            })
+            .ok_or("text")?;
+        let changed = String::from_utf8(bytes.clone())?.replace("One date", "Two date");
+        for damaged in [
+            changed.into_bytes(),
+            Vec::new(),
+            [&bytes[..], b" "].concat(),
+        ] {
+            fs::write(&path, damaged)?;
+            assert!(only(&remote)?.result.err() == Some(Gap::Damaged));
+        }
+        fs::remove_file(&path)?;
+        let row = only(&remote)?;
+        assert!(row.receipt.is_some() && row.result.err() == Some(Gap::Missing));
+        fs::write(&path, &bytes)?;
+        assert!(only(&remote)?.result.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn work_without_a_result_says_why() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let remote = temp.path().join("remote");
+        assert!(results(&remote, &issuer()?.scope)?.is_empty() && !remote.exists());
+        let grant = analysis(&issuer()?, "second", 1)?;
+        let (mut journal, index) = approved(&remote, &grant)?;
+        // An unused grant is no work.
+        assert!(results(&remote, &issuer()?.scope)?.is_empty());
+        journal.prepare(index, Action::Admit, &|| true)?;
+        let sent = only(&remote)?;
+        assert!(sent.receipt.is_none() && sent.used.is_none());
+        assert!(sent.result.err() == Some(Gap::Unconfirmed));
+        let ticket = grant.ticket()?;
+        let waiting = Receipt::new(ticket.clone(), State::Waiting)?;
+        journal.record(index, waiting, &|| true)?;
+        assert!(only(&remote)?.result.err() == Some(Gap::Open));
+
+        let now = Timestamp::now();
+        let running = State::Running {
+            placement: placement(&grant),
+        };
+        let entry = journal.entry_mut(index)?;
+        entry.receipt = Some(Receipt::new(ticket.clone(), running)?);
+        assert_eq!(gap(entry, now), Some(Gap::Open));
+        // An expired lease proves no ongoing work.
+        assert_eq!(gap(entry, grant.expires_at), Some(Gap::Unconfirmed));
+        entry.receipt = Some(Receipt::new(
+            ticket.clone(),
+            State::Failed {
+                placement: placement(&grant),
+                used: Some(WorkUse {
+                    tokens: None,
+                    wall_secs: 7,
+                }),
+            },
+        )?);
+        assert_eq!(gap(entry, now), Some(Gap::Failed));
+        entry.receipt = Some(Receipt::new(ticket.clone(), State::Waiting)?);
+
+        let reason = DeclineReason::NoModel;
+        let declined = Receipt::new(ticket, State::Declined { reason })?;
+        journal.record(index, declined, &|| true)?;
+        assert!(only(&remote)?.result.err() == Some(Gap::Cancelled));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_ledger_of_results_is_an_error() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let remote = temp.path().join("remote");
+        finished_fixture(&remote, &issuer()?, "One date differs")?;
+        let (path, mut bytes) = files(&remote)?
+            .into_iter()
+            .find(|(path, _)| path.ends_with("peer/reservations.json"))
+            .ok_or("ledger")?;
+        bytes.push(b' ');
+        fs::write(&path, bytes)?;
+        assert!(results(&remote, &issuer()?.scope).is_err());
+        Ok(())
+    }
 }

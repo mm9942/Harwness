@@ -188,7 +188,15 @@ pub(super) fn prompt(
 
 /// Whether the request with only this artifact leaves room for an answer.
 pub(super) fn leaves_room(request: &ContributionRequest, artifact: &str) -> bool {
-    let artifacts = [json!({"digest": ContentDigest::of(artifact.as_bytes()), "text": artifact})];
+    all_leave_room(request, &[artifact])
+}
+
+/// As [`leaves_room`], for the texts of all artifacts together.
+pub(super) fn all_leave_room(request: &ContributionRequest, artifacts: &[&str]) -> bool {
+    let artifacts: Vec<_> = artifacts
+        .iter()
+        .map(|text| json!({"digest": ContentDigest::of(text.as_bytes()), "text": text}))
+        .collect();
     request
         .work
         .as_deref()

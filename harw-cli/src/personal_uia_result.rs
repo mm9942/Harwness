@@ -21,18 +21,24 @@ use harw_plan_bridge::{
 use harw_protocol::uia::{
     ASSISTANT_DECISION_HISTORY, ASSISTANT_DECISION_NOTE_BYTES, AssistantContributionCheck,
     AssistantCycleResult, AssistantDecisionRecord, AssistantInstanceKey, AssistantResultContent,
-    AssistantResultDecision, AssistantResultDecisionChange, AssistantResultReference,
-    AssistantResultTarget,
+    AssistantResultDecision, AssistantResultDecisionChange, AssistantResultGap as Gap,
+    AssistantResultReference, AssistantResultTarget,
 };
+#[cfg(feature = "onion-internal-probe")]
+use harw_protocol::uia::{AssistantContributionKind, AssistantInstanceId, AssistantWorkState};
 use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
 use harw_session_store::{
     ApprovalStore, JobStore, SessionStoreError, TriggerAdmissionStore,
     trigger::{TriggerJobState, TriggerJobStatus},
 };
+#[cfg(feature = "onion-internal-probe")]
+use harw_types::NodeId;
 use harw_types::{ApprovalActor, ContentDigest, WorkId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "onion-internal-probe")]
+use crate::personal_uia_team::peer;
 use crate::{
     personal_uia_cycle::{recover_owner_status, trigger_key},
     personal_uia_grant::Target,
@@ -246,7 +252,8 @@ pub(crate) struct Decidable {
 }
 
 /// `Ok(None)` means that there is no verified result. A source that cannot be
-/// read is an error, never an absent result.
+/// read is an error, never an absent result. For a result from another server
+/// the caller has proven the owner's approving device, see [`peer_result`].
 pub(crate) fn decidable(
     remote_dir: &Path,
     instance_dir: &Path,
@@ -261,6 +268,7 @@ pub(crate) fn decidable(
         AssistantResultTarget::Contribution { work } => {
             decidable_contribution(remote_dir, record, work)
         }
+        AssistantResultTarget::Peer { work } => Ok(peer_result(remote_dir, record, work)?.ok()),
     }
 }
 
@@ -392,12 +400,10 @@ fn contribution_result(
     let from = request.recipient.instance.key.instance_id.clone();
     let content = match &row.output {
         None => Some(AssistantResultContent::Contribution { from, output: None }),
-        Some(output) => {
-            shown_output(output).map(|output| AssistantResultContent::Contribution {
-                from,
-                output: Some(Box::new(output)),
-            })
-        }
+        Some(output) => shown_output(output).map(|output| AssistantResultContent::Contribution {
+            from,
+            output: Some(Box::new(output)),
+        }),
     };
     Ok(Some(Decidable {
         target: AssistantResultTarget::Contribution { work: work.clone() },
@@ -456,7 +462,8 @@ pub(crate) fn received(
                 .results
                 .extend(contribution_result(record, &row, work)?),
             None => {
-                received.partial |= matches!(row.receipt.status, ContributionStatus::Verified { .. });
+                received.partial |=
+                    matches!(row.receipt.status, ContributionStatus::Verified { .. });
             }
         }
     }
@@ -497,8 +504,204 @@ fn shown_rows(rows: &[String], count: usize, max: usize) -> Option<Vec<String>> 
     rows.iter().map(|row| shown(row, max, true)).collect()
 }
 
+/// The analysis or review that an assistant on another server did for this
+/// one, or why it has no readable result. The caller has proven the owner's
+/// approving device. Takes no lock and starts nothing.
+#[cfg(feature = "onion-internal-probe")]
+pub(crate) fn peer_result(
+    remote_dir: &Path,
+    record: &PersonalUiaRecord,
+    work: &WorkId,
+) -> Result<Result<Decidable, Gap>, HostError> {
+    let mut found = requested_peers(remote_dir, &record.instance)?.filter(|row| row.work == *work);
+    let Some(row) = found.next() else {
+        return Ok(Err(Gap::Missing));
+    };
+    if found.next().is_some() {
+        return Err(unavailable());
+    }
+    decidable_peer(&record.instance, &row)
+}
+
+/// This build cannot read the results of another build, so it never claims
+/// that one is missing while there may be some.
+#[cfg(not(feature = "onion-internal-probe"))]
+pub(crate) fn peer_result(
+    remote_dir: &Path,
+    _record: &PersonalUiaRecord,
+    _work: &WorkId,
+) -> Result<Result<Decidable, Gap>, HostError> {
+    require_no_peers(remote_dir)?;
+    Ok(Err(Gap::Missing))
+}
+
+/// Refused if this profile has, or may have, work with other servers.
+#[cfg(not(feature = "onion-internal-probe"))]
+pub(crate) fn require_no_peers(remote_dir: &Path) -> Result<(), HostError> {
+    for name in ["personal-uia-peer-v1", "personal-uia-peer-checkpoints-v1"] {
+        match remote_dir.join(name).symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(unavailable()),
+        }
+    }
+    Ok(())
+}
+
+/// What exactly this assistant asked for. The journal belongs to the owner
+/// and also names their other assistants.
+#[cfg(feature = "onion-internal-probe")]
+fn requested_peers(
+    remote_dir: &Path,
+    instance: &AssistantInstanceKey,
+) -> Result<impl Iterator<Item = peer::PeerResult>, HostError> {
+    Ok(peer::results(remote_dir, &instance.scope)?
+        .into_iter()
+        .filter(move |row| row.request.issuer.instance.key == *instance))
+}
+
+/// Commits to one exact result and its receipt, which is returned as well.
+/// Nothing that can change after the completion is part of it.
+#[cfg(feature = "onion-internal-probe")]
+fn peer_reference(
+    instance: &AssistantInstanceKey,
+    row: &peer::PeerResult,
+    output: &ContributionResult,
+) -> Result<(AssistantResultReference, ContentDigest), HostError> {
+    let receipt = row.receipt.ok_or_else(unavailable)?;
+    let reference = AssistantResultReference {
+        digest: digest(&(
+            "harw.personal-uia.reviewed-peer-result/v1",
+            instance,
+            row.operation,
+            receipt,
+            output,
+        ))?,
+        revision: row.request.contribution_revision,
+    };
+    Ok((reference, receipt))
+}
+
+#[cfg(feature = "onion-internal-probe")]
+fn decidable_peer(
+    instance: &AssistantInstanceKey,
+    row: &peer::PeerResult,
+) -> Result<Result<Decidable, Gap>, HostError> {
+    let output = match &row.result {
+        Ok(output) => output,
+        Err(gap) => return Ok(Err(*gap)),
+    };
+    let (reference, receipt) = peer_reference(instance, row, output)?;
+    Ok(Ok(Decidable {
+        target: AssistantResultTarget::Peer {
+            work: row.work.clone(),
+        },
+        reference,
+        content: Some(AssistantResultContent::Peer {
+            from: row.from().clone(),
+            server: row.server().clone(),
+            work_kind: row.kind(),
+            state: AssistantWorkState::Completed,
+            receipt,
+            untrusted_output: shown_output(output).map(Box::new),
+        }),
+        updated_at: row.updated_at,
+    }))
+}
+
+/// Finished results from other servers for this assistant. Partial if a text
+/// is missing or damaged. As with cycles, work without a result is not named.
+/// The caller has proven the owner's approving device.
+#[cfg(feature = "onion-internal-probe")]
+pub(crate) fn received_peers(
+    remote_dir: &Path,
+    record: &PersonalUiaRecord,
+) -> Result<Received, HostError> {
+    let mut received = Received {
+        results: Vec::new(),
+        partial: false,
+    };
+    for row in requested_peers(remote_dir, &record.instance)? {
+        match decidable_peer(&record.instance, &row)? {
+            Ok(found) => received.results.push(found),
+            Err(gap) => received.partial |= matches!(gap, Gap::Missing | Gap::Damaged),
+        }
+    }
+    Ok(received)
+}
+
+#[cfg(not(feature = "onion-internal-probe"))]
+pub(crate) fn received_peers(
+    remote_dir: &Path,
+    _record: &PersonalUiaRecord,
+) -> Result<Received, HostError> {
+    Ok(Received {
+        results: Vec::new(),
+        partial: require_no_peers(remote_dir).is_err(),
+    })
+}
+
+/// One result from another server that the owner accepted.
+#[cfg(feature = "onion-internal-probe")]
+pub(crate) struct AcceptedPeer {
+    pub(crate) reference: AssistantResultReference,
+    pub(crate) receipt: ContentDigest,
+    pub(crate) work: WorkId,
+    pub(crate) from: AssistantInstanceId,
+    /// Assistants on two servers can have the same ID.
+    pub(crate) server: NodeId,
+    pub(crate) kind: AssistantContributionKind,
+    /// Measured use. None if unknown, which is not zero.
+    pub(crate) tokens: Option<u64>,
+    pub(crate) updated_at: Option<Timestamp>,
+    /// Untrusted text of the other assistant.
+    pub(crate) output: ContributionResult,
+}
+
+/// Results from other servers that the owner accepted exactly as they are,
+/// newest first. A revoked grant ends this use. The caller has proven the
+/// owner's approving device.
+#[cfg(feature = "onion-internal-probe")]
+pub(crate) fn accepted_peers(
+    remote_dir: &Path,
+    jobs: &JobStore,
+    instance: &AssistantInstanceKey,
+) -> Result<Vec<AcceptedPeer>, HostError> {
+    let mut accepted = Vec::new();
+    for row in requested_peers(remote_dir, instance)?.filter(|row| !row.revoked) {
+        let Ok(output) = &row.result else {
+            continue;
+        };
+        let (reference, receipt) = peer_reference(instance, &row, output)?;
+        let target = AssistantResultTarget::Peer {
+            work: row.work.clone(),
+        };
+        // A decision that cannot be read accepts nothing.
+        let decided = Decisions::read_for(jobs, instance, &target)
+            .and_then(|decisions| decisions.view(&reference))
+            .is_ok_and(|(current, _)| {
+                current.is_some_and(|record| record.decision == AssistantResultDecision::Accepted)
+            });
+        if decided {
+            accepted.push(AcceptedPeer {
+                reference,
+                receipt,
+                from: row.from().clone(),
+                server: row.server().clone(),
+                kind: row.kind(),
+                tokens: row.used.and_then(|used| used.tokens),
+                updated_at: row.updated_at,
+                output: output.clone(),
+                work: row.work,
+            });
+        }
+    }
+    // An unknown time sorts last.
+    accepted.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(accepted)
+}
+
 /// Untrusted text of another assistant within the limits of the protocol.
-fn shown_output(output: &ContributionResult) -> Option<ContributionResult> {
+pub(crate) fn shown_output(output: &ContributionResult) -> Option<ContributionResult> {
     let mut checks: Vec<AssistantContributionCheck> = Vec::new();
     for check in &output.checks {
         let criterion = shown(&check.criterion, 256, false)?;
@@ -628,8 +831,16 @@ impl Decisions {
         record: &PersonalUiaRecord,
         target: &AssistantResultTarget,
     ) -> Result<Self, HostError> {
+        Self::read_for(jobs, &record.instance, target)
+    }
+
+    fn read_for(
+        jobs: &JobStore,
+        instance: &AssistantInstanceKey,
+        target: &AssistantResultTarget,
+    ) -> Result<Self, HostError> {
         match RecordStore::<()>::open_existing_ambient(jobs.root()).map_err(store_failure)? {
-            Some(store) => Self::load(&store, &record.instance, target),
+            Some(store) => Self::load(&store, instance, target),
             None => Ok(Self {
                 records: Vec::new(),
             }),
@@ -673,10 +884,14 @@ impl Decisions {
     pub(crate) fn view(
         &self,
         reference: &AssistantResultReference,
-    ) -> Result<(Option<AssistantDecisionRecord>, Vec<AssistantDecisionRecord>), HostError> {
-        let current = self
-            .latest()
-            .filter(|record| record.result == *reference);
+    ) -> Result<
+        (
+            Option<AssistantDecisionRecord>,
+            Vec<AssistantDecisionRecord>,
+        ),
+        HostError,
+    > {
+        let current = self.latest().filter(|record| record.result == *reference);
         let older = &self.records[..self.records.len() - usize::from(current.is_some())];
         // A result that was replaced never comes back.
         if current.is_none() && older.iter().any(|record| record.result == *reference) {
@@ -905,14 +1120,14 @@ mod tests {
     }
 
     /// One target of one assistant with a replaceable current result.
-    struct Fixture {
-        home: tempfile::TempDir,
-        jobs: JobStore,
-        record: PersonalUiaRecord,
+    pub(super) struct Fixture {
+        pub(super) home: tempfile::TempDir,
+        pub(super) jobs: JobStore,
+        pub(super) record: PersonalUiaRecord,
         target: AssistantResultTarget,
     }
 
-    fn fixture() -> TestResult<Fixture> {
+    pub(super) fn fixture() -> TestResult<Fixture> {
         let home = tempfile::tempdir().map_err(ctx("temporary profile"))?;
         let node = harw_types::NodeId::try_from_str("coordinator").map_err(ctx("node"))?;
         let record = PersonalUiaRecord {
@@ -1022,8 +1237,11 @@ mod tests {
         assert!(!fixture.file()?.exists());
 
         let accept = fixture.change(b"one", 0, D::Accepted, None);
-        let (first, current, replay) =
-            applied(fixture.decide(&accept, Some(b"one")).map_err(ctx("accept"))?)?;
+        let (first, current, replay) = applied(
+            fixture
+                .decide(&accept, Some(b"one"))
+                .map_err(ctx("accept"))?,
+        )?;
         assert_eq!((first.revision.get(), current, replay), (1, 1, false));
         let bytes = std::fs::read(fixture.file()?).map_err(ctx("stored decision"))?;
 
@@ -1075,7 +1293,11 @@ mod tests {
         }
         assert!(!fixture.file()?.exists());
 
-        applied(fixture.decide(&accept, Some(b"one")).map_err(ctx("accept"))?)?;
+        applied(
+            fixture
+                .decide(&accept, Some(b"one"))
+                .map_err(ctx("accept"))?,
+        )?;
         let decisions = fixture.read().map_err(ctx("read"))?;
         let (current, history) = decisions
             .view(&reference(b"two"))
@@ -1134,7 +1356,11 @@ mod tests {
         use AssistantResultDecision as D;
         let fixture = fixture()?;
         let accept = fixture.change(b"one", 0, D::Accepted, None);
-        applied(fixture.decide(&accept, Some(b"one")).map_err(ctx("accept"))?)?;
+        applied(
+            fixture
+                .decide(&accept, Some(b"one"))
+                .map_err(ctx("accept"))?,
+        )?;
         let path = fixture.file()?;
         let bytes = std::fs::read(&path).map_err(ctx("stored decision"))?;
         let original: serde_json::Value =
@@ -1181,6 +1407,7 @@ mod tests {
         let trigger = WorkId::try_from_str("daily").map_err(ctx("trigger"))?;
         let work = WorkId::try_from_str("daily-work").map_err(ctx("work"))?;
         let missing = [
+            AssistantResultTarget::Peer { work: work.clone() },
             AssistantResultTarget::Cycle { trigger, work },
             fixture.target.clone(),
         ];
@@ -1201,6 +1428,25 @@ mod tests {
         ));
         assert!(!fixture.jobs.root().exists() && !instance_dir.exists());
         assert!(!root.join("personal-uia-teams").exists());
+        assert!(!root.join("personal-uia-peer-v1").exists());
+        let peers = received_peers(root, &fixture.record).map_err(ctx("no peers"))?;
+        assert!(peers.results.is_empty() && !peers.partial);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "onion-internal-probe"))]
+    #[test]
+    fn results_that_this_build_cannot_read_are_never_called_missing() -> TestResult {
+        let fixture = fixture()?;
+        let root = fixture.home.path();
+        let work = WorkId::try_from_str("peer-work").map_err(ctx("work"))?;
+        for name in ["personal-uia-peer-v1", "personal-uia-peer-checkpoints-v1"] {
+            std::fs::create_dir(root.join(name)).map_err(ctx("peer directory"))?;
+            assert!(peer_result(root, &fixture.record, &work).is_err());
+            let peers = received_peers(root, &fixture.record).map_err(ctx("peers"))?;
+            assert!(peers.results.is_empty() && peers.partial);
+            std::fs::remove_dir(root.join(name)).map_err(ctx("remove directory"))?;
+        }
         Ok(())
     }
 

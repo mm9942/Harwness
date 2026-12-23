@@ -53,7 +53,7 @@ use super::{
         digest, host_error, invalid, limit_left, message, open_target, print, project_root,
         requested,
     },
-    plan_location, with_team_epoch,
+    plan_location, with_team_epoch, work_group,
 };
 use crate::{cli::GlobalArgs, personal_uia_provision::INVALID_CONFIRMATION};
 
@@ -76,7 +76,7 @@ const MEMBERS: &str =
 const NO_STEP: &str = "There is no step to propose. A step must be ready, unassigned and read-only, no other work may have taken it, and the team needs another active member and an open budget.";
 const OPEN_WORK: &str = "Work on this plan revision is running or can still start. Linking would end it. Wait for it or stop it first.";
 const NO_RESULT: &str = "There is no finished result to link for this plan revision.";
-const NO_GRANT: &str = "No grant covers this step. Create one with `grant` and propose the steps again. A proposal never creates a grant.";
+const NO_GRANT: &str = "No grant covers this step. Create one with `grant`, or on an owner device that manages the team, and propose the steps again. A proposal never creates a grant.";
 const NO_PROPOSAL: &str = "There is no such proposal of this team at this revision, or the team or its plan changed since. Propose the steps again.";
 const NOT_APPROVABLE: &str = "The step cannot be approved. Its grant must be current and unused, its budget and deadline must be open, and no other work may have taken it.";
 
@@ -369,10 +369,11 @@ fn list(
         named.insert(key(&stored.project, stored.proposal.plan.as_str()));
     }
     let finished = || {
-        // Answers under a permission to ask are no evidence for a plan.
-        let teams = views
-            .iter()
-            .filter(|view| asking_group(&view.team_id).is_none());
+        // Answers under a permission to ask or a grant without a step are no
+        // evidence for a plan.
+        let teams = views.iter().filter(|view| {
+            asking_group(&view.team_id).is_none() && work_group(&view.team_id).is_none()
+        });
         teams.flat_map(|view| {
             view.contributions
                 .iter()
@@ -701,14 +702,69 @@ fn prepare(
     }))
 }
 
+/// The one plan step that a grant names.
+pub(super) struct Place {
+    pub(super) project: String,
+    pub(super) plan: PlanId,
+    pub(super) revision: RevisionId,
+    pub(super) step: TaskId,
+}
+
+/// A step of the group's plan for a new grant. None unless the goal of the
+/// group is exactly the present revision of an open plan of this owner that
+/// has such a step. The step does not have to be ready, because a grant starts
+/// nothing.
+pub(super) fn grant_step(
+    owner: &Owner<'_>,
+    team: &Team,
+    step: &str,
+    (issuer, recipient): (&TeamPeer, &TeamPeer),
+) -> Result<Option<Place>, HostError> {
+    let Some((project, plan, revision)) = plan_goal(&team.content) else {
+        return Ok(None);
+    };
+    let (Ok(id), Some(store)) = (PlanId::parse(plan), open_store(owner, project)?) else {
+        return Ok(None);
+    };
+    let (Some(plan), Some(meta)) = (
+        readable(store.plan_by_id(&id))?,
+        readable(store.plan_meta(&id))?,
+    ) else {
+        return Ok(None);
+    };
+    let selection = TeamSelection {
+        issuer: issuer.clone(),
+        recipient: recipient.clone(),
+        project: project.to_owned(),
+        plan: id,
+        revision: plan.revision,
+        step: TaskId::new(step),
+    };
+    let open = !meta.archived
+        && meta.approval != PlanApproval::Proposed
+        && plan.revision.value() == revision
+        && check_plan_step(&plan, &selection, false).is_ok();
+    Ok(open.then_some(Place {
+        project: selection.project,
+        plan: selection.plan,
+        revision: selection.revision,
+        step: selection.step,
+    }))
+}
+
 fn peer(owner: &Owner<'_>, record: &PersonalUiaRecord) -> TeamPeer {
+    peer_at(owner.epoch, record)
+}
+
+/// The assistant as a grant of this epoch names it.
+pub(super) fn peer_at(epoch: NonZeroU64, record: &PersonalUiaRecord) -> TeamPeer {
     TeamPeer {
         instance: AssistantInstanceRef {
             key: record.instance.clone(),
             coordinator: CoordinatorRef {
                 node: record.coordinator_node.clone(),
                 key_fingerprint: record.coordinator_key,
-                epoch: owner.epoch,
+                epoch,
             },
         },
         config_revision: record.config_revision,
@@ -1210,9 +1266,15 @@ mod tests {
     use harw_protocol::uia::{AssistantGroupRole, AssistantInstanceId};
 
     use super::*;
-    use crate::personal_uia_team::groups::tests::{
-        TestResult, archive, at, content, grant_row, reassign, review_grant, revision, scope,
-        settled, update, view,
+    use crate::personal_uia_team::{
+        groups::{
+            self,
+            tests::{
+                TestResult, archive, at, content, grant_row, reassign, review_grant, revision,
+                scope, settled, update, view,
+            },
+        },
+        work_team,
     };
 
     /// The step `routes` of plan `p-1` at revision 4, as in the shared grants.
@@ -1608,6 +1670,35 @@ mod tests {
         assert!(ready_steps(&book, &views, "trip", &later, coordinator).is_empty());
         book.links.push(book.links[0].clone());
         assert!(!book.valid_for(&scope()?));
+        Ok(())
+    }
+
+    #[test]
+    fn work_without_a_step_is_no_evidence_for_a_plan() -> TestResult {
+        let book = book()?;
+        let mut granted = review_grant(1, 500)?;
+        let change = groups::tests::ask(&granted, json!({}))?;
+        let done = row(&granted, &change, verified())?;
+        let named = [ledger(&[], vec![done])?];
+        assert_eq!(rows(&book, &named, Some(&plan()?))?.evidence.len(), 1);
+        granted.team_id = work_team(groups::group_digest(&scope()?, "travel")?, 0);
+        let done = row(&granted, &change, verified())?;
+        let reserved = [view(&granted.team_id, vec![], vec![done])];
+        let mut read = Vec::new();
+        let mut listed = Rows::default();
+        list(
+            &book,
+            &reserved,
+            at(100)?,
+            &mut |project, plan| {
+                read.push((project.to_owned(), plan.to_owned()));
+                None
+            },
+            &mut listed,
+        )?;
+        assert!(listed.evidence.is_empty());
+        // Only the goal of the team is looked up, never the reserved plan.
+        assert_eq!(read, [("trip".to_owned(), "p-1".to_owned())]);
         Ok(())
     }
 

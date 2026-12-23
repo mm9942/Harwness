@@ -1,8 +1,9 @@
 //! Serves the owner's decisions on verified results of the mounted instances.
 //! The host admits a review with the conversation right, so this provider
 //! additionally proves the right to observe activity before it reads any
-//! source. A decision is a receipt only. It starts, merges, publishes and
-//! grants nothing, and a pause of new work does not prevent it.
+//! source. Results from other servers and every comparison also need the
+//! owner's approving device. A decision is a receipt only. It starts, merges,
+//! publishes and grants nothing, and a pause of new work does not prevent it.
 
 use std::{
     cmp::Reverse,
@@ -43,7 +44,11 @@ use crate::{
     admin::audit,
     personal_uia_capabilities::activity::list::{self, WorkSources, WorkTarget},
     personal_uia_grant::require_delegate_owner,
-    personal_uia_result::{Decidable, Decided, Decisions, decidable, decide, received, shown},
+    personal_uia_result::{
+        Decidable, Decided, Decisions, Received, decidable, decide, peer_result, received,
+        received_peers, shown,
+    },
+    personal_uia_team::compare,
     personal_uia_workbench::setup::{Source, identity},
 };
 
@@ -174,9 +179,26 @@ fn observed<T>(
         )
         .map_err(|error| match error {
             HostError::Busy(_) => error,
-            _ => HostError::Denied("Personal UIA results are unavailable".into()),
+            _ => hidden(),
         })?;
     read()
+}
+
+fn hidden() -> HostError {
+    HostError::Denied("Personal UIA results are unavailable".into())
+}
+
+/// Whether the answer would hold text from another server, or could. Only the
+/// owner's approving device may read it. A decision is checked by itself, and
+/// a list leaves these results out.
+fn needs_decider(action: &Action) -> bool {
+    match action {
+        Action::Compare { .. } => true,
+        Action::Inspect { target } => matches!(target, AssistantResultTarget::Peer { .. }),
+        Action::List {} | Action::ListAll {} | Action::Preview { .. } | Action::Apply { .. } => {
+            false
+        }
+    }
 }
 
 struct Visit<'a> {
@@ -228,10 +250,24 @@ impl Visit<'_> {
         let writable = require_delegate_owner(remote, self.member).is_ok();
         let denied =
             || HostError::Denied("This device cannot decide on Personal UIA results".into());
+        if !writable && needs_decider(&request.action) {
+            return Err(hidden());
+        }
         // None is a preview without a conflict. Its token needs the deadline.
         let mut found = match &request.action {
-            Action::List {} => Some(self.list(opened, attached)?),
+            Action::List {} => Some(self.list(opened, false, attached)?),
+            Action::ListAll {} => {
+                let mut found = self.list(opened, writable, attached)?;
+                if let Outcome::List { partial, .. } = &mut found {
+                    // Nothing was read of other servers for this device.
+                    *partial |= !writable;
+                }
+                Some(found)
+            }
             Action::Inspect { target } => Some(self.inspect(target)?),
+            Action::Compare { target } => {
+                Some(compare::compared(&self.mounted.source, target, opened)?)
+            }
             Action::Preview { change } => {
                 if !writable {
                     return Err(denied());
@@ -318,7 +354,14 @@ impl Visit<'_> {
         Decisions::read(&self.fleet.jobs, self.record, target)
     }
 
-    fn list(&self, opened: Timestamp, attached: &dyn Fn() -> bool) -> Result<Outcome, HostError> {
+    /// With `peers` also the results from other servers. The caller has
+    /// proven the owner's approving device for them.
+    fn list(
+        &self,
+        opened: Timestamp,
+        peers: bool,
+        attached: &dyn Fn() -> bool,
+    ) -> Result<Outcome, HostError> {
         let input = WorkSources {
             source: &self.mounted.source,
             record: self.record,
@@ -348,7 +391,7 @@ impl Visit<'_> {
                 _ => None,
             })
             .collect();
-        match received(&self.mounted.source.remote, self.record) {
+        let mut add = |found: Result<Received, HostError>| match found {
             Ok(received) => {
                 partial |= received.partial;
                 candidates.extend(
@@ -359,6 +402,11 @@ impl Visit<'_> {
                 );
             }
             Err(_) => partial = true,
+        };
+        let remote = &self.mounted.source.remote;
+        add(received(remote, self.record));
+        if peers {
+            add(received_peers(remote, self.record));
         }
         candidates.sort_by_key(|(updated_at, _)| Reverse(*updated_at));
         if candidates.len() > MAX_CANDIDATES {
@@ -398,10 +446,20 @@ impl Visit<'_> {
     }
 
     fn inspect(&self, target: &AssistantResultTarget) -> Result<Outcome, HostError> {
-        let Some(found) = self.decidable(target)? else {
-            return Ok(Outcome::Unavailable {
-                target: target.clone(),
-            });
+        let found = match target {
+            AssistantResultTarget::Peer { work } => {
+                peer_result(&self.mounted.source.remote, self.record, work)?.map_err(Some)
+            }
+            _ => self.decidable(target)?.ok_or(None),
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(reason) => {
+                return Ok(Outcome::Unavailable {
+                    target: target.clone(),
+                    reason,
+                });
+            }
         };
         let (current, history) = self.decisions(target)?.view(&found.reference)?;
         Ok(Outcome::View {
@@ -508,21 +566,30 @@ fn listed(result: Decidable, undecided: bool) -> Result<AssistantDecidableResult
     let updated_at = result
         .updated_at
         .ok_or_else(|| HostError::Storage("The time of a result is unknown".into()))?;
-    let (title, from) = match result.content {
+    let (title, from, server) = match result.content {
         Some(AssistantResultContent::Cycle { objective, .. }) => (
             objective
                 .lines()
                 .find(|line| !line.trim().is_empty())
                 .and_then(|line| shown(line.trim(), 256, false)),
             None,
+            None,
         ),
-        Some(AssistantResultContent::Contribution { from, .. }) => (None, Some(from)),
-        None => (None, None),
+        Some(AssistantResultContent::Contribution { from, .. }) => (None, Some(from), None),
+        Some(AssistantResultContent::Peer { from, server, .. }) => (None, Some(from), Some(server)),
+        None => (None, None, None),
     };
+    // Assistants on two servers can have the same ID.
+    if server.is_none() && !result.target.in_first_view() {
+        return Err(HostError::Storage(
+            "The server of a result is unknown".into(),
+        ));
+    }
     Ok(AssistantDecidableResult {
         target: result.target,
         title,
         from,
+        server,
         updated_at,
         requires_owner_acceptance: undecided,
     })
@@ -640,8 +707,9 @@ impl AssistantNotebookWitness for Witness {
 #[cfg(test)]
 mod tests {
     use harw_protocol::uia::{
-        AssistantInstanceId, AssistantInstanceKey, AssistantResultDecision,
-        AssistantResultReference, AssistantScope, CoordinatorRef, DefinitionRef,
+        AssistantContributionKind, AssistantInstanceId, AssistantInstanceKey,
+        AssistantResultDecision, AssistantResultReference, AssistantScope, CoordinatorRef,
+        DefinitionRef,
     };
     use harw_session_host::AssistantDeviceGrant;
     use harw_types::{ContentDigest, DeviceId, NodeId, TenantId, WorkId};
@@ -843,8 +911,68 @@ mod tests {
             true,
         )?;
         assert_eq!(row.title.as_deref(), Some("Read the file"));
-        assert!(row.requires_owner_acceptance && row.from.is_none());
+        assert!(row.requires_owner_acceptance && row.from.is_none() && row.server.is_none());
         assert!(listed(found("Read", None)?, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_from_another_server_names_its_sender_and_server() -> TestResult {
+        let found = |content| -> TestResult<Decidable> {
+            Ok(Decidable {
+                target: AssistantResultTarget::Peer {
+                    work: WorkId::try_from_str("work")?,
+                },
+                reference: reference(),
+                content,
+                updated_at: Some(Timestamp::UNIX_EPOCH),
+            })
+        };
+        let content = AssistantResultContent::Peer {
+            from: AssistantInstanceId::parse("other")?,
+            server: NodeId::try_from_str("second-server")?,
+            work_kind: AssistantContributionKind::Analysis,
+            state: WorkState::Completed,
+            receipt: ContentDigest::of(b"receipt"),
+            untrusted_output: None,
+        };
+        let row = listed(found(Some(content))?, true)?;
+        assert_eq!(
+            row.from.as_ref().map(AssistantInstanceId::as_str),
+            Some("other")
+        );
+        assert_eq!(
+            row.server.as_ref().map(NodeId::as_str),
+            Some("second-server")
+        );
+        assert!(row.title.is_none());
+        assert!(listed(found(None)?, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn text_from_other_servers_needs_the_approving_device() -> TestResult {
+        let peer = AssistantResultTarget::Peer {
+            work: WorkId::try_from_str("work")?,
+        };
+        for (action, needed) in [
+            (Action::List {}, false),
+            // It leaves these results out and says that it is partial.
+            (Action::ListAll {}, false),
+            (Action::Inspect { target: target()? }, false),
+            (
+                Action::Inspect {
+                    target: peer.clone(),
+                },
+                true,
+            ),
+            (Action::Compare { target: target()? }, true),
+            (Action::Compare { target: peer }, true),
+            // Every decision has its own check.
+            (Action::Preview { change: change()? }, false),
+        ] {
+            assert_eq!(needs_decider(&action), needed);
+        }
         Ok(())
     }
 

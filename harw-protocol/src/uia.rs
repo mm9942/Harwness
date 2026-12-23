@@ -214,11 +214,12 @@ pub use cooperation::{
     AssistantContributionReceipt, AssistantContributionResult, AssistantContributionSpec,
     AssistantContributionState, AssistantCooperationAction, AssistantCooperationChange,
     AssistantCooperationGrant, AssistantCooperationReply, AssistantCooperationRequest,
-    AssistantCooperationResult, AssistantGroup, AssistantGroupBudget, AssistantGroupContent,
-    AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole, AssistantProposalGrant,
-    AssistantRequestGrant, AssistantRequestMode, AssistantResultComparison, AssistantSharedItem,
-    AssistantStepEvidence, AssistantStepProposal, AssistantTask, AssistantTaskOutcome,
-    AssistantTaskRecipient,
+    AssistantCooperationResult, AssistantGrantPreview, AssistantGroup, AssistantGroupBudget,
+    AssistantGroupContent, AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole,
+    AssistantProposalGrant, AssistantRequestGrant, AssistantRequestMode, AssistantResultComparison,
+    AssistantSharedItem, AssistantStepEvidence, AssistantStepProposal, AssistantTask,
+    AssistantTaskOutcome, AssistantTaskRecipient, AssistantWishState, AssistantWorkGrant,
+    AssistantWorkWish,
 };
 mod defense;
 pub use defense::{
@@ -325,10 +326,11 @@ pub use provisioning::{
 mod result_decision;
 pub use result_decision::{
     ASSISTANT_DECISION_HISTORY, ASSISTANT_DECISION_NOTE_BYTES, ASSISTANT_DECISION_PAGE,
-    AssistantDecidableResult, AssistantDecisionRecord, AssistantResultContent,
-    AssistantResultDecision, AssistantResultDecisionAction, AssistantResultDecisionChange,
-    AssistantResultDecisionReply, AssistantResultDecisionRequest, AssistantResultDecisionResult,
-    AssistantResultReference, AssistantResultTarget,
+    AssistantComparedResult, AssistantDecidableResult, AssistantDecisionRecord,
+    AssistantResultContent, AssistantResultDecision, AssistantResultDecisionAction,
+    AssistantResultDecisionChange, AssistantResultDecisionReply, AssistantResultDecisionRequest,
+    AssistantResultDecisionResult, AssistantResultGap, AssistantResultReference,
+    AssistantResultTarget,
 };
 mod session_control;
 pub use session_control::{
