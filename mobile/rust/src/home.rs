@@ -25,6 +25,12 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const KEY_UIA: &str = "active_uia_definition";
 const KEY_PROVIDER: &str = "default_provider";
 const KEY_MODEL: &str = "default_model";
+const KEY_SESSION: &str = "session";
+const KEY_STORE_DIR: &str = "store_dir";
+/// The phone host's chats, seen from the profile folder. Relative, so that it
+/// survives a move of the app data. The host offers projects with their own
+/// memory only if the profile stores its chats in the same place.
+const PHONE_STORE_DIR: &str = "../../state/local-host/sessions";
 /// Switches child agents off; older app versions wrote it into every profile.
 const KEY_SINGLE_AGENT: &str = "single_agent_mode";
 /// File in the state dir: the key above was removed once, a later value is the user's.
@@ -102,6 +108,18 @@ impl AppHome {
             table.insert(KEY_UIA.into(), toml::Value::String(PHONE_UIA_ID.into()));
             self.write_config(&table)?;
         }
+        // A value that is there, also a foreign one, stays as it is.
+        if let toml::Value::Table(session) = table
+            .entry(KEY_SESSION)
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            && !session.contains_key(KEY_STORE_DIR)
+        {
+            session.insert(
+                KEY_STORE_DIR.into(),
+                toml::Value::String(PHONE_STORE_DIR.into()),
+            );
+            self.write_config(&table)?;
+        }
 
         let agent_dir = self.profile_dir().join("agents").join(PHONE_UIA_DIR);
         create_private_dir(&agent_dir)?;
@@ -117,6 +135,7 @@ impl AppHome {
 
         create_private_dir(self.workspace())?;
         create_private_dir(self.state_dir())?;
+        create_private_dir(&self.state_dir().join("sessions"))?;
         create_private_dir(&self.providers_dir())?;
         Ok(())
     }
@@ -484,6 +503,36 @@ mod tests {
             Some(PHONE_UIA_ID)
         );
         assert!(!table.contains_key(KEY_SINGLE_AGENT));
+        Ok(())
+    }
+
+    #[test]
+    fn the_profile_stores_its_chats_where_the_phone_host_does() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let table = profile_table(&home)?;
+        let store = table
+            .get(KEY_SESSION)
+            .and_then(|session| session.get(KEY_STORE_DIR))
+            .and_then(toml::Value::as_str)
+            .ok_or("no session store")?;
+        assert_eq!(
+            fs::canonicalize(home.profile_dir().join(store))?,
+            fs::canonicalize(home.state_dir().join("sessions"))?
+        );
+
+        let chosen = "[session]\nstore_dir = \"mine\"\njournal_format = \"keep\"\n";
+        fs::write(home.profile_dir().join(CONFIG_FILE), chosen)?;
+        let table = profile_table(&AppHome::open(dir.path())?)?;
+        let session = table.get(KEY_SESSION).ok_or("no session table")?;
+        assert_eq!(
+            session.get(KEY_STORE_DIR).and_then(toml::Value::as_str),
+            Some("mine")
+        );
+        assert_eq!(
+            session.get("journal_format").and_then(toml::Value::as_str),
+            Some("keep")
+        );
         Ok(())
     }
 
