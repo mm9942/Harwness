@@ -1,7 +1,7 @@
 import { useState, type JSX } from "react";
 
 import {
-  automationKinds, automationStates, pageUrl, permittedAutomation, permittedControl, timingZone, weekdays,
+  automationKinds, automationStates, canRunNow, pageUrl, permittedAutomation, permittedControl, timingZone, weekdays,
   type Automation, type AutomationEntry, type AutomationItem, type AutomationRule, type AutomationTiming,
   type Contact, type Outreach, type ScheduleItem, type Scheduling, type Weekday,
 } from "@/lib/assistantControls";
@@ -309,6 +309,8 @@ function EditAutomation({ view, item, ...controls }: Props & { view: Automation;
   </details>;
 }
 
+const extraRun = "Der zusätzliche Lauf zählt zu den genehmigten Läufen. Der reguläre Termin bleibt.";
+
 function Automated({ view, item, ...controls }: Props & { view: Automation; item: AutomationItem }) {
   const [expiry, setExpiry] = useState("");
   const handle = item.handle;
@@ -316,7 +318,12 @@ function Automated({ view, item, ...controls }: Props & { view: Automation; item
   const extendable = item.kind === "reminder" || item.kind === "research";
   return <section>
     <AutomationRow row={item} />
-    {item.busy && <p>Eine Ausführung oder Veröffentlichung steht aus. Änderungen sind gesperrt.</p>}
+    {item.busy && <p>Eine Ausführung oder Veröffentlichung steht aus. Änderungen sind gesperrt.
+      {!!item.pending_domains?.length && " Über die Website kannst du trotzdem entscheiden."}</p>}
+    {canRunNow(view, item) && <>
+      <Preview {...controls} label="Jetzt ausführen prüfen" view={view} change={{ kind: "run_automation", handle }} />
+      <p>{extraRun}</p>
+    </>}
     {item.can_edit && <EditAutomation view={view} item={item} {...controls} />}
     {item.can_resume && item.status === "paused" && <Preview {...controls} label="Fortsetzung prüfen" view={view}
       change={{ kind: "resume_automation", handle, expires_at: null }} />}
@@ -380,6 +387,8 @@ function AutomationSummary({ view, change }: { view: Automation & Pick<Current, 
     {change.kind === "resume_automation" && <p>{change.expires_at === null ? "Unverändert fortsetzen. Versäumte Termine werden nicht nachgeholt."
       : "Fortsetzen mit neuem Ende " + zoned(change.expires_at, zone)}</p>}
     {change.kind === "decide_website" && <p>Website <bdi>{change.host}</bdi> für diese Recherche {change.allow ? "erlauben" : "verweigern"}</p>}
+    {change.kind === "run_automation" && <p>Jetzt einmal zusätzlich ausführen. {extraRun}
+      {view.review?.message === undefined && !use && " Läuft unter der gespeicherten Freigabe."}</p>}
     {details.next.length > 0 && <>
       <h3>Nächste Termine</h3>
       <ul>{details.next.map(next => <li key={next}>{zoned(next, zone)}</li>)}</ul>

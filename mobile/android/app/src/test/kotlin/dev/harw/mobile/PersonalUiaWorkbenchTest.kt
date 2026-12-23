@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteTargetKind as Target
 import uniffi.harw_mobile_ffi.MobilePersonalUiaScheduleKind as Kind
 import uniffi.harw_mobile_ffi.MobilePersonalUiaScheduleStatus as State
 import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkbenchCommand as Command
@@ -31,7 +32,14 @@ class PersonalUiaWorkbenchTest {
 
     @Test
     fun browsingAndScheduledStatusNeverBecomeEdits() {
-        for (read in listOf(Command.Notes("", true), Command.Open(1u), Command.Scheduled, Command.Next, Command.Runs("a"))) {
+        // The new note commands only make a preview or read what can be linked.
+        val notes = listOf(
+            Command.Topics, Command.LinkTargets(Target.NOTE, ""), Command.TopicTargets(0u, Target.NOTE, ""),
+            Command.OpenTarget(0u), Command.LinkTarget(0u, false), Command.UnlinkTarget(0u), Command.RemoveLink(0u),
+            Command.RemoveRelation(0u), Command.RemoveWithdrawnNote, Command.MemorySpaces,
+            Command.RememberNote(0u, "fact"), Command.MakeTask(null),
+        )
+        for (read in notes + listOf(Command.Notes("", true), Command.Open(1u), Command.Scheduled, Command.Next, Command.Runs("a"))) {
             assertFalse(read.writesNote())
         }
         for (write in listOf(Command.Create("a", "new"), Command.Save("new"), Command.Delete, Command.SaveRun(0u))) {

@@ -254,6 +254,19 @@ pub enum NotebookCommand {
         review: String,
         edit: serde_json::Value,
     },
+    /// What the open note or a topic can be linked to. Continues with More.
+    Targets {
+        note: String,
+        from: String,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        schedule: Option<String>,
+    },
+    /// Confirms a reviewed fact. Needs the code of the owner device.
+    Remember {
+        review: String,
+    },
     Runs {
         schedule: String,
     },

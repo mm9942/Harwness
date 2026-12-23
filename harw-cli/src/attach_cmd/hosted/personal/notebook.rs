@@ -5,6 +5,7 @@
 pub(super) mod arguments;
 mod display;
 mod full;
+mod links;
 pub(super) mod review;
 mod runs;
 mod suggestion;

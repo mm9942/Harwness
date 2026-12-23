@@ -1,10 +1,13 @@
 //! Private notebook input has a separate editor and explicit save review.
 //! It can never become a foreground message or a conversational command.
 
+use std::num::NonZeroU64;
+
 use super::{Command, Screen, clean, tr, tr_args};
 use harw_protocol::uia::{
-    ASSISTANT_NOTE_BYTES, ASSISTANT_NOTE_CHECKLIST, ASSISTANT_NOTE_TAGS, AssistantChecklistItem,
-    AssistantNoteContent, AssistantNotebook2Change, AssistantNotebook2Edit,
+    ASSISTANT_NOTE_BYTES, ASSISTANT_NOTE_CHECKLIST, ASSISTANT_NOTE_TAGS,
+    ASSISTANT_PLANNING_TEXT_BYTES, AssistantChecklistItem, AssistantNoteContent,
+    AssistantNotebook2Change, AssistantNotebook2Edit,
 };
 use harw_types::WorkId;
 use jiff::Timestamp;
@@ -12,6 +15,8 @@ use zeroize::Zeroizing;
 
 /// Title, tags and a full checklist with their markers, then the text.
 const FULL_BYTES: usize = 256 + ASSISTANT_NOTE_TAGS * 66 + ASSISTANT_NOTE_CHECKLIST * 261 + 4;
+/// Longest name of a memory fact.
+const FACT_BYTES: usize = 60;
 
 /// An initial read omits a previous review. Follow-up reads and writes must
 /// carry the exact snapshot's deadline and sharing generation.
@@ -59,6 +64,43 @@ pub enum NotebookCommand {
     },
 }
 
+/// A note, or with `topic` a research topic, at the revision that was shown.
+#[derive(Clone)]
+pub struct LinkSubject {
+    pub id: String,
+    pub expected: u64,
+    pub topic: bool,
+}
+
+/// One page of things that this device already sees. `release` is the sharing
+/// revision of the first page and is required for every later one.
+#[derive(Clone)]
+pub enum LinkPage {
+    Notes {
+        query: Zeroizing<String>,
+        offset: u16,
+    },
+    Facts {
+        query: Zeroizing<String>,
+        offset: u16,
+        release: Option<NonZeroU64>,
+    },
+    /// The released goal and its tasks.
+    Plan {
+        offset: u16,
+        release: Option<NonZeroU64>,
+    },
+    Schedules {
+        offset: u16,
+        release: Option<NonZeroU64>,
+    },
+    Runs {
+        schedule: String,
+        after: Option<WorkId>,
+        release: NonZeroU64,
+    },
+}
+
 /// Complete notes. Every change is reviewed by the host before the separate
 /// `Apply`, which repeats exactly the previewed change.
 #[derive(Clone)]
@@ -78,9 +120,38 @@ pub enum FullNote {
     Related {
         id: String,
         review: String,
+        /// Revision and edit review of the shown note, if it can be changed.
+        edit: Option<(u64, String)>,
+    },
+    /// Where the other end of a link comes from. The review belongs to the
+    /// subject and stays the same until the change is previewed.
+    Links {
+        subject: LinkSubject,
+        remove: bool,
+        review: String,
+    },
+    Targets {
+        subject: LinkSubject,
+        remove: bool,
+        page: LinkPage,
+        review: String,
+    },
+    /// Memory spaces in which this device can save the note as a fact.
+    Spaces {
+        subject: LinkSubject,
+        review: String,
+    },
+    /// Open research topics whose links can be changed. `note` is the note
+    /// that was shown before.
+    Topics {
+        note: Option<String>,
+        offset: u16,
+        review: String,
     },
     Preview {
         change: AssistantNotebook2Change,
+        /// Words of the chosen row. Only shown, never sent.
+        about: Option<String>,
         review: String,
     },
     Apply {
@@ -135,6 +206,25 @@ pub enum NoteEditor {
     },
     FullSearch {
         archived: bool,
+        review: String,
+    },
+    /// Search notes, or with `facts` memory facts, for the end of a link.
+    LinkSearch {
+        subject: LinkSubject,
+        remove: bool,
+        facts: bool,
+        review: String,
+    },
+    /// Name of the memory fact that a note becomes.
+    FactName {
+        subject: LinkSubject,
+        space: String,
+        review: String,
+    },
+    /// Objective of the draft task that a note becomes.
+    Objective {
+        subject: LinkSubject,
+        draft: Zeroizing<String>,
         review: String,
     },
 }
@@ -222,10 +312,12 @@ impl NoteEditor {
             Self::Work(input) => input.prompt(),
             Self::Chat(input) => input.prompt(),
             Self::Remember(input) => input.prompt(),
-            Self::Search { .. } | Self::FullSearch { .. } => tr(
+            Self::Search { .. } | Self::FullSearch { .. } | Self::LinkSearch { .. } => tr(
                 "personal.notes_search_prompt",
                 "Search · Enter Submit · 256 bytes max",
             ),
+            Self::FactName { .. } => fact_name(),
+            Self::Objective { .. } => objective(),
             _ => tr(
                 "personal.notes_input",
                 "Note · Enter Review · Ctrl+J New line",
@@ -242,7 +334,9 @@ impl NoteEditor {
             Self::Remember(input) => input.limit(),
             Self::Create { .. } => 16_384 + 81,
             Self::Replace { .. } => 16_384,
-            Self::Search { .. } | Self::FullSearch { .. } => 256,
+            Self::Search { .. } | Self::FullSearch { .. } | Self::LinkSearch { .. } => 256,
+            Self::FactName { .. } => FACT_BYTES,
+            Self::Objective { .. } => ASSISTANT_PLANNING_TEXT_BYTES,
             Self::FullCreate { .. } => FULL_BYTES + ASSISTANT_NOTE_BYTES + 81,
             Self::FullReplace { .. } => FULL_BYTES + ASSISTANT_NOTE_BYTES,
         }
@@ -266,8 +360,36 @@ impl Screen {
             NoteEditor::Work(input) => input.open(&mut self.draft),
             NoteEditor::Chat(input) => input.open(&mut self.draft),
             NoteEditor::Remember(input) => input.open(&mut self.draft),
-            NoteEditor::Search { .. } | NoteEditor::FullSearch { .. } => {
+            NoteEditor::Search { .. }
+            | NoteEditor::FullSearch { .. }
+            | NoteEditor::LinkSearch { facts: false, .. } => {
                 tr("personal.notes_find", "Search notes").to_owned()
+            }
+            NoteEditor::LinkSearch { facts: true, .. } => {
+                tr("personal.fact_search", "Search memories").to_owned()
+            }
+            NoteEditor::FactName { subject, space, .. } => format!(
+                "{} · {} · v{}\n{space}/…\n{}",
+                tr("personal.link_remember", "Save as fact"),
+                subject.id,
+                subject.expected,
+                tr(
+                    "personal.link_remember_needs",
+                    "Needs the memory share of this device with saving for this space.",
+                )
+            ),
+            NoteEditor::Objective { subject, draft, .. } => {
+                self.draft = std::mem::take(draft);
+                format!(
+                    "{} · {} · v{}\n{}",
+                    tr("personal.link_task", "Create task draft"),
+                    subject.id,
+                    subject.expected,
+                    tr(
+                        "personal.link_task_needs",
+                        "Needs the planning share of this device with editing. The task is a draft and starts nothing.",
+                    )
+                )
             }
             NoteEditor::FullCreate { .. } => format!(
                 "{}\n{}",
@@ -391,7 +513,10 @@ impl Screen {
             // Answered by `review_full` above.
             NoteEditor::FullCreate { .. }
             | NoteEditor::FullReplace { .. }
-            | NoteEditor::FullSearch { .. } => return None,
+            | NoteEditor::FullSearch { .. }
+            | NoteEditor::LinkSearch { .. }
+            | NoteEditor::FactName { .. }
+            | NoteEditor::Objective { .. } => return None,
         };
         if !(1..=80).contains(&id.len())
             || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
@@ -445,6 +570,58 @@ impl Screen {
                 let (id, body) = draft.split_once('\n').unwrap_or((draft, ""));
                 (id, 0, body, review)
             }
+            NoteEditor::LinkSearch {
+                subject,
+                remove,
+                facts,
+                review,
+            } => {
+                if clean(draft) != draft || draft.contains('\n') {
+                    return Some(Err(tr(
+                        "personal.notes_search_prompt",
+                        "Search · Enter Submit · 256 bytes max",
+                    )));
+                }
+                let query = self.draft.clone();
+                let page = if *facts {
+                    LinkPage::Facts {
+                        query,
+                        offset: 0,
+                        release: None,
+                    }
+                } else {
+                    LinkPage::Notes { query, offset: 0 }
+                };
+                return Some(Ok(FullNote::Targets {
+                    subject: subject.clone(),
+                    remove: *remove,
+                    page,
+                    review: review.clone(),
+                }));
+            }
+            NoteEditor::FactName {
+                subject,
+                space,
+                review,
+            } => {
+                let edit = AssistantNotebook2Edit::Remember {
+                    space: space.clone(),
+                    fact: draft.to_owned(),
+                };
+                return Some(converted(subject, edit, review).ok_or_else(fact_name));
+            }
+            NoteEditor::Objective {
+                subject, review, ..
+            } => {
+                let edit = AssistantNotebook2Edit::Task {
+                    objective: Some(draft.to_owned()),
+                };
+                return Some(
+                    converted(subject, edit, review)
+                        .filter(|_| clean(draft) == draft)
+                        .ok_or_else(objective),
+                );
+            }
             NoteEditor::FullReplace {
                 id,
                 expected,
@@ -466,6 +643,7 @@ impl Screen {
             change
                 .map(|change| FullNote::Preview {
                     change,
+                    about: None,
                     review: review.clone(),
                 })
                 .ok_or_else(|| {
@@ -476,6 +654,39 @@ impl Screen {
                 }),
         )
     }
+}
+
+/// A note never turns into anything here. The host first reviews the change.
+fn converted(
+    subject: &LinkSubject,
+    edit: AssistantNotebook2Edit,
+    review: &str,
+) -> Option<FullNote> {
+    let change = AssistantNotebook2Change {
+        id: subject.id.clone(),
+        expected: subject.expected,
+        edit,
+        schedules: None,
+    };
+    (!subject.topic && change.valid()).then(|| FullNote::Preview {
+        change,
+        about: None,
+        review: review.to_owned(),
+    })
+}
+
+fn fact_name() -> &'static str {
+    tr(
+        "personal.link_name_prompt",
+        "Fact name · a–z, 0–9 and - · Enter Review",
+    )
+}
+
+fn objective() -> &'static str {
+    tr(
+        "personal.link_objective_prompt",
+        "Task · One line, 512 bytes max · Enter Review",
+    )
 }
 
 fn layout() -> &'static str {
@@ -557,9 +768,89 @@ mod tests {
         screen.insert("text");
         assert!(matches!(
             screen.review_note(),
-            Some(Command::Notebook(NotebookCommand::Full(FullNote::Preview { change, review })))
+            Some(Command::Notebook(NotebookCommand::Full(FullNote::Preview { change, review, .. })))
                 if change.id == "trip" && change.expected == 0 && review == "create"
         ));
         assert!(screen.confirmation.is_none());
+    }
+
+    fn subject() -> LinkSubject {
+        LinkSubject {
+            id: "trip".into(),
+            expected: 4,
+            topic: false,
+        }
+    }
+
+    #[test]
+    fn a_conversion_keeps_a_wrong_draft_and_only_asks_for_a_review() {
+        let mut screen = Screen::default();
+        screen.edit_note(NoteEditor::FactName {
+            subject: subject(),
+            space: "private".into(),
+            review: "edit".into(),
+        });
+        screen.insert("Trip name");
+        assert!(screen.review_note().is_none());
+        assert!(!screen.hint.is_empty() && screen.draft.as_str() == "Trip name");
+        screen.draft = Zeroizing::new("trip-name".into());
+        assert!(matches!(
+            screen.review_note(),
+            Some(Command::Notebook(NotebookCommand::Full(FullNote::Preview { change, review, .. })))
+                if change.id == "trip" && change.expected == 4 && review == "edit"
+                    && matches!(&change.edit, AssistantNotebook2Edit::Remember { space, fact }
+                        if space == "private" && fact == "trip-name")
+        ));
+        assert!(screen.confirmation.is_none());
+
+        let mut screen = Screen::default();
+        screen.edit_note(NoteEditor::Objective {
+            subject: subject(),
+            draft: Zeroizing::new("Book the trip".into()),
+            review: "edit".into(),
+        });
+        assert_eq!(screen.draft.as_str(), "Book the trip");
+        assert!(matches!(
+            screen.review_note(),
+            Some(Command::Notebook(NotebookCommand::Full(FullNote::Preview { change, .. })))
+                if matches!(&change.edit, AssistantNotebook2Edit::Task { objective: Some(text) }
+                    if text == "Book the trip")
+        ));
+        screen.draft = Zeroizing::new(" ".into());
+        assert!(screen.review_note().is_none());
+        assert_eq!(screen.draft.as_str(), " ");
+        assert!(screen.confirmation.is_none());
+    }
+
+    #[test]
+    fn a_link_search_only_opens_the_first_page_of_its_source() {
+        for facts in [false, true] {
+            let mut screen = Screen::default();
+            screen.edit_note(NoteEditor::LinkSearch {
+                subject: subject(),
+                remove: true,
+                facts,
+                review: "edit".into(),
+            });
+            screen.insert("coast");
+            assert!(match screen.review_note() {
+                Some(Command::Notebook(NotebookCommand::Full(FullNote::Targets {
+                    remove: true,
+                    page: LinkPage::Notes { query, offset: 0 },
+                    ..
+                }))) => !facts && query.as_str() == "coast",
+                Some(Command::Notebook(NotebookCommand::Full(FullNote::Targets {
+                    remove: true,
+                    page:
+                        LinkPage::Facts {
+                            query,
+                            offset: 0,
+                            release: None,
+                        },
+                    ..
+                }))) => facts && query.as_str() == "coast",
+                _ => false,
+            });
+        }
     }
 }

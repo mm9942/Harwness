@@ -25,6 +25,8 @@ pub(in super::super) enum Scope<'a> {
     FullCreate,
     FullNote(&'a str, u64),
     FullApply(&'a str, Timestamp),
+    /// Links of a research topic. Its ID never names a note.
+    TopicLinks(&'a str, u64),
     Suggestion(&'a str),
     SuggestionApproval(&'a str),
     Learning,
@@ -173,6 +175,8 @@ mod tests {
             Scope::FullNote("trip", 1),
             Scope::FullApply("trip", checked),
             Scope::FullApply("trip", Timestamp::from_second(30)?),
+            Scope::TopicLinks("trip", 1),
+            Scope::TopicLinks("trip", 2),
             Scope::Suggestion("trip"),
             Scope::SuggestionApproval("trip"),
             Scope::Learning,

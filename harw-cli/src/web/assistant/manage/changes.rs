@@ -140,6 +140,7 @@ impl Visit {
             | Change::CreateResearch { .. }
             | Change::EditAutomation { .. }
             | Change::ResumeAutomation { .. }
+            | Change::RunAutomation { .. }
             | Change::DecideWebsite { .. } => self.automation_action(change, grant, approval)?,
             Change::WatchInbox { .. }
             | Change::QuietHours { .. }

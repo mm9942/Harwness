@@ -1,22 +1,27 @@
 //! Complete notes with title, tags, checklist and linked schedules. The host
 //! reviews every change before a separate apply repeats it. A lost answer is
-//! never repeated here, and only a first read may leave this route.
+//! never repeated on its own, and only a first read may leave this route. Only
+//! links and conversions offer the identical apply again, because the host
+//! then finds its own entry instead of creating a second one.
 
 use std::{num::NonZeroU64, time::Instant};
 
 use harw_protocol::channel::MAX_ASSISTANT_REVIEW_MESSAGE_BYTES;
 use harw_tui::hosted::personal::{
-    Command, FullNote, NoteEditor, NotebookCommand, OptionRow, ReminderSource, format_note,
+    Command, FullNote, LinkSubject, NoteEditor, NotebookCommand, OptionRow, ReminderSource,
+    format_note,
 };
 use harwness_sdk::{
     ASSISTANT_REMINDER_BYTES, AssistantAutomationKind as Kind, AssistantAutomationStatus as Status,
     AssistantLinkedSchedule, AssistantNoteAuthor, AssistantNoteContent, AssistantNoteLink,
-    AssistantNoteLinkKind as LinkKind, AssistantNoteLinkState as LinkState, AssistantNoteRelation,
-    AssistantNoteRelationKind, AssistantNotebook2Action as Action,
+    AssistantNoteLinkKind as LinkKind, AssistantNoteLinkRef as LinkRef,
+    AssistantNoteLinkState as LinkState, AssistantNoteRelation, AssistantNoteRelationKind,
+    AssistantNoteTarget as Target, AssistantNotebook2Action as Action,
     AssistantNotebook2Change as Change, AssistantNotebook2Edit as Edit,
     AssistantNotebook2Reply as Reply, AssistantNotebook2Request,
-    AssistantNotebook2Result as Outcome, AssistantNotebook2Row, AssistantScheduleChoice as Choice,
-    RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
+    AssistantNotebook2Result as Outcome, AssistantNotebook2Row, AssistantPlanningChange,
+    AssistantScheduleChoice as Choice, RemoteCallErrorKind, RemoteConnectErrorKind,
+    RemoteConnectStage, RolloverFailure, SdkError,
 };
 use jiff::Timestamp;
 use serde_json::json;
@@ -39,7 +44,7 @@ pub(super) fn token(value: &str) -> bool {
     value.starts_with(ROUTE)
 }
 
-fn seal(review: Review, context: &str, scope: Scope<'_>) -> Result<String, String> {
+pub(super) fn seal(review: Review, context: &str, scope: Scope<'_>) -> Result<String, String> {
     Ok(format!("{ROUTE}{}", review.token(context, scope)?))
 }
 
@@ -60,7 +65,7 @@ fn confirmation(value: &str) -> Result<(Timestamp, String, String), String> {
 /// The host refused the session for this function, so it holds no complete
 /// notebook for this device. A lost connection, a revoked grant or a refused
 /// call is never read as a missing function.
-fn absent(error: &SdkError) -> bool {
+pub(super) fn absent(error: &SdkError) -> bool {
     match error {
         SdkError::RemoteConnect(error) | SdkError::Rollover(RolloverFailure::Connect(error)) => {
             error.stage() == RemoteConnectStage::SessionHello
@@ -81,11 +86,134 @@ fn unknown_read(error: &SdkError) -> bool {
     matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
 }
 
+/// Links and conversions. They name something outside the note, and an older
+/// host does not know them.
+fn links(edit: &Edit) -> bool {
+    matches!(
+        edit,
+        Edit::Link { .. } | Edit::Unlink { .. } | Edit::Remember { .. } | Edit::Task { .. }
+    )
+}
+
+/// The ID of the change then names a research topic and never a note.
+fn names_topic(edit: &Edit) -> bool {
+    matches!(
+        edit,
+        Edit::Link { topic: true, .. } | Edit::Unlink { topic: true, .. }
+    )
+}
+
+/// What a review value has to be issued for before it permits this change.
+fn change_scope(id: &str, expected: u64, topic: bool) -> Scope<'_> {
+    if expected == 0 {
+        Scope::FullCreate
+    } else if topic {
+        Scope::TopicLinks(id, expected)
+    } else {
+        Scope::FullNote(id, expected)
+    }
+}
+
+/// How to name one shown link for its removal. The host cannot tell several
+/// withdrawn links of one kind apart.
+fn link_ref(links: &[AssistantNoteLink], index: usize) -> Option<LinkRef> {
+    let link = links.get(index)?;
+    if let Some(target) = &link.target {
+        return Some(LinkRef::Row {
+            link: link.kind,
+            target: target.clone(),
+        });
+    }
+    let alike = links
+        .iter()
+        .filter(|other| other.kind == link.kind && other.target.is_none())
+        .count();
+    (alike == 1).then_some(LinkRef::Withdrawn {
+        link: Some(link.kind),
+    })
+}
+
+/// Title, or without one the text, if a task can take it unchanged.
+fn task_draft(content: &AssistantNoteContent) -> Zeroizing<String> {
+    let text = content.title.as_deref().unwrap_or(content.text.trim());
+    Zeroizing::new(if AssistantPlanningChange::valid_text(text) {
+        text.to_owned()
+    } else {
+        String::new()
+    })
+}
+
 /// One answered request with the start of its validity.
-struct Visit {
+pub(super) struct Visit {
     action: Action,
-    reply: Reply,
-    review: Review,
+    pub(super) reply: Reply,
+    pub(super) review: Review,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lapse {
+    Failed,
+    /// The host does not know this edit. It only previewed it, so nothing
+    /// was changed.
+    Unsupported,
+    /// The change may be stored in part. The identical apply finishes it.
+    Unconfirmed,
+}
+
+/// A request without a usable answer.
+pub(super) struct Missed {
+    text: String,
+    kind: Lapse,
+}
+
+impl From<String> for Missed {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            kind: Lapse::Failed,
+        }
+    }
+}
+
+impl From<&'static str> for Missed {
+    fn from(text: &'static str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl From<Missed> for String {
+    fn from(missed: Missed) -> Self {
+        missed.text
+    }
+}
+
+fn lapse(action: &Action, error: &SdkError) -> Lapse {
+    match action {
+        Action::Preview { change } if links(&change.edit) && unknown_read(error) => {
+            Lapse::Unsupported
+        }
+        Action::Apply { change, .. }
+            if links(&change.edit)
+                && matches!(
+                    error,
+                    SdkError::RemoteConnect(_)
+                        | SdkError::Rollover(RolloverFailure::Connect(_))
+                        | SdkError::RemoteCall(RemoteCallErrorKind::Transport)
+                ) =>
+        {
+            Lapse::Unconfirmed
+        }
+        _ => Lapse::Failed,
+    }
+}
+
+/// What the display already knew before the request.
+#[derive(Default)]
+struct Shown {
+    /// Words of the chosen row.
+    about: Option<String>,
+    /// Revision and edit review of the note whose references were read.
+    edit: Option<(u64, String)>,
 }
 
 impl Chat {
@@ -98,7 +226,7 @@ impl Chat {
     }
 
     /// The sharing revision of a valid review. The view ends with it.
-    fn full_verify(
+    pub(super) fn full_verify(
         &mut self,
         context: &str,
         value: &str,
@@ -139,11 +267,18 @@ impl Chat {
                 .await?
                 .ok_or(UNAVAILABLE)?;
         }
-        self.full_report(&visit, &context).map(Some)
+        self.full_report(&visit, &context, Shown::default())
+            .map(Some)
     }
 
     pub(super) async fn full_note(&mut self, command: FullNote) -> Result<Report, String> {
         let context = self.full_context()?;
+        let mut shown = Shown::default();
+        // Kept only for the one case in which exactly this may be sent again.
+        let again = match &command {
+            FullNote::Apply { change, .. } if links(&change.edit) => Some(command.clone()),
+            _ => None,
+        };
         let (action, sharing) = match command {
             FullNote::List {
                 query,
@@ -162,17 +297,23 @@ impl Chat {
                 let bound = self.full_verify(&context, &review, Scope::FullRead)?;
                 (Action::Get { id }, bound)
             }
-            FullNote::Related { id, review } => {
+            FullNote::Related { id, review, edit } => {
                 let bound = self.full_verify(&context, &review, Scope::FullRead)?;
+                shown.edit = edit;
                 (Action::Relations { id }, bound)
             }
-            FullNote::Preview { change, review } => {
-                let scope = if change.expected == 0 {
-                    Scope::FullCreate
-                } else {
-                    Scope::FullNote(&change.id, change.expected)
-                };
+            command @ (FullNote::Links { .. }
+            | FullNote::Targets { .. }
+            | FullNote::Spaces { .. }
+            | FullNote::Topics { .. }) => return self.links(command, &context).await,
+            FullNote::Preview {
+                change,
+                about,
+                review,
+            } => {
+                let scope = change_scope(&change.id, change.expected, names_topic(&change.edit));
                 let bound = self.full_verify(&context, &review, scope)?;
+                shown.about = about;
                 (Action::Preview { change }, bound)
             }
             FullNote::Apply {
@@ -194,22 +335,78 @@ impl Chat {
                 )
             }
         };
-        let visit = self
-            .full_visit(Some(sharing), action)
-            .await?
-            .ok_or(UNAVAILABLE)?;
-        self.full_report(&visit, &context)
+        // Names a note only, a topic has no view here.
+        let note = match &action {
+            Action::Preview { change } if !names_topic(&change.edit) => Some(change.id.clone()),
+            _ => None,
+        };
+        match self.full_visit(Some(sharing), action).await {
+            Ok(visit) => self.full_report(&visit.ok_or(UNAVAILABLE)?, &context, shown),
+            Err(missed) if missed.kind == Lapse::Unsupported => self.link_not_offered(note),
+            Err(missed) if missed.kind == Lapse::Unconfirmed => match again {
+                Some(command) => self.link_unconfirmed(command),
+                None => Err(missed.text),
+            },
+            Err(missed) => Err(missed.text),
+        }
+    }
+
+    fn link_not_offered(&self, note: Option<String>) -> Result<Report, String> {
+        let mut report = self.report(
+            self.label("personal.notes_preview", "Review note change"),
+            json!({"full":true,"state":"not_offered"}),
+        )?;
+        report.view.rows.push(
+            self.label(
+                "personal.change_unsupported",
+                "This server does not offer this function yet. Nothing was changed.",
+            )
+            .to_owned(),
+        );
+        report
+            .view
+            .options
+            .extend(note.map(|id| self.reopen_note(id)));
+        Ok(report)
+    }
+
+    /// The host may have stored the fact or the task without its link. Only
+    /// the identical apply adds the missing part, and only the owner sends it.
+    fn link_unconfirmed(&self, command: FullNote) -> Result<Report, String> {
+        let FullNote::Apply { change, .. } = &command else {
+            return Err(CHANGED.into());
+        };
+        let hint = self.unconfirmed_text();
+        let mut report = self
+            .report(
+                self.label("personal.notes_preview", "Review note change"),
+                json!({"full":true,"state":"unconfirmed"}),
+            )
+            .map_err(|_| hint)?;
+        let text = self.change_text(change, &[], None);
+        report.view.rows.extend([hint.to_owned(), text.clone()]);
+        report.view.options.push(OptionRow {
+            label: self.label("personal.review_apply", "Apply").to_owned(),
+            confirmation: Some(format!("{text}\n\n{hint}")),
+            command: Command::Notebook(NotebookCommand::Full(command)),
+        });
+        Ok(report)
+    }
+
+    fn unconfirmed_text(&self) -> &'static str {
+        self.label(
+            "personal.link_unconfirmed",
+            "Not confirmed. Only repeat exactly this change. If the review has ended, reopen the note and preview it again.",
+        )
     }
 
     /// Without a confirmation the host reviews the change. With it exactly
     /// the reviewed change is applied.
     pub(super) async fn full_change(&mut self, input: Input) -> Result<Report, String> {
         let context = self.full_context()?;
-        let scope = if input.expected == 0 {
-            Scope::FullCreate
-        } else {
-            Scope::FullNote(&input.id, input.expected)
-        };
+        let topic = matches!(&input.edit, InputEdit::Exact(edit) if names_topic(edit));
+        let scope = change_scope(&input.id, input.expected, topic);
+        let mut about = None;
         let sharing = self.full_verify(&context, &input.review, scope)?;
         let edit = match input.edit {
             InputEdit::Exact(edit) => edit,
@@ -241,6 +438,25 @@ impl Chat {
                 content.text = text.as_str().to_owned();
                 Edit::Save { content }
             }
+            InputEdit::Unlink(index) => {
+                let get = Action::Get {
+                    id: input.id.clone(),
+                };
+                let visit = self
+                    .full_visit(Some(sharing), get)
+                    .await?
+                    .ok_or(UNAVAILABLE)?;
+                let Outcome::Note { note, links, .. } = visit.reply.result else {
+                    return Err(CHANGED.into());
+                };
+                if note.revision != input.expected {
+                    return Err(self.conflict().into());
+                }
+                let link = link_ref(&links, index)
+                    .ok_or("Diese Verknüpfung lässt sich nicht eindeutig bestimmen.")?;
+                about = links.get(index).map(|link| self.link_row(link));
+                Edit::Unlink { link, topic: false }
+            }
         };
         let change = Change {
             id: input.id,
@@ -251,6 +467,7 @@ impl Chat {
         let command = match input.confirm {
             None => FullNote::Preview {
                 change,
+                about,
                 review: input.review,
             },
             Some(value) => {
@@ -263,7 +480,15 @@ impl Chat {
                 }
             }
         };
-        self.full_note(command).await
+        let report = self.full_note(command).await?;
+        // Without a confirmed change the command line must not end well.
+        if report.json["data"]["state"] == "unconfirmed" {
+            return Err(format!(
+                "{} Dieselbe Zeile mit unverändertem --confirm erneut senden.",
+                self.unconfirmed_text()
+            ));
+        }
+        Ok(report)
     }
 
     fn conflict(&self) -> &'static str {
@@ -274,11 +499,11 @@ impl Chat {
     }
 
     /// `full_verify` already bound `valid_until` to every review in use.
-    async fn full_visit(
+    pub(super) async fn full_visit(
         &mut self,
         sharing: Option<NonZeroU64>,
         action: Action,
-    ) -> Result<Option<Visit>, String> {
+    ) -> Result<Option<Visit>, Missed> {
         let presentation = self.require(Capability::ReadConversation)?;
         let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         let request = AssistantNotebook2Request {
@@ -297,6 +522,18 @@ impl Chat {
             Action::List { .. } | Action::Get { .. } | Action::Relations { .. } => true,
         };
         if !fits || request.validate().is_err() {
+            let linked = matches!(
+                &request.action,
+                Action::Preview { change } | Action::Apply { change, .. } if links(&change.edit)
+            );
+            if linked {
+                return Err(self
+                    .label(
+                        "personal.review_invalid",
+                        "Check the current selection, length and format.",
+                    )
+                    .into());
+            }
             return Err(self
                 .label(
                     "personal.notes_full_invalid",
@@ -350,7 +587,12 @@ impl Chat {
                     )
                     .into());
             }
-            Err(_) => return Err(failure.into()),
+            Err(error) => {
+                return Err(Missed {
+                    text: failure.to_owned(),
+                    kind: lapse(&request.action, &error),
+                });
+            }
         };
         self.verify().await.map_err(|_| failure)?;
         self.require_grant(grant).map_err(|_| failure)?;
@@ -420,15 +662,58 @@ impl Chat {
         parts.join(" · ")
     }
 
-    /// Kind and state only. The opaque target of the host is never shown.
-    fn link_row(&self, link: &AssistantNoteLink) -> String {
-        let kind = match link.kind {
+    fn link_kind(&self, kind: LinkKind) -> &'static str {
+        match kind {
             LinkKind::Memory => self.label("personal.notes_link_memory", "Memory fact"),
             LinkKind::Job => self.label("personal.notes_link_job", "Job"),
             LinkKind::Goal => self.label("personal.notes_link_goal", "Goal"),
             LinkKind::Task => self.label("personal.notes_link_task", "Task"),
             LinkKind::Evidence => self.label("personal.notes_link_evidence", "Research evidence"),
+        }
+    }
+
+    /// Kind and words of the chosen row, or the names of the request itself.
+    fn target_text(&self, target: &Target, about: Option<&str>) -> String {
+        let (kind, name) = match target {
+            Target::Note { id } => (self.label("personal.notes_link_note", "Note"), id.clone()),
+            Target::Memory { space, fact } => {
+                (self.link_kind(LinkKind::Memory), format!("{space}/{fact}"))
+            }
+            Target::Goal { id } => (self.link_kind(LinkKind::Goal), id.clone()),
+            Target::Task { id } => (self.link_kind(LinkKind::Task), id.clone()),
+            Target::Evidence { schedule, run } => (
+                self.link_kind(LinkKind::Evidence),
+                format!("{schedule} · {}", run.as_str()),
+            ),
         };
+        format!("{kind} · {}", about.unwrap_or(&name))
+    }
+
+    pub(super) fn withdrawn_text(&self, kind: Option<LinkKind>) -> String {
+        format!(
+            "{} · {}",
+            self.label(
+                "personal.link_withdrawn_one",
+                "The one link whose source no longer exists",
+            ),
+            kind.map_or_else(
+                || self.label("personal.notes_link_note", "Note"),
+                |kind| self.link_kind(kind)
+            )
+        )
+    }
+
+    pub(super) fn link_label(&self, remove: bool) -> &'static str {
+        if remove {
+            self.label("personal.link_remove", "Remove link")
+        } else {
+            self.label("personal.link_add", "Add link")
+        }
+    }
+
+    /// Kind and state only. The opaque target of the host is never shown.
+    fn link_row(&self, link: &AssistantNoteLink) -> String {
+        let kind = self.link_kind(link.kind);
         let state = match (link.state, link.revision, link.current_revision) {
             (LinkState::Withdrawn, ..) => self
                 .label("personal.notes_link_withdrawn", "Source removed")
@@ -525,8 +810,23 @@ impl Chat {
     }
 
     /// What exactly would change, for the preview and its confirmation.
-    fn change_text(&self, change: &Change, schedules: &[AssistantLinkedSchedule]) -> String {
+    /// `about` is what the owner chose and never comes from the answer.
+    fn change_text(
+        &self,
+        change: &Change,
+        schedules: &[AssistantLinkedSchedule],
+        about: Option<&str>,
+    ) -> String {
         let revision = change.expected.to_string();
+        let subject = if names_topic(&change.edit) {
+            format!(
+                "{} · {} · v{revision}",
+                self.label("personal.notes_link_topic", "Research topic"),
+                change.id
+            )
+        } else {
+            format!("{} · v{revision}", change.id)
+        };
         let args = [("id", change.id.as_str()), ("revision", revision.as_str())];
         let mut rows = vec![match &change.edit {
             Edit::Save { content } => {
@@ -561,9 +861,51 @@ impl Chat {
                     self.archive_label(*archived)
                 )
             }
-            Edit::Link { .. } | Edit::Unlink { .. } | Edit::Remember { .. } | Edit::Task { .. } => {
-                format!("{} · v{revision}", change.id)
+            Edit::Link { target, source, .. } => {
+                let mut text = format!(
+                    "{subject} · {}\n{}",
+                    self.link_label(false),
+                    self.target_text(target, about)
+                );
+                if *source {
+                    text.push('\n');
+                    text.push_str(self.label(
+                        "personal.link_source_note",
+                        "Used as a source. Schedules of this note stop once the source is forgotten.",
+                    ));
+                }
+                text
             }
+            Edit::Unlink { link, .. } => {
+                let link = match link {
+                    LinkRef::Target { target } => self.target_text(target, about),
+                    LinkRef::Row { link, .. } => {
+                        about.unwrap_or(self.link_kind(*link)).to_owned()
+                    }
+                    LinkRef::Withdrawn { link } => self.withdrawn_text(*link),
+                };
+                format!("{subject} · {}\n{link}", self.link_label(true))
+            }
+            Edit::Remember { space, fact } => format!(
+                "{subject} · {}\n{space}/{fact}\n{}",
+                self.remember_label(),
+                self.label(
+                    "personal.link_remember_needs",
+                    "Needs the memory share of this device with saving for this space.",
+                )
+            ),
+            Edit::Task { objective } => format!(
+                "{subject} · {}\n{}\n{}",
+                self.task_label(),
+                objective.as_deref().unwrap_or_else(|| self.label(
+                    "personal.link_task_default",
+                    "Title of the note, or its text without a title",
+                )),
+                self.label(
+                    "personal.link_task_needs",
+                    "Needs the planning share of this device with editing. The task is a draft and starts nothing.",
+                )
+            ),
         }];
         if !schedules.is_empty() {
             rows.push(
@@ -597,6 +939,14 @@ impl Chat {
         }
     }
 
+    fn remember_label(&self) -> &'static str {
+        self.label("personal.link_remember", "Save as fact")
+    }
+
+    fn task_label(&self) -> &'static str {
+        self.label("personal.link_task", "Create task draft")
+    }
+
     fn stop_label(&self) -> &'static str {
         self.label(
             "personal.notes_stop",
@@ -611,6 +961,14 @@ impl Chat {
         )
     }
 
+    /// Reads the note again without an earlier review.
+    pub(super) fn reopen_note(&self, id: String) -> OptionRow {
+        option(
+            self.label("personal.notes_open", "Open note"),
+            Command::Notebook(NotebookCommand::Get { id, review: None }),
+        )
+    }
+
     fn open_note(&self, id: &str, review: String) -> OptionRow {
         option(
             self.label("personal.notes_open", "Open note"),
@@ -621,7 +979,12 @@ impl Chat {
         )
     }
 
-    fn full_report(&self, visit: &Visit, context: &str) -> Result<Report, String> {
+    fn full_report(&self, visit: &Visit, context: &str, shown: Shown) -> Result<Report, String> {
+        // The ID in the answer then belongs to a topic, which has no note view.
+        let topic = matches!(
+            &visit.action,
+            Action::Preview { change } | Action::Apply { change, .. } if names_topic(&change.edit)
+        );
         let Visit {
             action,
             reply,
@@ -749,7 +1112,13 @@ impl Chat {
                     more,
                 },
             ) => {
-                self.relations(&mut report, (id, rows), (*removed, *more), &follow);
+                self.relations(
+                    &mut report,
+                    (id, rows),
+                    (*removed, *more),
+                    &follow,
+                    shown.edit,
+                );
             }
             (
                 Action::Preview { change },
@@ -759,7 +1128,7 @@ impl Chat {
                     schedules,
                 },
             ) => {
-                let text = self.change_text(change, schedules);
+                let text = self.change_text(change, schedules, shown.about.as_deref());
                 let digest = change_digest(change, approval)?;
                 let apply = seal(review, context, Scope::FullApply(&digest, *review_until))?;
                 let confirm = format!("{}.{approval}.{apply}", review_until.as_nanosecond());
@@ -768,7 +1137,13 @@ impl Chat {
                     "Nach Prüfung mit --confirm {confirm} und denselben Daten bestätigen."
                 ));
                 let ask = !schedules.is_empty()
-                    || matches!(change.edit, Edit::Save { .. } | Edit::Delete {});
+                    || matches!(
+                        change.edit,
+                        Edit::Save { .. }
+                            | Edit::Delete {}
+                            | Edit::Remember { .. }
+                            | Edit::Task { .. }
+                    );
                 report.view.rows.push(text.clone());
                 report.view.options.push(OptionRow {
                     label: self.label("personal.review_apply", "Apply").to_owned(),
@@ -780,14 +1155,14 @@ impl Chat {
                     })),
                     confirmation: ask.then_some(text),
                 });
-                if change.expected > 0 {
+                if change.expected > 0 && !topic {
                     report.view.options.push(self.open_note(&change.id, follow));
                 }
             }
             (
                 Action::Preview { change } | Action::Apply { change, .. },
                 Outcome::ChoiceRequired { id, schedules },
-            ) => {
+            ) if !topic => {
                 report.view.rows.push(
                     self.label(
                         "personal.notes_choice",
@@ -812,10 +1187,8 @@ impl Chat {
                         schedules: Some(choice),
                         ..change.clone()
                     };
-                    report
-                        .view
-                        .options
-                        .push(option(label, preview(change, edit.clone())));
+                    let command = preview(change, shown.about.clone(), edit.clone());
+                    report.view.options.push(option(label, command));
                 }
                 report.view.options.push(self.open_note(id, follow));
             }
@@ -835,7 +1208,7 @@ impl Chat {
                 } else if *deleted {
                     self.label("personal.notes_deleted", "Note deleted")
                 } else {
-                    self.label("personal.notes_saved", "Note saved")
+                    self.applied_label(action)
                 };
                 let rows = &mut report.view.rows;
                 rows.push(format!("{label} · {id} · v{revision}"));
@@ -849,7 +1222,7 @@ impl Chat {
                             .to_owned(),
                     );
                 }
-                if !*deleted {
+                if !*deleted && !topic {
                     report.view.options.push(self.open_note(id, follow));
                 }
             }
@@ -863,6 +1236,24 @@ impl Chat {
                 report.view.rows.push(self.conflict().to_owned());
                 if let Some(revision) = current_revision {
                     report.view.rows.push(format!("{id} · v{revision}"));
+                    if !topic {
+                        report.view.options.push(self.open_note(id, follow));
+                    }
+                }
+            }
+            (
+                Action::Preview { change } | Action::Apply { change, .. },
+                Outcome::Protected { id },
+            ) if links(&change.edit) => {
+                // A missing, a hidden and a closed target get this one answer.
+                report.view.rows.push(format!(
+                    "{id} · {}",
+                    self.label(
+                        "personal.link_refused",
+                        "Not possible. Either the target is not available to this device or a required share is missing.",
+                    )
+                ));
+                if !topic {
                     report.view.options.push(self.open_note(id, follow));
                 }
             }
@@ -875,12 +1266,28 @@ impl Chat {
         Ok(report)
     }
 
+    fn applied_label(&self, action: &Action) -> &'static str {
+        let edit = match action {
+            Action::Apply { change, .. } => Some(&change.edit),
+            _ => None,
+        };
+        match edit {
+            Some(Edit::Link { .. }) => self.label("personal.link_added", "Link added"),
+            Some(Edit::Unlink { .. }) => self.label("personal.link_removed", "Link removed"),
+            Some(Edit::Remember { .. }) => self.label("personal.link_remembered", "Saved as fact"),
+            Some(Edit::Task { .. }) => self.label("personal.link_task_made", "Task draft created"),
+            _ => self.label("personal.notes_saved", "Note saved"),
+        }
+    }
+
+    /// Without `edit` the note cannot be changed here.
     fn relations(
         &self,
         report: &mut Report,
         (id, found): (&str, &[AssistantNoteRelation]),
         (removed, more): (u16, bool),
         follow: &str,
+        edit: Option<(u64, String)>,
     ) {
         report.view.rows.push(format!(
             "{} · {id}",
@@ -921,6 +1328,33 @@ impl Chat {
             let mut open = self.open_note(&row.id, follow.to_owned());
             open.label = format!("{} · {}", open.label, row.id);
             report.view.options.push(open);
+        }
+        let Some((expected, review)) = edit else {
+            return;
+        };
+        let mut unlink = |label: &str, link| {
+            let change = Change {
+                id: id.to_owned(),
+                expected,
+                edit: Edit::Unlink { link, topic: false },
+                schedules: None,
+            };
+            report.view.options.push(option(
+                &format!("{} · {label}", self.link_label(true)),
+                preview(change, None, review.clone()),
+            ));
+        };
+        for row in found {
+            if row.kind == AssistantNoteRelationKind::Note && !row.incoming {
+                let target = Target::Note { id: row.id.clone() };
+                unlink(&row.id, LinkRef::Target { target });
+            }
+        }
+        if removed == 1 {
+            unlink(
+                &self.withdrawn_text(None),
+                LinkRef::Withdrawn { link: None },
+            );
         }
     }
 
@@ -969,17 +1403,25 @@ impl Chat {
         }
         if !links.is_empty() {
             rows.push(self.label("personal.notes_link_title", "Links").to_owned());
-            rows.extend(links.iter().map(|link| self.link_row(link)));
+            rows.extend(
+                (1_usize..)
+                    .zip(links)
+                    .map(|(number, link)| format!("{number}. {}", self.link_row(link))),
+            );
         }
         rows.push(
             self.label(
                 "personal.notes_link_hint",
-                "Links are made on the owner device. There a note can also become a memory fact or a plan task.",
+                "You can only link what this device already sees.",
             )
             .to_owned(),
         );
         let (id, expected) = (&note.id, note.revision);
         let follow = seal(review, context, Scope::FullRead)?;
+        let edit = note
+            .editable
+            .then(|| seal(review, context, Scope::FullNote(id, expected)))
+            .transpose()?;
         report.json["data"]["related_review"] = json!(follow);
         report
             .cli_notes
@@ -988,7 +1430,8 @@ impl Chat {
             self.label("personal.notes_link_related", "Show references"),
             Command::Notebook(NotebookCommand::Full(FullNote::Related {
                 id: id.clone(),
-                review: follow,
+                review: follow.clone(),
+                edit: edit.clone().map(|edit| (expected, edit)),
             })),
         ));
         // The reminder review still covers plain notes only.
@@ -1014,17 +1457,19 @@ impl Chat {
                 },
             ));
         }
-        if !note.editable {
+        let Some(edit) = edit else {
             if writable {
                 report.view.rows.push(self.guarded().to_owned());
             }
             return Ok(());
-        }
-        let edit = seal(review, context, Scope::FullNote(id, expected))?;
+        };
         report.json["data"]["review"] = json!(edit);
         report.cli_notes.push(format!(
-            "save / check / pin / archive / delete --id {id} --revision {expected} --review {edit}"
+            "save / check / pin / archive / delete / link / unlink / remember / task --id {id} --revision {expected} --review {edit}"
         ));
+        report
+            .cli_notes
+            .push(format!("link-topics --review {follow}"));
         let change = |edit| Change {
             id: id.clone(),
             expected,
@@ -1041,7 +1486,7 @@ impl Chat {
             let done = !item.done;
             options.push(option(
                 &format!("{label} · {}", item.text),
-                preview(change(Edit::Check { index, done }), edit.clone()),
+                preview(change(Edit::Check { index, done }), None, edit.clone()),
             ));
         }
         match NoteEditor::replace_full(id.clone(), expected, content.clone(), edit.clone()) {
@@ -1061,23 +1506,84 @@ impl Chat {
         let pinned = !note.pinned;
         options.push(option(
             self.pin_label(pinned),
-            preview(change(Edit::Pin { pinned }), edit.clone()),
+            preview(change(Edit::Pin { pinned }), None, edit.clone()),
         ));
         let archived = !note.archived;
         options.push(option(
             self.archive_label(archived),
-            preview(change(Edit::Archive { archived }), edit.clone()),
+            preview(change(Edit::Archive { archived }), None, edit.clone()),
         ));
         options.push(option(
             self.label("personal.notes_remove", "Delete note"),
-            preview(change(Edit::Delete {}), edit),
+            preview(change(Edit::Delete {}), None, edit.clone()),
         ));
+        for (index, link) in links.iter().enumerate() {
+            let Some(found) = link_ref(links, index) else {
+                continue;
+            };
+            let edit_link = change(Edit::Unlink {
+                link: found,
+                topic: false,
+            });
+            options.push(option(
+                &format!(
+                    "{} · {} · {}",
+                    self.link_label(true),
+                    index + 1,
+                    self.link_kind(link.kind)
+                ),
+                preview(edit_link, Some(self.link_row(link)), edit.clone()),
+            ));
+        }
+        let subject = LinkSubject {
+            id: id.clone(),
+            expected,
+            topic: false,
+        };
+        options.push(option(
+            self.link_label(false),
+            Command::Notebook(NotebookCommand::Full(FullNote::Links {
+                subject: subject.clone(),
+                remove: false,
+                review: edit.clone(),
+            })),
+        ));
+        options.push(option(
+            self.label("personal.link_topics", "Links of research topics"),
+            Command::Notebook(NotebookCommand::Full(FullNote::Topics {
+                note: Some(id.clone()),
+                offset: 0,
+                review: follow,
+            })),
+        ));
+        // The host makes nothing of an archived note or of its own checks.
+        if !note.archived && !id.starts_with("setup-") {
+            options.push(option(
+                self.remember_label(),
+                Command::Notebook(NotebookCommand::Full(FullNote::Spaces {
+                    subject: subject.clone(),
+                    review: edit.clone(),
+                })),
+            ));
+            options.push(option(
+                self.task_label(),
+                Command::EditNote(NoteEditor::Objective {
+                    subject,
+                    draft: task_draft(content),
+                    review: edit,
+                }),
+            ));
+        }
         Ok(())
     }
 }
 
-fn preview(change: Change, review: String) -> Command {
-    Command::Notebook(NotebookCommand::Full(FullNote::Preview { change, review }))
+pub(super) fn preview(change: Change, about: Option<String>, review: String) -> Command {
+    Command::Notebook(NotebookCommand::Full(FullNote::Preview {
+        change,
+        about,
+        review,
+    }))
 }
 
 #[cfg(test)]
@@ -1127,6 +1633,117 @@ mod tests {
         );
         assert_ne!(digest, change_digest(&change(None), &"cd".repeat(32))?);
         Ok(())
+    }
+
+    fn edited(edit: Edit) -> Change {
+        Change {
+            edit,
+            ..change(None)
+        }
+    }
+
+    fn unlink_note(topic: bool) -> Edit {
+        Edit::Unlink {
+            link: LinkRef::Withdrawn { link: None },
+            topic,
+        }
+    }
+
+    #[test]
+    fn a_change_of_a_topic_never_uses_the_review_of_a_note() -> TestResult {
+        let review = Review::at(
+            NonZeroU64::MIN,
+            Timestamp::from_second(10)?,
+            Timestamp::from_second(30)?,
+        )?;
+        let scope = |topic| {
+            let change = edited(unlink_note(topic));
+            seal(
+                review,
+                "alice",
+                change_scope(&change.id, change.expected, names_topic(&change.edit)),
+            )
+        };
+        let (note, topic) = (scope(false)?, scope(true)?);
+        assert_ne!(note, topic);
+        assert_eq!(note, seal(review, "alice", Scope::FullNote("trip", 1))?);
+        assert_eq!(topic, seal(review, "alice", Scope::TopicLinks("trip", 1))?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_unknown_preview_is_missing_and_only_a_lost_link_can_repeat() {
+        let call = SdkError::RemoteCall;
+        let preview = |edit| Action::Preview {
+            change: edited(edit),
+        };
+        let apply = |edit| Action::Apply {
+            change: edited(edit),
+            review: "ab".repeat(32),
+            review_until: Timestamp::UNIX_EPOCH,
+        };
+        let task = || Edit::Task { objective: None };
+        use RemoteCallErrorKind as K;
+        for (action, error, expected) in [
+            (preview(task()), K::Protocol, Lapse::Unsupported),
+            (preview(task()), K::Transport, Lapse::Failed),
+            (apply(task()), K::Transport, Lapse::Unconfirmed),
+            (apply(task()), K::Protocol, Lapse::Failed),
+            (apply(task()), K::AuthorityDenied, Lapse::Failed),
+            // An earlier kind of change keeps its rule and is never repeated.
+            (preview(Edit::Delete {}), K::Protocol, Lapse::Failed),
+            (apply(Edit::Delete {}), K::Transport, Lapse::Failed),
+        ] {
+            assert_eq!(lapse(&action, &call(error)), expected);
+        }
+    }
+
+    #[test]
+    fn several_withdrawn_links_of_one_kind_cannot_be_named() {
+        let link = |kind, target: Option<&str>| AssistantNoteLink {
+            kind,
+            target: target.map(str::to_owned),
+            revision: None,
+            current_revision: None,
+            state: if target.is_some() {
+                LinkState::Current
+            } else {
+                LinkState::Withdrawn
+            },
+        };
+        let mut links = vec![
+            link(LinkKind::Memory, Some("00aa00aa00aa00aa")),
+            link(LinkKind::Memory, None),
+        ];
+        assert!(matches!(
+            link_ref(&links, 0),
+            Some(LinkRef::Row { link: LinkKind::Memory, target }) if target == "00aa00aa00aa00aa"
+        ));
+        assert!(matches!(
+            link_ref(&links, 1),
+            Some(LinkRef::Withdrawn {
+                link: Some(LinkKind::Memory)
+            })
+        ));
+        links.push(link(LinkKind::Memory, None));
+        assert!(link_ref(&links, 1).is_none() && link_ref(&links, 2).is_none());
+        assert!(link_ref(&links, 3).is_none());
+    }
+
+    #[test]
+    fn a_task_draft_takes_the_title_or_a_text_of_one_line() {
+        let content = |title: Option<&str>, text: &str| AssistantNoteContent {
+            title: title.map(str::to_owned),
+            text: text.into(),
+            tags: Vec::new(),
+            checklist: Vec::new(),
+        };
+        assert_eq!(
+            task_draft(&content(Some("Trip"), "one\ntwo")).as_str(),
+            "Trip"
+        );
+        assert_eq!(task_draft(&content(None, " pack \n")).as_str(), "pack");
+        assert!(task_draft(&content(None, "one\ntwo")).is_empty());
     }
 
     #[test]

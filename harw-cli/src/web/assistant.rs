@@ -300,6 +300,7 @@ impl Bridge {
                 | Command::ApplyLifecycle { .. }
                 | Command::Notebook {
                     operation: harw_web::assistant::NotebookCommand::Delete { .. }
+                        | harw_web::assistant::NotebookCommand::Remember { .. }
                 }
                 | Command::Endpoint {
                     operation: harw_web::assistant::EndpointCommand::StartCapture { .. }

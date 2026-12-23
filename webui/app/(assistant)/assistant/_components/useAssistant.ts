@@ -183,7 +183,7 @@ export function useAssistant() {
     setBusy(action.action);
     // Never present a previous independent observation during reauthorization.
     dismissEvidence();
-    changingNote.current = action.action === "notebook" && ["save", "delete", "confirm_suggestion", "apply_full", "save_run"].includes(action.operation.op);
+    changingNote.current = action.action === "notebook" && ["save", "delete", "confirm_suggestion", "apply_full", "remember", "save_run"].includes(action.operation.op);
     const opened = current.current.notebook;
     const source = action.action === "manage" && action.operation.op === "scheduling" && action.operation.note
       && opened?.status === "note" && !opened.review && !opened.note.protected && opened.note.author === "owner"

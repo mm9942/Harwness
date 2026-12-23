@@ -21,4 +21,15 @@
     <string name="uia_schedule_fetch">Cargar programas</string>
     <string name="uia_schedule_empty">No se han compartido programas.</string>
     <string name="uia_schedule_read_only">Los programas son de solo lectura. Las horas se muestran en la zona horaria del dispositivo.</string>
+    <string name="uia_schedule_run_now">Ejecutar ahora</string>
+    <string name="uia_schedule_run_confirm">Ejecutar %1$s una vez más ahora, revisión %2$s</string>
+    <string name="uia_schedule_run_counts">Esta ejecución cuenta entre las ejecuciones aprobadas.</string>
+    <string name="uia_schedule_run_regular">La fecha habitual se mantiene: %1$s</string>
+    <string name="uia_schedule_run_websites">Usa los sitios web que aprobaste y pregunta antes de usar uno nuevo.</string>
+    <string name="uia_schedule_run_website">Aun así puedes decidir sobre un sitio web pendiente.</string>
+    <string name="uia_schedule_run_open">Hay una ejecución solicitada o en curso. Cuenta entre las ejecuciones aprobadas y la fecha habitual se mantiene.</string>
+    <string name="uia_schedule_run_unavailable">%1$s no se puede ejecutar ahora. El servidor no ofrece ejecuciones adicionales o a este dispositivo le falta un permiso. No se ha cambiado nada.</string>
+    <string name="uia_schedule_run_protected">El servidor rechazó la ejecución adicional de %1$s y no indica el motivo.</string>
+    <string name="uia_schedule_run_unconfirmed">La ejecución adicional de %1$s está sin confirmar. Es posible que ya se haya solicitado. Enviar otra vez la misma solicitud nunca inicia una segunda ejecución.</string>
+    <string name="uia_schedule_run_again">Enviar otra vez la misma solicitud</string>
 </resources>

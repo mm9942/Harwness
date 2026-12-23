@@ -19,7 +19,8 @@ export type Control =
   | { kind: "edit_automation"; handle: string; timing: AutomationTiming | null; note: boolean;
       url: string | null; term: string | null; notify_changes: boolean | null }
   | { kind: "resume_automation"; handle: string; expires_at: string | null }
-  | { kind: "decide_website"; handle: string; host: string; allow: boolean };
+  | { kind: "decide_website"; handle: string; host: string; allow: boolean }
+  | { kind: "run_automation"; handle: string };
 
 export const weekdays = {
   monday: "Montag", tuesday: "Dienstag", wednesday: "Mittwoch", thursday: "Donnerstag",
@@ -274,6 +275,11 @@ function manages(view: Automation, kind: AutomationEntry["kind"]) {
   return kind === "research" || kind === "survey" ? view.rights.research : view.rights.reminders;
 }
 
+/** One more run beside the regular dates. Only the host knows whether an approved run would remain. */
+export function canRunNow(view: Automation, row: AutomationEntry) {
+  return row.status === "scheduled" && !row.busy && row.timing.kind !== "once" && manages(view, row.kind);
+}
+
 export function inspectAutomation(view: Automation, command: ManagementCommand, previous?: Management) {
   const rights = view.rights;
   if (!rights || [rights.reminders, rights.research, rights.save_results].some(right => typeof right !== "boolean")
@@ -309,8 +315,13 @@ export function permittedAutomation(view: Automation, change: Change) {
   }
   if (change.kind === "decide_website") {
     const row = view.rows.find(item => item.handle === change.handle);
-    return !!row && !row.busy && manages(view, row.kind) && typeof change.allow === "boolean"
+    // A requested run keeps the schedule busy until this answer.
+    return !!row && manages(view, row.kind) && typeof change.allow === "boolean"
       && !!row.pending_domains?.includes(change.host);
+  }
+  if (change.kind === "run_automation") {
+    const row = view.rows.find(item => item.handle === change.handle);
+    return !!row && canRunNow(view, row);
   }
   if (change.kind !== "edit_automation" && change.kind !== "resume_automation") return false;
   const row = view.rows.find(item => item.handle === change.handle);
@@ -327,11 +338,27 @@ export function permittedAutomation(view: Automation, change: Change) {
     && (change.notify_changes === null || typeof change.notify_changes === "boolean");
 }
 
+/** Exact use of one page by a page check, and none for every other kind. */
+function egress(use: AutomationDetails["research"], kind: AutomationEntry["kind"], url: string | undefined,
+  timing: AutomationTiming, end: string) {
+  if (kind !== "research") return use === null;
+  return !!use && page(use.url) && use.url === url && use.method === "get"
+    && use.interval_seconds === (timing.kind === "interval" ? timing.seconds : undefined)
+    && whole(use.daily_limit, 1, 65535) && whole(use.daily_requests, 1, use.daily_limit) && date(use.ends_at) && instant(use.ends_at, end);
+}
+
 /** The confirmation shows either the exact message or the complete network use, never a part of it. */
 export function inspectReview(details: AutomationDetails | undefined, message: string | undefined, view: Automation, change: Change) {
   if (change.kind === "decide_website") {
     return permittedAutomation(view, change) && !!details && Array.isArray(details.next)
       && !details.next.length && details.research === null && message === undefined;
+  }
+  if (change.kind === "run_automation") {
+    // The regular dates stay, so the host names no new one.
+    const row = view.rows.find(item => item.handle === change.handle);
+    return !!row && permittedAutomation(view, change) && !!details && Array.isArray(details.next) && !details.next.length
+      && (row.kind === "reminder" ? plain(message, 4096, true) : message === undefined)
+      && egress(details.research, row.kind, row.url, row.timing, row.timing.expires_at);
   }
   if (change.kind !== "create_reminder" && change.kind !== "create_research"
     && change.kind !== "edit_automation" && change.kind !== "resume_automation") return false;
@@ -343,12 +370,8 @@ export function inspectReview(details: AutomationDetails | undefined, message: s
   if (details.next.some((next, index) => !date(next) || Date.parse(next) >= Date.parse(end)
     || Date.parse(next) <= Date.parse(details.next[index - 1] ?? view.checked_at))) return false;
   if (kind === "reminder" ? !plain(message, 4096, true) : message !== undefined) return false;
-  const use = details.research;
-  if (kind !== "research") return use === null;
   const url = "url" in change && change.url ? change.url : row?.url;
-  return !!use && page(use.url) && use.url === url && use.method === "get"
-    && use.interval_seconds === (timing.kind === "interval" ? timing.seconds : undefined)
-    && whole(use.daily_limit, 1, 65535) && whole(use.daily_requests, 1, use.daily_limit) && date(use.ends_at) && instant(use.ends_at, end);
+  return egress(details.research, kind, url, timing, end);
 }
 
 export function matchesAutomation(row: AutomationEntry, change: Change, prior: Management | undefined) {
@@ -363,6 +386,12 @@ export function matchesAutomation(row: AutomationEntry, change: Change, prior: M
     const shown = prior.rows.find(item => item.handle === change.handle);
     return !!shown && shown.id === row.id && row.kind === "survey" && shown.revision === row.revision
       && !row.pending_domains?.includes(change.host);
+  }
+  if (change.kind === "run_automation") {
+    const shown = prior.rows.find(item => item.handle === change.handle);
+    return !!shown && shown.id === row.id && shown.kind === row.kind && BigInt(shown.revision) + 1n === BigInt(row.revision)
+      && row.status === "scheduled" && row.busy && row.next_due === shown.next_due && row.runs === shown.runs
+      && row.url === shown.url && row.term === shown.term;
   }
   if (change.kind !== "edit_automation" && change.kind !== "resume_automation") return false;
   const original = prior.rows.find(item => item.handle === change.handle);

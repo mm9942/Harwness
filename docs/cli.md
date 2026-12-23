@@ -256,7 +256,7 @@ covers messages, notes and the remaining views.
 | `activity --follow` | Read the running work every 30 seconds for at most one hour and print only changes. |
 | `contact` | Show when the assistant may write first. Change one setting with `--contact-mode off\|follow-ups\|personal`, `--research on\|off` or `--interval-hours N`, together with `--review` from `data.review`. Less contact applies at once. More contact returns a preview. Repeat the same change with the new `data.review` to apply it. |
 | `results list\|show\|compare\|decide` | Read verified results, compare the answers to one task and store a decision after a preview. `--work` names work on this server, `--peer` work of an assistant on another server. The list always names the other server. Its text is unverified evidence. A decision starts nothing and changes nothing on the other server. Only a device that may decide sees and compares results from other servers. An older server shows only its own results and says so. |
-| `automation inspect\|remind\|research\|edit\|resume` | Manage reminders and page checks with a timing rule. |
+| `automation inspect\|remind\|research\|edit\|resume\|run-now` | Manage reminders and page checks with a timing rule. `run-now` adds one run and leaves the regular date. |
 | `sessions list\|show\|history\|follow\|notices\|tell\|stop` | See other chats through this assistant. `tell` and `stop` need a preview first. An unknown outcome is never sent again. `notices` only shows that an approval is open. |
 | `offline-copy show\|on\|off` | Keep an [encrypted copy](setup/personal-uia-chat.md#offline-kopie-des-gesprächs) of the newest messages on this device. Off by default. Without a connection it is shown read-only and never as the current state. |
 | `proposals list\|show\|confirm\|dismiss\|withdraw\|status` | Decide on [suggestions](setup/personal-uia-chat.md#vorschläge-unter-einer-nachricht) from the main conversation. A decision needs a preview first and is sent once. `status` reads the outcome of a decision without an answer. |
@@ -380,7 +380,8 @@ open. Repeating the command with the same revision starts nothing twice.
 `--request ID` sets your own name for the run.
 
 A device with the `automation-reminders` or `automation-research` right can ask for
-the same.
+the same with `automation run-now --id ID --revision N`. It is previewed and
+confirmed like `automation resume`.
 
 ### Links of notes from a device
 
@@ -389,6 +390,18 @@ topic. It can only link what it may already see. Saving a note as a memory also 
 the memory release of this device with `--save` for that space. Turning a note into a
 task also needs `planning --plan --access edit`. A new task is a draft and starts
 nothing.
+
+The commands follow `harw uia chat --host ALIAS --instance UIA notebook`. Each one
+returns a preview first:
+
+| Command | Use |
+| --- | --- |
+| `link`, `unlink` | Add or remove one link of the note in `--id`, or of a research topic with `--topic`. `link-topics` shows the open topics. |
+| `remember` | Save the text of a note as a fact and link both. |
+| `task` | Make a draft task from a note and link both. |
+
+If a confirmed `remember` or `task` gets no answer, repeat exactly the same line. It
+adds only what is still missing.
 
 ### Research a topic from several sources
 

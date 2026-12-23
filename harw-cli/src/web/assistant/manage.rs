@@ -410,7 +410,7 @@ impl Session {
             _ => None,
         };
         let selected = &self.selection;
-        // An older host refuses exactly these two reads as invalid data.
+        // An older host refuses exactly these requests as invalid data.
         let (mut plain, mut missing) = (false, false);
         let result = match call {
             Call::Learn(action) => self
@@ -454,11 +454,24 @@ impl Session {
                 .scheduling_if_current(selected, visit.grant, visit.share, action, current)
                 .await
                 .map(Answer::Schedule),
-            Call::Automation(action) => self
-                .client
-                .automation_if_current(selected, visit.grant, visit.share, action, current)
-                .await
-                .map(Answer::Automation),
+            Call::Automation(action) => {
+                let extra = matches!(
+                    &action,
+                    Automate::Preview {
+                        change: harw_protocol::uia::AssistantAutomationChange::RunNow { .. }
+                    }
+                );
+                let reply = self
+                    .client
+                    .automation_if_current(selected, visit.grant, visit.share, action, current)
+                    .await;
+                missing = extra
+                    && matches!(
+                        reply,
+                        Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+                    );
+                reply.map(Answer::Automation)
+            }
             Call::Reach(action) => self
                 .client
                 .outreach_if_current(selected, visit.grant, visit.share, action, current)

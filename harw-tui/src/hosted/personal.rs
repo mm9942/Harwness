@@ -36,7 +36,7 @@ mod timing;
 pub use owner::OwnerEditor;
 pub use timing::{ReminderSource, TimingEditor, clock_minutes};
 pub(super) mod render;
-pub use notebook::{FullNote, NoteEditor, NotebookCommand, format_note};
+pub use notebook::{FullNote, LinkPage, LinkSubject, NoteEditor, NotebookCommand, format_note};
 use slots::{
     Domain, attachments, chat_settings,
     live::{Action as LiveAction, LivePhase, LiveUpdate},

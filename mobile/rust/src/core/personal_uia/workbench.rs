@@ -8,6 +8,10 @@
 //!
 //! Runs of a schedule belong to the automation release with its own sharing
 //! revision. A page of schedules only names the schedule whose runs are read.
+//!
+//! A link target comes only from a list that this device reads for it. Facts,
+//! goals, tasks, runs and topics keep the sharing revision of their own
+//! release, which never enters a notebook request.
 use std::sync::Arc;
 
 use super::{
@@ -21,16 +25,20 @@ use {
         AssistantAutomationAction as RunsAction, AssistantAutomationKind, AssistantAutomationReply,
         AssistantAutomationRequest, AssistantAutomationResult as RunsOutcome,
         AssistantAutomationStatus, AssistantChecklistItem, AssistantEvidenceState,
-        AssistantLinkedSchedule, AssistantNoteAuthor, AssistantNoteContent, AssistantNoteLink,
-        AssistantNoteLinkKind, AssistantNoteLinkState, AssistantNoteRelation,
-        AssistantNoteRelationKind, AssistantNoteRow, AssistantNotebook2Action as NotebookAction,
+        AssistantLinkedSchedule, AssistantMemoryAction, AssistantMemoryReply,
+        AssistantMemoryRequest, AssistantMemoryResult, AssistantNoteAuthor, AssistantNoteContent,
+        AssistantNoteLink, AssistantNoteLinkKind, AssistantNoteLinkRef as LinkRef,
+        AssistantNoteLinkState, AssistantNoteRelation, AssistantNoteRelationKind, AssistantNoteRow,
+        AssistantNoteTarget as LinkTarget, AssistantNotebook2Action as NotebookAction,
         AssistantNotebook2Change, AssistantNotebook2Edit as Edit, AssistantNotebook2Reply,
         AssistantNotebook2Request, AssistantNotebook2Result as NotebookOutcome,
-        AssistantNotebook2Row, AssistantPermissionsRequest, AssistantResearchReport,
+        AssistantNotebook2Row, AssistantPermissionsRequest, AssistantPlanningAction,
+        AssistantPlanningRequest, AssistantPlanningResult, AssistantResearchReport,
         AssistantRunChange, AssistantRunGap, AssistantRunOutcome, AssistantRunRow,
         AssistantScheduleChoice, AssistantScheduleKind, AssistantScheduleRow,
-        AssistantScheduleStatus, AssistantWorkbenchAction as Action, AssistantWorkbenchReply,
-        AssistantWorkbenchRequest, AssistantWorkbenchResult as Outcome,
+        AssistantScheduleStatus, AssistantTopicState, AssistantTopicsAction, AssistantTopicsReply,
+        AssistantTopicsRequest, AssistantTopicsResult, AssistantWorkbenchAction as Action,
+        AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult as Outcome,
     },
     harw_types::WorkId,
     std::{
@@ -41,8 +49,9 @@ use {
 };
 
 /// `FullNotes` falls back to the first notes version on an older server. The
-/// commands from `NewNote` to `ChooseSchedules` only request a preview.
-/// `ApplyChange` is the only write among the full note commands.
+/// commands from `NewNote` to `ChooseSchedules` and from `LinkTarget` to
+/// `MakeTask` only request a preview. `ApplyChange` is the only write among the
+/// full note commands.
 #[derive(uniffi::Enum)]
 pub enum MobilePersonalUiaWorkbenchCommand {
     Notes {
@@ -99,6 +108,54 @@ pub enum MobilePersonalUiaWorkbenchCommand {
     /// Keep the shown result of one run as a note.
     SaveRun {
         index: u32,
+    },
+    /// Research topics whose links can change, from the list of full notes.
+    Topics,
+    /// What the open note, or the subject of the shown targets, can be linked
+    /// with. Only notes and facts use the query.
+    LinkTargets {
+        kind: MobilePersonalUiaNoteTargetKind,
+        query: String,
+    },
+    /// The same for one listed topic.
+    TopicTargets {
+        index: u32,
+        kind: MobilePersonalUiaNoteTargetKind,
+        query: String,
+    },
+    /// The runs of a listed schedule.
+    OpenTarget {
+        index: u32,
+    },
+    /// `source` means that the note rests on the target.
+    LinkTarget {
+        index: u32,
+        source: bool,
+    },
+    /// Remove the link of a topic to a listed target. The server does not list
+    /// the links of a topic.
+    UnlinkTarget {
+        index: u32,
+    },
+    RemoveLink {
+        index: u32,
+    },
+    /// Remove the link to a note that `Related` listed.
+    RemoveRelation {
+        index: u32,
+    },
+    /// Remove the only link to a deleted note.
+    RemoveWithdrawnNote,
+    /// Memories of this device that can take a new fact.
+    MemorySpaces,
+    /// Save the open note under this new name in a listed memory.
+    RememberNote {
+        index: u32,
+        fact: String,
+    },
+    /// Propose a draft task. None uses the title or text of the note.
+    MakeTask {
+        objective: Option<String>,
     },
 }
 
@@ -182,6 +239,70 @@ pub enum MobilePersonalUiaWorkbenchResult {
     RunRefused {
         schedule: String,
     },
+    /// Not available means that the topics could not be read, which is not an
+    /// empty list. The same holds for the next two results.
+    Topics {
+        rows: Vec<MobilePersonalUiaNoteTopic>,
+        more: bool,
+        available: bool,
+    },
+    Targets {
+        kind: MobilePersonalUiaNoteTargetKind,
+        /// Title of the topic to link. None is the open note.
+        topic: Option<String>,
+        rows: Vec<MobilePersonalUiaNoteTarget>,
+        more: bool,
+        available: bool,
+    },
+    Spaces {
+        rows: Vec<String>,
+        available: bool,
+    },
+    /// A change of a link or a new fact or task did not go through.
+    ChangeHeld {
+        id: String,
+        revision: u64,
+        change: MobilePersonalUiaNoteChange,
+        reason: MobilePersonalUiaNoteHold,
+    },
+}
+
+/// A run is reached through its schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaNoteTargetKind {
+    Note,
+    Memory,
+    Goal,
+    Task,
+    Run,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaNoteHold {
+    /// Refused for this device. The server never tells whether the target is
+    /// missing or hidden.
+    Protected,
+    /// The server does not offer this or a right is missing. Only a preview
+    /// was asked for, so nothing was changed.
+    Unavailable,
+    /// The fact or task may exist already. Only `ApplyChange` answers this.
+    Unfinished,
+}
+
+/// The target itself stays in Rust and is chosen by its position.
+#[derive(Clone, uniffi::Record)]
+pub struct MobilePersonalUiaNoteTarget {
+    pub label: String,
+    pub detail: Option<String>,
+    /// A schedule whose runs can be listed. It is no target itself.
+    pub opens: bool,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobilePersonalUiaNoteTopic {
+    pub title: String,
+    pub revision: u64,
+    pub closed: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -317,6 +438,8 @@ pub struct MobilePersonalUiaNoteLink {
     pub revision: Option<u64>,
     pub current_revision: Option<u64>,
     pub state: MobilePersonalUiaNoteLinkState,
+    #[uniffi(default = false)]
+    pub removable: bool,
 }
 
 /// Another note or a research topic. A topic only ever points here.
@@ -326,6 +449,8 @@ pub struct MobilePersonalUiaNoteRelation {
     pub id: String,
     pub incoming: bool,
     pub state: MobilePersonalUiaNoteLinkState,
+    #[uniffi(default = false)]
+    pub removable: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -390,6 +515,30 @@ pub enum MobilePersonalUiaNoteChange {
         pinned: bool,
     },
     Delete,
+    Link {
+        kind: MobilePersonalUiaNoteTargetKind,
+        label: String,
+        /// The note rests on the target.
+        source: bool,
+        /// The changed entry is a research topic, not a note.
+        topic: bool,
+    },
+    Unlink {
+        /// None is a job, which only the owner device can link.
+        kind: Option<MobilePersonalUiaNoteTargetKind>,
+        /// None only for the link to a deleted note.
+        label: Option<String>,
+        /// The label is the number of the link in the list of the note.
+        listed: bool,
+        topic: bool,
+    },
+    Remember {
+        space: String,
+        fact: String,
+    },
+    Task {
+        objective: Option<String>,
+    },
 }
 
 #[derive(uniffi::Record)]
@@ -502,8 +651,34 @@ enum Page {
         id: String,
         revision: u64,
         editable: bool,
+        archived: bool,
         /// Checklist texts in order.
         items: Vec<String>,
+        /// How to remove each shown link, see `removals`.
+        links: Vec<Option<LinkRef>>,
+        /// The same for each row of `Related`, once it was read.
+        relations: Vec<Option<LinkTarget>>,
+        /// `Related` found exactly one link to a deleted note.
+        lost: bool,
+    },
+    Topics {
+        /// Belongs to the topics.
+        sharing: NonZeroU64,
+        topics: Vec<Subject>,
+        next: Option<u16>,
+    },
+    Targets {
+        subject: Subject,
+        /// Belongs to the listed domain. None after a refused read.
+        sharing: Option<NonZeroU64>,
+        targets: Vec<Choice>,
+        next: Option<Listing>,
+    },
+    /// Memories that can take the open note as a fact.
+    Spaces {
+        id: String,
+        revision: u64,
+        spaces: Vec<String>,
     },
     /// Refused until the owner decides about linked schedules.
     Choice(Pending),
@@ -512,6 +687,9 @@ enum Page {
         pending: Pending,
         review: String,
         review_until: jiff::Timestamp,
+        /// An earlier confirmation may have created the fact or task. Only the
+        /// identical one can follow.
+        unfinished: bool,
     },
 }
 
@@ -520,13 +698,322 @@ impl Page {
     fn full(&self) -> bool {
         matches!(
             self,
-            Self::FullNotes { .. } | Self::FullNote { .. } | Self::Choice(_) | Self::Change { .. }
+            Self::FullNotes { .. }
+                | Self::FullNote { .. }
+                | Self::Topics { .. }
+                | Self::Targets { .. }
+                | Self::Spaces { .. }
+                | Self::Choice(_)
+                | Self::Change { .. }
         )
     }
 }
 
-/// The exact change sent to the host, with the text of a checked item for
-/// display. The wire names that item only by its index.
+/// The entry whose links change.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+enum Subject {
+    Note {
+        id: String,
+        revision: u64,
+    },
+    Topic {
+        id: String,
+        revision: u64,
+        title: String,
+    },
+}
+
+#[cfg(feature = "onion")]
+impl Subject {
+    fn topic(&self) -> Option<&str> {
+        match self {
+            Self::Note { .. } => None,
+            Self::Topic { title, .. } => Some(title),
+        }
+    }
+
+    fn preview(
+        &self,
+        edit: Edit,
+        label: String,
+    ) -> Result<(NotebookAction, Option<String>), Status> {
+        let (Self::Note { id, revision } | Self::Topic { id, revision, .. }) = self;
+        ask(id, *revision, edit, Some(label))
+    }
+}
+
+/// One row to choose from. The app sees only its texts.
+#[cfg(feature = "onion")]
+struct Choice {
+    label: String,
+    detail: Option<String>,
+    pick: Pick,
+}
+
+#[cfg(feature = "onion")]
+enum Pick {
+    Target(LinkTarget),
+    /// Leads to the runs of this schedule.
+    Schedule(String),
+}
+
+#[cfg(feature = "onion")]
+impl Choice {
+    /// The target with the text that names it in the review.
+    fn target(&self) -> Result<(LinkTarget, String), Status> {
+        let Pick::Target(target) = &self.pick else {
+            return Err(Status::Denied);
+        };
+        let label = match &self.detail {
+            Some(detail) => format!("{} · {detail}", self.label),
+            None => self.label.clone(),
+        };
+        Ok((target.clone(), label))
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<&Choice> for MobilePersonalUiaNoteTarget {
+    fn from(row: &Choice) -> Self {
+        Self {
+            label: row.label.clone(),
+            detail: row.detail.clone(),
+            opens: matches!(row.pick, Pick::Schedule(_)),
+        }
+    }
+}
+
+/// One page of possible targets in the release that shows them.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+enum Listing {
+    Notes {
+        query: String,
+        offset: u16,
+    },
+    Facts {
+        query: String,
+        offset: u16,
+    },
+    Goal,
+    Tasks {
+        offset: u16,
+    },
+    Schedules {
+        offset: u16,
+    },
+    Runs {
+        schedule: String,
+        after: Option<WorkId>,
+    },
+}
+
+#[cfg(feature = "onion")]
+impl Listing {
+    fn first(kind: MobilePersonalUiaNoteTargetKind, query: &str) -> Self {
+        use MobilePersonalUiaNoteTargetKind as Kind;
+        let query = query.to_owned();
+        match kind {
+            Kind::Note => Self::Notes { query, offset: 0 },
+            Kind::Memory => Self::Facts { query, offset: 0 },
+            Kind::Goal => Self::Goal,
+            Kind::Task => Self::Tasks { offset: 0 },
+            Kind::Run => Self::Schedules { offset: 0 },
+        }
+    }
+
+    fn kind(&self) -> MobilePersonalUiaNoteTargetKind {
+        use MobilePersonalUiaNoteTargetKind as Kind;
+        match self {
+            Self::Notes { .. } => Kind::Note,
+            Self::Facts { .. } => Kind::Memory,
+            Self::Goal => Kind::Goal,
+            Self::Tasks { .. } => Kind::Task,
+            Self::Schedules { .. } | Self::Runs { .. } => Kind::Run,
+        }
+    }
+}
+
+/// Targets of one checked answer of their own domain.
+#[cfg(feature = "onion")]
+struct Found {
+    sharing: NonZeroU64,
+    checked_at: jiff::Timestamp,
+    expires_at: jiff::Timestamp,
+    targets: Vec<Choice>,
+    next: Option<Listing>,
+}
+
+/// A read beside the notebook. It names a sharing revision only if the page
+/// already has the one of that domain.
+#[cfg(feature = "onion")]
+enum Beside {
+    Topics {
+        sharing: Option<NonZeroU64>,
+        offset: u16,
+    },
+    Targets {
+        subject: Subject,
+        sharing: Option<NonZeroU64>,
+        listing: Listing,
+    },
+    Spaces {
+        id: String,
+        revision: u64,
+    },
+}
+
+#[cfg(feature = "onion")]
+fn chosen<T>(rows: &[T], index: u32) -> Result<&T, Status> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| rows.get(index))
+        .ok_or(Status::RefreshRequired)
+}
+
+/// Preview of a link, fact or task. The wire check refuses a bad name, a
+/// source that cannot be one and any choice of schedules for a topic.
+#[cfg(feature = "onion")]
+fn ask(
+    id: &str,
+    expected: u64,
+    edit: Edit,
+    item: Option<String>,
+) -> Result<(NotebookAction, Option<String>), Status> {
+    let pending = Pending {
+        change: AssistantNotebook2Change {
+            id: id.to_owned(),
+            expected,
+            edit,
+            schedules: None,
+        },
+        item,
+    };
+    if pending.change.valid() {
+        Ok(pending.preview())
+    } else {
+        Err(Status::Denied)
+    }
+}
+
+/// How to remove each listed link. None if this list does not prove that
+/// exactly one link matches.
+#[cfg(feature = "onion")]
+fn removals(links: &[AssistantNoteLink]) -> Vec<Option<LinkRef>> {
+    let named = links
+        .iter()
+        .map(|link| match &link.target {
+            Some(target) => LinkRef::Row {
+                link: link.kind,
+                target: target.clone(),
+            },
+            None => LinkRef::Withdrawn {
+                link: Some(link.kind),
+            },
+        })
+        .collect::<Vec<_>>();
+    let single = |link: &LinkRef| named.iter().filter(|other| *other == link).count() == 1;
+    named
+        .iter()
+        .map(|link| single(link).then(|| link.clone()))
+        .collect()
+}
+
+/// Only an outgoing link to a note belongs to the open note.
+#[cfg(feature = "onion")]
+fn own_links(rows: &[AssistantNoteRelation]) -> Vec<Option<LinkTarget>> {
+    rows.iter()
+        .map(|row| {
+            (!row.incoming && row.kind == AssistantNoteRelationKind::Note)
+                .then(|| LinkTarget::Note { id: row.id.clone() })
+        })
+        .collect()
+}
+
+/// An older server refuses these edits, and their target can be hidden.
+#[cfg(feature = "onion")]
+fn linking(edit: &Edit) -> bool {
+    matches!(
+        edit,
+        Edit::Link { .. } | Edit::Unlink { .. } | Edit::Remember { .. } | Edit::Task { .. }
+    )
+}
+
+/// What a failed request about such an edit means. The host creates a fact or
+/// task before it saves the note, and it can also refuse after that.
+#[cfg(feature = "onion")]
+fn hold(edit: &Edit, applying: bool, status: Status) -> Result<MobilePersonalUiaNoteHold, Status> {
+    if !linking(edit) {
+        return Err(status);
+    }
+    match status {
+        Status::Unavailable | Status::Unsupported | Status::Denied if !applying => {
+            Ok(MobilePersonalUiaNoteHold::Unavailable)
+        }
+        Status::Unconfirmed | Status::Denied | Status::Busy
+            if applying && matches!(edit, Edit::Remember { .. } | Edit::Task { .. }) =>
+        {
+            Ok(MobilePersonalUiaNoteHold::Unfinished)
+        }
+        Status::Denied | Status::Busy | Status::Revoked if applying => Err(Status::Unconfirmed),
+        status => Err(status),
+    }
+}
+
+/// The change of a step, and after its review what the identical confirmation
+/// needs.
+#[cfg(feature = "onion")]
+type Kept = (Pending, Option<(String, jiff::Timestamp)>);
+
+#[cfg(feature = "onion")]
+fn kept((action, item): &(NotebookAction, Option<String>)) -> Option<Kept> {
+    let (change, confirmed) = match action {
+        NotebookAction::Preview { change } => (change, None),
+        NotebookAction::Apply {
+            change,
+            review,
+            review_until,
+        } => (change, Some((review.clone(), *review_until))),
+        NotebookAction::List { .. }
+        | NotebookAction::Get { .. }
+        | NotebookAction::Relations { .. } => return None,
+    };
+    let pending = Pending {
+        change: change.clone(),
+        item: item.clone(),
+    };
+    Some((pending, confirmed))
+}
+
+#[cfg(feature = "onion")]
+impl From<&LinkTarget> for MobilePersonalUiaNoteTargetKind {
+    fn from(target: &LinkTarget) -> Self {
+        match target {
+            LinkTarget::Note { .. } => Self::Note,
+            LinkTarget::Memory { .. } => Self::Memory,
+            LinkTarget::Goal { .. } => Self::Goal,
+            LinkTarget::Task { .. } => Self::Task,
+            LinkTarget::Evidence { .. } => Self::Run,
+        }
+    }
+}
+
+/// None is a job.
+#[cfg(feature = "onion")]
+fn linked_kind(kind: AssistantNoteLinkKind) -> Option<MobilePersonalUiaNoteTargetKind> {
+    match kind {
+        AssistantNoteLinkKind::Memory => Some(MobilePersonalUiaNoteTargetKind::Memory),
+        AssistantNoteLinkKind::Goal => Some(MobilePersonalUiaNoteTargetKind::Goal),
+        AssistantNoteLinkKind::Task => Some(MobilePersonalUiaNoteTargetKind::Task),
+        AssistantNoteLinkKind::Evidence => Some(MobilePersonalUiaNoteTargetKind::Run),
+        AssistantNoteLinkKind::Job => None,
+    }
+}
+
+/// The exact change sent to the host, with a text for display: a checked item,
+/// the name of a link target or the number of a listed link. The wire names
+/// these only by an index or an opaque handle.
 #[cfg(feature = "onion")]
 #[derive(Clone)]
 struct Pending {
@@ -554,9 +1041,45 @@ impl Pending {
             },
             Edit::Pin { pinned } => View::Pin { pinned: *pinned },
             Edit::Delete {} => View::Delete,
-            Edit::Link { .. } | Edit::Unlink { .. } | Edit::Remember { .. } | Edit::Task { .. } => {
-                return Err(Status::Unavailable);
+            Edit::Link {
+                target,
+                source,
+                topic,
+            } => View::Link {
+                kind: target.into(),
+                label: self.item.clone().ok_or(Status::Unavailable)?,
+                source: *source,
+                topic: *topic,
+            },
+            Edit::Unlink { link, topic } => {
+                let (kind, listed) = match link {
+                    LinkRef::Target { target } => (Some(target.into()), false),
+                    LinkRef::Row { link, .. } | LinkRef::Withdrawn { link: Some(link) } => {
+                        (linked_kind(*link), true)
+                    }
+                    LinkRef::Withdrawn { link: None } => {
+                        return Ok(View::Unlink {
+                            kind: Some(MobilePersonalUiaNoteTargetKind::Note),
+                            label: None,
+                            listed: false,
+                            topic: *topic,
+                        });
+                    }
+                };
+                View::Unlink {
+                    kind,
+                    label: Some(self.item.clone().ok_or(Status::Unavailable)?),
+                    listed,
+                    topic: *topic,
+                }
             }
+            Edit::Remember { space, fact } => View::Remember {
+                space: space.clone(),
+                fact: fact.clone(),
+            },
+            Edit::Task { objective } => View::Task {
+                objective: objective.clone(),
+            },
         })
     }
 
@@ -576,7 +1099,136 @@ fn older_server(status: Status) -> bool {
 
 #[cfg(feature = "onion")]
 impl Binding {
-    /// The next request on a full notes page, with the text of a checked item.
+    /// This page as it is, for the time that it still has.
+    fn proof(&self, started: Instant) -> Result<Proof, Status> {
+        let left = self
+            .valid_until
+            .checked_duration_since(started)
+            .and_then(|left| u64::try_from(left.as_millis()).ok())
+            .filter(|left| *left > 0)
+            .ok_or(Status::RefreshRequired)?;
+        Ok(Proof {
+            grant: self.grant,
+            sharing: self.sharing,
+            writable: self.writable,
+            expires_at: self.expires_at,
+            valid_for_millis: left,
+        })
+    }
+
+    /// The next read beside the notebook, or None for a step of the notebook
+    /// itself.
+    fn beside(
+        &self,
+        command: &MobilePersonalUiaWorkbenchCommand,
+        now: Instant,
+    ) -> Result<Option<Beside>, Status> {
+        use MobilePersonalUiaWorkbenchCommand as Command;
+        if now >= self.valid_until {
+            return Err(Status::RefreshRequired);
+        }
+        Ok(Some(match (&self.page, command) {
+            (Page::FullNotes { .. }, Command::Topics) if self.writable => Beside::Topics {
+                sharing: None,
+                offset: 0,
+            },
+            (
+                Page::Topics {
+                    sharing,
+                    next: Some(offset),
+                    ..
+                },
+                Command::Next,
+            ) => Beside::Topics {
+                sharing: Some(*sharing),
+                offset: *offset,
+            },
+            (Page::Topics { topics, .. }, Command::TopicTargets { index, kind, query })
+                if self.writable =>
+            {
+                Beside::Targets {
+                    subject: chosen(topics, *index)?.clone(),
+                    sharing: None,
+                    listing: Listing::first(*kind, query),
+                }
+            }
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    ..
+                },
+                Command::LinkTargets { kind, query },
+            ) if self.writable => Beside::Targets {
+                subject: Subject::Note {
+                    id: id.clone(),
+                    revision: *revision,
+                },
+                sharing: None,
+                listing: Listing::first(*kind, query),
+            },
+            (Page::Targets { subject, .. }, Command::LinkTargets { kind, query })
+                if self.writable =>
+            {
+                Beside::Targets {
+                    subject: subject.clone(),
+                    sharing: None,
+                    listing: Listing::first(*kind, query),
+                }
+            }
+            (
+                Page::Targets {
+                    subject,
+                    sharing,
+                    next: Some(next),
+                    ..
+                },
+                Command::Next,
+            ) => Beside::Targets {
+                subject: subject.clone(),
+                sharing: *sharing,
+                listing: next.clone(),
+            },
+            (
+                Page::Targets {
+                    subject,
+                    sharing,
+                    targets,
+                    ..
+                },
+                Command::OpenTarget { index },
+            ) => {
+                let Pick::Schedule(schedule) = &chosen(targets, *index)?.pick else {
+                    return Err(Status::Denied);
+                };
+                Beside::Targets {
+                    subject: subject.clone(),
+                    sharing: *sharing,
+                    listing: Listing::Runs {
+                        schedule: schedule.clone(),
+                        after: None,
+                    },
+                }
+            }
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    archived: false,
+                    ..
+                },
+                Command::MemorySpaces,
+            ) if self.writable => Beside::Spaces {
+                id: id.clone(),
+                revision: *revision,
+            },
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The next request on a full notes page, with the text for its review.
     fn notebook_action(
         &self,
         command: MobilePersonalUiaWorkbenchCommand,
@@ -639,6 +1291,7 @@ impl Binding {
                     revision,
                     editable: true,
                     items,
+                    ..
                 },
                 Command::CheckItem { index, done },
             ) if self.writable => {
@@ -676,6 +1329,109 @@ impl Binding {
                 },
                 Command::DeleteNote,
             ) if self.writable => Ok(edit(id, *revision, Edit::Delete {}).preview()),
+            (
+                Page::Targets {
+                    subject, targets, ..
+                },
+                Command::LinkTarget { index, source },
+            ) if self.writable => {
+                let (target, label) = chosen(targets, index)?.target()?;
+                let topic = subject.topic().is_some();
+                let edit = Edit::Link {
+                    target,
+                    source,
+                    topic,
+                };
+                subject.preview(edit, label)
+            }
+            (
+                Page::Targets {
+                    subject: subject @ Subject::Topic { .. },
+                    targets,
+                    ..
+                },
+                Command::UnlinkTarget { index },
+            ) if self.writable => {
+                let (target, label) = chosen(targets, index)?.target()?;
+                let link = LinkRef::Target { target };
+                subject.preview(Edit::Unlink { link, topic: true }, label)
+            }
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    links,
+                    ..
+                },
+                Command::RemoveLink { index },
+            ) if self.writable => {
+                let link = chosen(links, index)?.clone().ok_or(Status::Denied)?;
+                let number = index.saturating_add(1).to_string();
+                ask(
+                    id,
+                    *revision,
+                    Edit::Unlink { link, topic: false },
+                    Some(number),
+                )
+            }
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    relations,
+                    ..
+                },
+                Command::RemoveRelation { index },
+            ) if self.writable => {
+                let Some(LinkTarget::Note { id: other }) = chosen(relations, index)? else {
+                    return Err(Status::Denied);
+                };
+                let link = LinkRef::Target {
+                    target: LinkTarget::Note { id: other.clone() },
+                };
+                ask(
+                    id,
+                    *revision,
+                    Edit::Unlink { link, topic: false },
+                    Some(other.clone()),
+                )
+            }
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    lost: true,
+                    ..
+                },
+                Command::RemoveWithdrawnNote,
+            ) if self.writable => {
+                let link = LinkRef::Withdrawn { link: None };
+                ask(id, *revision, Edit::Unlink { link, topic: false }, None)
+            }
+            (
+                Page::Spaces {
+                    id,
+                    revision,
+                    spaces,
+                },
+                Command::RememberNote { index, fact },
+            ) if self.writable => {
+                let space = chosen(spaces, index)?.clone();
+                ask(id, *revision, Edit::Remember { space, fact }, None)
+            }
+            (
+                Page::FullNote {
+                    id,
+                    revision,
+                    editable: true,
+                    archived: false,
+                    ..
+                },
+                Command::MakeTask { objective },
+            ) if self.writable => ask(id, *revision, Edit::Task { objective }, None),
             (Page::Choice(pending), Command::ChooseSchedules { choice }) if self.writable => {
                 let mut pending = pending.clone();
                 pending.change.schedules = Some(choice.into());
@@ -684,7 +1440,12 @@ impl Binding {
             // New content may affect the schedules differently, so an earlier
             // choice does not carry over.
             (
-                Page::Choice(pending) | Page::Change { pending, .. },
+                Page::Choice(pending)
+                | Page::Change {
+                    pending,
+                    unfinished: false,
+                    ..
+                },
                 Command::EditNote { content },
             ) if self.writable && matches!(pending.change.edit, Edit::Save { .. }) => {
                 let content = content.into();
@@ -696,6 +1457,7 @@ impl Binding {
                     pending,
                     review,
                     review_until,
+                    ..
                 },
                 Command::ApplyChange,
             ) if self.writable => Ok((
@@ -719,7 +1481,19 @@ impl Binding {
                 | Command::SaveRun { .. }
                 | Command::Create { .. }
                 | Command::Save { .. }
-                | Command::Delete,
+                | Command::Delete
+                | Command::Topics
+                | Command::LinkTargets { .. }
+                | Command::TopicTargets { .. }
+                | Command::OpenTarget { .. }
+                | Command::LinkTarget { .. }
+                | Command::UnlinkTarget { .. }
+                | Command::RemoveLink { .. }
+                | Command::RemoveRelation { .. }
+                | Command::RemoveWithdrawnNote
+                | Command::MemorySpaces
+                | Command::RememberNote { .. }
+                | Command::MakeTask { .. },
             ) => Err(Status::Denied),
             _ => Err(Status::RefreshRequired),
         }
@@ -795,7 +1569,19 @@ impl Binding {
                 Command::Create { .. }
                 | Command::Save { .. }
                 | Command::Delete
-                | Command::SaveRun { .. },
+                | Command::SaveRun { .. }
+                | Command::Topics
+                | Command::LinkTargets { .. }
+                | Command::TopicTargets { .. }
+                | Command::OpenTarget { .. }
+                | Command::LinkTarget { .. }
+                | Command::UnlinkTarget { .. }
+                | Command::RemoveLink { .. }
+                | Command::RemoveRelation { .. }
+                | Command::RemoveWithdrawnNote
+                | Command::MemorySpaces
+                | Command::RememberNote { .. }
+                | Command::MakeTask { .. },
             ) => Err(Status::Denied),
             _ => Err(Status::RefreshRequired),
         }
@@ -938,17 +1724,22 @@ impl From<AssistantResearchReport> for MobilePersonalUiaRunReport {
     }
 }
 
-/// The run that this row can still keep as a note.
+/// The result of this run still counts.
 #[cfg(feature = "onion")]
-fn saveable(row: &AssistantRunRow, writable: bool) -> Option<WorkId> {
-    let available = matches!(
+fn measured(row: &AssistantRunRow) -> bool {
+    matches!(
         row.outcome,
         AssistantRunOutcome::Measured {
             evidence: AssistantEvidenceState::Available,
             ..
         }
-    );
-    (writable && available && row.saved_note.is_none()).then(|| row.work.clone())
+    )
+}
+
+/// The run that this row can still keep as a note.
+#[cfg(feature = "onion")]
+fn saveable(row: &AssistantRunRow, writable: bool) -> Option<WorkId> {
+    (writable && measured(row) && row.saved_note.is_none()).then(|| row.work.clone())
 }
 
 #[cfg(feature = "onion")]
@@ -964,6 +1755,37 @@ impl From<(AssistantRunRow, bool)> for MobilePersonalUiaRun {
             can_save,
         }
     }
+}
+
+#[cfg(feature = "onion")]
+fn run_choices(schedule: &str, rows: Vec<AssistantRunRow>) -> Vec<Choice> {
+    rows.into_iter()
+        .filter(measured)
+        .map(|row| Choice {
+            label: schedule.to_owned(),
+            detail: Some(row.completed_at.to_string()),
+            pick: Pick::Target(LinkTarget::Evidence {
+                schedule: schedule.to_owned(),
+                run: row.work,
+            }),
+        })
+        .collect()
+}
+
+/// Neither the open note itself nor a setup receipt is a target.
+#[cfg(feature = "onion")]
+fn note_choices(rows: Vec<AssistantNotebook2Row>, subject: &Subject) -> Vec<Choice> {
+    rows.into_iter()
+        .filter(|row| {
+            !row.id.starts_with("setup-")
+                && !matches!(subject, Subject::Note { id, .. } if *id == row.id)
+        })
+        .map(|row| Choice {
+            label: row.id.clone(),
+            detail: row.title,
+            pick: Pick::Target(LinkTarget::Note { id: row.id }),
+        })
+        .collect()
 }
 
 #[cfg(feature = "onion")]
@@ -1112,6 +1934,7 @@ impl From<AssistantNoteLink> for MobilePersonalUiaNoteLink {
             } else {
                 link.state.into()
             },
+            removable: false,
         }
     }
 }
@@ -1124,6 +1947,7 @@ impl From<AssistantNoteRelation> for MobilePersonalUiaNoteRelation {
             id: row.id,
             incoming: row.incoming,
             state: row.state.into(),
+            removable: false,
         }
     }
 }
@@ -1195,6 +2019,16 @@ struct Proof {
 }
 
 #[cfg(feature = "onion")]
+impl Proof {
+    /// An answer of another read can only shorten the page.
+    fn limit(&mut self, checked_at: jiff::Timestamp, expires_at: jiff::Timestamp) {
+        self.valid_for_millis = self
+            .valid_for_millis
+            .min(super::valid_interval(checked_at, expires_at));
+    }
+}
+
+#[cfg(feature = "onion")]
 impl MobilePersonalUiaVisit {
     async fn reviewed_workbench(
         &self,
@@ -1233,12 +2067,20 @@ impl MobilePersonalUiaVisit {
             ) {
                 return self.related(started, saved).await;
             }
+            if let Some(read) = saved.beside(&command, started)? {
+                return self.choices(started, saved, read).await;
+            }
             if saved.page.full() {
                 let step = saved.notebook_action(command, started)?;
+                let kept = kept(&step);
                 let sharing = Some(saved.sharing);
-                return self
+                let reply = self
                     .notebook(started, saved.grant, sharing, step, Some(saved.valid_until))
                     .await;
+                return match (reply, kept) {
+                    (Err(status), Some(kept)) => self.held(started, &saved, kept, status),
+                    (reply, _) => reply,
+                };
             }
             (
                 saved.grant,
@@ -1545,18 +2387,13 @@ impl MobilePersonalUiaVisit {
     async fn related(
         &self,
         started: Instant,
-        saved: Binding,
+        mut saved: Binding,
     ) -> Result<MobilePersonalUiaWorkbench, Status> {
         let Page::FullNote { id, .. } = &saved.page else {
             return Err(Status::RefreshRequired);
         };
         let id = id.clone();
-        let left = saved
-            .valid_until
-            .checked_duration_since(started)
-            .and_then(|left| u64::try_from(left.as_millis()).ok())
-            .filter(|left| *left > 0)
-            .ok_or(Status::RefreshRequired)?;
+        let mut proof = saved.proof(started)?;
         let request = AssistantNotebook2Request {
             instance: self.reader.expected.clone(),
             definition: self.definition.clone(),
@@ -1566,13 +2403,6 @@ impl MobilePersonalUiaVisit {
             action: NotebookAction::Relations { id: id.clone() },
         };
         request.validate().map_err(|_| Status::Denied)?;
-        let mut proof = Proof {
-            grant: saved.grant,
-            sharing: saved.sharing,
-            writable: saved.writable,
-            expires_at: saved.expires_at,
-            valid_for_millis: left,
-        };
         let (available, rows, removed, more) = match self
             .exchange_notebook2(request, (false, Some(saved.valid_until)))
             .await
@@ -1590,8 +2420,7 @@ impl MobilePersonalUiaVisit {
                 if reply.writable != saved.writable {
                     return Err(Status::RefreshRequired);
                 }
-                proof.valid_for_millis =
-                    left.min(super::valid_interval(reply.checked_at, reply.expires_at));
+                proof.limit(reply.checked_at, reply.expires_at);
                 (true, rows, removed, more)
             }
             // An older host refuses this read as malformed. That says nothing
@@ -1599,14 +2428,432 @@ impl MobilePersonalUiaVisit {
             Err(Status::Unavailable | Status::Unsupported) => (false, Vec::new(), 0, false),
             Err(status) => return Err(status),
         };
+        let own = own_links(&rows);
+        let mut rows = rows
+            .into_iter()
+            .map(MobilePersonalUiaNoteRelation::from)
+            .collect::<Vec<_>>();
+        if let Page::FullNote {
+            editable,
+            relations,
+            lost,
+            ..
+        } = &mut saved.page
+        {
+            for (row, link) in rows.iter_mut().zip(&own) {
+                row.removable = saved.writable && *editable && link.is_some();
+            }
+            *lost = removed == 1;
+            *relations = own;
+        }
         let result = MobilePersonalUiaWorkbenchResult::Related {
             id,
             available,
-            rows: rows.into_iter().map(Into::into).collect(),
+            rows,
             removed,
             more,
         };
         self.publish(started, proof, result, Some(saved.page))
+    }
+
+    /// Show what can be chosen next. The notebook keeps its grant, sharing
+    /// revision and rights, and its page does not last longer. A refusal is
+    /// shown as such and leaves the subject usable.
+    async fn choices(
+        &self,
+        started: Instant,
+        saved: Binding,
+        read: Beside,
+    ) -> Result<MobilePersonalUiaWorkbench, Status> {
+        use MobilePersonalUiaWorkbenchResult as View;
+        let mut proof = saved.proof(started)?;
+        let refused = |status: Status| {
+            matches!(
+                status,
+                Status::Denied | Status::Unsupported | Status::Unavailable
+            )
+        };
+        let (result, page) = match read {
+            Beside::Topics { sharing, offset } => {
+                match self.topic_rows(&saved, sharing, offset).await {
+                    Ok(reply) => {
+                        let AssistantTopicsResult::Topics { rows, next_offset } = reply.result
+                        else {
+                            return Err(Status::Unavailable);
+                        };
+                        proof.limit(reply.checked_at, reply.expires_at);
+                        let shown = rows
+                            .iter()
+                            .map(|row| MobilePersonalUiaNoteTopic {
+                                title: row.title.clone(),
+                                revision: row.revision,
+                                closed: row.state == AssistantTopicState::Closed,
+                            })
+                            .collect();
+                        let topics = rows
+                            .into_iter()
+                            .map(|row| Subject::Topic {
+                                id: row.id,
+                                revision: row.revision,
+                                title: row.title,
+                            })
+                            .collect();
+                        (
+                            View::Topics {
+                                rows: shown,
+                                more: next_offset.is_some(),
+                                available: true,
+                            },
+                            Page::Topics {
+                                sharing: reply.sharing_revision,
+                                topics,
+                                next: next_offset,
+                            },
+                        )
+                    }
+                    Err(status) if refused(status) => (
+                        View::Topics {
+                            rows: Vec::new(),
+                            more: false,
+                            available: false,
+                        },
+                        saved.page,
+                    ),
+                    Err(status) => return Err(status),
+                }
+            }
+            Beside::Targets {
+                subject,
+                sharing,
+                listing,
+            } => {
+                let kind = listing.kind();
+                let topic = subject.topic().map(ToOwned::to_owned);
+                match self.targets(&saved, sharing, listing, &subject).await {
+                    Ok(found) => {
+                        proof.limit(found.checked_at, found.expires_at);
+                        (
+                            View::Targets {
+                                kind,
+                                topic,
+                                rows: found.targets.iter().map(Into::into).collect(),
+                                more: found.next.is_some(),
+                                available: true,
+                            },
+                            Page::Targets {
+                                subject,
+                                sharing: Some(found.sharing),
+                                targets: found.targets,
+                                next: found.next,
+                            },
+                        )
+                    }
+                    Err(status) if refused(status) => (
+                        View::Targets {
+                            kind,
+                            topic,
+                            rows: Vec::new(),
+                            more: false,
+                            available: false,
+                        },
+                        // Another kind can still be chosen for this subject.
+                        Page::Targets {
+                            subject,
+                            sharing: None,
+                            targets: Vec::new(),
+                            next: None,
+                        },
+                    ),
+                    Err(status) => return Err(status),
+                }
+            }
+            Beside::Spaces { id, revision } => {
+                match self
+                    .memory(&saved, None, AssistantMemoryAction::Overview)
+                    .await
+                {
+                    Ok(reply) => {
+                        let AssistantMemoryResult::Overview { sources, .. } = reply.result else {
+                            return Err(Status::Unavailable);
+                        };
+                        proof.limit(reply.checked_at, reply.expires_at);
+                        let spaces = sources
+                            .into_iter()
+                            .filter(|source| source.writable && !source.project)
+                            .map(|source| source.space)
+                            .collect::<Vec<_>>();
+                        (
+                            View::Spaces {
+                                rows: spaces.clone(),
+                                available: true,
+                            },
+                            Page::Spaces {
+                                id,
+                                revision,
+                                spaces,
+                            },
+                        )
+                    }
+                    Err(status) if refused(status) => (
+                        View::Spaces {
+                            rows: Vec::new(),
+                            available: false,
+                        },
+                        saved.page,
+                    ),
+                    Err(status) => return Err(status),
+                }
+            }
+        };
+        self.publish(started, proof, result, Some(page))
+    }
+
+    async fn topic_rows(
+        &self,
+        saved: &Binding,
+        sharing_revision: Option<NonZeroU64>,
+        offset: u16,
+    ) -> Result<AssistantTopicsReply, Status> {
+        let request = AssistantTopicsRequest {
+            instance: self.reader.expected.clone(),
+            definition: self.definition.clone(),
+            config_revision: self.config_revision,
+            grant_revision: saved.grant,
+            sharing_revision,
+            // A closed topic accepts no change.
+            action: AssistantTopicsAction::Page {
+                offset,
+                closed: false,
+            },
+        };
+        request.validate().map_err(|_| Status::Denied)?;
+        self.exchange_topics(request, (false, Some(saved.valid_until)))
+            .await
+    }
+
+    async fn memory(
+        &self,
+        saved: &Binding,
+        sharing_revision: Option<NonZeroU64>,
+        action: AssistantMemoryAction,
+    ) -> Result<AssistantMemoryReply, Status> {
+        let request = AssistantMemoryRequest {
+            instance: self.reader.expected.clone(),
+            definition: self.definition.clone(),
+            config_revision: self.config_revision,
+            grant_revision: saved.grant,
+            sharing_revision,
+            action,
+        };
+        request.validate().map_err(|_| Status::Denied)?;
+        let (reply, _) = self
+            .exchange_memory(request, (false, Some(saved.valid_until)))
+            .await?;
+        Ok(reply)
+    }
+
+    /// Read one page of targets that this device sees in its other views.
+    async fn targets(
+        &self,
+        saved: &Binding,
+        sharing: Option<NonZeroU64>,
+        listing: Listing,
+        subject: &Subject,
+    ) -> Result<Found, Status> {
+        let until = Some(saved.valid_until);
+        match listing {
+            Listing::Notes { query, offset } => {
+                let request = AssistantNotebook2Request {
+                    instance: self.reader.expected.clone(),
+                    definition: self.definition.clone(),
+                    config_revision: self.config_revision,
+                    grant_revision: saved.grant,
+                    // Notes are the notebook itself.
+                    sharing_revision: Some(saved.sharing),
+                    action: NotebookAction::List {
+                        query: query.clone(),
+                        archived: false,
+                        offset,
+                    },
+                };
+                request.validate().map_err(|_| Status::Denied)?;
+                let reply = self.exchange_notebook2(request, (false, until)).await?;
+                let NotebookOutcome::Notes { rows, next_offset } = reply.result else {
+                    return Err(Status::Unavailable);
+                };
+                if reply.writable != saved.writable {
+                    return Err(Status::RefreshRequired);
+                }
+                Ok(Found {
+                    sharing: reply.sharing_revision,
+                    checked_at: reply.checked_at,
+                    expires_at: reply.expires_at,
+                    targets: note_choices(rows, subject),
+                    next: next_offset.map(|offset| Listing::Notes { query, offset }),
+                })
+            }
+            Listing::Facts { query, offset } => {
+                let action = AssistantMemoryAction::Search {
+                    query: query.clone(),
+                    offset,
+                };
+                let reply = self.memory(saved, sharing, action).await?;
+                let AssistantMemoryResult::Records { rows, next_offset } = reply.result else {
+                    return Err(Status::Unavailable);
+                };
+                let targets = rows
+                    .into_iter()
+                    // A fact of a project is only shown here, not kept here.
+                    .filter(|row| !row.project)
+                    .map(|row| Choice {
+                        label: row.fact.clone(),
+                        detail: Some(row.space.clone()),
+                        pick: Pick::Target(LinkTarget::Memory {
+                            space: row.space,
+                            fact: row.fact,
+                        }),
+                    })
+                    .collect();
+                Ok(Found {
+                    sharing: reply.sharing_revision,
+                    checked_at: reply.checked_at,
+                    expires_at: reply.expires_at,
+                    targets,
+                    next: next_offset.map(|offset| Listing::Facts { query, offset }),
+                })
+            }
+            Listing::Goal | Listing::Tasks { .. } => {
+                let (goals, offset) = match listing {
+                    Listing::Tasks { offset } => (false, offset),
+                    _ => (true, 0),
+                };
+                let request = AssistantPlanningRequest {
+                    instance: self.reader.expected.clone(),
+                    definition: self.definition.clone(),
+                    config_revision: self.config_revision,
+                    grant_revision: saved.grant,
+                    sharing_revision: sharing,
+                    action: AssistantPlanningAction::Inspect { offset },
+                };
+                request.validate().map_err(|_| Status::Denied)?;
+                let reply = self.exchange_planning(request, (false, until)).await?;
+                let AssistantPlanningResult::View {
+                    goal,
+                    tasks,
+                    next_offset,
+                    ..
+                } = reply.result
+                else {
+                    return Err(Status::Unavailable);
+                };
+                let plain = |label, target| Choice {
+                    label,
+                    detail: None,
+                    pick: Pick::Target(target),
+                };
+                let (targets, next) = if goals {
+                    let goal = goal
+                        .into_iter()
+                        .map(|row| plain(row.statement, LinkTarget::Goal { id: row.id }))
+                        .collect();
+                    (goal, None)
+                } else {
+                    let tasks = tasks
+                        .into_iter()
+                        .map(|row| plain(row.objective, LinkTarget::Task { id: row.id }))
+                        .collect();
+                    (tasks, next_offset.map(|offset| Listing::Tasks { offset }))
+                };
+                Ok(Found {
+                    sharing: reply.sharing_revision,
+                    checked_at: reply.checked_at,
+                    expires_at: reply.expires_at,
+                    targets,
+                    next,
+                })
+            }
+            Listing::Schedules { offset } => {
+                let action = RunsAction::Page { offset };
+                let reply = self.runs_step(saved.grant, sharing, action, until).await?;
+                let RunsOutcome::Schedules { rows, next_offset } = reply.result else {
+                    return Err(Status::Unavailable);
+                };
+                let targets = rows
+                    .into_iter()
+                    .filter(|row| row.runs > 0)
+                    .map(|row| Choice {
+                        label: row.id.clone(),
+                        detail: None,
+                        pick: Pick::Schedule(row.id),
+                    })
+                    .collect();
+                Ok(Found {
+                    sharing: reply.sharing_revision,
+                    checked_at: reply.checked_at,
+                    expires_at: reply.expires_at,
+                    targets,
+                    next: next_offset.map(|offset| Listing::Schedules { offset }),
+                })
+            }
+            Listing::Runs { schedule, after } => {
+                let action = RunsAction::Runs { schedule, after };
+                let reply = self.runs_step(saved.grant, sharing, action, until).await?;
+                let RunsOutcome::Runs {
+                    schedule,
+                    rows,
+                    next,
+                } = reply.result
+                else {
+                    return Err(Status::Unavailable);
+                };
+                Ok(Found {
+                    sharing: reply.sharing_revision,
+                    checked_at: reply.checked_at,
+                    expires_at: reply.expires_at,
+                    targets: run_choices(&schedule, rows),
+                    next: next.map(|after| Listing::Runs {
+                        schedule,
+                        after: Some(after),
+                    }),
+                })
+            }
+        }
+    }
+
+    /// A failed link, fact or task edit says what its failure means. After an
+    /// uncertain confirmation the identical one stays possible until the same
+    /// deadline, and nothing else does.
+    fn held(
+        &self,
+        started: Instant,
+        saved: &Binding,
+        (pending, confirmed): Kept,
+        status: Status,
+    ) -> Result<MobilePersonalUiaWorkbench, Status> {
+        // A repeat that never left the phone does not settle the first try.
+        let status = match (&saved.page, status) {
+            (
+                Page::Change {
+                    unfinished: true, ..
+                },
+                Status::Unavailable | Status::Unsupported | Status::RefreshRequired,
+            ) => Status::Unconfirmed,
+            (_, status) => status,
+        };
+        let reason = hold(&pending.change.edit, confirmed.is_some(), status)?;
+        let result = MobilePersonalUiaWorkbenchResult::ChangeHeld {
+            id: pending.change.id.clone(),
+            revision: pending.change.expected,
+            change: pending.view()?,
+            reason,
+        };
+        let page = confirmed.map(|(review, review_until)| Page::Change {
+            pending,
+            review,
+            review_until,
+            unfinished: true,
+        });
+        self.publish(started, saved.proof(started)?, result, page)
     }
 
     fn project_notebook(
@@ -1654,10 +2901,24 @@ impl MobilePersonalUiaVisit {
                 },
                 NotebookAction::Get { .. },
             ) => {
+                let refs = removals(&links);
+                let removable = proof.writable && note.editable;
+                let links = links
+                    .into_iter()
+                    .zip(&refs)
+                    .map(|(link, known)| MobilePersonalUiaNoteLink {
+                        removable: removable && known.is_some(),
+                        ..link.into()
+                    })
+                    .collect();
                 let page = Page::FullNote {
                     id: note.id.clone(),
                     revision: note.revision,
                     editable: note.editable,
+                    archived: note.archived,
+                    links: refs,
+                    relations: Vec::new(),
+                    lost: false,
                     items: content
                         .checklist
                         .iter()
@@ -1669,7 +2930,7 @@ impl MobilePersonalUiaVisit {
                         note: (*note).into(),
                         content: content.into(),
                         schedules: schedules.into_iter().map(Into::into).collect(),
-                        links: links.into_iter().map(Into::into).collect(),
+                        links,
                     },
                     Some(page),
                 )
@@ -1698,6 +2959,7 @@ impl MobilePersonalUiaVisit {
                         pending,
                         review,
                         review_until,
+                        unfinished: false,
                     }),
                 )
             }
@@ -1753,6 +3015,21 @@ impl MobilePersonalUiaVisit {
             ),
             (
                 NotebookOutcome::Protected { id },
+                NotebookAction::Preview { change } | NotebookAction::Apply { change, .. },
+            ) if linking(&change.edit) => {
+                let pending = Pending { change, item };
+                (
+                    View::ChangeHeld {
+                        id,
+                        revision: pending.change.expected,
+                        change: pending.view()?,
+                        reason: MobilePersonalUiaNoteHold::Protected,
+                    },
+                    None,
+                )
+            }
+            (
+                NotebookOutcome::Protected { id },
                 NotebookAction::Preview { .. } | NotebookAction::Apply { .. },
             ) => (View::Protected { id }, None),
             _ => return Err(Status::Unavailable),
@@ -1770,13 +3047,20 @@ impl MobilePersonalUiaVisit {
         use MobilePersonalUiaWorkbenchResult as View;
         let valid_until = started + Duration::from_millis(proof.valid_for_millis);
         if Instant::now() >= valid_until {
-            return Err(
-                if matches!(result, View::Saved { .. } | View::RunSaved { .. }) {
-                    Status::Unconfirmed
-                } else {
-                    Status::RefreshRequired
-                },
+            let uncertain = matches!(
+                result,
+                View::Saved { .. }
+                    | View::RunSaved { .. }
+                    | View::ChangeHeld {
+                        reason: MobilePersonalUiaNoteHold::Unfinished,
+                        ..
+                    }
             );
+            return Err(if uncertain {
+                Status::Unconfirmed
+            } else {
+                Status::RefreshRequired
+            });
         }
         let review = page.map(|page| {
             Arc::new(MobilePersonalUiaWorkbenchReview {
@@ -1972,7 +3256,97 @@ mod tests {
             id: "trip".into(),
             revision: 17,
             editable,
+            archived: false,
             items: vec!["passport".into(), "ticket".into()],
+            links: vec![
+                Some(LinkRef::Row {
+                    link: AssistantNoteLinkKind::Job,
+                    target: HANDLE.into(),
+                }),
+                None,
+            ],
+            relations: vec![Some(LinkTarget::Note { id: "hotel".into() }), None],
+            lost: true,
+        }
+    }
+
+    const HANDLE: &str = "00aa11bb22cc33dd";
+
+    fn choice(label: &str, detail: Option<&str>, target: LinkTarget) -> Choice {
+        Choice {
+            label: label.into(),
+            detail: detail.map(Into::into),
+            pick: Pick::Target(target),
+        }
+    }
+
+    fn topic() -> Subject {
+        Subject::Topic {
+            id: "fares".into(),
+            revision: 5,
+            title: "Train fares".into(),
+        }
+    }
+
+    fn note() -> Subject {
+        Subject::Note {
+            id: "trip".into(),
+            revision: 17,
+        }
+    }
+
+    fn listed(subject: Subject) -> Page {
+        let fact = LinkTarget::Memory {
+            space: "private".into(),
+            fact: "seat".into(),
+        };
+        Page::Targets {
+            subject,
+            sharing: NonZeroU64::new(9),
+            targets: vec![
+                choice("seat", Some("private"), fact),
+                choice(
+                    "Arrive on time",
+                    None,
+                    LinkTarget::Goal { id: HANDLE.into() },
+                ),
+                Choice {
+                    label: "watch".into(),
+                    detail: None,
+                    pick: Pick::Schedule("watch".into()),
+                },
+            ],
+            next: Some(Listing::Facts {
+                query: "se".into(),
+                offset: 16,
+            }),
+        }
+    }
+
+    fn spaces() -> Page {
+        Page::Spaces {
+            id: "trip".into(),
+            revision: 17,
+            spaces: vec!["private".into(), "travel".into()],
+        }
+    }
+
+    fn asked(edit: Edit, item: Option<&str>) -> Pending {
+        Pending {
+            change: AssistantNotebook2Change {
+                id: "trip".into(),
+                expected: 17,
+                edit,
+                schedules: None,
+            },
+            item: item.map(Into::into),
+        }
+    }
+
+    fn remember(fact: &str) -> Edit {
+        Edit::Remember {
+            space: "private".into(),
+            fact: fact.into(),
         }
     }
 
@@ -1981,6 +3355,7 @@ mod tests {
             pending,
             review: "cd".repeat(32),
             review_until: jiff::Timestamp::UNIX_EPOCH,
+            unfinished: false,
         }
     }
 
@@ -2131,6 +3506,30 @@ mod tests {
                 choice: MobilePersonalUiaNoteScheduleChoice::Cancel,
             },
             Command::ApplyChange,
+            Command::LinkTargets {
+                kind: MobilePersonalUiaNoteTargetKind::Note,
+                query: String::new(),
+            },
+            Command::TopicTargets {
+                index: 0,
+                kind: MobilePersonalUiaNoteTargetKind::Note,
+                query: String::new(),
+            },
+            Command::OpenTarget { index: 0 },
+            Command::LinkTarget {
+                index: 0,
+                source: false,
+            },
+            Command::UnlinkTarget { index: 0 },
+            Command::RemoveLink { index: 0 },
+            Command::RemoveRelation { index: 0 },
+            Command::RemoveWithdrawnNote,
+            Command::MemorySpaces,
+            Command::RememberNote {
+                index: 0,
+                fact: "seat".into(),
+            },
+            Command::MakeTask { objective: None },
         ]
     }
 
@@ -2190,6 +3589,7 @@ mod tests {
         for (editable, writable) in [(false, true), (true, false)] {
             let locked = review(opened(editable), writable);
             for command in full_edits() {
+                assert!(matches!(locked.beside(&command, now), Ok(None)));
                 assert!(matches!(
                     locked.notebook_action(command, now),
                     Err(Status::Denied)
@@ -2204,6 +3604,8 @@ mod tests {
         for page in [
             listing(),
             opened(true),
+            listed(note()),
+            spaces(),
             Page::Choice(save(17, None)),
             proposed(save(17, None)),
         ] {
@@ -2244,6 +3646,7 @@ mod tests {
             assert!(!page.full());
             let first = review(page, true);
             for command in full_edits() {
+                assert!(matches!(first.beside(&command, now), Ok(None)));
                 assert!(first.action(command, now).is_err());
             }
         }
@@ -2375,5 +3778,484 @@ mod tests {
         assert!(matches!(check.view(), Err(Status::Unavailable)));
         check.item = Some("ticket".into());
         assert!(matches!(check.view(), Ok(View::Check { item, done: true }) if item == "ticket"));
+    }
+
+    #[test]
+    fn a_link_names_only_a_listed_target() {
+        let now = Instant::now();
+        let link = |index, source| Command::LinkTarget { index, source };
+        let page = review(listed(note()), true);
+        assert!(matches!(
+            page.notebook_action(link(0, true), now),
+            Ok((NotebookAction::Preview { change }, Some(label)))
+                if label == "seat · private" && change.id == "trip" && change.expected == 17
+                    && change.schedules.is_none()
+                    && matches!(&change.edit, Edit::Link {
+                        target: LinkTarget::Memory { space, fact },
+                        source: true,
+                        topic: false,
+                    } if space == "private" && fact == "seat")
+        ));
+        // A goal is no source of a text, and a schedule is no target.
+        assert!(matches!(
+            page.notebook_action(link(1, true), now),
+            Err(Status::Denied)
+        ));
+        assert!(page.notebook_action(link(1, false), now).is_ok());
+        assert!(matches!(
+            page.notebook_action(link(2, false), now),
+            Err(Status::Denied)
+        ));
+        assert!(matches!(
+            page.notebook_action(link(3, false), now),
+            Err(Status::RefreshRequired)
+        ));
+        assert!(matches!(
+            page.notebook_action(Command::UnlinkTarget { index: 0 }, now),
+            Err(Status::Denied)
+        ));
+        assert!(matches!(
+            review(listed(note()), false).notebook_action(link(0, false), now),
+            Err(Status::Denied)
+        ));
+    }
+
+    #[test]
+    fn a_topic_change_names_the_topic_and_never_a_source_or_schedules() {
+        let now = Instant::now();
+        let page = review(listed(topic()), true);
+        assert!(matches!(
+            page.notebook_action(Command::LinkTarget { index: 0, source: false }, now),
+            Ok((NotebookAction::Preview { change }, Some(_)))
+                if change.id == "fares" && change.expected == 5 && change.schedules.is_none()
+                    && matches!(change.edit, Edit::Link { source: false, topic: true, .. })
+        ));
+        assert!(matches!(
+            page.notebook_action(
+                Command::LinkTarget {
+                    index: 0,
+                    source: true
+                },
+                now
+            ),
+            Err(Status::Denied)
+        ));
+        assert!(matches!(
+            page.notebook_action(Command::UnlinkTarget { index: 1 }, now),
+            Ok((NotebookAction::Preview { change }, Some(label)))
+                if label == "Arrive on time" && change.id == "fares"
+                    && matches!(&change.edit, Edit::Unlink {
+                        link: LinkRef::Target { target: LinkTarget::Goal { id } },
+                        topic: true,
+                    } if id == HANDLE)
+        ));
+    }
+
+    #[test]
+    fn a_read_of_targets_starts_without_a_sharing_revision_and_keeps_its_own() {
+        let now = Instant::now();
+        let targets = || Command::LinkTargets {
+            kind: MobilePersonalUiaNoteTargetKind::Task,
+            query: String::new(),
+        };
+        for page in [opened(true), listed(note()), listed(topic())] {
+            let is_topic = matches!(
+                page,
+                Page::Targets {
+                    subject: Subject::Topic { .. },
+                    ..
+                }
+            );
+            assert!(matches!(
+                review(page, true).beside(&targets(), now),
+                Ok(Some(Beside::Targets {
+                    subject,
+                    sharing: None,
+                    listing: Listing::Tasks { offset: 0 },
+                })) if subject.topic().is_some() == is_topic
+            ));
+        }
+        let page = review(listed(note()), true);
+        assert!(matches!(
+            page.beside(&Command::Next, now),
+            Ok(Some(Beside::Targets {
+                sharing: Some(sharing),
+                listing: Listing::Facts { query, offset: 16 },
+                ..
+            })) if sharing.get() == 9 && query == "se"
+        ));
+        assert!(matches!(
+            page.beside(&Command::OpenTarget { index: 2 }, now),
+            Ok(Some(Beside::Targets {
+                sharing: Some(_),
+                listing: Listing::Runs { schedule, after: None },
+                ..
+            })) if schedule == "watch"
+        ));
+        assert!(matches!(
+            page.beside(&Command::OpenTarget { index: 0 }, now),
+            Err(Status::Denied)
+        ));
+        assert!(matches!(
+            page.beside(&targets(), page.valid_until),
+            Err(Status::RefreshRequired)
+        ));
+        let topics = review(
+            Page::Topics {
+                sharing: NonZeroU64::MIN,
+                topics: vec![topic()],
+                next: None,
+            },
+            true,
+        );
+        let pick = |index| Command::TopicTargets {
+            index,
+            kind: MobilePersonalUiaNoteTargetKind::Run,
+            query: String::new(),
+        };
+        assert!(matches!(
+            topics.beside(&pick(0), now),
+            Ok(Some(Beside::Targets {
+                subject: Subject::Topic { id, revision: 5, .. },
+                sharing: None,
+                listing: Listing::Schedules { offset: 0 },
+            })) if id == "fares"
+        ));
+        assert!(matches!(
+            topics.beside(&pick(1), now),
+            Err(Status::RefreshRequired)
+        ));
+        assert!(matches!(
+            review(listing(), true).beside(&Command::Topics, now),
+            Ok(Some(Beside::Topics {
+                sharing: None,
+                offset: 0
+            }))
+        ));
+        assert!(matches!(
+            review(listing(), false).beside(&Command::Topics, now),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn a_link_is_removable_only_if_the_list_proves_that_it_is_the_only_match() {
+        use AssistantNoteLinkKind as Kind;
+        let link = |kind, target: Option<&str>| AssistantNoteLink {
+            kind,
+            target: target.map(Into::into),
+            revision: None,
+            current_revision: None,
+            state: match target {
+                Some(_) => AssistantNoteLinkState::Current,
+                None => AssistantNoteLinkState::Withdrawn,
+            },
+        };
+        let found = removals(&[
+            link(Kind::Job, Some(HANDLE)),
+            link(Kind::Memory, None),
+            link(Kind::Task, None),
+            link(Kind::Memory, None),
+        ]);
+        assert!(
+            matches!(&found[0], Some(LinkRef::Row { link: Kind::Job, target }) if target == HANDLE)
+        );
+        assert!(found[1].is_none() && found[3].is_none());
+        assert!(matches!(
+            found[2],
+            Some(LinkRef::Withdrawn {
+                link: Some(Kind::Task)
+            })
+        ));
+
+        let relation = |kind, incoming| AssistantNoteRelation {
+            kind,
+            id: "hotel".into(),
+            incoming,
+            state: AssistantNoteLinkState::Current,
+        };
+        let own = own_links(&[
+            relation(AssistantNoteRelationKind::Note, false),
+            relation(AssistantNoteRelationKind::Note, true),
+            relation(AssistantNoteRelationKind::Topic, true),
+        ]);
+        assert!(matches!(&own[0], Some(LinkTarget::Note { id }) if id == "hotel"));
+        assert!(own[1].is_none() && own[2].is_none());
+    }
+
+    #[test]
+    fn a_shown_link_is_removed_by_its_position() {
+        let now = Instant::now();
+        let page = review(opened(true), true);
+        assert!(matches!(
+            page.notebook_action(Command::RemoveLink { index: 0 }, now),
+            Ok((NotebookAction::Preview { change }, Some(number)))
+                if number == "1" && change.expected == 17
+                    && matches!(&change.edit, Edit::Unlink {
+                        link: LinkRef::Row { target, .. },
+                        topic: false,
+                    } if target == HANDLE)
+        ));
+        assert!(matches!(
+            page.notebook_action(Command::RemoveRelation { index: 0 }, now),
+            Ok((NotebookAction::Preview { change }, Some(label)))
+                if label == "hotel" && matches!(&change.edit, Edit::Unlink {
+                    link: LinkRef::Target { target: LinkTarget::Note { id } },
+                    topic: false,
+                } if id == "hotel")
+        ));
+        assert!(matches!(
+            page.notebook_action(Command::RemoveWithdrawnNote, now),
+            Ok((NotebookAction::Preview { change }, None))
+                if change.edit == (Edit::Unlink {
+                    link: LinkRef::Withdrawn { link: None },
+                    topic: false,
+                })
+        ));
+        for command in [
+            Command::RemoveLink { index: 1 },
+            Command::RemoveRelation { index: 1 },
+        ] {
+            assert!(matches!(
+                page.notebook_action(command, now),
+                Err(Status::Denied)
+            ));
+        }
+        let mut kept = opened(true);
+        if let Page::FullNote { lost, .. } = &mut kept {
+            *lost = false;
+        }
+        assert!(matches!(
+            review(kept, true).notebook_action(Command::RemoveWithdrawnNote, now),
+            Err(Status::Denied)
+        ));
+    }
+
+    #[test]
+    fn an_archived_note_becomes_neither_a_fact_nor_a_task() {
+        let now = Instant::now();
+        let task = |objective: Option<&str>| Command::MakeTask {
+            objective: objective.map(Into::into),
+        };
+        let page = review(opened(true), true);
+        assert!(matches!(
+            page.beside(&Command::MemorySpaces, now),
+            Ok(Some(Beside::Spaces { id, revision: 17 })) if id == "trip"
+        ));
+        assert!(matches!(
+            page.notebook_action(task(Some("Book the train")), now),
+            Ok((NotebookAction::Preview { change }, None)) if change.expected == 17
+                && matches!(&change.edit, Edit::Task { objective: Some(text) }
+                    if text == "Book the train")
+        ));
+        assert!(page.notebook_action(task(None), now).is_ok());
+        for bad in ["", "two\nlines", &"a".repeat(513)] {
+            assert!(matches!(
+                page.notebook_action(task(Some(bad)), now),
+                Err(Status::Denied)
+            ));
+        }
+        let mut old = opened(true);
+        if let Page::FullNote { archived, .. } = &mut old {
+            *archived = true;
+        }
+        let old = review(old, true);
+        assert!(matches!(old.beside(&Command::MemorySpaces, now), Ok(None)));
+        for command in [Command::MemorySpaces, task(None)] {
+            assert!(matches!(
+                old.notebook_action(command, now),
+                Err(Status::Denied)
+            ));
+        }
+
+        let save = |index, fact: &str| Command::RememberNote {
+            index,
+            fact: fact.into(),
+        };
+        let page = review(spaces(), true);
+        assert!(matches!(
+            page.notebook_action(save(1, "seat-2"), now),
+            Ok((NotebookAction::Preview { change }, None))
+                if matches!(&change.edit, Edit::Remember { space, fact }
+                    if space == "travel" && fact == "seat-2")
+        ));
+        for bad in ["", "-seat", "Seat", "two words", &"a".repeat(61)] {
+            assert!(matches!(
+                page.notebook_action(save(0, bad), now),
+                Err(Status::Denied)
+            ));
+        }
+        assert!(matches!(
+            page.notebook_action(save(2, "seat"), now),
+            Err(Status::RefreshRequired)
+        ));
+    }
+
+    #[test]
+    fn a_failed_confirmation_of_a_fact_or_task_is_never_a_refusal() {
+        use MobilePersonalUiaNoteHold as Hold;
+        let task = Edit::Task { objective: None };
+        let unlink = Edit::Unlink {
+            link: LinkRef::Withdrawn { link: None },
+            topic: false,
+        };
+        for edit in [&remember("seat"), &task, &unlink] {
+            for status in [Status::Unavailable, Status::Unsupported, Status::Denied] {
+                assert_eq!(hold(edit, false, status), Ok(Hold::Unavailable));
+            }
+            assert_eq!(hold(edit, false, Status::Busy), Err(Status::Busy));
+            assert_eq!(hold(edit, true, Status::Revoked), Err(Status::Unconfirmed));
+        }
+        for status in [Status::Unconfirmed, Status::Denied, Status::Busy] {
+            assert_eq!(hold(&remember("seat"), true, status), Ok(Hold::Unfinished));
+            assert_eq!(hold(&task, true, status), Ok(Hold::Unfinished));
+            assert_eq!(hold(&unlink, true, status), Err(Status::Unconfirmed));
+            // The older edits keep their answers.
+            for applying in [false, true] {
+                assert_eq!(
+                    hold(&Edit::Pin { pinned: true }, applying, status),
+                    Err(status)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unfinished_fact_accepts_only_the_identical_confirmation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = Instant::now();
+        let first = review(proposed(asked(remember("seat"), None)), true)
+            .notebook_action(Command::ApplyChange, now)
+            .map_err(|_| "apply")?;
+        let (pending, confirmed) = kept(&first).ok_or("kept")?;
+        let (token, review_until) = confirmed.ok_or("confirmed")?;
+        let page = review(
+            Page::Change {
+                pending,
+                review: token,
+                review_until,
+                unfinished: true,
+            },
+            true,
+        );
+        let again = page
+            .notebook_action(Command::ApplyChange, now)
+            .map_err(|_| "again")?;
+        assert!(again == first);
+        for command in full_edits() {
+            if !matches!(command, Command::ApplyChange) {
+                assert!(matches!(page.beside(&command, now), Ok(None)));
+                assert!(matches!(
+                    page.notebook_action(command, now),
+                    Err(Status::Denied)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_review_of_a_link_shows_names_and_never_a_handle() {
+        use MobilePersonalUiaNoteChange as View;
+        use MobilePersonalUiaNoteTargetKind as Kind;
+        let goal = || LinkTarget::Goal { id: HANDLE.into() };
+        let link = Edit::Link {
+            target: goal(),
+            source: false,
+            topic: false,
+        };
+        assert!(asked(link.clone(), None).view().is_err());
+        assert!(matches!(
+            asked(link, Some("Arrive on time")).view(),
+            Ok(View::Link { kind: Kind::Goal, label, source: false, topic: false })
+                if label == "Arrive on time"
+        ));
+        let unlink = |link| Edit::Unlink { link, topic: false };
+        assert!(matches!(
+            asked(unlink(LinkRef::Target { target: goal() }), Some("Arrive on time")).view(),
+            Ok(View::Unlink { kind: Some(Kind::Goal), label: Some(label), listed: false, .. })
+                if label == "Arrive on time"
+        ));
+        let row = |link| LinkRef::Row {
+            link,
+            target: HANDLE.into(),
+        };
+        assert!(
+            asked(unlink(row(AssistantNoteLinkKind::Job)), None)
+                .view()
+                .is_err()
+        );
+        assert!(matches!(
+            asked(unlink(row(AssistantNoteLinkKind::Job)), Some("1")).view(),
+            Ok(View::Unlink { kind: None, label: Some(number), listed: true, .. })
+                if number == "1"
+        ));
+        assert!(matches!(
+            asked(unlink(row(AssistantNoteLinkKind::Evidence)), Some("2")).view(),
+            Ok(View::Unlink {
+                kind: Some(Kind::Run),
+                listed: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            asked(unlink(LinkRef::Withdrawn { link: None }), None).view(),
+            Ok(View::Unlink {
+                kind: Some(Kind::Note),
+                label: None,
+                listed: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            asked(remember("seat"), None).view(),
+            Ok(View::Remember { space, fact }) if space == "private" && fact == "seat"
+        ));
+        assert!(matches!(
+            asked(Edit::Task { objective: None }, None).view(),
+            Ok(View::Task { objective: None })
+        ));
+    }
+
+    #[test]
+    fn only_a_counting_run_can_be_a_target() -> Result<(), Box<dyn std::error::Error>> {
+        let row = |work: &str, evidence| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(AssistantRunRow {
+                work: WorkId::try_from_str(work)?,
+                due_at: jiff::Timestamp::UNIX_EPOCH,
+                completed_at: jiff::Timestamp::UNIX_EPOCH,
+                outcome: match evidence {
+                    Some(evidence) => AssistantRunOutcome::Measured {
+                        url: "https://example.org/news".into(),
+                        observed_at: jiff::Timestamp::UNIX_EPOCH,
+                        change: AssistantRunChange::Baseline,
+                        compared_with: None,
+                        digest: harw_types::ContentDigest::of(b"page"),
+                        evidence,
+                        excerpt: None,
+                    },
+                    None => AssistantRunOutcome::Unavailable {
+                        gap: AssistantRunGap::Timeout,
+                    },
+                },
+                report: None,
+                saved_note: Some("run-1".into()),
+            })
+        };
+        let choices = run_choices(
+            "watch",
+            vec![
+                row("work:3", Some(AssistantEvidenceState::Available))?,
+                row("work:2", Some(AssistantEvidenceState::Withdrawn))?,
+                row("work:1", None)?,
+            ],
+        );
+        assert_eq!(choices.len(), 1);
+        assert!(matches!(
+            choices[0].target(),
+            Ok((LinkTarget::Evidence { schedule, run }, label))
+                if schedule == "watch" && run.as_str() == "work:3" && label.starts_with("watch · ")
+        ));
+        Ok(())
     }
 }

@@ -21,4 +21,15 @@
     <string name="uia_schedule_fetch">Charger les calendriers</string>
     <string name="uia_schedule_empty">Aucun calendrier partagé.</string>
     <string name="uia_schedule_read_only">Les calendriers sont en lecture seule. Les heures sont affichées dans le fuseau de cet appareil.</string>
+    <string name="uia_schedule_run_now">Exécuter maintenant</string>
+    <string name="uia_schedule_run_confirm">Exécuter %1$s une fois de plus maintenant, version %2$s</string>
+    <string name="uia_schedule_run_counts">Cette exécution compte parmi les exécutions approuvées.</string>
+    <string name="uia_schedule_run_regular">L’échéance habituelle est conservée : %1$s</string>
+    <string name="uia_schedule_run_websites">Elle utilise les sites que vous avez approuvés et demande avant d’en utiliser un nouveau.</string>
+    <string name="uia_schedule_run_website">Vous pouvez tout de même décider pour un site en attente.</string>
+    <string name="uia_schedule_run_open">Une exécution est demandée ou en cours. Elle compte parmi les exécutions approuvées, et l’échéance habituelle est conservée.</string>
+    <string name="uia_schedule_run_unavailable">%1$s ne peut pas être exécuté maintenant. Le serveur ne propose pas d’exécution supplémentaire ou il manque un droit à cet appareil. Rien n’a été modifié.</string>
+    <string name="uia_schedule_run_protected">Le serveur a refusé l’exécution supplémentaire de %1$s sans indiquer de raison.</string>
+    <string name="uia_schedule_run_unconfirmed">L’exécution supplémentaire de %1$s est incertaine. Elle est peut-être déjà demandée. Renvoyer la même demande ne lance jamais une deuxième exécution.</string>
+    <string name="uia_schedule_run_again">Renvoyer la même demande</string>
 </resources>

@@ -2,6 +2,8 @@ package dev.harw.mobile
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -9,6 +11,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -28,6 +31,9 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileEvidenceState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNote
+import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteChange as NoteChange
+import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteHold as Hold
+import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteTargetKind as TargetKind
 import uniffi.harw_mobile_ffi.MobilePersonalUiaRun
 import uniffi.harw_mobile_ffi.MobilePersonalUiaRunChange as RunChange
 import uniffi.harw_mobile_ffi.MobilePersonalUiaRunGap as RunGap
@@ -214,10 +220,223 @@ private fun RunHistory(result: Outcome.Runs, writable: Boolean, enabled: Boolean
     }
 }
 
+private fun TargetKind.noteTargetLabel() = when (this) {
+    TargetKind.NOTE -> R.string.uia_note_link_kind_note
+    TargetKind.MEMORY -> R.string.uia_note_link_memory
+    TargetKind.GOAL -> R.string.uia_note_link_goal
+    TargetKind.TASK -> R.string.uia_note_link_task
+    TargetKind.RUN -> R.string.uia_note_link_evidence
+}
+
+/** Only these can be named as the source of a text. */
+private fun TargetKind.canBeSource() = when (this) {
+    TargetKind.NOTE, TargetKind.MEMORY, TargetKind.RUN -> true
+    TargetKind.GOAL, TargetKind.TASK -> false
+}
+
+/** Leads to a list of what this device sees. No name of a target is typed. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun NoteTargetSearch(enabled: Boolean, onSearch: (TargetKind, String) -> Unit) {
+    var kind by remember { mutableStateOf(TargetKind.NOTE) }
+    var query by remember { mutableStateOf("") }
+    val searches = kind == TargetKind.NOTE || kind == TargetKind.MEMORY
+    val valid = validNoteText(query, query = true)
+    Text(stringResource(R.string.uia_note_link_choose))
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (choice in TargetKind.entries) FilterChip(
+            selected = kind == choice, onClick = { kind = choice },
+            label = { Text(stringResource(choice.noteTargetLabel())) },
+        )
+    }
+    if (searches) {
+        OutlinedTextField(
+            value = query, onValueChange = { query = it }, singleLine = true, isError = !valid,
+            label = { Text(stringResource(R.string.uia_note_link_search)) }, modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+        )
+        if (!valid) Text(stringResource(R.string.uia_notes_search_rule))
+    }
+    OutlinedButton(
+        enabled = enabled && (!searches || valid), onClick = { onSearch(kind, if (searches) query else "") },
+    ) { Text(stringResource(R.string.uia_note_link_show)) }
+}
+
+@Composable
+internal fun NoteTopics(result: Outcome.Topics, enabled: Boolean, onCommand: (Command) -> Unit) {
+    var chosen by remember(result) { mutableStateOf<Int?>(null) }
+    Text(stringResource(R.string.uia_note_link_topics), style = MaterialTheme.typography.titleMedium)
+    if (!result.available) {
+        Text(stringResource(R.string.uia_note_link_topics_unavailable))
+        return
+    }
+    if (result.rows.isEmpty()) Text(stringResource(R.string.uia_note_link_topics_empty))
+    result.rows.forEachIndexed { index, row ->
+        HorizontalDivider()
+        Text(stringResource(R.string.uia_notes_revision, row.title, row.revision.toString()),
+            style = MaterialTheme.typography.titleSmall)
+        if (row.closed) Text(stringResource(R.string.uia_note_link_topic_closed))
+        else if (chosen == index) NoteTargetSearch(enabled) { kind, query ->
+            onCommand(Command.TopicTargets(index.toUInt(), kind, query))
+        } else TextButton(enabled = enabled, onClick = { chosen = index }) {
+            Text(stringResource(R.string.uia_note_link_topic_change))
+        }
+    }
+    if (result.more) OutlinedButton(enabled = enabled, onClick = { onCommand(Command.Next) }) {
+        Text(stringResource(R.string.uia_notes_next_page))
+    }
+}
+
+/** Every button only asks for a review of the change. */
+@Composable
+internal fun NoteTargets(result: Outcome.Targets, note: String?, enabled: Boolean, onCommand: (Command) -> Unit) {
+    var source by remember(result) { mutableStateOf(false) }
+    val topic = result.topic
+    if (topic != null) {
+        Text(stringResource(R.string.uia_note_link_topic, topic), style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.uia_note_link_topic_rule))
+    } else if (note != null) {
+        Text(stringResource(R.string.uia_note_link_note, note), style = MaterialTheme.typography.titleMedium)
+    }
+    Text(stringResource(result.kind.noteTargetLabel()), style = MaterialTheme.typography.titleSmall)
+    if (!result.available) Text(stringResource(R.string.uia_note_link_targets_unavailable))
+    else if (result.rows.isEmpty()) Text(stringResource(R.string.uia_note_link_targets_empty))
+    if (topic == null && result.kind.canBeSource() && result.rows.any { !it.opens }) Row(
+        Modifier.fillMaxWidth().toggleable(source, role = Role.Checkbox) { source = it },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = source, onCheckedChange = null)
+        Text(stringResource(R.string.uia_note_link_source), Modifier.weight(1f))
+    }
+    result.rows.forEachIndexed { index, row ->
+        HorizontalDivider()
+        Text(row.label, style = MaterialTheme.typography.titleSmall)
+        row.detail?.let { Text(if (result.kind == TargetKind.RUN) personalUiaTimestamp(it) else it) }
+        if (row.opens) {
+            TextButton(enabled = enabled, onClick = { onCommand(Command.OpenTarget(index.toUInt())) }) {
+                Text(stringResource(R.string.uia_note_link_runs))
+            }
+        } else {
+            TextButton(enabled = enabled, onClick = { onCommand(Command.LinkTarget(index.toUInt(), source)) }) {
+                Text(stringResource(R.string.uia_note_link_use))
+            }
+            if (topic != null) TextButton(
+                enabled = enabled, onClick = { onCommand(Command.UnlinkTarget(index.toUInt())) },
+            ) { Text(stringResource(R.string.uia_note_link_unlink)) }
+        }
+    }
+    if (result.more) OutlinedButton(enabled = enabled, onClick = { onCommand(Command.Next) }) {
+        Text(stringResource(R.string.uia_notes_next_page))
+    }
+    HorizontalDivider()
+    NoteTargetSearch(enabled) { kind, query -> onCommand(Command.LinkTargets(kind, query)) }
+}
+
+/** Mirrors the names that the server accepts for a memory fact. */
+private val NoteFactName = Regex("[a-z0-9][a-z0-9-]{0,59}")
+internal fun validNoteFactName(value: String) = NoteFactName.matches(value)
+
+@Composable
+internal fun NoteSpaces(result: Outcome.Spaces, note: String?, enabled: Boolean, onCommand: (Command) -> Unit) {
+    var fact by remember(result) { mutableStateOf("") }
+    Text(stringResource(R.string.uia_note_link_remember), style = MaterialTheme.typography.titleMedium)
+    if (note != null) Text(stringResource(R.string.uia_note_link_note, note))
+    if (!result.available || result.rows.isEmpty()) {
+        Text(stringResource(
+            if (result.available) R.string.uia_note_link_spaces_empty else R.string.uia_note_link_spaces_unavailable,
+        ))
+        return
+    }
+    Text(stringResource(R.string.uia_note_link_remember_needs))
+    val valid = validNoteFactName(fact)
+    OutlinedTextField(
+        value = fact, onValueChange = { fact = it }, singleLine = true, isError = fact.isNotEmpty() && !valid,
+        label = { Text(stringResource(R.string.uia_note_link_fact)) }, modifier = Modifier.fillMaxWidth(),
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+    )
+    Text(stringResource(R.string.uia_note_link_fact_rule), style = MaterialTheme.typography.bodySmall)
+    result.rows.forEachIndexed { index, space ->
+        OutlinedButton(
+            enabled = enabled && valid, onClick = { onCommand(Command.RememberNote(index.toUInt(), fact)) },
+        ) { Text(stringResource(R.string.uia_note_link_remember_in, space)) }
+    }
+}
+
+@Composable
+internal fun DraftTaskForm(enabled: Boolean, onCommand: (Command) -> Unit) {
+    var objective by remember { mutableStateOf("") }
+    val valid = objective.isEmpty() || validOwnerText(objective, 512, multiline = false)
+    Text(stringResource(R.string.uia_note_link_task_needs))
+    OutlinedTextField(
+        value = objective, onValueChange = { objective = it }, singleLine = true, isError = !valid,
+        label = { Text(stringResource(R.string.uia_note_link_objective)) }, modifier = Modifier.fillMaxWidth(),
+    )
+    Text(stringResource(R.string.uia_note_link_objective_rule), style = MaterialTheme.typography.bodySmall)
+    OutlinedButton(
+        enabled = enabled && valid, onClick = { onCommand(Command.MakeTask(objective.takeIf { it.isNotEmpty() })) },
+    ) { Text(stringResource(R.string.owner_preview)) }
+}
+
+/** The whole change in words, for its review and after a refusal. Any other
+ * change is described by the review of notes and has no text here. */
+@Composable
+internal fun linkChangeText(change: NoteChange, id: String, revision: String): String {
+    val lines = mutableListOf<String>()
+    val topic = change is NoteChange.Link && change.topic || change is NoteChange.Unlink && change.topic
+    val subject = stringResource(if (topic) R.string.uia_note_link_topic else R.string.uia_note_link_note, id)
+    val named = stringResource(R.string.uia_notes_revision, subject, revision)
+    when (change) {
+        is NoteChange.Link -> {
+            lines += stringResource(R.string.uia_note_link_add)
+            lines += named
+            lines += stringResource(R.string.uia_note_link_target,
+                stringResource(change.kind.noteTargetLabel()), change.label)
+            if (change.source) lines += stringResource(R.string.uia_note_link_source)
+        }
+        is NoteChange.Unlink -> {
+            val label = change.label
+            val kind = change.kind?.noteTargetLabel() ?: R.string.uia_note_link_job
+            lines += stringResource(R.string.uia_note_link_unlink)
+            lines += named
+            lines += when {
+                label == null -> stringResource(R.string.uia_note_link_deleted)
+                change.listed -> stringResource(R.string.uia_note_link_listed, label, stringResource(kind))
+                else -> stringResource(R.string.uia_note_link_target, stringResource(kind), label)
+            }
+        }
+        is NoteChange.Remember -> {
+            lines += stringResource(R.string.uia_note_link_remember)
+            lines += named
+            lines += stringResource(R.string.uia_note_link_fact_in, change.fact, change.space)
+            lines += stringResource(R.string.uia_note_link_remember_needs)
+        }
+        is NoteChange.Task -> {
+            val objective = change.objective
+            lines += stringResource(R.string.uia_note_link_make_task)
+            lines += named
+            lines += objective ?: stringResource(R.string.uia_note_link_objective_rule)
+            lines += stringResource(R.string.uia_note_link_task_needs)
+        }
+        else -> lines += named
+    }
+    return lines.joinToString("\n")
+}
+
+@Composable
+internal fun HeldNoteChange(result: Outcome.ChangeHeld) {
+    Text(linkChangeText(result.change, result.id, result.revision.toString()))
+    Text(stringResource(when (result.reason) {
+        Hold.PROTECTED -> R.string.uia_note_link_held_protected
+        Hold.UNAVAILABLE -> R.string.uia_note_link_held_unavailable
+        Hold.UNFINISHED -> R.string.uia_note_link_held_unfinished
+    }), color = MaterialTheme.colorScheme.error)
+}
+
+/** [topic]: a saved change or a conflict belongs to a research topic. */
 @Composable
 internal fun WorkbenchResults(
     result: Outcome?, query: String, archived: Boolean, writable: Boolean, enabled: Boolean,
-    onCreate: () -> Unit, onCommand: (Command) -> Unit,
+    onCreate: () -> Unit, onCommand: (Command) -> Unit, topic: Boolean = false,
 ) {
     var search by remember(result) { mutableStateOf(query) }
     var includeArchived by remember(result) { mutableStateOf(archived) }
@@ -225,11 +444,13 @@ internal fun WorkbenchResults(
     when (result) {
         is Outcome.Conflict -> {
             val revision = result.currentRevision
-            if (revision == null) Text(stringResource(R.string.uia_notes_conflict_unavailable, result.id))
+            if (topic) Text(stringResource(R.string.owner_conflict))
+            else if (revision == null) Text(stringResource(R.string.uia_notes_conflict_unavailable, result.id))
             else Text(stringResource(R.string.uia_notes_conflict, result.id, revision.toString()))
         }
         is Outcome.Saved -> {
-            Text(stringResource(
+            if (topic) Text(stringResource(R.string.uia_note_link_topic_saved, result.revision.toString()))
+            else Text(stringResource(
                 if (result.deleted) R.string.uia_notes_deleted else R.string.uia_notes_saved,
                 result.id, result.revision.toString(),
             ))

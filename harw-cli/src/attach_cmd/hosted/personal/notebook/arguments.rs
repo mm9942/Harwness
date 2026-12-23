@@ -3,17 +3,19 @@
 
 use std::io::{IsTerminal as _, Read as _};
 
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use harw_tui::hosted::personal::FullNote;
 use harw_types::WorkId;
 use harwness_sdk::{
-    ASSISTANT_NOTE_BYTES, AssistantNotebook2Edit as Change, AssistantScheduleChoice,
+    ASSISTANT_NOTE_BYTES, ASSISTANT_PLANNING_TEXT_BYTES, AssistantNoteLinkRef as LinkRef,
+    AssistantNoteTarget, AssistantNotebook2Edit as Change, AssistantScheduleChoice,
 };
 use zeroize::Zeroizing;
 
 use super::{NotebookCommand, full};
 
 const STRUCTURED_BYTES: usize = 64 * 1024;
+const ONE_TARGET: &str = "Genau ein Ziel der Verknüpfung angeben.";
 
 #[derive(Debug, Args)]
 pub(in super::super) struct Arguments {
@@ -94,6 +96,70 @@ enum Operation {
         #[command(flatten)]
         links: Links,
     },
+    /// Eine Notiz oder mit --topic ein Forschungsthema verknüpfen.
+    ///
+    /// Die Kennungen stammen aus den vorhandenen Ansichten: Notizen aus list, Fakten aus memory,
+    /// Ziele und Aufgaben aus planning, Läufe aus runs.
+    Link {
+        #[command(flatten)]
+        edit: Edit,
+        #[command(flatten)]
+        target: Required,
+        /// Als Quelle der Notiz verwenden. Nur für Notizen, Fakten und Läufe.
+        #[arg(long, conflicts_with = "topic")]
+        source: bool,
+        /// --id nennt ein Forschungsthema. Den Prüfwert liefert link-topics.
+        #[arg(long, conflicts_with = "linked")]
+        topic: bool,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Genau eine Verknüpfung einer Notiz oder mit --topic eines Forschungsthemas entfernen.
+    Unlink {
+        #[command(flatten)]
+        edit: Edit,
+        #[command(flatten)]
+        link: Removed,
+        /// --id nennt ein Forschungsthema. Den Prüfwert liefert link-topics.
+        #[arg(long, conflicts_with_all = ["linked", "row"])]
+        topic: bool,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Den Text einer Notiz als Fakt speichern und verknüpfen.
+    ///
+    /// Benötigt die Speicherfreigabe dieses Geräts mit Schreibrecht für diesen Bereich.
+    Remember {
+        #[command(flatten)]
+        edit: Edit,
+        #[arg(long)]
+        space: String,
+        /// Neuer Name aus a-z, 0-9 und -.
+        #[arg(long)]
+        fact: String,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Aus einer Notiz einen Aufgabenentwurf anlegen und verknüpfen. Er startet nichts.
+    ///
+    /// Benötigt die Planungsfreigabe dieses Geräts mit Schreibrecht.
+    Task {
+        #[command(flatten)]
+        edit: Edit,
+        /// Die Aufgabe in einer Zeile von stdin lesen. Sonst gilt der Titel oder ohne Titel der Text.
+        #[arg(long)]
+        objective_stdin: bool,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Offene Forschungsthemen mit ihren Prüfwerten für link und unlink anzeigen.
+    LinkTopics {
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=32))]
+        offset: u16,
+        /// Lesewert related_review aus get oder die Seitenreferenz aus list.
+        #[arg(long)]
+        review: String,
+    },
     /// Termine mit der letzten verfügbaren Beobachtung lesen.
     Scheduled(Page),
     /// Läufe eines Termins lesen: was geprüft wurde, was sich änderte und was
@@ -152,6 +218,57 @@ enum Linked {
     Detach,
 }
 
+// What a link points to, named as one of the views shows it.
+#[derive(Debug, Args)]
+struct Target {
+    /// Kennung einer Notiz.
+    #[arg(long)]
+    note: Option<String>,
+    /// Gespeicherter Fakt in der Form SPACE/FACT.
+    #[arg(long)]
+    fact: Option<String>,
+    /// Zeilenkennung des Ziels aus planning.
+    #[arg(long)]
+    goal: Option<String>,
+    /// Zeilenkennung der Aufgabe aus planning.
+    #[arg(long)]
+    task: Option<String>,
+    /// Abgeschlossener Lauf aus runs.
+    #[arg(long, requires = "schedule")]
+    run: Option<String>,
+    /// Termin dieses Laufs.
+    #[arg(long, requires = "run")]
+    schedule: Option<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("linked_target")
+        .required(true)
+        .args(["note", "fact", "goal", "task", "run"])
+))]
+struct Required {
+    #[command(flatten)]
+    target: Target,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("removed_link")
+        .required(true)
+        .args(["row", "deleted_note", "note", "fact", "goal", "task", "run"])
+))]
+struct Removed {
+    /// Position ab 1 in der Verknüpfungsliste aus get.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]
+    row: Option<u8>,
+    /// Die einzige Verknüpfung zu einer gelöschten Notiz.
+    #[arg(long)]
+    deleted_note: bool,
+    #[command(flatten)]
+    target: Target,
+}
+
 #[derive(Debug, Args)]
 struct Links {
     /// Entscheidung für verknüpfte Termine. Ohne sie werden sie nur aufgelistet.
@@ -173,6 +290,63 @@ pub(super) enum InputEdit {
     Exact(Change),
     /// Replaces only the text of an existing note.
     Text(Zeroizing<String>),
+    /// Position of one link in the current note, from 0.
+    Unlink(usize),
+}
+
+impl Target {
+    /// None without a target.
+    fn wire(self) -> Result<Option<AssistantNoteTarget>, String> {
+        let Self {
+            note,
+            fact,
+            goal,
+            task,
+            run,
+            schedule,
+        } = self;
+        // Clap skips the missing half of this pair when another target excludes the run.
+        if run.is_some() != schedule.is_some() {
+            return Err(ONE_TARGET.into());
+        }
+        Ok(match (note, fact, goal, task, run.zip(schedule)) {
+            (Some(id), None, None, None, None) => Some(AssistantNoteTarget::Note { id }),
+            (None, Some(name), None, None, None) => {
+                let (space, fact) = name
+                    .split_once('/')
+                    .ok_or("Den Fakt in der Form SPACE/FACT angeben.")?;
+                Some(AssistantNoteTarget::Memory {
+                    space: space.to_owned(),
+                    fact: fact.to_owned(),
+                })
+            }
+            (None, None, Some(id), None, None) => Some(AssistantNoteTarget::Goal { id }),
+            (None, None, None, Some(id), None) => Some(AssistantNoteTarget::Task { id }),
+            (None, None, None, None, Some((run, schedule))) => {
+                Some(AssistantNoteTarget::Evidence {
+                    schedule,
+                    run: work(&run)?,
+                })
+            }
+            (None, None, None, None, None) => None,
+            _ => return Err(ONE_TARGET.into()),
+        })
+    }
+}
+
+impl Removed {
+    fn edit(self, topic: bool) -> Result<InputEdit, String> {
+        let target = self.target.wire()?;
+        let link = match (self.row, self.deleted_note, target) {
+            (Some(row), false, None) if !topic => {
+                return Ok(InputEdit::Unlink(usize::from(row.saturating_sub(1))));
+            }
+            (None, true, None) => LinkRef::Withdrawn { link: None },
+            (None, false, Some(target)) => LinkRef::Target { target },
+            _ => return Err(ONE_TARGET.into()),
+        };
+        Ok(InputEdit::Exact(Change::Unlink { link, topic }))
+    }
 }
 
 pub(super) enum Request {
@@ -228,6 +402,12 @@ fn bounded(input: impl std::io::Read, limit: usize) -> Result<Zeroizing<String>,
     Ok(text)
 }
 
+/// Without the one line break that a shell adds.
+fn one_line(text: &str) -> String {
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    line.strip_suffix('\r').unwrap_or(line).to_owned()
+}
+
 fn work(id: &str) -> Result<WorkId, String> {
     WorkId::try_from_str(id).map_err(|_| "Ungültige Kennung des Laufs.".to_owned())
 }
@@ -262,8 +442,51 @@ impl Arguments {
                 }
             }
             Operation::Get { id } => NotebookCommand::Get { id, review: None },
-            Operation::Related { id, review } => {
-                NotebookCommand::Full(FullNote::Related { id, review })
+            Operation::Related { id, review } => NotebookCommand::Full(FullNote::Related {
+                id,
+                review,
+                edit: None,
+            }),
+            Operation::LinkTopics { offset, review } => NotebookCommand::Full(FullNote::Topics {
+                note: None,
+                offset,
+                review,
+            }),
+            Operation::Link {
+                edit,
+                target,
+                source,
+                topic,
+                links,
+            } => {
+                let change = Change::Link {
+                    target: target.target.wire()?.ok_or(ONE_TARGET)?,
+                    source,
+                    topic,
+                };
+                return edit.change(InputEdit::Exact(change), links);
+            }
+            Operation::Unlink {
+                edit,
+                link,
+                topic,
+                links,
+            } => return edit.change(link.edit(topic)?, links),
+            Operation::Remember {
+                edit,
+                space,
+                fact,
+                links,
+            } => return edit.change(InputEdit::Exact(Change::Remember { space, fact }), links),
+            Operation::Task {
+                edit,
+                objective_stdin,
+                links,
+            } => {
+                let objective = objective_stdin
+                    .then(|| read(ASSISTANT_PLANNING_TEXT_BYTES + 2).map(|text| one_line(&text)))
+                    .transpose()?;
+                return edit.change(InputEdit::Exact(Change::Task { objective }), links);
             }
             Operation::Scheduled(page) => NotebookCommand::Scheduled {
                 offset: page.offset,
@@ -347,7 +570,7 @@ impl Arguments {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arguments, InputEdit, NotebookCommand, Request};
+    use super::{Arguments, AssistantNoteTarget, InputEdit, LinkRef, NotebookCommand, Request};
     use clap::Parser;
 
     #[derive(Parser)]
@@ -423,6 +646,88 @@ mod tests {
         ));
         let blank = ["save-run", "--schedule", "watch", "--run", " "];
         assert!(request(&[&blank[..], &["--review", "1.2.3.proof"][..]].concat()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_names_exactly_one_target_under_its_own_review() -> Result<(), String> {
+        let line = |head: &'static str, review: &'static str, tail: &[&'static str]| {
+            let exact = ["--id", "trip", "--revision", "2", "--review", review];
+            request(&[&[head][..], &exact, tail].concat())
+        };
+        let full = "n2.1.2.3.proof";
+        assert!(matches!(
+            line("link", full, &["--fact", "private/coast", "--source"])?,
+            Request::Change(input) if matches!(
+                &input.edit,
+                InputEdit::Exact(super::Change::Link {
+                    target: AssistantNoteTarget::Memory { space, fact },
+                    source: true,
+                    topic: false,
+                }) if space == "private" && fact == "coast"
+            )
+        ));
+        assert!(matches!(
+            line("link", full, &["--topic", "--schedule", "watch", "--run", "work:7"])?,
+            Request::Change(input) if input.schedules.is_none() && matches!(
+                &input.edit,
+                InputEdit::Exact(super::Change::Link {
+                    target: AssistantNoteTarget::Evidence { schedule, run },
+                    source: false,
+                    topic: true,
+                }) if schedule == "watch" && run.as_str() == "work:7"
+            )
+        ));
+        assert!(matches!(
+            line("unlink", full, &["--row", "3"])?,
+            Request::Change(input) if matches!(input.edit, InputEdit::Unlink(2))
+        ));
+        assert!(matches!(
+            line("unlink", full, &["--topic", "--deleted-note"])?,
+            Request::Change(input) if matches!(
+                input.edit,
+                InputEdit::Exact(super::Change::Unlink {
+                    link: LinkRef::Withdrawn { link: None },
+                    topic: true,
+                })
+            )
+        ));
+        for (head, tail) in [
+            ("link", &[][..]),
+            ("link", &["--note", "a", "--goal", "00aa00aa00aa00aa"][..]),
+            ("link", &["--run", "work:7"][..]),
+            ("link", &["--note", "a", "--schedule", "watch"][..]),
+            ("link", &["--fact", "coast"][..]),
+            ("link", &["--note", "a", "--source", "--topic"][..]),
+            (
+                "link",
+                &["--note", "a", "--topic", "--linked", "cancel"][..],
+            ),
+            ("unlink", &[][..]),
+            ("unlink", &["--row", "0"][..]),
+            ("unlink", &["--row", "1", "--deleted-note"][..]),
+            ("unlink", &["--row", "1", "--topic"][..]),
+            ("unlink", &["--row", "1", "--schedule", "watch"][..]),
+            ("unlink", &["--deleted-note", "--schedule", "watch"][..]),
+            (
+                "unlink",
+                &["--note", "a", "--topic", "--linked", "detach"][..],
+            ),
+        ] {
+            assert!(line(head, full, tail).is_err(), "{head} {tail:?}");
+        }
+        // A review of the first version never authorizes a link.
+        assert!(line("link", "1.2.3.proof", &["--note", "a"]).is_err());
+        assert!(line("task", "1.2.3.proof", &[]).is_err());
+        assert!(matches!(
+            line("task", full, &[])?,
+            Request::Change(input) if matches!(
+                input.edit,
+                InputEdit::Exact(super::Change::Task { objective: None })
+            )
+        ));
+        assert_eq!(super::one_line("Book\r\n"), "Book");
+        assert_eq!(super::one_line("Book\n\n"), "Book\n");
         Ok(())
     }
 

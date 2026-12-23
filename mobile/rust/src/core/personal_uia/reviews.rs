@@ -371,6 +371,9 @@ pub struct MobileAutomationRow {
     /// Websites that a topic research may only read after an answer.
     #[uniffi(default = [])]
     pub pending_websites: Vec<String>,
+    /// Whether to offer one extra run now. The host decides.
+    #[uniffi(default = false)]
+    pub can_run: bool,
 }
 
 /// Exact network use that the owner approves with a research change.
@@ -427,6 +430,10 @@ pub enum MobileAutomationStep {
         host: String,
         allow: bool,
     },
+    /// Request one extra run. The regular date stays.
+    RunNow {
+        index: u32,
+    },
     Confirm,
 }
 
@@ -462,6 +469,18 @@ pub enum MobileAutomationChange {
         host: String,
         allow: bool,
     },
+    RunNow {
+        row: Box<MobileAutomationRow>,
+    },
+}
+
+/// Why an extra run has no result. Only Unconfirmed keeps the identical
+/// confirmation open.
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileRunNowState {
+    Unavailable,
+    Protected,
+    Unconfirmed,
 }
 
 #[derive(uniffi::Enum)]
@@ -492,6 +511,10 @@ pub enum MobileAutomationView {
     Applied {
         row: Box<MobileAutomationRow>,
         replay: bool,
+    },
+    RunNow {
+        schedule: String,
+        state: MobileRunNowState,
     },
 }
 

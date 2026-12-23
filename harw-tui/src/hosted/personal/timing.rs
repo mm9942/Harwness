@@ -2,13 +2,15 @@
 //! these editors can submit an Apply or emit a chat message.
 use super::{Command, tr};
 use harw_protocol::uia::{
-    AssistantAutomationAction as Automation, AssistantAutomationChange as AutomationChange,
-    AssistantAutomationEdit, AssistantAutomationSource, AssistantAutomationTiming,
-    AssistantOutreachAction as Contact, AssistantOutreachChange as Preference,
-    AssistantOutreachContact, AssistantRecurrence, AssistantRecurrenceEnd, AssistantRecurrenceRule,
-    AssistantScheduleChange as DateChange, AssistantSchedulingAction as Schedule,
-    AssistantWeekday as Weekday,
+    AssistantAutomationAccess, AssistantAutomationAction as Automation,
+    AssistantAutomationChange as AutomationChange, AssistantAutomationEdit,
+    AssistantAutomationKind as Kind, AssistantAutomationRow, AssistantAutomationSource,
+    AssistantAutomationStatus, AssistantAutomationTiming, AssistantOutreachAction as Contact,
+    AssistantOutreachChange as Preference, AssistantOutreachContact, AssistantRecurrence,
+    AssistantRecurrenceEnd, AssistantRecurrenceRule, AssistantScheduleChange as DateChange,
+    AssistantSchedulingAction as Schedule, AssistantWeekday as Weekday,
 };
+use harw_types::ContentDigest;
 use jiff::Timestamp;
 
 /// Spread of a new background check with a calendar rule.
@@ -242,6 +244,41 @@ impl TimingEditor {
         })
     }
 
+    /// Whether this row can be asked for one more run beside its regular dates.
+    /// Only the host knows whether a regular run would remain afterwards.
+    #[must_use]
+    pub fn can_run_now(row: &AssistantAutomationRow, access: &AssistantAutomationAccess) -> bool {
+        let managed = match row.kind {
+            Kind::Research | Kind::Survey => access.research,
+            _ => access.reminders,
+        };
+        managed
+            && !row.busy
+            && row.status == AssistantAutomationStatus::Scheduled
+            && !matches!(row.timing, AssistantAutomationTiming::Once { .. })
+    }
+
+    /// The same schedule revision always gives the same ID. Every retry, also
+    /// after reopening the view or from another client, therefore names the
+    /// same run. An accepted request raises the revision, so a later run gets
+    /// a new ID.
+    #[must_use]
+    pub fn run_request(id: &str, expected: u64) -> String {
+        let source = format!("harw.client.run-now/v1\0{id}\0{expected}");
+        let digest = ContentDigest::of(source.as_bytes()).to_string();
+        format!("run-{}", digest.get(..32).unwrap_or(&digest))
+    }
+
+    /// One more run of exactly the shown revision.
+    #[must_use]
+    pub fn run_now(row: &AssistantAutomationRow) -> AutomationChange {
+        AutomationChange::RunNow {
+            id: row.id.clone(),
+            expected: row.revision,
+            request: Self::run_request(&row.id, row.revision),
+        }
+    }
+
     /// Longest accepted draft in bytes.
     pub(super) const fn limit(&self) -> usize {
         match self {
@@ -454,8 +491,7 @@ impl TimingEditor {
                 review,
             } => {
                 let id = schedule_id(words.next()?)?;
-                let timing =
-                    Self::timing(words.next()?, &mut words, true, RESEARCH_JITTER_SECS)?;
+                let timing = Self::timing(words.next()?, &mut words, true, RESEARCH_JITTER_SECS)?;
                 let notify_changes = match words.next()? {
                     "notify" => true,
                     "quiet" => false,
@@ -571,7 +607,10 @@ mod tests {
             ("mon,fri 23:59 2198-12-31", false),
             ("monthly:31 00:00 x366", false),
         ] {
-            assert!(parsed(&format!("{good} {END}"), research).is_some(), "{good}");
+            assert!(
+                parsed(&format!("{good} {END}"), research).is_some(),
+                "{good}"
+            );
         }
         for (bad, research) in [
             ("once 2198-01-01T00:00:00Z", true),
@@ -672,6 +711,80 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn row(kind: Kind) -> AssistantAutomationRow {
+        AssistantAutomationRow {
+            id: "watch".into(),
+            revision: 3,
+            kind,
+            status: AssistantAutomationStatus::Scheduled,
+            timing: AssistantAutomationTiming::Interval {
+                first_due: Timestamp::UNIX_EPOCH,
+                time_zone: "UTC".into(),
+                seconds: 300,
+                max_runs: 4,
+                expires_at: Timestamp::MAX,
+            },
+            next_due: None,
+            runs: 0,
+            last_run_at: None,
+            last_change: None,
+            skipped: None,
+            source: None,
+            url: None,
+            term: None,
+            notify_changes: None,
+            busy: false,
+            can_edit: false,
+            can_resume: false,
+            pending_domains: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_requested_run_keeps_its_id_until_the_schedule_changes() {
+        let request = TimingEditor::run_request("watch", 3);
+        assert_eq!(request, TimingEditor::run_request("watch", 3));
+        assert_ne!(request, TimingEditor::run_request("watch", 4));
+        assert_ne!(request, TimingEditor::run_request("watch3", 3));
+        assert_eq!(request.len(), 36);
+        assert!(schedule_id(&request).is_some());
+        assert!(matches!(
+            TimingEditor::run_now(&row(Kind::Research)),
+            AutomationChange::RunNow { id, expected: 3, request: named }
+                if id == "watch" && named == request
+        ));
+    }
+
+    #[test]
+    fn only_an_idle_repeating_schedule_with_its_own_right_can_run_now() {
+        let access = |reminders, research| AssistantAutomationAccess {
+            reminders,
+            research,
+            save_results: false,
+        };
+        for kind in [Kind::Research, Kind::Survey] {
+            assert!(TimingEditor::can_run_now(&row(kind), &access(false, true)));
+            assert!(!TimingEditor::can_run_now(&row(kind), &access(true, false)));
+        }
+        for kind in [Kind::Reminder, Kind::Briefing] {
+            assert!(TimingEditor::can_run_now(&row(kind), &access(true, false)));
+            assert!(!TimingEditor::can_run_now(&row(kind), &access(false, true)));
+        }
+        let mut busy = row(Kind::Research);
+        busy.busy = true;
+        let mut paused = row(Kind::Research);
+        paused.status = AssistantAutomationStatus::Paused;
+        let mut once = row(Kind::Reminder);
+        once.timing = AssistantAutomationTiming::Once {
+            due_at: Timestamp::UNIX_EPOCH,
+            time_zone: "UTC".into(),
+            expires_at: Timestamp::MAX,
+        };
+        for other in [busy, paused, once] {
+            assert!(!TimingEditor::can_run_now(&other, &access(true, true)));
+        }
     }
 
     #[test]

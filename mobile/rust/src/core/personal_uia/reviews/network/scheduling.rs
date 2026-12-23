@@ -2,7 +2,7 @@ use super::super::{
     MobileAutomationChange, MobileAutomationEnd, MobileAutomationKind, MobileAutomationResearch,
     MobileAutomationRow, MobileAutomationRule, MobileAutomationSource, MobileAutomationStatus,
     MobileAutomationStep as Step, MobileAutomationTiming, MobileAutomationView,
-    MobileReviewedSchedule, MobileScheduleChange as Display, MobileWeekday,
+    MobileReviewedSchedule, MobileRunNowState, MobileScheduleChange as Display, MobileWeekday,
 };
 use super::{
     Action, Binding, Command, MobilePersonalUiaVisit, Projection, Status, View, valid_interval,
@@ -80,6 +80,8 @@ pub(super) enum Bound {
         change: Box<AssistantAutomationChange>,
         review: String,
         review_until: Timestamp,
+        /// An earlier identical confirmation got no clear answer.
+        unconfirmed: bool,
     },
 }
 
@@ -104,6 +106,7 @@ pub(super) enum Automation {
         change: Box<AssistantAutomationChange>,
         review: String,
         review_until: Timestamp,
+        unconfirmed: bool,
     },
 }
 
@@ -111,6 +114,120 @@ impl Automation {
     pub(super) fn writes(&self) -> bool {
         matches!(self, Self::Apply { .. })
     }
+}
+
+/// What a failed request for an extra run still needs once it was sent.
+struct RunRequest {
+    schedule: String,
+    /// The identical confirmation. None for a preview.
+    again: Option<Bound>,
+    /// Whether this request already repeats an unconfirmed one.
+    unconfirmed: bool,
+}
+
+impl RunRequest {
+    fn of(operation: &Automation) -> Option<Self> {
+        let (change, confirmed, unconfirmed) = match operation {
+            Automation::Preview(draft) => (&draft.change, None, false),
+            Automation::Apply {
+                change,
+                review,
+                review_until,
+                unconfirmed,
+            } => (
+                change.as_ref(),
+                Some((review.clone(), *review_until)),
+                *unconfirmed,
+            ),
+            Automation::Open(_) | Automation::Page { .. } => return None,
+        };
+        let AssistantAutomationChange::RunNow { id, .. } = change else {
+            return None;
+        };
+        Some(Self {
+            schedule: id.clone(),
+            again: confirmed.map(|(review, review_until)| Bound::AutomationReviewed {
+                change: Box::new(change.clone()),
+                review,
+                review_until,
+                unconfirmed: true,
+            }),
+            unconfirmed,
+        })
+    }
+
+    /// The lifetime, result and next step after a failure, or the status that
+    /// ends the page. `left` is what remains of the page that was used.
+    fn failed(
+        self,
+        status: Status,
+        left: Option<u64>,
+    ) -> Result<(u64, View, Option<Bound>), Status> {
+        let applying = self.again.is_some();
+        let status = match status {
+            Status::Revoked if self.unconfirmed => return Err(Status::Unconfirmed),
+            // A repeat that never left the phone does not settle the first try.
+            Status::Unavailable | Status::Unsupported | Status::RefreshRequired
+                if self.unconfirmed =>
+            {
+                Status::Unconfirmed
+            }
+            status => status,
+        };
+        let state = run_now_state(applying, status).ok_or(status)?;
+        let missed = if applying {
+            Status::Unconfirmed
+        } else {
+            status
+        };
+        let lifetime = left.ok_or(missed)?;
+        Ok((lifetime, Self::view(self.schedule, state), self.again))
+    }
+
+    fn view(schedule: String, state: MobileRunNowState) -> View {
+        View::Automation {
+            view: Box::new(MobileAutomationView::RunNow { schedule, state }),
+        }
+    }
+}
+
+/// What a failed request for an extra run means. None passes the status on.
+/// The host can refuse after it stored the run, so a failed confirmation never
+/// means that nothing changed.
+fn run_now_state(applying: bool, status: Status) -> Option<MobileRunNowState> {
+    match status {
+        Status::Unconfirmed | Status::Denied | Status::Busy if applying => {
+            Some(MobileRunNowState::Unconfirmed)
+        }
+        Status::Unsupported | Status::Unavailable | Status::Denied if !applying => {
+            Some(MobileRunNowState::Unavailable)
+        }
+        _ => None,
+    }
+}
+
+/// One extra run per reviewed revision. A retry, a reload and a new start of
+/// the app all name the same request, so none of them starts a second run.
+fn run_request(revision: u64) -> String {
+    format!("run-{revision}")
+}
+
+/// Whether to offer an extra run. The host decides, also about the runs left.
+fn runnable(
+    row: &AssistantAutomationRow,
+    access: &AssistantAutomationAccess,
+    checked: Timestamp,
+) -> bool {
+    let entitled = match row.kind {
+        AssistantAutomationKind::Research | AssistantAutomationKind::Survey => access.research,
+        _ => access.reminders,
+    };
+    entitled
+        && !row.busy
+        && row.status == AssistantAutomationStatus::Scheduled
+        && !matches!(row.timing, AssistantAutomationTiming::Once { .. })
+        && row.next_due.is_some_and(|due| due > checked)
+        && row.timing.expires_at() > checked
 }
 
 fn preview(change: Change, before: Option<Row>) -> Action {
@@ -563,11 +680,32 @@ impl Bound {
                 },
                 Step::Resume { index, expires_at },
             ) => resume(pick(rows, index)?, expires_at.as_deref(), checked, expires)?,
-            (Self::Automation { rows, .. }, Step::DecideWebsite { index, host, allow }) => {
+            (
+                Self::Automation {
+                    rows,
+                    access,
+                    checked,
+                    ..
+                },
+                Step::RunNow { index },
+            ) => {
                 let row = pick(rows, index)?;
                 if row.busy {
                     return Err(Status::Busy);
                 }
+                if !runnable(&row, &access, checked) {
+                    return Err(Status::Denied);
+                }
+                let change = AssistantAutomationChange::RunNow {
+                    id: row.id.clone(),
+                    expected: row.revision,
+                    request: run_request(row.revision),
+                };
+                draft(change, Some(row))
+            }
+            // A research can wait for this answer while its run is open.
+            (Self::Automation { rows, .. }, Step::DecideWebsite { index, host, allow }) => {
+                let row = pick(rows, index)?;
                 if !row.pending_domains.contains(&host) {
                     return Err(Status::RefreshRequired);
                 }
@@ -584,12 +722,14 @@ impl Bound {
                     change,
                     review,
                     review_until,
+                    unconfirmed,
                 },
                 Step::Confirm,
             ) => Automation::Apply {
                 change,
                 review,
                 review_until,
+                unconfirmed,
             },
             _ => return Err(Status::RefreshRequired),
         };
@@ -993,6 +1133,8 @@ impl From<AssistantAutomationRow> for MobileAutomationRow {
             notify_changes: row.notify_changes,
             busy: row.busy,
             can_resume: row.can_resume,
+            // Depends on the page as well, see `runnable`.
+            can_run: false,
             pending_websites: row.pending_domains,
         }
     }
@@ -1030,13 +1172,19 @@ fn disclosed(
             None,
         ),
         C::Resume { expires_at, .. } => (None, None, false, *expires_at),
-        // No surface offers this change yet, so its review is never shown.
-        C::RunNow { .. } => return false,
+        // The text or the network use is all that the owner can judge here.
+        C::RunNow { .. } => (None, None, true, None),
         C::DecideDomain { .. } => return message.is_none() && research.is_none(),
     };
     let Some(before) = &draft.before else {
         return false;
     };
+    if matches!(draft.change, C::RunNow { .. })
+        && before.kind != AssistantAutomationKind::Reminder
+        && message.is_some()
+    {
+        return false;
+    }
     if before.kind != AssistantAutomationKind::Research {
         let reminder = before.kind == AssistantAutomationKind::Reminder;
         return research.is_none() && (message.is_some() || !(reminder && source));
@@ -1095,7 +1243,7 @@ fn describe(draft: &Draft) -> Result<MobileAutomationChange, Status> {
             row: row()?,
             expires_at: expires_at.map(|time| time.to_string()),
         },
-        C::RunNow { .. } => return Err(Status::Unavailable),
+        C::RunNow { .. } => MobileAutomationChange::RunNow { row: row()? },
         C::DecideDomain { host, allow, .. } => MobileAutomationChange::DecideWebsite {
             row: row()?,
             host,
@@ -1124,7 +1272,13 @@ fn project_automation(
     let (result, next) = match result {
         AssistantAutomationResult::Schedules { rows, next_offset } => (
             automation(MobileAutomationView::Schedules {
-                rows: rows.iter().cloned().map(Into::into).collect(),
+                rows: rows
+                    .iter()
+                    .map(|row| MobileAutomationRow {
+                        can_run: runnable(row, &access, checked),
+                        ..row.clone().into()
+                    })
+                    .collect(),
                 more: next_offset.is_some(),
                 reminders: access.reminders,
                 research: access.research,
@@ -1162,6 +1316,7 @@ fn project_automation(
                     change: Box::new(draft.change),
                     review,
                     review_until,
+                    unconfirmed: false,
                 }),
             )
         }
@@ -1203,6 +1358,7 @@ impl MobilePersonalUiaVisit {
     ) -> Result<Projection, Status> {
         let begun = Instant::now();
         let writing = operation.writes();
+        let run = RunRequest::of(&operation);
         let (action, draft, list) = match operation {
             Automation::Open(list) => (
                 AssistantAutomationAction::Page { offset: 0 },
@@ -1221,6 +1377,7 @@ impl MobilePersonalUiaVisit {
                 change,
                 review,
                 review_until,
+                ..
             } => (
                 AssistantAutomationAction::Apply {
                     change: *change,
@@ -1246,29 +1403,45 @@ impl MobilePersonalUiaVisit {
             action,
         };
         request.validate().map_err(|_| Status::Denied)?;
-        match (
-            self.exchange_automation(request, (writing, until)).await,
-            list,
-        ) {
-            (Ok(reply), _) => project_automation(reply, draft, writing),
+        let reply = self.exchange_automation(request, (writing, until)).await;
+        // The page lifetime counts from the start of this visit and never
+        // outlasts the page that was used.
+        let left = || {
+            let until = until
+                .filter(|until| until.saturating_duration_since(Instant::now()) >= USABLE_PAGE)?;
+            u64::try_from(until.saturating_duration_since(begun).as_millis()).ok()
+        };
+        match (reply, list) {
+            (Ok(reply), _) => {
+                let mut projection = project_automation(reply, draft, writing)?;
+                if let Some(run) = run
+                    && matches!(projection.result, View::Protected)
+                {
+                    projection.result =
+                        RunRequest::view(run.schedule, MobileRunNowState::Protected);
+                }
+                Ok(projection)
+            }
             (
                 Err(status @ (Status::Unsupported | Status::Denied | Status::Unavailable)),
                 Some(list),
-            ) => {
-                let until = until
-                    .filter(|until| until.saturating_duration_since(Instant::now()) >= USABLE_PAGE)
-                    .ok_or(status)?;
-                // The page lifetime counts from the start of this visit.
-                let lifetime = until.saturating_duration_since(begun).as_millis();
+            ) => Ok(Projection {
+                grant: grant_revision,
+                sharing: sharing_revision,
+                lifetime: left().ok_or(status)?,
+                result: listed(&list, Some(status)),
+                next: Some(Binding::Scheduling(Bound::Rows(*list))),
+            }),
+            (Err(status), _) => {
+                let (lifetime, result, next) = run.ok_or(status)?.failed(status, left())?;
                 Ok(Projection {
                     grant: grant_revision,
                     sharing: sharing_revision,
-                    lifetime: u64::try_from(lifetime).unwrap_or_default(),
-                    result: listed(&list, Some(status)),
-                    next: Some(Binding::Scheduling(Bound::Rows(*list))),
+                    lifetime,
+                    result,
+                    next: next.map(Binding::Scheduling),
                 })
             }
-            (Err(status), _) => Err(status),
         }
     }
 }
@@ -1678,6 +1851,287 @@ mod tests {
             &reminder(None),
             None,
             Some(&egress(page, Some(600), 9_000))
+        ));
+    }
+
+    #[test]
+    fn an_extra_run_is_offered_only_for_a_waiting_repeating_schedule() {
+        use AssistantAutomationKind as Kind;
+        let offered = |row: &AssistantAutomationRow| runnable(row, &access(true, true), at(100));
+        assert!(offered(&watch()));
+        assert!(!offered(&AssistantAutomationRow {
+            busy: true,
+            ..watch()
+        }));
+        for status in [
+            AssistantAutomationStatus::Paused,
+            AssistantAutomationStatus::Expired,
+            AssistantAutomationStatus::Revoked,
+        ] {
+            assert!(!offered(&halted(status)));
+        }
+        for next_due in [None, Some(at(100)), Some(at(60))] {
+            assert!(!offered(&AssistantAutomationRow {
+                next_due,
+                ..watch()
+            }));
+        }
+        assert!(!offered(&AssistantAutomationRow {
+            timing: AssistantAutomationTiming::Once {
+                due_at: at(650),
+                time_zone: "UTC".into(),
+                expires_at: at(9_000),
+            },
+            ..watch()
+        }));
+        // An old page never offers a run after the end of the approval.
+        assert!(!runnable(&watch(), &access(true, true), at(9_000)));
+        for (kind, research) in [
+            (Kind::Research, true),
+            (Kind::Survey, true),
+            (Kind::Reminder, false),
+            (Kind::Briefing, false),
+        ] {
+            let row = AssistantAutomationRow { kind, ..watch() };
+            assert!(runnable(&row, &access(!research, research), at(100)));
+            assert!(!runnable(&row, &access(research, !research), at(100)));
+        }
+    }
+
+    #[test]
+    fn every_retry_of_an_extra_run_names_the_same_request() {
+        let named = |row| {
+            reviewed(editor(row), Step::RunNow { index: 0 }).and_then(|draft| match draft.change {
+                AssistantAutomationChange::RunNow {
+                    id,
+                    expected,
+                    request,
+                } => Some((id, expected, request)),
+                _ => None,
+            })
+        };
+        let first = named(watch());
+        assert_eq!(first, Some(("watch".into(), 4, "run-4".into())));
+        assert_eq!(named(watch()), first);
+        let later = AssistantAutomationRow {
+            revision: 6,
+            ..watch()
+        };
+        assert_eq!(named(later).map(|run| run.2), Some("run-6".into()));
+        let busy = AssistantAutomationRow {
+            busy: true,
+            ..watch()
+        };
+        assert!(matches!(
+            take(editor(busy), Step::RunNow { index: 0 }),
+            Err(Status::Busy)
+        ));
+        assert!(matches!(
+            take(
+                editor(halted(AssistantAutomationStatus::Paused)),
+                Step::RunNow { index: 0 }
+            ),
+            Err(Status::Denied)
+        ));
+        assert!(matches!(
+            take(editor(watch()), Step::RunNow { index: 1 }),
+            Err(Status::RefreshRequired)
+        ));
+    }
+
+    fn run_now(kind: AssistantAutomationKind) -> Draft {
+        Draft {
+            change: AssistantAutomationChange::RunNow {
+                id: "watch".into(),
+                expected: 4,
+                request: run_request(4),
+            },
+            before: Some(AssistantAutomationRow { kind, ..watch() }),
+        }
+    }
+
+    #[test]
+    fn an_extra_run_shows_its_message_or_its_exact_network_use() {
+        use AssistantAutomationKind as Kind;
+        let page = "https://example.org/news";
+        let used = egress(page, Some(600), 9_000);
+        let reminder = run_now(Kind::Reminder);
+        assert!(!disclosed(&reminder, None, None));
+        assert!(!disclosed(&reminder, Some("text"), Some(&used)));
+        assert!(disclosed(&reminder, Some("text"), None));
+        let research = run_now(Kind::Research);
+        assert!(!disclosed(&research, None, None));
+        assert!(!disclosed(&research, Some("text"), Some(&used)));
+        for other in [
+            egress("https://example.org/other", Some(600), 9_000),
+            egress(page, None, 9_000),
+            egress(page, Some(600), 9_001),
+        ] {
+            assert!(!disclosed(&research, None, Some(&other)));
+        }
+        assert!(disclosed(&research, None, Some(&used)));
+        for kind in [Kind::Survey, Kind::Briefing] {
+            assert!(disclosed(&run_now(kind), None, None));
+            assert!(!disclosed(&run_now(kind), Some("text"), None));
+            assert!(!disclosed(&run_now(kind), None, Some(&used)));
+        }
+        let unknown = Draft {
+            before: None,
+            ..run_now(Kind::Survey)
+        };
+        assert!(!disclosed(&unknown, None, None));
+        assert!(matches!(
+            describe(&research),
+            Ok(MobileAutomationChange::RunNow { row }) if row.id == "watch"
+        ));
+    }
+
+    #[test]
+    fn a_failed_confirmation_of_an_extra_run_is_never_a_refusal() {
+        use MobileRunNowState as Run;
+        let preview = |status| run_now_state(false, status);
+        let apply = |status| run_now_state(true, status);
+        for status in [Status::Unsupported, Status::Unavailable, Status::Denied] {
+            assert!(matches!(preview(status), Some(Run::Unavailable)));
+        }
+        for status in [Status::Unconfirmed, Status::Denied, Status::Busy] {
+            assert!(matches!(apply(status), Some(Run::Unconfirmed)));
+        }
+        for status in [Status::Busy, Status::Revoked, Status::RefreshRequired] {
+            assert!(preview(status).is_none());
+        }
+        for status in [
+            Status::Unsupported,
+            Status::Unavailable,
+            Status::Revoked,
+            Status::RefreshRequired,
+        ] {
+            assert!(apply(status).is_none());
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_extra_run_is_answered_only_by_the_identical_confirmation() {
+        let confirm = |change| Automation::Apply {
+            change: Box::new(change),
+            review: "cd".repeat(32),
+            review_until: at(190),
+            unconfirmed: false,
+        };
+        let run = RunRequest::of(&confirm(run_now(AssistantAutomationKind::Research).change));
+        assert!(run.as_ref().is_some_and(|run| run.schedule == "watch"));
+        let again = run.and_then(|run| run.again);
+        assert!(again.is_some_and(|bound| matches!(
+            take(bound, Step::Confirm),
+            Ok(Action::Automation(Automation::Apply { change, review, review_until, unconfirmed: true }))
+                if *change == run_now(AssistantAutomationKind::Research).change
+                    && review == "cd".repeat(32)
+                    && review_until == at(190)
+        )));
+        let again = RunRequest::of(&confirm(run_now(AssistantAutomationKind::Research).change))
+            .and_then(|run| run.again);
+        assert!(again.is_some_and(|bound| take(bound, Step::RunNow { index: 0 }).is_err()));
+        let preview = Automation::Preview(Box::new(run_now(AssistantAutomationKind::Research)));
+        assert!(RunRequest::of(&preview).is_some_and(|run| run.again.is_none()));
+        let other = AssistantAutomationChange::Resume {
+            id: "watch".into(),
+            expected: 4,
+            expires_at: None,
+        };
+        assert!(RunRequest::of(&confirm(other)).is_none());
+        assert!(RunRequest::of(&Automation::Page { offset: 0 }).is_none());
+    }
+
+    #[test]
+    fn a_retry_that_never_left_the_phone_keeps_the_extra_run_unconfirmed() {
+        let request = |unconfirmed| {
+            RunRequest::of(&Automation::Apply {
+                change: Box::new(run_now(AssistantAutomationKind::Research).change),
+                review: "cd".repeat(32),
+                review_until: at(190),
+                unconfirmed,
+            })
+        };
+        let failed =
+            |unconfirmed, status, left| request(unconfirmed).map(|run| run.failed(status, left));
+        for status in [
+            Status::Unavailable,
+            Status::Unsupported,
+            Status::RefreshRequired,
+            Status::Unconfirmed,
+            Status::Denied,
+            Status::Busy,
+        ] {
+            let Some(Ok((lifetime, View::Automation { view }, Some(next)))) =
+                failed(true, status, Some(7_000))
+            else {
+                panic!("the identical confirmation must stay possible");
+            };
+            assert_eq!(lifetime, 7_000);
+            assert!(matches!(
+                *view,
+                MobileAutomationView::RunNow {
+                    state: MobileRunNowState::Unconfirmed,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                take(next, Step::Confirm),
+                Ok(Action::Automation(Automation::Apply { change, review, review_until, unconfirmed: true }))
+                    if *change == run_now(AssistantAutomationKind::Research).change
+                        && review == "cd".repeat(32)
+                        && review_until == at(190)
+            ));
+            assert!(matches!(
+                failed(true, status, None),
+                Some(Err(Status::Unconfirmed))
+            ));
+        }
+        assert!(matches!(
+            failed(true, Status::Revoked, Some(7_000)),
+            Some(Err(Status::Unconfirmed))
+        ));
+        // The first confirmation was not sent, so nothing is open.
+        assert!(matches!(
+            failed(false, Status::Unavailable, Some(7_000)),
+            Some(Err(Status::Unavailable))
+        ));
+        assert!(matches!(
+            failed(false, Status::Revoked, Some(7_000)),
+            Some(Err(Status::Revoked))
+        ));
+    }
+
+    #[test]
+    fn an_open_run_can_still_get_the_answer_about_a_website() {
+        let waiting = || {
+            editor(AssistantAutomationRow {
+                kind: AssistantAutomationKind::Survey,
+                busy: true,
+                can_edit: false,
+                pending_domains: vec!["example.org".into()],
+                ..watch()
+            })
+        };
+        let decide = |host: &str| Step::DecideWebsite {
+            index: 0,
+            host: host.into(),
+            allow: true,
+        };
+        assert!(
+            reviewed(waiting(), decide("example.org")).is_some_and(|draft| matches!(
+                &draft.change,
+                AssistantAutomationChange::DecideDomain { expected: 4, host, allow: true, .. }
+                    if host == "example.org"
+            ))
+        );
+        assert!(matches!(
+            take(waiting(), decide("example.com")),
+            Err(Status::RefreshRequired)
+        ));
+        assert!(matches!(
+            take(waiting(), edit(None, None, Some("beta"), None)),
+            Err(Status::Busy)
         ));
     }
 

@@ -132,7 +132,7 @@ const notices = {
   applied: "Änderung gespeichert. Für weitere Änderungen kann eine neue Gerätefreigabe erforderlich sein.",
   rejected: "Vorschlag abgelehnt.",
   unchanged: "Der geprüfte Wert gilt bereits.",
-  not_offered: "Zielentwürfe sind auf diesem Server nicht verfügbar. Er braucht eine neuere harw-Version.",
+  not_offered: "Diese Funktion ist auf diesem Server nicht verfügbar. Er braucht eine neuere harw-Version.",
 };
 
 export function ManagementPanel({ view, host, busy, pending, run, dismiss, extra }: {

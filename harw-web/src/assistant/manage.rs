@@ -169,6 +169,10 @@ pub enum ManagedChange {
         host: String,
         allow: bool,
     },
+    /// One extra run of a shown repeating schedule. The regular date stays.
+    RunAutomation {
+        handle: String,
+    },
     WatchInbox {
         enabled: bool,
     },
@@ -341,6 +345,7 @@ mod tests {
     fn automation_changes_always_need_the_device() {
         let parse = |change: serde_json::Value| {
             serde_json::from_value::<ManagementCommand>(
+                json!({"kind":"run_automation","handle":"known"}),
                 json!({"op":"apply", "review":"once", "change":change}),
             )
         };

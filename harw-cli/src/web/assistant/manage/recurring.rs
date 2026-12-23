@@ -11,6 +11,7 @@ use harw_protocol::uia::{
     AssistantAutomationTiming as Timing, AssistantRecurrenceEnd, AssistantRecurrenceRule,
     AssistantWeekday,
 };
+use harw_tui::hosted::personal::TimingEditor;
 #[cfg(test)]
 mod tests;
 
@@ -500,7 +501,8 @@ impl Visit {
                 allow,
             } => {
                 let row = self.shown_automation(handle)?;
-                if row.busy || !self.manages(row) || !row.pending_domains.contains(host) {
+                // A requested run keeps the schedule busy until this answer.
+                if !self.manages(row) || !row.pending_domains.contains(host) {
                     return Err(Failure::Review);
                 }
                 Ok((
@@ -515,6 +517,29 @@ impl Visit {
                         row.id,
                         row.revision,
                         if *allow { "erlauben" } else { "verweigern" }
+                    ),
+                ))
+            }
+            Change::RunAutomation { handle } => {
+                let row = self.shown_automation(handle)?;
+                if !TimingEditor::can_run_now(row, &page.access) || row.timing.expires_at() <= now {
+                    return Err(Failure::Review);
+                }
+                let timing = if row.kind == Sort::Research {
+                    network(
+                        row.url.as_deref().ok_or(Failure::Review)?,
+                        row.term.as_deref().ok_or(Failure::Review)?,
+                        &row.timing,
+                        None,
+                    )
+                } else {
+                    spoken(&row.timing, None)
+                };
+                Ok((
+                    TimingEditor::run_now(row),
+                    format!(
+                        "Zeitplan {} Revision {} jetzt einmal zusätzlich ausführen · zählt zu den genehmigten Läufen, der reguläre Termin bleibt · {timing}",
+                        row.id, row.revision
                     ),
                 ))
             }
@@ -988,6 +1013,80 @@ mod automation_tests {
         assert!(resume(Some(20_000)).is_err());
         assert!(resume(Some(100_001)).is_err());
         assert!(resume(Some(90_000)).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn an_extra_run_names_only_the_shown_revision_of_a_free_repeating_schedule() -> Result<()> {
+        let now = at(60)?;
+        let mut visit = visit(false, true)?;
+        let run = |visit: &Visit, handle: &str, now| {
+            let change = Change::RunAutomation {
+                handle: handle.into(),
+            };
+            assert!(!quotes_note(&change));
+            visit.automated(&change, now)
+        };
+        let free = visit.index(Target::Automation(row(Sort::Research)?))?;
+        let (change, summary) = run(&visit, &free, now)?;
+        assert!(matches!(
+            change,
+            Altered::RunNow { id, expected, request }
+                if id == "one" && expected == u64::MAX - 4
+                    && request == TimingEditor::run_request("one", u64::MAX - 4)
+        ));
+        assert!(summary.contains("GET https://example.org/") && summary.contains("zusätzlich"));
+        assert!(run(&visit, &free, at(9_000)?).is_err());
+        for refused in [
+            AssistantAutomationRow {
+                busy: true,
+                can_edit: false,
+                ..row(Sort::Research)?
+            },
+            AssistantAutomationRow {
+                status: State::Paused,
+                ..row(Sort::Research)?
+            },
+            AssistantAutomationRow {
+                timing: once()?,
+                ..row(Sort::Research)?
+            },
+            // The right for page checks does not cover a reminder.
+            AssistantAutomationRow {
+                timing: row(Sort::Research)?.timing,
+                ..row(Sort::Reminder)?
+            },
+        ] {
+            let handle = visit.index(Target::Automation(refused))?;
+            assert!(run(&visit, &handle, now).is_err());
+        }
+        assert!(run(&visit, "other", now).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_run_still_takes_the_decision_about_its_website() -> Result<()> {
+        let mut visit = visit(false, true)?;
+        let handle = visit.index(Target::Automation(AssistantAutomationRow {
+            kind: Sort::Survey,
+            url: None,
+            term: None,
+            notify_changes: None,
+            busy: true,
+            can_edit: false,
+            pending_domains: vec!["example.org".into()],
+            ..row(Sort::Research)?
+        }))?;
+        let decide = |host: &str| Change::DecideWebsite {
+            handle: handle.clone(),
+            host: host.into(),
+            allow: true,
+        };
+        assert!(matches!(
+            visit.automated(&decide("example.org"), at(60)?)?.0,
+            Altered::DecideDomain { host, allow: true, .. } if host == "example.org"
+        ));
+        assert!(visit.automated(&decide("example.net"), at(60)?).is_err());
         Ok(())
     }
 

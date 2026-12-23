@@ -21,4 +21,15 @@
     <string name="uia_schedule_fetch">Load schedules</string>
     <string name="uia_schedule_empty">No schedules shared.</string>
     <string name="uia_schedule_read_only">Schedules are read only. Times are shown in this device’s time zone.</string>
+    <string name="uia_schedule_run_now">Run now</string>
+    <string name="uia_schedule_run_confirm">Run %1$s once more now, revision %2$s</string>
+    <string name="uia_schedule_run_counts">This run counts towards the approved runs.</string>
+    <string name="uia_schedule_run_regular">The regular date stays: %1$s</string>
+    <string name="uia_schedule_run_websites">It uses the websites you approved and asks before a new one.</string>
+    <string name="uia_schedule_run_website">You can still decide about a waiting website.</string>
+    <string name="uia_schedule_run_open">A run is requested or in progress. It counts towards the approved runs, and the regular date stays.</string>
+    <string name="uia_schedule_run_unavailable">%1$s cannot run now. The server does not offer extra runs or this device lacks a right. Nothing was changed.</string>
+    <string name="uia_schedule_run_protected">The server refused the extra run of %1$s and gives no reason.</string>
+    <string name="uia_schedule_run_unconfirmed">The extra run of %1$s is unconfirmed. It may already be requested. Sending the same request again never starts a second run.</string>
+    <string name="uia_schedule_run_again">Send the same request again</string>
 </resources>

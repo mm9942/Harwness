@@ -55,6 +55,7 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaChecklistItem
 import uniffi.harw_mobile_ffi.MobilePersonalUiaFullNote
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteChange as NoteChange
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteContent
+import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteHold as Hold
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteLink
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteLinkKind as LinkKind
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteLinkState as LinkState
@@ -103,6 +104,26 @@ internal fun validFullNote(content: MobilePersonalUiaNoteContent) = validNoteTit
 internal fun Command.writesNote() = this is Command.Create || this is Command.Save || this is Command.Delete ||
     this is Command.ApplyChange || this is Command.SaveRun
 
+/** The page is about a research topic and not about a note. */
+private fun Outcome?.concernsTopic(): Boolean = when (this) {
+    is Outcome.Targets -> topic != null
+    is Outcome.ChangeReview -> change.concernsTopic()
+    is Outcome.ChangeHeld -> change.concernsTopic()
+    else -> false
+}
+
+private fun NoteChange.concernsTopic(): Boolean = when (this) {
+    is NoteChange.Link -> topic
+    is NoteChange.Unlink -> topic
+    else -> false
+}
+
+/** The server may have stored this change already. */
+private fun Outcome?.unfinished(): Boolean = this is Outcome.ChangeHeld && reason == Hold.UNFINISHED
+
+private fun uncertain(topic: Boolean) =
+    if (topic) R.string.uia_note_link_topic_uncertain else R.string.uia_notes_uncertain
+
 private class WorkbenchReview(val reply: Response, val started: Long) {
     fun remaining() = remainingPersonalUiaGrant(started, reply.validForMillis, SystemClock.elapsedRealtime())
     fun close() { reply.review?.close() }
@@ -110,13 +131,15 @@ private class WorkbenchReview(val reply: Response, val started: Long) {
 
 private class WorkbenchWindow {
     var page by mutableStateOf<WorkbenchReview?>(null)
-    /** The note to which the shown references belong. It is still the page. */
+    /** The note to which the shown references or targets belong. */
     var opened by mutableStateOf<Outcome.FullNote?>(null)
     var running by mutableStateOf<Job?>(null)
     var writing by mutableStateOf(false)
     var status by mutableStateOf<Int?>(null)
     var query by mutableStateOf("")
     var archived by mutableStateOf(false)
+    /** The last request was about a research topic. */
+    var topic by mutableStateOf(false)
     /** False once this server has answered with the first notes version. */
     var full by mutableStateOf(true)
 
@@ -128,6 +151,7 @@ private class WorkbenchWindow {
         opened = null
         query = ""
         archived = false
+        topic = false
         status = null
     }
 }
@@ -210,9 +234,11 @@ internal fun PersonalUiaWorkbench(
             else -> Unit
         }
         val opened = expected?.reply?.result as? Outcome.FullNote ?: window.opened
+        val topic = expected?.reply?.result.concernsTopic()
         window.page = null
         window.opened = null
         window.status = null
+        window.topic = topic
         window.writing = command.writesNote()
         val started = SystemClock.elapsedRealtime()
         val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -228,7 +254,10 @@ internal fun PersonalUiaWorkbench(
                             window.status = R.string.uia_management_unavailable
                         } else {
                             if (command is Command.FullNotes) window.full = result.result !is Outcome.Notes
-                            if (result.result is Outcome.Related) window.opened = opened
+                            val shown = result.result
+                            if (shown is Outcome.Related || shown is Outcome.Spaces ||
+                                shown is Outcome.Targets && shown.topic == null
+                            ) window.opened = opened
                             window.page = WorkbenchReview(result, started)
                             pending = null
                         }
@@ -237,15 +266,15 @@ internal fun PersonalUiaWorkbench(
                         close()
                         onRetire(managementNotice(status, null))
                     }
-                    Status.UNCONFIRMED -> window.status = R.string.uia_notes_uncertain
-                    null -> window.status = if (command.writesNote()) R.string.uia_notes_uncertain
+                    Status.UNCONFIRMED -> window.status = uncertain(topic)
+                    null -> window.status = if (command.writesNote()) uncertain(topic)
                         else R.string.uia_management_unavailable
                     else -> window.status = managementNotice(status, null)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (active === window) window.status = if (command.writesNote()) R.string.uia_notes_uncertain
+                if (active === window) window.status = if (command.writesNote()) uncertain(topic)
                     else R.string.uia_management_unavailable
             } finally {
                 pending?.review?.close()
@@ -279,7 +308,8 @@ internal fun PersonalUiaWorkbench(
                 window.opened = null
                 window.query = ""
                 window.archived = false
-                window.status = R.string.uia_notes_expired
+                window.status = if (page.reply.result.unfinished()) R.string.uia_notes_uncertain
+                    else R.string.uia_notes_expired
                 break
             }
             delay(minOf(1_000L, remaining))
@@ -387,6 +417,23 @@ internal fun PersonalUiaWorkbench(
                             ChooseLinkedSchedules(outcome, idle()) { send(Command.ChooseSchedules(it)) }
                             EditAgainOrBack(outcome.change, idle(), onEdit = { editing = true }, onBack = ::back)
                         }
+                        outcome is Outcome.Topics -> {
+                            NoteTopics(outcome, enabled = idle(), onCommand = ::send)
+                            BackToNotes(idle(), ::back)
+                        }
+                        outcome is Outcome.Targets -> {
+                            NoteTargets(outcome, window.opened?.note?.id, enabled = idle(), onCommand = ::send)
+                            BackToNotes(idle(), ::back)
+                        }
+                        outcome is Outcome.Spaces -> {
+                            NoteSpaces(outcome, window.opened?.note?.id, enabled = idle(), onCommand = ::send)
+                            BackToNotes(idle(), ::back)
+                        }
+                        outcome is Outcome.ChangeHeld -> {
+                            HeldNoteChange(outcome)
+                            // Leaving would hide that the outcome is still open.
+                            if (!outcome.unfinished()) BackToNotes(idle(), ::back)
+                        }
                         intent != null -> {
                             if (intent is Command.Create) {
                                 Text(stringResource(R.string.uia_notes_confirm_new, intent.id))
@@ -422,7 +469,7 @@ internal fun PersonalUiaWorkbench(
                         else -> WorkbenchResults(
                             outcome, window.query, window.archived, page?.reply?.writable == true,
                             enabled = idle(), onCreate = { adding = true },
-                            onCommand = ::send,
+                            onCommand = ::send, topic = window.topic,
                         )
                     }
                 }
@@ -439,6 +486,10 @@ internal fun PersonalUiaWorkbench(
                     enabled = idle() && remaining > 0L,
                     onClick = { send(Command.ApplyChange) },
                 ) { Text(stringResource(R.string.uia_notes_confirm)) }
+                outcome.unfinished() -> Button(
+                    enabled = idle() && remaining > 0L,
+                    onClick = { send(Command.ApplyChange) },
+                ) { Text(stringResource(R.string.uia_note_link_send_again)) }
             }
         },
         dismissButton = {
@@ -479,6 +530,9 @@ private fun FullNoteList(
     WorkbenchResults(null, query, archived, writable, enabled, onCreate, onCommand)
     if (writable) OutlinedButton(enabled = enabled, onClick = onCreate) {
         Text(stringResource(R.string.uia_notes_new))
+    }
+    if (writable) OutlinedButton(enabled = enabled, onClick = { onCommand(Command.Topics) }) {
+        Text(stringResource(R.string.uia_note_link_topics))
     }
     if (result.rows.isEmpty()) Text(stringResource(R.string.uia_notes_empty))
     result.rows.forEachIndexed { index, row ->
@@ -527,6 +581,7 @@ private fun FullNoteDetails(
 ) {
     val note = result.note
     val editable = writable && note.editable
+    var form by remember(result, related) { mutableStateOf<NoteForm?>(null) }
     FullNoteSummary(note, writable, showExcerpt = false)
     NoteText(result.content.text, false) {}
     if (result.content.checklist.isNotEmpty()) {
@@ -544,10 +599,19 @@ private fun FullNoteDetails(
         }
     }
     LinkedSchedules(result.schedules)
-    NoteLinks(result.links)
+    NoteLinks(result.links, editable, enabled, onCommand)
     if (related == null) OutlinedButton(enabled = enabled, onClick = { onCommand(Command.Related) }) {
         Text(stringResource(R.string.uia_note_link_related))
-    } else NoteRelations(related, enabled, onCommand)
+    } else NoteRelations(related, editable, enabled, onCommand)
+    when (form) {
+        NoteForm.LINK -> NoteTargetSearch(enabled) { kind, query -> onCommand(Command.LinkTargets(kind, query)) }
+        NoteForm.TASK -> DraftTaskForm(enabled, onCommand)
+        null -> Unit
+    }
+    if (form != null) {
+        TextButton(onClick = { form = null }) { Text(stringResource(R.string.common_back)) }
+        return
+    }
     if (editable) FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -561,9 +625,26 @@ private fun FullNoteDetails(
         OutlinedButton(enabled = enabled, onClick = { onCommand(Command.DeleteNote) }) {
             Text(stringResource(R.string.uia_notes_delete))
         }
+        OutlinedButton(enabled = enabled, onClick = { form = NoteForm.LINK }) {
+            Text(stringResource(R.string.uia_note_link_add))
+        }
+        if (!note.archived) {
+            OutlinedButton(enabled = enabled, onClick = { onCommand(Command.MemorySpaces) }) {
+                Text(stringResource(R.string.uia_note_link_remember))
+            }
+            OutlinedButton(enabled = enabled, onClick = { form = NoteForm.TASK }) {
+                Text(stringResource(R.string.uia_note_link_make_task))
+            }
+        }
     }
-    TextButton(enabled = enabled, onClick = onBack) { Text(stringResource(R.string.uia_notes_back)) }
+    BackToNotes(enabled, onBack)
 }
+
+private enum class NoteForm { LINK, TASK }
+
+@Composable
+private fun BackToNotes(enabled: Boolean, onBack: () -> Unit) =
+    TextButton(enabled = enabled, onClick = onBack) { Text(stringResource(R.string.uia_notes_back)) }
 
 @Composable
 private fun NoteEditor(
@@ -641,6 +722,8 @@ private fun ChangeDetails(result: Outcome.ChangeReview) {
             result.id, revision,
         )
         is NoteChange.Delete -> stringResource(R.string.uia_notes_confirm_delete, result.id, revision)
+        is NoteChange.Link, is NoteChange.Unlink, is NoteChange.Remember, is NoteChange.Task ->
+            linkChangeText(change, result.id, revision)
     })
     result.change.noteContent()?.let { content ->
         content.title?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
@@ -685,7 +768,7 @@ private fun ChooseLinkedSchedules(
 private fun EditAgainOrBack(change: NoteChange, enabled: Boolean, onEdit: () -> Unit, onBack: () -> Unit) {
     if (change.noteContent() != null) TextButton(enabled = enabled, onClick = onEdit) {
         Text(stringResource(R.string.uia_notes_edit_again))
-    } else TextButton(enabled = enabled, onClick = onBack) { Text(stringResource(R.string.uia_notes_back)) }
+    } else BackToNotes(enabled, onBack)
 }
 
 @Composable
@@ -703,50 +786,67 @@ private fun LinkedSchedules(rows: List<MobilePersonalUiaNoteSchedule>) {
 }
 
 @Composable
-private fun NoteLinks(rows: List<MobilePersonalUiaNoteLink>) {
+private fun NoteLinks(
+    rows: List<MobilePersonalUiaNoteLink>, editable: Boolean, enabled: Boolean, onCommand: (Command) -> Unit,
+) {
     if (rows.isNotEmpty()) {
         HorizontalDivider()
         Text(stringResource(R.string.uia_note_link_title), style = MaterialTheme.typography.titleSmall)
     }
-    rows.forEach { row ->
+    rows.forEachIndexed { index, row ->
         val linked = row.revision
         val now = row.currentRevision
-        Text(stringResource(row.kind.linkLabel()) + " · " +
+        val number = (index + 1).toString()
+        Text("$number. " + stringResource(row.kind.linkLabel()) + " · " +
             if (row.state == LinkState.NEEDS_REVIEW && linked != null && now != null) {
                 stringResource(R.string.uia_note_link_changed, linked.toString(), now.toString())
             } else stringResource(row.state.linkLabel()))
+        if (row.removable) TextButton(enabled = enabled, onClick = { onCommand(Command.RemoveLink(index.toUInt())) }) {
+            Text(stringResource(R.string.uia_note_link_remove, number))
+        }
     }
-    Text(stringResource(R.string.uia_note_link_hint), style = MaterialTheme.typography.bodySmall)
+    if (editable) Text(stringResource(R.string.uia_note_link_hint), style = MaterialTheme.typography.bodySmall)
 }
 
 /** A linked note opens through the ordinary list, which checks access again. */
 @Composable
-private fun NoteRelations(result: Outcome.Related, enabled: Boolean, onCommand: (Command) -> Unit) {
+private fun NoteRelations(
+    result: Outcome.Related, editable: Boolean, enabled: Boolean, onCommand: (Command) -> Unit,
+) {
     if (!result.available) {
         Text(stringResource(R.string.uia_note_link_unsupported))
         return
     }
     if (result.rows.isEmpty() && result.removed.toInt() == 0) Text(stringResource(R.string.uia_note_link_none))
-    RelationRows(R.string.uia_note_link_outgoing, result.rows.filterNot { it.incoming }, enabled, onCommand)
-    RelationRows(R.string.uia_note_link_incoming, result.rows.filter { it.incoming }, enabled, onCommand)
+    // The index in the whole list names the row.
+    val (incoming, outgoing) = result.rows.withIndex().partition { it.value.incoming }
+    RelationRows(R.string.uia_note_link_outgoing, outgoing, enabled, onCommand)
+    RelationRows(R.string.uia_note_link_incoming, incoming, enabled, onCommand)
     if (result.removed.toInt() > 0) {
         Text(stringResource(R.string.uia_note_link_removed, result.removed.toString()))
+        // With more than one, the server cannot tell which one is meant.
+        if (editable && result.removed.toInt() == 1) TextButton(
+            enabled = enabled, onClick = { onCommand(Command.RemoveWithdrawnNote) },
+        ) { Text(stringResource(R.string.uia_note_link_remove_deleted)) }
     }
     if (result.more) Text(stringResource(R.string.uia_note_link_more))
 }
 
 @Composable
 private fun RelationRows(
-    title: Int, rows: List<MobilePersonalUiaNoteRelation>, enabled: Boolean, onCommand: (Command) -> Unit,
+    title: Int, rows: List<IndexedValue<MobilePersonalUiaNoteRelation>>, enabled: Boolean, onCommand: (Command) -> Unit,
 ) {
     if (rows.isEmpty()) return
     Text(stringResource(title), style = MaterialTheme.typography.titleSmall)
-    rows.forEach { row ->
+    rows.forEach { (index, row) ->
         if (row.topic) Text(stringResource(R.string.uia_note_link_topic, row.id))
         else TextButton(enabled = enabled, onClick = { onCommand(Command.Notes(row.id, true)) }) {
             Text(stringResource(R.string.uia_note_link_note, row.id))
         }
         if (row.state == LinkState.NEEDS_REVIEW) Text(stringResource(R.string.uia_note_link_mark_changed))
+        if (row.removable) TextButton(
+            enabled = enabled, onClick = { onCommand(Command.RemoveRelation(index.toUInt())) },
+        ) { Text(stringResource(R.string.uia_note_link_remove_note, row.id)) }
     }
 }
 

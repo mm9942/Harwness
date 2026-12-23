@@ -544,8 +544,9 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
   }
   if (["conflict", "protected", "unavailable", "uncertain", "applied", "rejected", "unchanged", "not_offered"].includes(view.status)) {
     const terminal = view as Exclude<Management, Current>;
-    // Only an older host lacks this page. No other failure means that.
-    if (terminal.status === "not_offered" && command.op !== "goal_draft") throw Error();
+    // Only an older host lacks this page or the extra run. No other failure means that.
+    if (terminal.status === "not_offered" && command.op !== "goal_draft" &&
+      !(command.op === "preview" && command.change.kind === "run_automation")) throw Error();
     if (terminal.revision != null && !revision(terminal.revision, true)) throw Error();
     if (terminal.replay !== undefined && !flags(terminal.replay)) throw Error();
     if (["applied", "rejected", "unchanged"].includes(terminal.status)) {

@@ -13,7 +13,8 @@ use harwness_sdk::{
     AssistantAutomationTiming as Timing, AssistantRecurrenceEnd, AssistantRecurrenceRule,
     AssistantResearchEgress, AssistantResearchMethod, AssistantScheduleKind as Kind,
     AssistantScheduleStatus as Status, AssistantSchedulingReply as Reply,
-    AssistantSchedulingRequest, AssistantSchedulingResult as Outcome,
+    AssistantSchedulingRequest, AssistantSchedulingResult as Outcome, RemoteCallErrorKind,
+    SdkError,
 };
 
 fn scope(action: &Schedule) -> Scope<'_> {
@@ -443,6 +444,17 @@ enum AutomationCommand {
         #[command(flatten)]
         check: Check,
     },
+    /// Einen wiederkehrenden Termin jetzt einmal zusätzlich ausführen. Der Lauf zählt zu den genehmigten Läufen.
+    ///
+    /// Der reguläre Termin bleibt. Jede Wiederholung mit derselben Revision meint denselben Lauf.
+    RunNow {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        revision: u64,
+        #[command(flatten)]
+        check: Check,
+    },
 }
 
 impl TimingArgs {
@@ -596,6 +608,19 @@ impl Automation {
                 };
                 (change, token, approval)
             }
+            A::RunNow {
+                id,
+                revision,
+                check,
+            } => {
+                let (token, approval) = check.approved()?;
+                let change = AutomationChange::RunNow {
+                    request: TimingEditor::run_request(&id, revision),
+                    id,
+                    expected: revision,
+                };
+                (change, token, approval)
+            }
         };
         let action = match approval {
             None => Automate::Preview { change },
@@ -625,6 +650,18 @@ fn automation_scope(action: &Automate) -> Result<Scope<'_>, String> {
         Automate::Apply { review, .. } => Scope::ScheduleApply(review),
         Automate::Runs { .. } | Automate::SaveResult { .. } => return Err(CHANGED.into()),
     })
+}
+
+fn requests_run(action: &Automate) -> bool {
+    matches!(
+        action,
+        Automate::Preview {
+            change: AutomationChange::RunNow { .. },
+        } | Automate::Apply {
+            change: AutomationChange::RunNow { .. },
+            ..
+        }
+    )
 }
 
 fn change_timing(change: &AutomationChange) -> Option<&Timing> {
@@ -688,9 +725,26 @@ impl Chat {
             request.action.clone(),
             || self.store.check().is_ok() && Instant::now() < access.deadline,
         );
+        // Only this preview shows that an older host lacks the function. Every
+        // failed apply stays unconfirmed.
+        let asks = matches!(
+            request.action,
+            Automate::Preview {
+                change: AutomationChange::RunNow { .. },
+            }
+        );
+        let call = async {
+            match call.await {
+                Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol)) if asks => Ok(None),
+                answer => answer.map(Some),
+            }
+        };
         let (reply, start) = self
             .review_reply(&access, request.action.writes(), call)
             .await?;
+        let Some(reply) = reply else {
+            return self.no_extra_run();
+        };
         reply.validate_for(&request).map_err(|_| failure)?;
         let expires = match reply.result {
             Automated::Review { review_until, .. } => review_until.min(reply.expires_at),
@@ -700,6 +754,24 @@ impl Chat {
             .reviewed_until(reply.sharing_revision, start, reply.checked_at, expires)
             .map_err(|_| failure)?;
         self.automation_report(&request.action, &reply, &access.context, review, source)
+    }
+
+    fn no_extra_run(&self) -> Result<Report, String> {
+        let title = self.label("personal.automation_manage", "Reminders and page checks");
+        let mut report = self.report(title, json!({"state":"not_offered"}))?;
+        report.view.rows.push(
+            self.label(
+                "personal.change_unsupported",
+                "This server does not offer this function yet. Nothing was changed.",
+            )
+            .into(),
+        );
+        offer(&mut report, title, Command::automation(), None);
+        Ok(report)
+    }
+
+    fn run_now_label(&self) -> &'static str {
+        self.label("personal.automation_run_now", "Run now")
     }
 
     fn automation_timing(&self, timing: &Timing) -> String {
@@ -1009,7 +1081,14 @@ impl Chat {
                 host,
                 allow,
             } => format!("{} · {host}\n{id} · v{expected}", self.domain_label(*allow)),
-            AutomationChange::RunNow { id, expected, .. } => format!("{id} · v{expected}"),
+            AutomationChange::RunNow { id, expected, .. } => format!(
+                "{} · {id} · v{expected}\n{}",
+                self.run_now_label(),
+                self.label(
+                    "personal.automation_run_now_note",
+                    "One extra run. It counts towards the approved runs. The regular date stays.",
+                )
+            ),
         }
     }
 
@@ -1103,16 +1182,22 @@ impl Chat {
                             None,
                         );
                     }
-                    if !row.can_edit && !row.can_resume && row.pending_domains.is_empty() {
+                    let run = TimingEditor::can_run_now(row, &reply.access);
+                    if !run && !row.can_edit && !row.can_resume && row.pending_domains.is_empty() {
                         continue;
                     }
                     let (id, expected) = (&row.id, row.revision);
                     let token = review.token(context, Scope::ScheduleTarget(id, expected))?;
-                    refs.push(json!({"id":id,"revision":expected,"review":token,"can_edit":row.can_edit,"can_resume":row.can_resume}));
+                    refs.push(json!({"id":id,"revision":expected,"review":token,"can_edit":row.can_edit,"can_resume":row.can_resume,"can_run_now":run}));
                     report
                         .cli_notes
                         .push(format!("--id {id} --revision {expected} --review {token}"));
-                    self.automation_offers(&mut report, row, &token, source.as_ref());
+                    if run {
+                        report.cli_notes.push(format!(
+                            "run-now --id {id} --revision {expected} --review {token}"
+                        ));
+                    }
+                    self.automation_offers(&mut report, row, &token, source.as_ref(), run);
                 }
                 report.json["data"]["targets"] = json!(refs);
                 if let Some(offset) = next_offset {
@@ -1161,6 +1246,18 @@ impl Chat {
                 if let Some(egress) = research {
                     parts.push(format!("\n{}", self.automation_egress(egress, zone)));
                 }
+                if matches!(change, AutomationChange::RunNow { .. })
+                    && message.is_none()
+                    && research.is_none()
+                {
+                    parts.push(
+                        self.label(
+                            "personal.automation_run_now_kept",
+                            "Runs under the stored approval.",
+                        )
+                        .to_owned(),
+                    );
+                }
                 let summary = parts.join("\n");
                 report
                     .view
@@ -1189,17 +1286,36 @@ impl Chat {
                     Some(format!("{summary}\n\n{review_until} · {apply}?")),
                 );
             }
-            Automated::Applied { row, .. } => report.view.rows.extend([
-                self.label("personal.review_done", "Change saved").into(),
-                self.automation_row(row),
-            ]),
-            Automated::Protected { id } => report.view.rows.push(format!(
-                "{id} · {}",
-                self.label(
-                    "personal.review_denied",
-                    "Protected · Local owner review required",
-                )
-            )),
+            Automated::Applied { row, replay } => {
+                let done = match (requests_run(action), *replay) {
+                    (true, true) => self.label(
+                        "personal.automation_run_now_replay",
+                        "This run was already requested",
+                    ),
+                    (true, false) => {
+                        self.label("personal.automation_run_now_done", "Run requested")
+                    }
+                    _ => self.label("personal.review_done", "Change saved"),
+                };
+                report
+                    .view
+                    .rows
+                    .extend([done.into(), self.automation_row(row)]);
+            }
+            Automated::Protected { id } => {
+                let refused = if requests_run(action) {
+                    self.label(
+                        "personal.automation_run_now_refused",
+                        "Not possible now. The schedule must repeat, be active and idle, and have more than one approved run left. This device needs the right for it.",
+                    )
+                } else {
+                    self.label(
+                        "personal.review_denied",
+                        "Protected · Local owner review required",
+                    )
+                };
+                report.view.rows.push(format!("{id} · {refused}"));
+            }
             Automated::Conflict {
                 id,
                 current_revision,
@@ -1228,9 +1344,24 @@ impl Chat {
         row: &AssistantAutomationRow,
         token: &str,
         source: Option<&ReminderSource>,
+        run: bool,
     ) {
         let id = &row.id;
         let research = row.kind == AutomationKind::Research;
+        if run {
+            offer(
+                report,
+                format!("{} · {id}", self.run_now_label()),
+                Command::Automation {
+                    action: Automate::Preview {
+                        change: TimingEditor::run_now(row),
+                    },
+                    review: Some(token.to_owned()),
+                    source: None,
+                },
+                None,
+            );
+        }
         if row.can_edit {
             offer(
                 report,
@@ -1308,5 +1439,56 @@ impl Chat {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        automation: Automation,
+    }
+
+    fn command(line: &[&str]) -> Result<(Automate, Option<String>), String> {
+        Line::try_parse_from([&["automation"][..], line].concat())
+            .map_err(|error| error.to_string())?
+            .automation
+            .command()
+    }
+
+    #[test]
+    fn a_requested_run_is_the_same_change_in_preview_and_confirmation() -> Result<(), String> {
+        let line = ["run-now", "--id", "watch", "--revision", "3", "--review"];
+        let approval = "ab".repeat(32);
+        let (seen, token) = command(&[&line[..], &["1.2.3.proof"][..]].concat())?;
+        assert_eq!(token.as_deref(), Some("1.2.3.proof"));
+        let confirm = [
+            "4.5.6.proof",
+            "--confirm",
+            approval.as_str(),
+            "--until",
+            "2198-01-01T00:00:00Z",
+        ];
+        let (applied, _) = command(&[&line[..], &confirm[..]].concat())?;
+        let Automate::Preview { change } = &seen else {
+            return Err("preview".into());
+        };
+        assert!(matches!(
+            change,
+            AutomationChange::RunNow { id, expected: 3, request }
+                if id == "watch" && *request == TimingEditor::run_request("watch", 3)
+        ));
+        assert!(matches!(
+            &applied,
+            Automate::Apply { change: repeated, review, .. }
+                if repeated == change && *review == approval
+        ));
+        assert!(requests_run(&seen) && requests_run(&applied));
+        assert!(automation_scope(&seen).is_ok());
+        Ok(())
     }
 }

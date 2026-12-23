@@ -52,6 +52,7 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 import uniffi.harw_mobile_ffi.MobileScheduleChange as Change
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerCommand as Command
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerResult as Outcome
+import uniffi.harw_mobile_ffi.MobileRunNowState
 import uniffi.harw_mobile_ffi.MobileWeekday as Weekday
 
 private val ownerTime = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm", Locale.ROOT)
@@ -794,9 +795,14 @@ private fun AutomationSchedules(page: AutomationPage.Schedules, actions: OwnerAc
                 actions.load(Command.Automation(Step.Resume(position.toUInt(), null)))
             }
         }) { Text(stringResource(R.string.uia_automation_resume)) }
+        if (row.canRun) OutlinedButton(enabled = actions.canChange, onClick = {
+            actions.load(Command.Automation(Step.RunNow(position.toUInt())))
+        }) { Text(stringResource(R.string.uia_schedule_run_now)) }
+        // A run can wait for exactly this answer, so a busy row still takes it.
+        if (row.busy && row.pendingWebsites.isNotEmpty()) Text(stringResource(R.string.uia_schedule_run_website))
         for (host in row.pendingWebsites) {
             Text(stringResource(R.string.uia_automation_domains_waiting, host))
-            for (allow in listOf(true, false)) OutlinedButton(enabled = actions.canChange && !row.busy, onClick = {
+            for (allow in listOf(true, false)) OutlinedButton(enabled = actions.canChange, onClick = {
                 actions.load(Command.Automation(Step.DecideWebsite(position.toUInt(), host, allow)))
             }) {
                 Text(stringResource(
@@ -921,6 +927,7 @@ private fun AutomationChange.zone(): String = when (this) {
     is AutomationChange.Edit -> (timing ?: row.timing).zone()
     is AutomationChange.Resume -> row.timing.zone()
     is AutomationChange.DecideWebsite -> row.timing.zone()
+    is AutomationChange.RunNow -> row.timing.zone()
 }
 
 /** The search term that applies after this change. */
@@ -930,6 +937,7 @@ private fun AutomationChange.searchTerm(): String? = when (this) {
     is AutomationChange.Edit -> term ?: row.term
     is AutomationChange.Resume -> row.term
     is AutomationChange.DecideWebsite -> null
+    is AutomationChange.RunNow -> row.term
 }
 
 @Composable
@@ -970,6 +978,15 @@ private fun changeText(change: AutomationChange): String {
             if (change.allow) R.string.uia_automation_website_allow_confirm else R.string.uia_automation_website_refuse_confirm,
             change.host, change.row.id,
         )
+        is AutomationChange.RunNow -> {
+            val row = change.row
+            lines += stringResource(R.string.uia_schedule_run_confirm, row.id, row.revision.toString())
+            lines += stringResource(R.string.uia_schedule_run_counts)
+            row.nextDue?.let {
+                lines += stringResource(R.string.uia_schedule_run_regular, exactScheduleTime(it, row.timing.zone()))
+            }
+            if (row.kind == Kind.SURVEY) lines += stringResource(R.string.uia_schedule_run_websites)
+        }
     }
     return lines.joinToString("\n")
 }
@@ -1005,6 +1022,20 @@ private fun AutomationReview(page: AutomationPage.Review, actions: OwnerActions)
     }) { Text(stringResource(R.string.owner_review)) }
 }
 
+/** An unconfirmed run is settled only by the identical request. */
+@Composable
+private fun ExtraRun(page: AutomationPage.RunNow, actions: OwnerActions) {
+    val text = stringResource(when (page.state) {
+        MobileRunNowState.UNAVAILABLE -> R.string.uia_schedule_run_unavailable
+        MobileRunNowState.PROTECTED -> R.string.uia_schedule_run_protected
+        MobileRunNowState.UNCONFIRMED -> R.string.uia_schedule_run_unconfirmed
+    }, page.schedule)
+    Text(text)
+    if (page.state == MobileRunNowState.UNCONFIRMED) OutlinedButton(enabled = actions.canChange, onClick = {
+        actions.review(Command.Automation(Step.Confirm), text)
+    }) { Text(stringResource(R.string.uia_schedule_run_again)) }
+}
+
 @Composable
 internal fun AutomationView(view: AutomationPage, actions: OwnerActions) {
     when (view) {
@@ -1015,6 +1046,8 @@ internal fun AutomationView(view: AutomationPage, actions: OwnerActions) {
             Text(stringResource(R.string.owner_applied, view.row.revision.toString()))
             if (view.replay) Text(stringResource(R.string.uia_notes_replay))
             AutomationSummary(view.row)
+            if (view.row.busy) Text(stringResource(R.string.uia_schedule_run_open))
         }
+        is AutomationPage.RunNow -> ExtraRun(view, actions)
     }
 }

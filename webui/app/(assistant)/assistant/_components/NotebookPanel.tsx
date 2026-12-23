@@ -1,9 +1,10 @@
 import { useState, type JSX } from "react";
 
 import {
-  linkedKinds, linkedStates, noteContent, noteId, noteText, scheduleKinds, scheduleStates,
-  type ChecklistItem, type LinkedSchedule, type Note, type Notebook, type NotebookCommand, type NoteContent,
-  type NoteEdit, type Notes, type Opened, type Schedule,
+  factName, linkedKinds, linkedStates, linking, linkKinds, linkMarks, noteContent, noteId, noteText, scheduleKinds,
+  scheduleStates, taskLine, type ChecklistItem, type LinkedSchedule, type LinkKind, type Note, type Notebook,
+  type NotebookCommand, type NoteContent, type NoteEdit, type NoteLink, type Notes, type Opened, type Schedule,
+  type Targets, type TargetSource,
 } from "@/lib/assistantNotebook";
 import type { Run } from "./useAssistant";
 import { CodeForm } from "./CodeForm";
@@ -98,30 +99,6 @@ function LinkedList({ rows }: { rows: LinkedSchedule[] }) {
   </ul>;
 }
 
-const linkKinds = {
-  memory: "Gespeicherter Fakt", job: "Job", goal: "Ziel", task: "Aufgabe", evidence: "Recherchebeleg",
-};
-const linkMarks = { current: "", needs_review: "Quelle geändert", withdrawn: "Quelle entfernt" };
-type NoteLink = {
-  kind: keyof typeof linkKinds; state: keyof typeof linkMarks;
-  revision: string | null; current_revision: string | null;
-};
-
-function linkRevision(value: unknown) {
-  return value === null || (typeof value === "string" && /^[1-9]\d{0,19}$/.test(value));
-}
-
-// Undefined means that the rows cannot be read, not that there are none.
-function noteLinks(page: Opened): NoteLink[] | undefined {
-  const rows = (page as Opened & { links?: unknown }).links ?? [];
-  if (!Array.isArray(rows) || rows.length > 16) return undefined;
-  const valid = rows.every((row: NoteLink | null) => !!row
-    && typeof row.kind === "string" && Object.hasOwn(linkKinds, row.kind)
-    && typeof row.state === "string" && Object.hasOwn(linkMarks, row.state)
-    && linkRevision(row.revision) && linkRevision(row.current_revision));
-  return valid ? rows as NoteLink[] : undefined;
-}
-
 function linkText(link: NoteLink) {
   if (link.state === "withdrawn") return "Quelle entfernt";
   if (link.state === "needs_review") {
@@ -137,20 +114,33 @@ function linkMark(row: Note) {
   return typeof state === "string" && Object.hasOwn(linkMarks, state) ? linkMarks[state as keyof typeof linkMarks] : "";
 }
 
-function NoteLinks({ page }: { page: Opened }) {
-  const links = noteLinks(page);
+type Editing = { page: Opened; invoke: Invoke; busy: boolean; editable: boolean };
+
+function Unlink({ page, invoke, busy, editable, link, label = "Verknüpfung entfernen prüfen" }: Editing & {
+  link: string | null; label?: string;
+}) {
+  if (!editable || link === null) return null;
+  return <button disabled={busy} onClick={() => invoke({
+    op: "preview_full", note: page.note.handle, edit: { kind: "unlink", link },
+  })}>{label}</button>;
+}
+
+function NoteLinks(props: Editing) {
+  const links = props.page.links;
   return <>
     <h4>Verknüpfungen</h4>
     {!links ? <p>Verknüpfungen nicht lesbar</p> : links.length ? <ul className="assistant-list">
       {links.map((link, index) => <li key={index}>
         <strong>{linkKinds[link.kind]}</strong><small>{linkText(link)}</small>
+        <Unlink {...props} link={link.unlink} />
       </li>)}
     </ul> : <p>Keine Verknüpfungen mit Fakten, Jobs, Zielen, Aufgaben oder Belegen.</p>}
-    <p>Verknüpfungen entstehen am Eigentümergerät. Dort lässt sich eine Notiz auch als Fakt speichern oder als Aufgabe anlegen.</p>
+    <p>Verknüpfen kannst du nur, was dieses Gerät bereits sieht.</p>
   </>;
 }
 
-function Related({ page, invoke, busy }: { page: Opened; invoke: Invoke; busy: boolean }) {
+function Related(props: Editing) {
+  const { page, invoke, busy } = props;
   const related = page.related;
   if (!related) {
     return <button disabled={busy} onClick={() => invoke({ op: "related", note: page.note.handle })}>Verweise anzeigen</button>;
@@ -170,11 +160,161 @@ function Related({ page, invoke, busy }: { page: Opened; invoke: Invoke; busy: b
           {row.kind === "note"
             ? <button disabled={busy} onClick={() => invoke({ op: "list", query: row.id, archived: true })}>{text}</button>
             : text}
+          <Unlink {...props} link={row.unlink} />
         </li>;
       })}
     </ul>}
     {related.removed > 0 && <p>Verknüpfungen zu gelöschten Notizen: {related.removed}</p>}
+    <Unlink {...props} link={related.unlink_removed} label="Verknüpfung zur gelöschten Notiz entfernen prüfen" />
     {related.more && <p>Es gibt weitere Verweise.</p>}
+  </>;
+}
+
+const closed = "Dieser Bereich ist für dieses Gerät nicht freigegeben.";
+const targetSources: [TargetSource, string][] = [
+  ["plan", "Ziel und Aufgaben"], ["schedules", "Ergebnisse von Zeitplänen"],
+];
+
+function targetText(source: Targets, row: Targets["rows"][number]) {
+  const label = source.from === "runs" && Number.isFinite(Date.parse(row.label)) ? when(row.label) : row.label;
+  return [label, row.detail].filter(Boolean).join(" · ");
+}
+
+/** The words the person chose for a handle, taken only from the open page. */
+function named(page: Opened, handle: string) {
+  if (handle === page.note.handle) return "Notiz " + page.note.id;
+  for (const source of [page.targets, page.topics]) {
+    const row = source?.rows.find(item => item.handle === handle);
+    if (source && row) return targetText(source, row);
+  }
+  const link = page.links?.find(item => item.unlink === handle);
+  if (link) return linkKinds[link.kind] + " · " + linkText(link);
+  const relation = page.related?.rows.find(item => item.unlink === handle);
+  if (relation) return "Notiz " + relation.id;
+  return page.related?.unlink_removed === handle ? "Gelöschte Notiz" : "Auswahl nicht mehr sichtbar";
+}
+
+function MoreTargets({ source, invoke, busy }: { source: Targets; invoke: Invoke; busy: boolean }) {
+  return source.more === null ? null
+    : <button disabled={busy} onClick={() => invoke({ op: "more", cursor: source.more! })}>Nächste Seite</button>;
+}
+
+function Linking({ page, invoke, busy }: Omit<Editing, "editable">) {
+  const [query, setQuery] = useState("");
+  const [choice, setChoice] = useState<string>();
+  const [source, setSource] = useState(false);
+  const note = page.note.handle;
+  const preview = (edit: NoteEdit) => invoke({ op: "preview_full", note, edit });
+  const read = (from: TargetSource, more: { query?: string; schedule?: string } = {}) =>
+    invoke({ op: "targets", note, from, ...more });
+  const { topics } = page;
+  const topic = topics?.rows.find(row => row.handle === choice);
+  const bound = topic ? { topic: topic.handle } : {};
+  const targets = page.targets?.from === "spaces" ? undefined : page.targets;
+  // A goal or a task is no source of a text, and a topic has none.
+  const citable = !topic && !!targets && ["notes", "facts", "runs"].includes(targets.from);
+  const long = new TextEncoder().encode(query).length > 256;
+  return <>
+    <h4>Verknüpfen</h4>
+    <div className="assistant-bar">
+      <button disabled={busy} onClick={() => read("topics")}>Forschungsthemen abrufen</button>
+      {targetSources.map(([from, label]) => <button key={from} disabled={busy} onClick={() => read(from)}>{label}</button>)}
+    </div>
+    <label>Notizen oder Fakten suchen
+      <input type="search" autoComplete="off" disabled={busy} value={query} maxLength={256}
+        onChange={event => setQuery(event.currentTarget.value)} />
+    </label>
+    <div className="assistant-bar">
+      <button disabled={busy || long} onClick={() => read("notes", { query })}>Notizen</button>
+      <button disabled={busy || long} onClick={() => read("facts", { query })}>Fakten</button>
+    </div>
+    {topics && <>
+      <h5>Forschungsthemen</h5>
+      {!topics.supported ? <p role="status">{closed}</p> : !topics.rows.length ? <p>Keine offenen Forschungsthemen.</p>
+        : <ul className="assistant-list">{topics.rows.map(row => <li key={row.handle}>
+          <button disabled={busy} aria-pressed={row === topic}
+            onClick={() => setChoice(row === topic ? undefined : row.handle)}>
+            <strong><bdi>{row.label}</bdi></strong><small><bdi>{row.id}</bdi> · Revision {row.revision} · {row.detail}</small>
+          </button>
+        </li>)}</ul>}
+      <MoreTargets source={topics} invoke={invoke} busy={busy} />
+    </>}
+    {topic && <>
+      <p role="status">Die Auswahl gilt für das Forschungsthema <bdi>{topic.label}</bdi>.
+        Seine vorhandenen Verknüpfungen kann diese Ansicht nicht auflisten.</p>
+      <div className="assistant-bar">
+        <button disabled={busy} onClick={() => preview({ kind: "link", target: note, ...bound })}>
+          Diese Notiz mit dem Thema verknüpfen prüfen</button>
+        <button disabled={busy} onClick={() => preview({ kind: "unlink", link: note, ...bound })}>
+          Diese Notiz vom Thema lösen prüfen</button>
+        <button disabled={busy} onClick={() => setChoice(undefined)}>Wieder diese Notiz verknüpfen</button>
+      </div>
+    </>}
+    {targets && <>
+      <h5>{topic ? "Ziele für das Thema" : "Ziele für diese Notiz"}</h5>
+      {citable && <label className="assistant-recovery">
+        <input type="checkbox" checked={source} disabled={busy} onChange={event => setSource(event.currentTarget.checked)} />
+        Als Quelle verwenden. Termine dieser Notiz enden, sobald die Quelle vergessen wird.
+      </label>}
+      {!targets.supported ? <p role="status">{closed}</p> : !targets.rows.length ? <p>Keine passenden Einträge.</p>
+        : <ul className="assistant-list">{targets.rows.map(row => <li key={row.handle}>
+          <bdi>{targetText(targets, row)}</bdi>
+          <div className="assistant-bar">
+            {targets.from === "schedules"
+              ? <button disabled={busy} onClick={() => read("runs", { schedule: row.handle })}>Ergebnisse anzeigen</button>
+              : <>
+                <button disabled={busy} onClick={() => preview({
+                  kind: "link", target: row.handle, ...bound, ...(citable && source ? { source } : {}),
+                })}>Verknüpfen prüfen</button>
+                {topic && <button disabled={busy} onClick={() => preview({ kind: "unlink", link: row.handle, ...bound })}>
+                  Verknüpfung entfernen prüfen</button>}
+              </>}
+          </div>
+        </li>)}</ul>}
+      <MoreTargets source={targets} invoke={invoke} busy={busy} />
+    </>}
+  </>;
+}
+
+function Derive({ page, invoke, busy }: Omit<Editing, "editable">) {
+  const draft = page.note.title ?? page.text.trim();
+  const [space, setSpace] = useState("");
+  const [fact, setFact] = useState("");
+  const [objective, setObjective] = useState(taskLine(draft) ? draft : "");
+  const note = page.note.handle;
+  const spaces = page.targets?.from === "spaces" ? page.targets : undefined;
+  const chosen = spaces?.rows.find(row => row.handle === space) ?? spaces?.rows[0];
+  return <>
+    <h4>Als Fakt speichern</h4>
+    <p>Benötigt die Speicherfreigabe dieses Geräts mit Schreibrecht für den Bereich und einen Code vom eingerichteten Gerät.</p>
+    {!spaces ? <button disabled={busy} onClick={() => invoke({ op: "targets", note, from: "spaces" })}>Bereiche abrufen</button>
+      : !spaces.supported ? <p role="status">{closed}</p>
+      : !chosen ? <p>Dieses Gerät kann derzeit in keinem Bereich Fakten speichern.</p>
+      : <>
+        <label>Bereich
+          <select disabled={busy} value={chosen.handle} onChange={event => setSpace(event.currentTarget.value)}>
+            {spaces.rows.map(row => <option key={row.handle} value={row.handle}>{row.label}</option>)}
+          </select>
+        </label>
+        <label>Name des Fakts
+          <input value={fact} disabled={busy} autoComplete="off" spellCheck={false} maxLength={60}
+            onChange={event => setFact(event.currentTarget.value)} />
+          <small>Erlaubt sind a–z, 0–9 und Bindestrich.</small>
+        </label>
+        <button disabled={busy || !factName(fact)} onClick={() => invoke({
+          op: "preview_full", note, edit: { kind: "remember", space: chosen.handle, fact },
+        })}>Als Fakt speichern prüfen</button>
+      </>}
+    <h4>Als Aufgabe anlegen</h4>
+    <p>Benötigt die Planungsfreigabe dieses Geräts mit Bearbeitung. Die Aufgabe ist ein Entwurf und startet nichts.</p>
+    <label>Aufgabe
+      <input value={objective} disabled={busy} autoComplete="off" maxLength={512}
+        onChange={event => setObjective(event.currentTarget.value)} />
+      <small>Eine Zeile, höchstens 512 Bytes.</small>
+    </label>
+    <button disabled={busy || !taskLine(objective)} onClick={() => invoke({
+      op: "preview_full", note, edit: { kind: "task", objective },
+    })}>Als Aufgabe anlegen prüfen</button>
   </>;
 }
 
@@ -205,6 +345,29 @@ function editTitle(edit: NoteEdit, items: ChecklistItem[]) {
     case "archive": return edit.archived ? "Notiz archivieren" : "Notiz aus dem Archiv holen";
     case "pin": return edit.pinned ? "Notiz anheften" : "Notiz lösen";
     case "delete": return "Notiz löschen";
+    case "link": return edit.topic === undefined ? "Notiz verknüpfen" : "Forschungsthema verknüpfen";
+    case "unlink": return "Verknüpfung entfernen";
+    case "remember": return "Notiz als Fakt speichern";
+    case "task": return "Notiz als Aufgabe anlegen";
+  }
+}
+
+/** Everything the person confirms, in the words of the open page. */
+function LinkSummary({ page, edit }: { page: Opened; edit: Extract<NoteEdit, { kind: LinkKind }> }) {
+  switch (edit.kind) {
+    case "link": return <>
+      <p>Ziel: <bdi>{named(page, edit.target)}</bdi></p>
+      {edit.source && <p>Als Quelle verwendet. Termine dieser Notiz enden, sobald die Quelle vergessen wird.</p>}
+    </>;
+    case "unlink": return <p>Entfernt wird: <bdi>{named(page, edit.link)}</bdi></p>;
+    case "remember": return <>
+      <p>Neuer Fakt <bdi>{named(page, edit.space)}/{edit.fact}</bdi></p>
+      <pre className="assistant-note-body">{page.text}</pre>
+    </>;
+    case "task": return <>
+      <p>Aufgabe: <bdi>{edit.objective ?? page.note.title ?? page.text}</bdi></p>
+      <p>Die Aufgabe ist ein Entwurf und startet nichts.</p>
+    </>;
   }
 }
 
@@ -215,28 +378,35 @@ function FullReview({ page, invoke, busy, host }: {
   const change = review?.edit;
   if (!review || !change) return null;
   const items = page.status === "note" ? page.checklist ?? [] : [];
+  const unconfirmed = page.status === "note" && page.unconfirmed === true;
+  const topic = (change.kind === "link" || change.kind === "unlink") && change.topic !== undefined;
   return <article>
     <h3>{editTitle(change, items)} · Prüfung</h3>
-    <p><bdi>{review.id}</bdi> · {review.expected === "0" ? "Neue Notiz" : "Revision " + review.expected}</p>
+    <p>{topic && "Forschungsthema "}<bdi>{review.id}</bdi> · {review.expected === "0" ? "Neue Notiz" : "Revision " + review.expected}</p>
     {change.kind === "save" && <Content content={change.content} />}
     {change.kind === "delete" && page.status === "note" && <>
       <pre className="assistant-note-body">{page.text}</pre>
       <p>Die Kennung bleibt nach dem Löschen gesperrt.</p>
     </>}
+    {linking(change) && page.status === "note" && <LinkSummary page={page} edit={change} />}
     {!!review.schedules?.length && <>
       <p>{review.choice === "cancel" ? "Diese Termine werden mit der Änderung beendet."
         : "Diese Termine bleiben bestehen. " + keepNotice}</p>
       <LinkedList rows={review.schedules} />
     </>}
     <p>Diese Vorschau läuft nach spätestens 90 Sekunden ab.</p>
+    {unconfirmed && <p role="alert">Nicht bestätigt. Sende nur genau diese Änderung erneut.</p>}
     <div className="assistant-bar">
       {review.delete
         ? <CodeForm key={review.review} host={host} label="Löschen bestätigen" review={review.review}
             disabled={busy} onCode={code => invoke({ op: "delete", review: review.review }, code)} />
+        : change.kind === "remember"
+        ? <CodeForm key={review.review} host={host} label="Als Fakt speichern" review={review.review}
+            disabled={busy} onCode={code => invoke({ op: "remember", review: review.review }, code)} />
         : <button disabled={busy} onClick={() => invoke({ op: "apply_full", review: review.review, edit: change })}>
-            Änderung bestätigen
+            {unconfirmed ? "Genau diese Änderung erneut senden" : "Änderung bestätigen"}
           </button>}
-      <button disabled={busy} onClick={() => invoke({ op: "renew" })}>Zurück</button>
+      {!unconfirmed && <button disabled={busy} onClick={() => invoke({ op: "renew" })}>Zurück</button>}
     </div>
   </article>;
 }
@@ -350,8 +520,11 @@ function FullNote({ page, invoke, busy, editable }: {
       <h4>Verknüpfte Termine</h4>
       <LinkedList rows={page.schedules} />
     </>}
-    <NoteLinks page={page} />
-    <Related page={page} busy={busy} invoke={invoke} />
+    {page.not_offered && <p role="status">Dieser Server bietet diese Funktion noch nicht an.</p>}
+    <NoteLinks page={page} busy={busy} invoke={invoke} editable={editable} />
+    <Related page={page} busy={busy} invoke={invoke} editable={editable} />
+    {editable && <Linking page={page} busy={busy} invoke={invoke} />}
+    {editable && !note.archived && !note.id.startsWith("setup-") && <Derive page={page} busy={busy} invoke={invoke} />}
     {editable && <div className="assistant-bar">
       <button disabled={busy} onClick={() => preview({ kind: "pin", pinned: !note.pinned })}>
         {note.pinned ? "Lösen" : "Anheften"}</button>
@@ -362,17 +535,25 @@ function FullNote({ page, invoke, busy, editable }: {
   </>;
 }
 
+const made = {
+  link: ": Verknüpfung hinzugefügt", unlink: ": Verknüpfung entfernt", remember: " als Fakt gespeichert",
+  task: " als Aufgabenentwurf angelegt",
+};
+
 function Result({ view }: { view: Notebook }) {
   switch (view.status) {
-    case "saved": return <p role="status"><bdi>{view.id}</bdi>
-      {view.deleted ? " gelöscht" : " gespeichert"} · Revision {view.revision}
+    case "saved": return <p role="status">{view.topic && "Forschungsthema "}<bdi>{view.id}</bdi>
+      {view.made ? made[view.made] : view.deleted ? " gelöscht" : " gespeichert"} · Revision {view.revision}
       {view.replay && " · Bereits ausgeführt"}
       {view.revision !== view.current && " · Aktuelle Revision " + view.current}
       . Rufe die Notizen erneut ab.</p>;
     case "uncertain": return <p role="alert">Bestätigung ausstehend. Prüfe den aktuellen Stand vor jeder weiteren Änderung.</p>;
-    case "conflict": return <p role="alert">Die Notiz <bdi>{view.id}</bdi> hat sich geändert.
+    case "conflict": return <p role="alert">{view.topic ? "Das Forschungsthema " : "Die Notiz "}<bdi>{view.id}</bdi> hat sich geändert.
       {view.current && " Aktuelle Revision " + view.current + "."} Rufe die Notizen erneut ab.</p>;
-    case "protected": return <p role="alert"><bdi>{view.id}</bdi> ist geschützt. Änderungen sind nur lokal möglich.</p>;
+    case "protected": return view.linking
+      ? <p role="alert">Nicht möglich. Entweder steht das Ziel diesem Gerät nicht zur Verfügung oder eine nötige Freigabe fehlt.
+        Rufe die Notizen erneut ab.</p>
+      : <p role="alert"><bdi>{view.id}</bdi> ist geschützt. Änderungen sind nur lokal möglich.</p>;
     case "changed": return <p role="status">Die Ansicht ist nicht mehr aktuell. Rufe die Notizen oder Zeitpläne erneut ab.</p>;
     case "run_saved": return <p role="status">Ergebnis zum Zeitplan <bdi>{view.schedule}</bdi>
       {view.replay ? " war bereits gespeichert" : " gespeichert"} · Notiz <bdi>{view.note}</bdi> · Revision {view.revision}

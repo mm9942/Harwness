@@ -31,6 +31,7 @@ class PersonalUiaOwnerReviewsTest {
             Command.PreviewSharedGrant(0u, 0u, MobileSharedMemoryRight.READ, MobileSharedMemoryPurpose.CONVERSATION, null),
             Command.Automation(MobileAutomationStep.Open), Command.Automation(MobileAutomationStep.Notes("", null)),
             Command.Automation(MobileAutomationStep.UseNote(0u)), Command.Automation(MobileAutomationStep.Resume(0u, null)),
+            Command.Automation(MobileAutomationStep.RunNow(0u)),
             Command.GoalDraft, Command.PreviewGoalActivate, Command.PreviewGoalEdit(goal), Command.PreviewGoalCreate(goal),
         )
         reads.forEach { assertFalse(it.writesOwnerState()) }

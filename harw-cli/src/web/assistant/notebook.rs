@@ -17,6 +17,7 @@ mod full;
 mod plan;
 mod runs;
 mod suggestion;
+mod targets;
 #[cfg(test)]
 mod tests;
 use plan::{Plan, Step};

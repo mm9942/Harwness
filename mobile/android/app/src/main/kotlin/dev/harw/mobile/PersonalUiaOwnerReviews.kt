@@ -37,7 +37,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import uniffi.harw_mobile_ffi.MobileAutomationView
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
+import uniffi.harw_mobile_ffi.MobileRunNowState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerPage as Response
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerCommand as Command
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerResult as Outcome
@@ -100,6 +102,10 @@ private class OwnerWindow(val title: Int, val initial: Command) {
 private val ownerDialog = DialogProperties(
     securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false,
 )
+
+/** An extra run may already be requested although its confirmation got no answer. */
+private fun Outcome?.leavesRunOpen(): Boolean =
+    ((this as? Outcome.Automation)?.view as? MobileAutomationView.RunNow)?.state == MobileRunNowState.UNCONFIRMED
 
 @Composable
 internal fun PersonalUiaOwnerReviews(
@@ -236,7 +242,8 @@ internal fun PersonalUiaOwnerReviews(
             remaining = page.remaining()
             if (remaining <= 0L) {
                 window.clear()
-                window.notice = R.string.uia_notes_expired
+                window.notice = if (page.response.result.leavesRunOpen()) R.string.uia_management_unconfirmed
+                    else R.string.uia_notes_expired
                 break
             }
             delay(minOf(1_000L, remaining))
