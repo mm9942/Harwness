@@ -788,8 +788,9 @@ fn discover_config_inner(
             };
             // A repository config must not erase profile setup merely by
             // omitting these fields. Explicit values still override the profile.
-            let fields: toml::Value =
-                toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+            let fields: toml::Value = toml::from_str(&content).map_err(|e| {
+                ConfigError::toml_parse(&config_path, &content, e.span(), e.message())
+            })?;
 
             // [network]/[browser]/[dod]/[web]: parsed independently of
             // `HarnessConfig` (see `extract_section`/`strip_new_sections`)
@@ -829,9 +830,10 @@ fn discover_config_inner(
 
             let mut harness_fields = fields.clone();
             strip_new_sections(&mut harness_fields);
-            let mut cfg: HarnessConfig = harness_fields
-                .try_into()
-                .map_err(|e: toml::de::Error| ConfigError::TomlParse(e.to_string()))?;
+            let mut cfg: HarnessConfig =
+                harness_fields.try_into().map_err(|e: toml::de::Error| {
+                    ConfigError::toml_parse(&config_path, "", None, e.message())
+                })?;
             cfg.base_dir = Some(base.clone());
             // Erster vertrauter Layer (`~/.harw`) ist die Baseline, jeder
             // weitere vertraute Layer (aktives Profil) eine Refinement —
@@ -895,8 +897,9 @@ fn discover_config_inner(
         let auth_path = base.join("auth.toml");
         if auth_path.exists() {
             let content = read_file(&auth_path)?;
-            let auth: AuthConfig =
-                toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+            let auth: AuthConfig = toml::from_str(&content).map_err(|e| {
+                ConfigError::toml_parse(&auth_path, &content, e.span(), e.message())
+            })?;
             resolved.auth = auth;
         }
 
@@ -950,13 +953,14 @@ fn apply_restricted_layer(base: &Path, resolved: &mut ResolvedConfig) -> ConfigR
     };
     // Typprüfung (deny_unknown_fields) plus Präsenzprüfung: nur ausdrücklich
     // gesetzte Schlüssel wirken, Serde-Defaults des Repo-Layers nie.
-    let fields: toml::Value =
-        toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+    let fields: toml::Value = toml::from_str(&content).map_err(|e| {
+        ConfigError::toml_parse(&base.join("config.toml"), &content, e.span(), e.message())
+    })?;
     let mut harness_fields = fields.clone();
     strip_new_sections(&mut harness_fields);
-    let restricted: HarnessConfig = harness_fields
-        .try_into()
-        .map_err(|e: toml::de::Error| ConfigError::TomlParse(e.to_string()))?;
+    let restricted: HarnessConfig = harness_fields.try_into().map_err(|e: toml::de::Error| {
+        ConfigError::toml_parse(&base.join("config.toml"), "", None, e.message())
+    })?;
     let scope_diagnostics = merge_layer_into(
         &mut resolved.harness,
         restricted,
@@ -1031,11 +1035,9 @@ fn extract_section<T: serde::de::DeserializeOwned>(
 ) -> ConfigResult<Option<T>> {
     match fields.get(key) {
         None => Ok(None),
-        Some(value) => value
-            .clone()
-            .try_into::<T>()
-            .map(Some)
-            .map_err(|e| ConfigError::TomlParse(format!("[{key}]: {e}"))),
+        Some(value) => value.clone().try_into::<T>().map(Some).map_err(|e| {
+            ConfigError::toml_parse(Path::new(&format!("[{key}]")), "", None, e.message())
+        }),
     }
 }
 
@@ -1198,7 +1200,7 @@ fn parse_dod_section(table: &toml::Value) -> ConfigResult<DodSection> {
     table
         .clone()
         .try_into::<DodSection>()
-        .map_err(|e| ConfigError::TomlParse(format!("[dod]: {e}")))
+        .map_err(|e| ConfigError::toml_parse(Path::new("[dod]"), "", None, e.message()))
 }
 
 /// Übernimmt `[dod]` aus einer vertrauten Ebene.
@@ -1625,6 +1627,8 @@ fn discover_legacy_agents(
                 target.insert(item.name().to_owned(), item);
             }
             Err(error) => {
+                let error =
+                    ConfigError::toml_parse(&toml_path, &content, error.span(), error.message());
                 let has_definition = entry_path.join("definition.toml").exists();
                 let is_dsl = toml::from_str::<toml::Table>(&content)
                     .is_ok_and(|table| table.contains_key("schema"));
@@ -1636,7 +1640,7 @@ fn discover_legacy_agents(
                     );
                     continue;
                 }
-                return Err(ConfigError::TomlParse(error.to_string()));
+                return Err(error);
             }
         }
     }
@@ -1658,8 +1662,8 @@ fn discover_channels(base: &Path, target: &mut HashMap<String, ChannelToml>) -> 
         }
 
         let content = read_file(&path)?;
-        let file: ChannelFileToml =
-            toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+        let file: ChannelFileToml = toml::from_str(&content)
+            .map_err(|e| ConfigError::toml_parse(&path, &content, e.span(), e.message()))?;
         for (id, channel) in flatten_channel_file(file) {
             target.insert(id, channel);
         }
@@ -1731,8 +1735,8 @@ fn discover_dir<T: serde::de::DeserializeOwned + HasName>(
         }
 
         let content = read_file(&toml_path)?;
-        let item: T =
-            toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+        let item: T = toml::from_str(&content)
+            .map_err(|e| ConfigError::toml_parse(&toml_path, &content, e.span(), e.message()))?;
         target.insert(item.name().to_owned(), item);
     }
     Ok(())
@@ -1757,8 +1761,8 @@ fn discover_flat_dir<T: serde::de::DeserializeOwned + HasName>(
         }
 
         let content = read_file(&path)?;
-        let item: T =
-            toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+        let item: T = toml::from_str(&content)
+            .map_err(|e| ConfigError::toml_parse(&path, &content, e.span(), e.message()))?;
         target.insert(item.name().to_owned(), item);
     }
     Ok(())

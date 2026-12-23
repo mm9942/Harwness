@@ -35,6 +35,7 @@ use axum::{
     routing::post,
 };
 use harw_channel::{ChannelId, InboundEvent};
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::dedup::DedupWindow;
 use crate::hand_off::CallbackConsumer;
@@ -56,8 +57,9 @@ pub struct WebhookConfig {
     /// Route at which Telegram delivers updates.
     pub path: String,
     /// Resolved Telegram webhook secret. Secret references must be resolved by
-    /// the caller before constructing this value.
-    pub webhook_secret: String,
+    /// the caller before constructing this value. Debug output is redacted and
+    /// the memory is zeroized on drop.
+    pub webhook_secret: SecretString,
     /// Harness-side channel binding identifier.
     pub channel_id: String,
     /// Telegram bot identity used by mention and reply mapping.
@@ -84,7 +86,7 @@ impl WebhookConfig {
     pub fn new(
         bind_addr: SocketAddr,
         path: impl Into<String>,
-        webhook_secret: impl Into<String>,
+        webhook_secret: impl Into<SecretString>,
         channel_id: impl Into<String>,
         bot_id: i64,
         bot_username: Option<String>,
@@ -150,7 +152,7 @@ pub async fn run_webhook_server_with_shutdown(
     config: WebhookConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    if config.webhook_secret.is_empty() {
+    if config.webhook_secret.expose_secret().is_empty() {
         tracing::warn!(
             channel = %config.channel_id,
             "Telegram-Webhook ohne konfiguriertes Secret: alle Anfragen werden mit 401 abgewiesen"
@@ -165,11 +167,12 @@ pub async fn run_webhook_server_with_shutdown(
 async fn webhook_handler(State(config): State<WebhookConfig>, request: Request<Body>) -> Response {
     // Ein leeres konfiguriertes Secret authentifiziert niemals (fail-closed),
     // auch nicht gegen einen ebenfalls leeren Header.
-    let authenticated = !config.webhook_secret.is_empty()
+    let expected = config.webhook_secret.expose_secret();
+    let authenticated = !expected.is_empty()
         && request
             .headers()
             .get(SECRET_HEADER)
-            .is_some_and(|provided| secret_matches(provided, config.webhook_secret.as_bytes()));
+            .is_some_and(|provided| secret_matches(provided, expected.as_bytes()));
     if !authenticated {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -318,6 +321,15 @@ mod tests {
         Ok(request)
     }
 
+    #[test]
+    fn configured_secret_is_redacted_in_debug_output() -> TestResult {
+        let (sender, _receiver) = std::sync::mpsc::sync_channel(1);
+        let config = config(sender)?;
+        let debug = format!("{:?}", config.webhook_secret);
+        assert!(!debug.contains("correct-secret"), "{debug}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn missing_secret_returns_401_before_body_parse() -> TestResult {
         let (sender, _receiver) = std::sync::mpsc::sync_channel(1);
@@ -411,7 +423,7 @@ mod tests {
         secret: &str,
     ) -> TestResult<WebhookConfig> {
         let mut config = config(sender)?;
-        config.webhook_secret = secret.to_owned();
+        config.webhook_secret = SecretString::from(secret);
         Ok(config)
     }
 

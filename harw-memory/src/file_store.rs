@@ -27,7 +27,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use harw_fsutil::OpenMode;
+use harw_fsutil::{AtomicWriteOptions, OpenMode, write_atomic};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -56,6 +56,9 @@ const SIGNAL_FILE_PATTERN: &str = "patterns.jsonl";
 /// Default-Anlege-Modus, identisch zum bisherigen Verhalten: `std::fs::OpenOptions`
 /// legt ohne `.mode(...)` mit `0o666` (abzüglich `umask`) an.
 const DEFAULT_CREATE_MODE: u32 = 0o666;
+
+/// Obergrenze je gelesener Verwaltungsdatei (HOT, Zustand, Workflow).
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Datei-basiertes Memory-Backend.
 ///
@@ -391,35 +394,15 @@ fn walk_dir(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>) -> Me
     Ok(())
 }
 
+/// Ersetzt `path` atomar; ein Symlink am Ziel ist ein Fehler. Scheitert erst
+/// der abschließende Verzeichnis-`fsync`, ist der neue Inhalt schon sichtbar.
 fn atomic_write(path: &Path, bytes: &[u8]) -> MemoryResult<()> {
-    let tmp = path.with_extension("tmp");
-    reject_symlink(path).map_err(|e| MemoryError::Io {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    reject_symlink(&tmp).map_err(|e| MemoryError::Io {
-        path: tmp.clone(),
-        source: e,
-    })?;
-    let mut file =
-        open_without_following_symlinks(OpenMode::write_truncate(DEFAULT_CREATE_MODE), &tmp)
-            .map_err(|e| MemoryError::Io {
-                path: tmp.clone(),
-                source: e,
-            })?;
-    file.write_all(bytes).map_err(|e| MemoryError::Io {
-        path: tmp.clone(),
-        source: e,
-    })?;
-    file.sync_all().map_err(|e| MemoryError::Io {
-        path: tmp.clone(),
-        source: e,
-    })?;
-    fs::rename(&tmp, path).map_err(|e| MemoryError::Io {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    Ok(())
+    reject_symlink(path)
+        .and_then(|()| write_atomic(path, bytes, AtomicWriteOptions::private()))
+        .map_err(|e| MemoryError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        })
 }
 
 fn open_optional_file_without_following_symlinks(path: &Path) -> io::Result<Option<File>> {
@@ -431,11 +414,18 @@ fn open_optional_file_without_following_symlinks(path: &Path) -> io::Result<Opti
 }
 
 fn read_optional_file_without_following_symlinks(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let Some(mut file) = open_optional_file_without_following_symlinks(path)? else {
+    let Some(file) = open_optional_file_without_following_symlinks(path)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    // Nie still kürzen: ein abgeschnittener Stand würde zurückgeschrieben.
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "memory file exceeds the size limit",
+        ));
+    }
     Ok(Some(bytes))
 }
 
@@ -985,6 +975,49 @@ mod tests {
 
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(outside);
+        Ok(())
+    }
+
+    #[test]
+    fn an_oversized_authority_file_is_an_error() -> TestResult {
+        let root = tmp_root("oversized-hot");
+        let store = FileMemoryStore::open(&root).map_err(ctx("open"))?;
+        File::create(root.join("HOT.md"))
+            .and_then(|file| file.set_len(MAX_FILE_BYTES + 1))
+            .map_err(ctx("oversized file"))?;
+        assert!(matches!(
+            store.hot(),
+            Err(MemoryError::Io { source, .. }) if source.kind() == io::ErrorKind::FileTooLarge
+        ));
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_write_needs_no_fixed_temporary_name() -> TestResult {
+        let root = tmp_root("atomic-name");
+        fs::create_dir_all(root.join("HOT.tmp")).map_err(ctx("occupy old name"))?;
+        let hot = root.join("HOT.md");
+        atomic_write(&hot, b"content\n").map_err(ctx("atomic_write"))?;
+        assert_eq!(
+            fs::read_to_string(&hot).map_err(ctx("read_to_string"))?,
+            "content\n"
+        );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_atomic_write_leaves_no_temporary_file() -> TestResult {
+        let root = tmp_root("atomic-cleanup");
+        let hot = root.join("HOT.md");
+        fs::create_dir_all(&hot).map_err(ctx("directory as target"))?;
+        assert!(atomic_write(&hot, b"content\n").is_err());
+        for entry in fs::read_dir(&root).map_err(ctx("read_dir"))? {
+            let name = entry.map_err(ctx("entry"))?.file_name();
+            assert!(!name.to_string_lossy().ends_with(".tmp"), "{name:?}");
+        }
+        let _ = fs::remove_dir_all(root);
         Ok(())
     }
 

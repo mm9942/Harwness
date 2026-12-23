@@ -781,9 +781,8 @@ impl DoctorCheck for KekFilePermsCheck {
 /// und verweist auf `harw auth migrate`.
 ///
 /// Ist die Konfiguration nicht ladbar, wird ebenfalls [`CheckOutcome::Warn`]
-/// gemeldet, aber ohne die Fehlermeldung selbst: `ConfigError::InvalidSecretRef`
-/// trägt den abgelehnten Rohstring, der ein Klartext-Secret sein kann (siehe
-/// Moduldoku von `harw_config::auth_toml`).
+/// gemeldet, aber ohne die Fehlermeldung selbst: der Check bleibt bewusst
+/// inhaltsfrei, Details nennt die Konfigurationsprüfung.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaintextSecretRefCheck {
     /// Pfad zum harw-Home-Verzeichnis (`~/.harw`).
@@ -827,10 +826,8 @@ impl DoctorCheck for PlaintextSecretRefCheck {
 /// Lädt die Konfiguration aus `layers` und übersetzt gefundene
 /// Klartext-Secret-Referenzen in ein [`CheckOutcome`].
 ///
-/// Gibt bei einem Ladefehler bewusst nicht die `ConfigError`-Nachricht aus:
-/// `ConfigError::InvalidSecretRef` trägt den abgelehnten Rohstring, und der
-/// kann ein Klartext-Secret sein (ein literaler Wert ist laut
-/// `harw_config::auth_toml`-Moduldoku niemals eine gültige `SecretRef`).
+/// Gibt bei einem Ladefehler bewusst nicht die `ConfigError`-Nachricht aus: der
+/// Check bleibt inhaltsfrei, Details nennt die Konfigurationsprüfung.
 fn plaintext_refs_outcome_for_layers(layers: &[PathBuf]) -> CheckOutcome {
     match harw_config::discover_config(layers) {
         Ok(config) => plaintext_refs_outcome(&plaintext_secret_refs(&config)),

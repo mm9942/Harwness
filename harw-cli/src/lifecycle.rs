@@ -1929,8 +1929,12 @@ pub fn catalog(home_override: Option<PathBuf>, refresh: bool) -> Result<(), Stri
     let mut catalog = harw_model_catalog::embedded_catalog();
     let home = resolve_home(home_override)?;
     if refresh {
-        harw_model_catalog::models_dev::refresh_models(&home.join("cache"), &mut catalog)
-            .map_err(|error| error.to_string())?;
+        let bypassed =
+            harw_model_catalog::models_dev::refresh_models(&home.join("cache"), &mut catalog)
+                .map_err(|error| error.to_string())?;
+        for bypass in &bypassed {
+            tracing::warn!(%bypass, "catalog.refresh.bypassed");
+        }
     }
     println!("{:<12} {:<28} BASE-URL", "ID", "NAME");
     for provider in &catalog {

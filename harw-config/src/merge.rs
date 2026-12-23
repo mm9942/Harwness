@@ -2860,8 +2860,8 @@ pub fn merge_layer_toml_into(
     role: LayerRole,
     layer_path: &Path,
 ) -> ConfigResult<Vec<ScopeDiagnostic>> {
-    let raw: toml::Value =
-        toml::from_str(raw_toml).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+    let raw: toml::Value = toml::from_str(raw_toml)
+        .map_err(|e| ConfigError::toml_parse(layer_path, raw_toml, e.span(), e.message()))?;
     Ok(merge_layer_into(trusted, incoming, &raw, role, layer_path))
 }
 

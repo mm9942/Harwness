@@ -868,6 +868,26 @@ fn atomic_write(path: &Path, contents: &[u8]) -> CatalogResult<()> {
         path: path.to_path_buf(),
         reason: error.error.to_string(),
     })?;
+    // The new contents are already visible; only their durability is unknown
+    // if this fails.
+    sync_directory(parent).map_err(|error| CatalogError::Io {
+        path: parent.to_path_buf(),
+        reason: error.to_string(),
+    })
+}
+
+/// Persists the directory entry of a completed rename. A file system that
+/// cannot sync directories (`EINVAL`) is not an error.
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(directory)?.sync_all() {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -1238,6 +1258,15 @@ mod tests {
                 .map_err(ctx("read_to_string"))?,
             "Read tests first."
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_directory_reports_a_missing_directory() -> TestResult {
+        let temporary = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        sync_directory(temporary.path()).map_err(ctx("sync existing directory"))?;
+        assert!(sync_directory(&temporary.path().join("missing")).is_err());
         Ok(())
     }
 

@@ -65,10 +65,10 @@ impl FromStr for SecretRef {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let Some((prefix, rest)) = s.split_once(':') else {
-            return Err(ConfigError::InvalidSecretRef(s.to_owned()));
+            return Err(ConfigError::InvalidSecretRef("missing prefix"));
         };
         if rest.is_empty() {
-            return Err(ConfigError::InvalidSecretRef(s.to_owned()));
+            return Err(ConfigError::InvalidSecretRef("nothing after the prefix"));
         }
         match prefix {
             "env" => Ok(Self::Env(rest.to_owned())),
@@ -77,17 +77,23 @@ impl FromStr for SecretRef {
             "secrets" => Ok(Self::Secrets(rest.to_owned())),
             "file-json" => {
                 let Some((path, pointer)) = rest.split_once('#') else {
-                    return Err(ConfigError::InvalidSecretRef(s.to_owned()));
+                    return Err(ConfigError::InvalidSecretRef(
+                        "file-json needs a path and a pointer",
+                    ));
                 };
                 if path.is_empty() || !pointer.starts_with('/') {
-                    return Err(ConfigError::InvalidSecretRef(s.to_owned()));
+                    return Err(ConfigError::InvalidSecretRef(
+                        "file-json needs a path and a pointer",
+                    ));
                 }
                 Ok(Self::FileJson {
                     path: path.to_owned(),
                     pointer: pointer.to_owned(),
                 })
             }
-            _ => Err(ConfigError::InvalidSecretRef(s.to_owned())),
+            // Ohne den Präfix-Text: bei einem Bot-Token (`Ziffern:Rest`) gehört
+            // er zum Secret.
+            _ => Err(ConfigError::InvalidSecretRef("unknown prefix")),
         }
     }
 }
@@ -250,6 +256,72 @@ mod tests {
     fn test_secretref_fromstr_rejects_unknown_prefix() {
         let r: Result<SecretRef, _> = "vault:foo".parse();
         assert!(matches!(r, Err(ConfigError::InvalidSecretRef(_))));
+    }
+
+    #[test]
+    fn test_secretref_error_never_contains_the_refused_value() -> TestResult {
+        for raw in [
+            "sk-canary",
+            "123456:canary",
+            "canary:",
+            "file-json:canary",
+            "file-json:canary#nopointer",
+            "file-json:#/canary",
+        ] {
+            let Err(error) = raw.parse::<SecretRef>() else {
+                return Err(TestError::Unexpected(format!("'{raw}' was accepted")));
+            };
+            let display = format!("{error}");
+            for text in [display.clone(), format!("{error:?}")] {
+                assert!(!text.contains("canary"), "{text}");
+                assert!(!text.contains("123456"), "{text}");
+            }
+            assert!(display.contains("env:NAME"), "{display}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_toml_parse_error_names_the_line_but_not_the_value() -> TestResult {
+        let path = std::path::Path::new("auth.toml");
+        for src in [
+            "[credentials]\nopenai-default = \"sk-canary\"\n",
+            // Typfehler: hier zitiert schon `message()` den Wert.
+            "[credential_pool]\nopenai = \"sk-canary\"\n",
+            "[kek]\nprovenance = \"sk-canary\"\n",
+            // Ohne Anführungszeichen liest TOML ein Ziffern-Secret als Zahl.
+            "[credentials]\nopenai-default = 123456\n",
+            "[credentials]\nopenai-default = 123456.5\n",
+        ] {
+            let Err(error) = toml::from_str::<AuthConfig>(src) else {
+                return Err(TestError::Unexpected("auth.toml was accepted".to_owned()));
+            };
+            let error = ConfigError::toml_parse(path, src, error.span(), error.message());
+            let display = format!("{error}");
+            for text in [display.clone(), format!("{error:?}")] {
+                assert!(!text.contains("canary"), "{text}");
+                assert!(!text.contains("123456"), "{text}");
+            }
+            assert!(display.contains("auth.toml"), "{display}");
+            assert!(display.contains("line 2"), "{display}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_toml_parse_error_without_usable_span_names_only_the_file() {
+        for span in [Some(999..1000), None] {
+            let error = ConfigError::toml_parse(
+                std::path::Path::new("auth.toml"),
+                "a = 1\n",
+                span,
+                "broken file\n",
+            );
+            assert_eq!(
+                error.to_string(),
+                "failed to parse TOML: auth.toml: broken file"
+            );
+        }
     }
 
     #[test]

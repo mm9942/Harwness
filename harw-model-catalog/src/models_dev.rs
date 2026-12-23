@@ -20,7 +20,9 @@
 //! Erzeugt [`CatalogError::Io`] für lokale Datei-Operationen und
 //! [`CatalogError::Parse`] für ungültiges JSON. Netzfehler sind **fail-open**:
 //! ist ein Cache vorhanden, wird dieser genutzt, andernfalls bleibt der Katalog
-//! unverändert und es wird `Ok(())` zurückgegeben.
+//! unverändert und es wird `Ok` zurückgegeben. Worüber die Anreicherung dabei
+//! hinweggegangen ist, steht als [`CacheBypass`] im Ergebnis: dieses Crate
+//! protokolliert selbst nichts, das entscheidet der Aufrufer.
 //!
 //! # Examples
 //! ```rust,no_run
@@ -34,6 +36,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind, Write};
@@ -60,6 +63,41 @@ const HTTP_TIMEOUT_SECS: u64 = 15;
 
 /// Prozesslokale Sequenz für kollisionsfreie Cache-Temporärdateien.
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Ein Fehler, über den die Anreicherung fail-open hinweggegangen ist.
+///
+/// # Description
+/// `Display` und `Debug` nennen bei [`CatalogError::Io`] nur die Ursache, nie
+/// den Pfad: er enthält das Home-Verzeichnis und gehört in kein Log.
+pub enum CacheBypass {
+    /// Der vorhandene Cache ist kein gültiges JSON und zählt als fehlend.
+    CacheInvalid(CatalogError),
+    /// Die frischen Daten gelten, ließen sich aber nicht ablegen.
+    CacheNotWritten(CatalogError),
+    /// Der Abruf lieferte nichts Brauchbares; ein vorhandener Cache gilt weiter.
+    FetchFailed(CatalogError),
+}
+
+impl fmt::Display for CacheBypass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (what, error) = match self {
+            Self::CacheInvalid(error) => ("the models.dev cache is not valid JSON", error),
+            Self::CacheNotWritten(error) => ("the models.dev cache was not written", error),
+            Self::FetchFailed(error) => ("models.dev returned no usable data", error),
+        };
+        match error {
+            CatalogError::Io { source, .. } => write!(f, "{what}: {source}"),
+            other => write!(f, "{what}: {other}"),
+        }
+    }
+}
+
+impl fmt::Debug for CacheBypass {
+    /// Delegiert an [`Display`](fmt::Display), damit auch `{:?}` keinen Pfad nennt.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
 
 /// Eintrag eines einzelnen Modells innerhalb eines models.dev-Providers.
 ///
@@ -161,7 +199,7 @@ impl ModelsDevCache {
 ///
 /// Netzfehler sind **fail-open**: existiert ein (auch veralteter) Cache, wird
 /// dieser genutzt; existiert keiner, bleibt `catalog` unverändert und die
-/// Funktion gibt `Ok(())` zurück.
+/// Funktion gibt trotzdem `Ok` zurück.
 ///
 /// # Arguments
 /// - `cache_dir` (`&Path`): Verzeichnis für die Cache-Datei; wird bei Bedarf
@@ -169,12 +207,12 @@ impl ModelsDevCache {
 /// - `catalog` (`&mut [ProviderSpec]`): der anzureichernde Provider-Katalog.
 ///
 /// # Returns
-/// `Ok(())` bei erfolgreicher Anreicherung oder fail-open bei Netzausfall.
+/// Die übergangenen Fehler ([`CacheBypass`]) in Auftretensreihenfolge; leer,
+/// wenn alles gelang. Auch ein Netzausfall ohne Cache ist `Ok`.
 ///
 /// # Errors
-/// - [`CatalogError::Io`][]: bei nicht behebbaren Datei-Operationen (Anlegen des
-///   Cache-Verzeichnisses, Schreiben/Lesen des Caches).
-/// - [`CatalogError::Parse`][]: wenn der Cache-Inhalt kein gültiges JSON ist.
+/// - [`CatalogError::Io`][]: wenn der vorhandene Cache nicht gelesen werden kann
+///   oder ein Symlink ist.
 ///
 /// # Concurrency
 /// Blockierend und synchron; keine Locks, keine Threads. Der Cache wird atomar
@@ -189,55 +227,79 @@ impl ModelsDevCache {
 /// let mut catalog = embedded_catalog();
 /// enrich_models(Path::new("/home/u/.harw/cache"), &mut catalog).ok();
 /// ```
-pub fn enrich_models(cache_dir: &Path, catalog: &mut [ProviderSpec]) -> CatalogResult<()> {
-    let cache = match load_cache(cache_dir, false)? {
-        Some(cache) => cache,
-        None => return Ok(()),
-    };
-    apply_cache(&cache, catalog);
-    Ok(())
+pub fn enrich_models(
+    cache_dir: &Path,
+    catalog: &mut [ProviderSpec],
+) -> CatalogResult<Vec<CacheBypass>> {
+    let mut bypassed = Vec::new();
+    if let Some(cache) = load_cache(cache_dir, false, &mut bypassed)? {
+        apply_cache(&cache, catalog);
+    }
+    Ok(bypassed)
 }
 
 /// Refreshes model lists even when the on-disk cache has not expired.
-pub fn refresh_models(cache_dir: &Path, catalog: &mut [ProviderSpec]) -> CatalogResult<()> {
-    if let Some(cache) = load_cache(cache_dir, true)? {
+///
+/// Returns the bypassed failures like [`enrich_models`].
+pub fn refresh_models(
+    cache_dir: &Path,
+    catalog: &mut [ProviderSpec],
+) -> CatalogResult<Vec<CacheBypass>> {
+    let mut bypassed = Vec::new();
+    if let Some(cache) = load_cache(cache_dir, true, &mut bypassed)? {
         apply_cache(&cache, catalog);
     }
-    Ok(())
+    Ok(bypassed)
 }
 
 /// Beschafft den models.dev-Cache aus lokaler Datei oder via Netz.
 ///
 /// Gibt `Ok(None)` zurück, wenn weder ein gültiger Cache vorliegt noch ein
-/// Fetch möglich ist (fail-open ohne Katalogänderung).
-fn load_cache(cache_dir: &Path, force: bool) -> CatalogResult<Option<ModelsDevCache>> {
-    load_cache_with_fetch(cache_dir, force, fetch_remote)
+/// Fetch möglich ist (fail-open ohne Katalogänderung). Übergangene Fehler
+/// landen in `bypassed`.
+fn load_cache(
+    cache_dir: &Path,
+    force: bool,
+    bypassed: &mut Vec<CacheBypass>,
+) -> CatalogResult<Option<ModelsDevCache>> {
+    load_cache_with_fetch(cache_dir, force, bypassed, fetch_remote)
 }
 
 fn load_cache_with_fetch(
     cache_dir: &Path,
     force: bool,
+    bypassed: &mut Vec<CacheBypass>,
     fetch: impl FnOnce() -> CatalogResult<String>,
 ) -> CatalogResult<Option<ModelsDevCache>> {
     let cache_path = cache_dir.join(CACHE_FILE_NAME);
 
     let fresh = cache_is_fresh(&cache_path)?;
     let cached = if cache_exists(&cache_path)? {
-        ModelsDevCache::from_json(&read_cache(&cache_path)?).ok()
+        match ModelsDevCache::from_json(&read_cache(&cache_path)?) {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                bypassed.push(CacheBypass::CacheInvalid(error));
+                None
+            }
+        }
     } else {
         None
     };
     if fresh && !force && cached.is_some() {
         return Ok(cached);
     }
-    match fetch().and_then(|raw| {
-        let parsed = ModelsDevCache::from_json(&raw)?;
-        // Never replace a valid cache with malformed data.
-        write_cache_atomic(cache_dir, &cache_path, &raw).ok();
-        Ok(parsed)
-    }) {
-        Ok(cache) => Ok(Some(cache)),
-        Err(_) => Ok(cached),
+    // Never replace a valid cache with malformed data: parse before writing.
+    match fetch().and_then(|raw| ModelsDevCache::from_json(&raw).map(|parsed| (raw, parsed))) {
+        Ok((raw, parsed)) => {
+            if let Err(error) = write_cache_atomic(cache_dir, &cache_path, &raw) {
+                bypassed.push(CacheBypass::CacheNotWritten(error));
+            }
+            Ok(Some(parsed))
+        }
+        Err(error) => {
+            bypassed.push(CacheBypass::FetchFailed(error));
+            Ok(cached)
+        }
     }
 }
 
@@ -444,14 +506,16 @@ mod tests {
         // Trap statt Panik: fetch darf bei frischem Cache (force=false) nicht
         // aufgerufen werden. Der Aufruf-Flag wird danach geprüft.
         let fetch_called = std::cell::Cell::new(false);
-        load_cache_with_fetch(&dir, false, || {
+        let mut bypassed = Vec::new();
+        load_cache_with_fetch(&dir, false, &mut bypassed, || {
             fetch_called.set(true);
             Err(CatalogError::Http("fetch must not be called".into()))
         })?;
         assert!(!fetch_called.get(), "fresh cache must avoid network");
+        assert!(bypassed.is_empty(), "{bypassed:?}");
 
         let fresh = r#"{"openai":{"models":{"new-model":{}}}}"#;
-        let cache = load_cache_with_fetch(&dir, true, || Ok(fresh.into()))?
+        let cache = load_cache_with_fetch(&dir, true, &mut bypassed, || Ok(fresh.into()))?
             .ok_or(TestError::Missing("cache after refresh"))?;
         assert_eq!(
             cache
@@ -459,8 +523,16 @@ mod tests {
                 .ok_or(TestError::Missing("openai models"))?,
             ["new-model"]
         );
-        let cache = load_cache_with_fetch(&dir, true, || Ok("invalid".into()))?
+        assert!(bypassed.is_empty(), "{bypassed:?}");
+        let cache = load_cache_with_fetch(&dir, true, &mut bypassed, || Ok("invalid".into()))?
             .ok_or(TestError::Missing("cache after invalid response"))?;
+        assert!(
+            matches!(
+                bypassed.as_slice(),
+                [CacheBypass::FetchFailed(CatalogError::Parse(_))]
+            ),
+            "{bypassed:?}"
+        );
         assert_eq!(
             cache
                 .models_for("openai")
@@ -468,9 +540,18 @@ mod tests {
             ["new-model"]
         );
         assert_eq!(fs::read_to_string(&path)?, fresh);
-        let cache =
-            load_cache_with_fetch(&dir, true, || Err(CatalogError::Http("offline".into())))?
-                .ok_or(TestError::Missing("cache after offline fetch"))?;
+        bypassed.clear();
+        let cache = load_cache_with_fetch(&dir, true, &mut bypassed, || {
+            Err(CatalogError::Http("offline".into()))
+        })?
+        .ok_or(TestError::Missing("cache after offline fetch"))?;
+        assert!(
+            matches!(
+                bypassed.as_slice(),
+                [CacheBypass::FetchFailed(CatalogError::Http(_))]
+            ),
+            "{bypassed:?}"
+        );
         assert_eq!(
             cache
                 .models_for("openai")
@@ -478,14 +559,42 @@ mod tests {
             ["new-model"]
         );
         fs::write(&path, "broken cache")?;
-        let cache = load_cache_with_fetch(&dir, false, || Ok(fresh.into()))?
+        bypassed.clear();
+        let cache = load_cache_with_fetch(&dir, false, &mut bypassed, || Ok(fresh.into()))?
             .ok_or(TestError::Missing("cache after broken-cache refresh"))?;
+        assert!(
+            matches!(bypassed.as_slice(), [CacheBypass::CacheInvalid(_)]),
+            "{bypassed:?}"
+        );
         assert_eq!(
             cache
                 .models_for("openai")
                 .ok_or(TestError::Missing("openai models"))?,
             ["new-model"]
         );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unwritable_cache_keeps_the_data_and_is_reported_without_its_path() -> TestResult {
+        let dir = test_cache_dir("not-written")?;
+        let cache_dir = dir.join("later");
+        let mut bypassed = Vec::new();
+        // Eine Datei an der Stelle des Verzeichnisses verhindert das Anlegen.
+        let cache = load_cache_with_fetch(&cache_dir, false, &mut bypassed, || {
+            fs::write(&cache_dir, "")?;
+            Ok(SAMPLE.into())
+        })?
+        .ok_or(TestError::Missing("fetched data"))?;
+        assert!(cache.models_for("openai").is_some());
+        let [reported @ CacheBypass::CacheNotWritten(CatalogError::Io { path, .. })] =
+            bypassed.as_slice()
+        else {
+            return Err(TestError::Unexpected(format!("{bypassed:?}")));
+        };
+        assert!(path.contains("later"), "{path}");
+        assert!(!reported.to_string().contains(path.as_str()), "{reported}");
         fs::remove_dir_all(dir)?;
         Ok(())
     }

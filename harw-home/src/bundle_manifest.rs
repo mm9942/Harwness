@@ -33,6 +33,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use harw_fsutil::{AtomicWriteOptions, write_atomic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -193,12 +194,41 @@ fn sidecar_path(target: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Schreibt `contents` nach `path` und legt fehlende Elternverzeichnisse an.
-fn write_file(path: &Path, contents: &str) -> HomeResult<()> {
+/// Schreibt `contents` atomar nach `path` und legt fehlende
+/// Elternverzeichnisse an.
+///
+/// `write_atomic` würde einen Symlink am Ziel durch eine reguläre Datei
+/// ersetzen. Diese Dateien sind aber oft Links in ein Dotfiles-Verzeichnis:
+/// geschrieben wird deshalb in das aufgelöste Ziel, und der Link bleibt. Eine
+/// vorhandene Datei behält ihre Rechte, eine neue bekommt `0600`.
+///
+/// # Errors
+/// [`HomeError::Io`] bei jedem fehlgeschlagenen Zugriff. Scheitert erst der
+/// abschließende Verzeichnis-`fsync`, ist der neue Inhalt schon sichtbar.
+pub(crate) fn write_file(path: &Path, contents: &str) -> HomeResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| HomeError::io(parent, error))?;
+        crate::scaffold::create_dir(parent)?;
     }
-    std::fs::write(path, contents).map_err(|error| HomeError::io(path, error))
+    let (target, options) = match std::fs::canonicalize(path) {
+        Ok(target) => {
+            let mode = std::fs::metadata(&target)
+                .map_err(|error| HomeError::io(&target, error))?
+                .permissions()
+                .mode();
+            (target, AtomicWriteOptions::with_mode(mode & 0o777))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Link ohne Ziel: das Ziel anlegen, den Link behalten.
+            if path.is_symlink() {
+                return std::fs::write(path, contents).map_err(|error| HomeError::io(path, error));
+            }
+            (path.to_path_buf(), AtomicWriteOptions::private())
+        }
+        Err(error) => return Err(HomeError::io(path, error)),
+    };
+    write_atomic(&target, contents.as_bytes(), options).map_err(|error| HomeError::io(path, error))
 }
 
 /// Liest das Manifest; `None`, wenn es fehlt oder nicht lesbar/parsbar ist
@@ -372,6 +402,61 @@ mod tests {
             !manifest.contains("skills/other/instructions.md"),
             "eine abweichende Alt-Datei stammt nicht nachweislich aus dem Bundle: {manifest}"
         );
+        std::fs::remove_dir_all(&home).map_err(ctx("cleanup"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_keeps_the_mode_and_leaves_no_temporary_file() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_home()?;
+        sync_bundle(&home, V1).map_err(ctx("install v1"))?;
+        let path = target(&home);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+            .map_err(ctx("chmod"))?;
+        sync_bundle(&home, V2).map_err(ctx("install v2"))?;
+        assert_eq!(read(&path)?, "Fassung 2\n");
+        let mode = std::fs::metadata(&path)
+            .map_err(ctx("metadata"))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o640);
+        let directory = home.join("skills").join("demo");
+        for entry in std::fs::read_dir(&directory).map_err(ctx("read dir"))? {
+            let name = entry.map_err(ctx("entry"))?.file_name();
+            assert!(!name.to_string_lossy().ends_with(".tmp"), "{name:?}");
+        }
+        std::fs::remove_dir_all(&home).map_err(ctx("cleanup"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_writes_through_a_symlink() -> TestResult {
+        let home = temp_home()?;
+        sync_bundle(&home, V1).map_err(ctx("install v1"))?;
+        let path = target(&home);
+        let moved = home.join("dotfiles.md");
+        std::fs::rename(&path, &moved).map_err(ctx("move file"))?;
+        std::os::unix::fs::symlink(&moved, &path).map_err(ctx("symlink"))?;
+
+        let sync = sync_bundle(&home, V2).map_err(ctx("install v2"))?;
+        assert_eq!(sync.updated, vec![path.clone()]);
+        assert!(path.is_symlink());
+        assert_eq!(read(&moved)?, "Fassung 2\n");
+        std::fs::remove_dir_all(&home).map_err(ctx("cleanup"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_file_creates_the_target_of_a_dangling_symlink() -> TestResult {
+        let home = temp_home()?;
+        let linked = home.join("linked.md");
+        let path = home.join("link.md");
+        std::os::unix::fs::symlink(&linked, &path).map_err(ctx("symlink"))?;
+        write_file(&path, "neu\n").map_err(ctx("write"))?;
+        assert!(path.is_symlink());
+        assert_eq!(read(&linked)?, "neu\n");
         std::fs::remove_dir_all(&home).map_err(ctx("cleanup"))?;
         Ok(())
     }

@@ -766,7 +766,7 @@ fn read_toml_document(path: &Path) -> Result<DocumentMut, SettingsError> {
         .parse::<DocumentMut>()
         .map_err(|error| SettingsError::Toml {
             path: path.to_path_buf(),
-            reason: error.to_string(),
+            reason: harw_config::ConfigError::toml_reason(&content, error.span(), error.message()),
         })
 }
 

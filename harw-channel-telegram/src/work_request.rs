@@ -429,20 +429,49 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> TelegramChannelResu
 }
 
 // `NamedTempFile` legt die Datei unter Unix mit Modus 0600 an; der
-// Aufgaben-Payload ist damit nur für den Gateway-Nutzer lesbar.
+// Aufgaben-Payload ist damit nur für den Gateway-Nutzer lesbar. Scheitert erst
+// der abschließende Verzeichnis-Sync, kann der neue Inhalt trotz `Err` bereits
+// sichtbar sein.
 fn persist_json<T: Serialize>(path: &Path, value: &T) -> TelegramChannelResult<()> {
     let parent = path.parent().ok_or_else(|| {
         TelegramChannelError::from(std::io::Error::other(
             "work-request record path has no parent",
         ))
     })?;
-    std::fs::create_dir_all(parent)?;
+    create_directory(parent)?;
     let mut temp = NamedTempFile::new_in(parent)?;
     serde_json::to_writer(temp.as_file_mut(), value)?;
     temp.as_file().sync_all()?;
     temp.persist(path)
         .map_err(|error| TelegramChannelError::from(error.error))?;
+    sync_directory(parent)?;
     Ok(())
+}
+
+/// Legt `directory` samt fehlender Eltern an und synchronisiert je neuem
+/// Verzeichnis dessen Elternteil: sonst könnte beim allerersten Auftrag das
+/// Verzeichnis selbst einen Stromausfall nicht überstehen.
+fn create_directory(directory: &Path) -> std::io::Result<()> {
+    let missing: Vec<&Path> = directory
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
+        .collect();
+    std::fs::create_dir_all(directory)?;
+    for created in missing {
+        match created.parent() {
+            // Relativer Pfad mit nur einer Komponente.
+            Some(parent) if parent.as_os_str().is_empty() => sync_directory(Path::new("."))?,
+            Some(parent) => sync_directory(parent)?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Synchronisiert ein Verzeichnis, damit ein eben umbenannter Eintrag einen
+/// Stromausfall übersteht.
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    std::fs::File::open(directory)?.sync_all()
 }
 
 /// Gespeicherter Aufgabentext eines Auftrags, getrennt vom Datensatz.
@@ -534,8 +563,10 @@ impl WorkRequestStore {
     ///   resolve for `tenant` in `workspaces` (unknown, disabled,
     ///   cross-tenant, or otherwise unbound alias — fails closed per the
     ///   design doc's acceptance gates).
+    /// - [`TelegramChannelError::Io`] (`InvalidInput`): the alias is blank.
     /// - [`TelegramChannelError::Io`] / [`TelegramChannelError::Serde`]:
-    ///   persistence failure.
+    ///   persistence failure; files already written by this call are removed
+    ///   again (best effort).
     #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &self,
@@ -554,7 +585,9 @@ impl WorkRequestStore {
                 role: role.to_owned(),
             });
         }
-        let workspace_id = WorkspaceId::from_str(workspace_alias);
+        let workspace_id = WorkspaceId::try_from_str(workspace_alias).map_err(|error| {
+            TelegramChannelError::from(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+        })?;
         workspaces
             .resolve(tenant, &workspace_id)
             .map_err(|source| TelegramChannelError::WorkspaceUnresolved {
@@ -584,8 +617,13 @@ impl WorkRequestStore {
 
         let _guard = self.guard.lock().unwrap_or_else(|p| p.into_inner());
         // Payload zuerst: ein Datensatz ohne Payload wäre nie startbar.
-        persist_json(&self.payload_path(&record.work_id), &payload)?;
-        if let Err(error) = persist_json(&self.path(&record.work_id), &record) {
+        let persisted = persist_json(&self.payload_path(&record.work_id), &payload)
+            .and_then(|()| persist_json(&self.path(&record.work_id), &record));
+        if let Err(error) = persisted {
+            // Auch nach einem Fehler kann eine Datei schon sichtbar sein. Die
+            // `work_id` ist hier neu, also gehört beides diesem Aufruf; der
+            // Datensatz geht zuerst, damit er nie ohne Payload dasteht.
+            let _ = std::fs::remove_file(self.path(&record.work_id));
             self.remove_payload(&record.work_id);
             return Err(error);
         }
@@ -992,7 +1030,7 @@ impl WorkRequestStore {
         });
         let transcript_record = TranscriptRecord::new(
             command_audit_session_id(&record.channel),
-            ThreadRef::from_str(""),
+            ThreadRef::from_str("channel-command-audit"),
             0,
             now,
             RecordKind::Lifecycle,
@@ -1119,6 +1157,92 @@ mod tests {
             result,
             Err(TelegramChannelError::WorkspaceUnresolved { alias, .. }) if alias == "unknown-room"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn submit_rejects_blank_workspace_alias() -> TestResult {
+        let harness = tempfile::tempdir().map_err(ctx("harness dir"))?;
+        let store_dir = tempfile::tempdir().map_err(ctx("store dir"))?;
+        let tenant = TenantId::from_str("ops");
+        let workspace = WorkspaceId::from_str("ops-room");
+        let registry = registry(&tenant, &workspace, harness.path())?;
+        let store = WorkRequestStore::new(store_dir.path());
+
+        for alias in ["", "  "] {
+            let result = store.submit(
+                &ChannelId::from_str("telegram:ops"),
+                &PeerId::from_str("100"),
+                &tenant,
+                alias,
+                "implementer",
+                "task",
+                "1",
+                &registry,
+                Timestamp::now(),
+            );
+
+            assert!(matches!(
+                result,
+                Err(TelegramChannelError::Io(error))
+                    if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
+        }
+        assert!(!store_dir.path().join("records").exists());
+        assert!(!store_dir.path().join("payloads").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn sync_directory_reports_a_missing_directory() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("dir"))?;
+        assert!(sync_directory(&dir.path().join("does-not-exist")).is_err());
+        sync_directory(dir.path()).map_err(ctx("existing directory syncs"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn create_directory_creates_missing_parents_and_reports_a_blocking_file() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("dir"))?;
+        let nested = dir.path().join("work-requests").join("records");
+        create_directory(&nested).map_err(ctx("missing parents are created"))?;
+        assert!(nested.is_dir());
+        create_directory(&nested).map_err(ctx("existing directory is kept"))?;
+
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"").map_err(ctx("blocking file"))?;
+        assert!(create_directory(&blocked).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_record_write_leaves_no_payload() -> TestResult {
+        let harness = tempfile::tempdir().map_err(ctx("harness dir"))?;
+        let store_dir = tempfile::tempdir().map_err(ctx("store dir"))?;
+        let tenant = TenantId::from_str("ops");
+        let workspace = WorkspaceId::from_str("ops-room");
+        let registry = registry(&tenant, &workspace, harness.path())?;
+        let store = WorkRequestStore::new(store_dir.path());
+        // Eine Datei an der Stelle des Verzeichnisses lässt nur den
+        // Datensatz scheitern, nicht den vorher geschriebenen Payload.
+        std::fs::write(store_dir.path().join("records"), b"").map_err(ctx("block records"))?;
+
+        let result = store.submit(
+            &ChannelId::from_str("telegram:ops"),
+            &PeerId::from_str("100"),
+            &tenant,
+            "ops-room",
+            "implementer",
+            "task",
+            "1",
+            &registry,
+            Timestamp::now(),
+        );
+
+        assert!(result.is_err());
+        let payloads =
+            std::fs::read_dir(store_dir.path().join("payloads")).map_err(ctx("payload dir"))?;
+        assert_eq!(payloads.count(), 0);
         Ok(())
     }
 

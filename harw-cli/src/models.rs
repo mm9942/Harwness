@@ -656,10 +656,11 @@ fn sync_provider_model_list(
         .join("providers")
         .join(format!("{provider_name}.toml"));
     let document = open_document(&path)?;
+    let source = document.to_string();
     let provider: harw_config::ProviderToml =
-        toml::from_str(&document.to_string()).map_err(|error| ModelsError::Toml {
+        toml::from_str(&source).map_err(|error| ModelsError::Toml {
             path: path.clone(),
-            reason: error.to_string(),
+            reason: harw_config::ConfigError::toml_reason(&source, error.span(), error.message()),
         })?;
     let live = discovered
         .iter()
@@ -746,10 +747,11 @@ fn add_catalog_fallback_models(profile: &Path, provider_name: &str) -> Result<()
 
     let path = provider_path(profile, provider_name);
     let document = open_document(&path)?;
+    let source = document.to_string();
     let provider: harw_config::ProviderToml =
-        toml::from_str(&document.to_string()).map_err(|error| ModelsError::Toml {
+        toml::from_str(&source).map_err(|error| ModelsError::Toml {
             path: path.clone(),
-            reason: error.to_string(),
+            reason: harw_config::ConfigError::toml_reason(&source, error.span(), error.message()),
         })?;
     if has_placeholder_base_url(&provider.base_url) {
         return Ok(());
@@ -1350,7 +1352,7 @@ fn open_document(path: &Path) -> Result<toml_edit::DocumentMut, ModelsError> {
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| ModelsError::Toml {
             path: path.to_path_buf(),
-            reason: error.to_string(),
+            reason: harw_config::ConfigError::toml_reason(&content, error.span(), error.message()),
         })
 }
 

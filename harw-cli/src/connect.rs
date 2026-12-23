@@ -15,6 +15,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use harw_channel::PairingStore;
 use harw_config::{ChannelFileToml, SecretRef, TelegramChannelToml};
@@ -26,6 +27,8 @@ const TOKEN_ENV: &str = "HARW_TELEGRAM_BOT_TOKEN";
 const CHANNEL_ID: &str = "telegram:default";
 const TENANT: &str = "default";
 const PAIR_PREFIX: &str = "/pair ";
+/// Gesamtfrist einer Telegram-Anfrage samt Antwort.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn run(home: &Path, channel: &str, pair_code: Option<&str>) -> Result<(), String> {
     if channel != "telegram" {
@@ -150,7 +153,12 @@ fn load_channel(path: &Path) -> Result<ChannelFileToml, String> {
             path.display()
         )
     })?;
-    toml::from_str(&source).map_err(|error| format!("Channel-Datei ist ungültig: {error}"))
+    toml::from_str(&source).map_err(|error| {
+        format!(
+            "Channel-Datei ist ungültig: {}",
+            harw_config::ConfigError::toml_reason(&source, error.span(), error.message())
+        )
+    })
 }
 fn write_channel(path: &Path, document: ChannelFileToml) -> Result<(), String> {
     let parent = path
@@ -177,7 +185,9 @@ fn resolve_token_ref(reference: &SecretRef) -> Result<String, String> {
 #[derive(Deserialize)]
 struct ApiResponse<T> {
     ok: bool,
-    result: T,
+    /// Fehlt bei einer Ablehnung.
+    result: Option<T>,
+    error_code: Option<i64>,
 }
 #[derive(Deserialize)]
 struct Bot {
@@ -226,19 +236,146 @@ fn telegram_request<T: for<'de> Deserialize<'de>>(
         Some(query) => format!("https://api.telegram.org/bot{token}/{method}?{query}"),
         None => format!("https://api.telegram.org/bot{token}/{method}"),
     };
+    fetch(&url, REQUEST_TIMEOUT)
+}
+
+/// Ruft `url` ab und liefert das `result` der Telegram-Antwort.
+///
+/// `url` enthält den Bot-Token, und ein `reqwest::Error` nennt die URL: er darf
+/// in keiner Form in eine Meldung, siehe [`request_failure`].
+fn fetch<T: for<'de> Deserialize<'de>>(url: &str, timeout: Duration) -> Result<T, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| "Telegram-Laufzeit konnte nicht erzeugt werden".to_owned())?;
-    let response = runtime
-        .block_on(async { reqwest::Client::new().get(url).send().await })
-        .map_err(|_| "Telegram API konnte nicht erreicht werden".to_owned())?;
-    let payload: ApiResponse<T> = runtime
-        .block_on(response.json())
-        .map_err(|_| "ungültige Antwort von Telegram".to_owned())?;
-    if payload.ok {
-        Ok(payload.result)
+        .map_err(|error| format!("Telegram-Laufzeit konnte nicht erzeugt werden: {error}"))?;
+    let not_reached = |error: &reqwest::Error| {
+        format!(
+            "Telegram API konnte nicht erreicht werden: {}",
+            request_failure(error)
+        )
+    };
+    let payload = runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|error| not_reached(&error))?;
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| not_reached(&error))?;
+        let status = response.status().as_u16();
+        response.json::<ApiResponse<T>>().await.map_err(|error| {
+            // Eine Frist, die beim Lesen abläuft, gilt reqwest auch als `decode`.
+            if error.is_decode() && !error.is_timeout() {
+                format!("ungültige Antwort von Telegram (HTTP {status})")
+            } else {
+                not_reached(&error)
+            }
+        })
+    })?;
+    accept(payload)
+}
+
+/// Fester Text zur Ursache, ohne die URL und damit ohne den Bot-Token.
+fn request_failure(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "Zeitüberschreitung"
+    } else if error.is_connect() {
+        "keine Verbindung (Netz, DNS, TLS oder Proxy)"
     } else {
-        Err("Telegram API hat die Anfrage abgelehnt".to_owned())
+        "Übertragungsfehler"
+    }
+}
+
+/// Trennt eine Ablehnung von einer unbrauchbaren Antwort. Telegrams
+/// `description` ist fremder Text und wird nicht ausgegeben.
+fn accept<T>(payload: ApiResponse<T>) -> Result<T, String> {
+    if payload.ok {
+        return payload
+            .result
+            .ok_or_else(|| "ungültige Antwort von Telegram".to_owned());
+    }
+    Err(match payload.error_code {
+        Some(code @ (401 | 404)) => format!("Telegram hat den Bot-Token abgelehnt (Code {code})"),
+        Some(409) => "ein anderer Prozess fragt diesen Bot bereits ab (Code 409); \
+                      stoppe zuerst den Gateway"
+            .to_owned(),
+        Some(code) => format!("Telegram API hat die Anfrage abgelehnt (Code {code})"),
+        None => "Telegram API hat die Anfrage abgelehnt".to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn answer(json: &str) -> Result<Result<Option<String>, String>, serde_json::Error> {
+        let payload: ApiResponse<Bot> = serde_json::from_str(json)?;
+        Ok(accept(payload).map(|bot| bot.username))
+    }
+
+    #[test]
+    fn a_refusal_names_its_cause_but_not_the_description() -> TestResult {
+        assert_eq!(
+            answer(r#"{"ok":true,"result":{"username":"demo_bot"}}"#)?,
+            Ok(Some("demo_bot".to_owned()))
+        );
+        assert_eq!(
+            answer(r#"{"ok":true}"#)?,
+            Err("ungültige Antwort von Telegram".to_owned())
+        );
+        for (json, expected) in [
+            (
+                r#"{"ok":false,"error_code":401,"description":"FREMD"}"#,
+                "Bot-Token abgelehnt (Code 401)",
+            ),
+            (
+                r#"{"ok":false,"error_code":409,"description":"FREMD"}"#,
+                "stoppe zuerst den Gateway",
+            ),
+            (
+                r#"{"ok":false,"error_code":429,"description":"FREMD"}"#,
+                "Anfrage abgelehnt (Code 429)",
+            ),
+            (
+                r#"{"ok":false,"description":"FREMD"}"#,
+                "Telegram API hat die Anfrage abgelehnt",
+            ),
+        ] {
+            let Err(message) = answer(json)? else {
+                return Err(format!("Ablehnung erwartet: {json}").into());
+            };
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("FREMD"), "{message}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_silent_server_times_out_without_naming_the_token() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/botSECRET/getMe", listener.local_addr()?);
+        let Err(message) = fetch::<Bot>(&url, Duration::from_millis(200)) else {
+            return Err("Zeitüberschreitung erwartet".into());
+        };
+        assert!(message.contains("Zeitüberschreitung"), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_port_is_an_error_without_the_token() -> TestResult {
+        let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let url = format!("http://{address}/botSECRET/getMe");
+        let Err(message) = fetch::<Bot>(&url, Duration::from_secs(5)) else {
+            return Err("Verbindungsfehler erwartet".into());
+        };
+        assert!(message.contains("nicht erreicht"), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+        Ok(())
     }
 }

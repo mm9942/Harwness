@@ -427,10 +427,13 @@ pub(crate) fn ensure_path_component(component: &str) -> KnowledgeResult<()> {
 /// Atomically write `contents` to `path` via a sibling temp file + rename.
 ///
 /// The rename is atomic on the same filesystem; the temp file is synced before
-/// rename so a crash never leaves a partially-written live file.
+/// rename so a crash never leaves a partially-written live file. The directory
+/// is synced last so the rename itself survives a crash.
 ///
 /// # Errors
-/// [`KnowledgeError::Io`] on any create/write/sync/rename failure.
+/// [`KnowledgeError::Io`] on any create/write/sync/rename failure. If only the
+/// final directory sync fails, the new contents are already visible but their
+/// durability is unknown.
 pub fn write_atomic(path: &Path, contents: &str) -> KnowledgeResult<()> {
     use std::io::Write;
 
@@ -461,6 +464,26 @@ pub fn write_atomic(path: &Path, contents: &str) -> KnowledgeResult<()> {
         return Err(KnowledgeError::Io(error));
     }
 
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    sync_directory(directory)?;
+    Ok(())
+}
+
+/// Persists the directory entry of a completed rename. A file system that
+/// cannot sync directories (`EINVAL`) is not an error.
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(directory)?.sync_all() {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -592,6 +615,16 @@ mod tests {
                 .map_err(crate::test_support::ctx("read replaced artifact"))?,
             "new contents"
         );
+        std::fs::remove_dir_all(root).map_err(crate::test_support::ctx("remove temporary root"))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_directory_reports_a_missing_directory() -> TestResult {
+        let root = temporary_root("harw-knowledge-sync-directory")?;
+        sync_directory(&root).map_err(crate::test_support::ctx("sync existing directory"))?;
+        assert!(sync_directory(&root.join("missing")).is_err());
         std::fs::remove_dir_all(root).map_err(crate::test_support::ctx("remove temporary root"))?;
         Ok(())
     }

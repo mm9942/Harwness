@@ -209,8 +209,21 @@ fn harden_dir(_path: &Path) -> HomeResult<()> {
 }
 
 /// Legt ein Verzeichnis (rekursiv) an; No-op, wenn es bereits existiert.
-fn create_dir(path: &Path) -> HomeResult<()> {
-    std::fs::create_dir_all(path).map_err(|error| HomeError::io(path, error))
+///
+/// Neue Verzeichnisse bekommen höchstens `0755`: `write_atomic` lehnt ein für
+/// alle beschreibbares Verzeichnis ab, und mit `umask 0` entstünde sonst genau
+/// so eines. Vorhandene Verzeichnisse bleiben unverändert.
+pub(crate) fn create_dir(path: &Path) -> HomeResult<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder
+        .create(path)
+        .map_err(|error| HomeError::io(path, error))
 }
 
 /// Schreibt `contents` nach `path`, sofern die Datei noch nicht existiert.
@@ -218,10 +231,7 @@ fn write_if_absent(path: &Path, contents: &str, report: &mut Scaffolded) -> Home
     if path.exists() {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        create_dir(parent)?;
-    }
-    std::fs::write(path, contents).map_err(|error| HomeError::io(path, error))?;
+    crate::bundle_manifest::write_file(path, contents)?;
     report.written_files.push(path.to_path_buf());
     Ok(())
 }
@@ -360,6 +370,25 @@ mod tests {
             "foo\n"
         );
 
+        std::fs::remove_dir_all(&home).map_err(ctx("remove temporary scaffold"))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_scaffold_writes_private_root_files() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home =
+            std::env::temp_dir().join(format!("harw-home-scaffold-{}", uuid::Uuid::now_v7()));
+        ensure_home_with_profile(&home, "foo").map_err(ctx("scaffold home"))?;
+        for name in ["config.toml", "auth.toml"] {
+            let mode = std::fs::metadata(home.join(name))
+                .map_err(ctx("metadata"))?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
         std::fs::remove_dir_all(&home).map_err(ctx("remove temporary scaffold"))?;
         Ok(())
     }

@@ -114,7 +114,14 @@ impl ConfigWriter {
             .as_deref()
             .unwrap_or_default()
             .parse::<DocumentMut>()
-            .map_err(|err| ConfigError::TomlParse(err.to_string()))?;
+            .map_err(|err| {
+                ConfigError::toml_parse(
+                    path,
+                    original.as_deref().unwrap_or_default(),
+                    err.span(),
+                    err.message(),
+                )
+            })?;
         Ok(Self {
             path: path.to_path_buf(),
             doc,
@@ -337,8 +344,9 @@ impl ConfigWriter {
         }
         let rendered = self.doc.to_string();
 
-        let parsed: PermissionsOnlyDocument =
-            toml::from_str(&rendered).map_err(|err| ConfigError::TomlParse(err.to_string()))?;
+        let parsed: PermissionsOnlyDocument = toml::from_str(&rendered).map_err(|err| {
+            ConfigError::toml_parse(&self.path, &rendered, err.span(), err.message())
+        })?;
         parsed
             .permissions
             .validate()

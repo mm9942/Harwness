@@ -92,7 +92,7 @@ pub enum CatalogError { Parse(String), Io { path: String, source: std::io::Error
 pub struct ModelsDevCache { /* … */ }
 /// Reads ~/.harw/cache/models_dev.json (mtime TTL 3600s), otherwise fetches
 /// https://models.dev/api.json; fails open to the static catalog.
-pub fn enrich_models(cache_dir: &std::path::Path, catalog: &mut [ProviderSpec]) -> CatalogResult<()>;
+pub fn enrich_models(cache_dir: &std::path::Path, catalog: &mut [ProviderSpec]) -> CatalogResult<Vec<CacheBypass>>;
 ```
 
 ### `src/lib.rs`

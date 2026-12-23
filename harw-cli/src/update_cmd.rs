@@ -1327,9 +1327,21 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        if self.remove {
-            let _ = std::fs::remove_dir_all(&self.path);
+        if self.remove
+            && let Err(error) = remove_staging(&self.path)
+        {
+            // Nur der Name: der Pfad liegt meist unter dem Home der Nutzerin.
+            let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+            tracing::warn!(%error, staging = %name, "update.staging.not_removed");
         }
+    }
+}
+
+/// Entfernt ein Staging-Verzeichnis; ein schon fehlendes ist kein Fehler.
+fn remove_staging(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -1874,6 +1886,20 @@ mod tests {
             staging.path().to_path_buf()
         };
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_remove_staging_reports_what_it_cannot_remove() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("staging");
+        remove_staging(&path)?;
+        std::fs::create_dir(&path)?;
+        std::fs::write(path.join("x"), b"x")?;
+        remove_staging(&path)?;
+        assert!(!path.exists());
+        std::fs::write(&path, b"x")?;
+        assert!(remove_staging(&path).is_err());
         Ok(())
     }
 

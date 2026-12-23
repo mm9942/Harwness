@@ -94,7 +94,8 @@ impl ConfigTrustReport {
 /// Die Fehlertexte übernehmen nur `Display` der Fach-Fehler; diese nennen
 /// Pfade, Feld- und Referenznamen, aber keine Geheimnis-**Werte**
 /// (`harw-config/src/error.rs`: `PlaintextSecret` trägt nur `file`/`field`,
-/// `InvalidSecretRef`/`UnresolvedRef` nur die Referenz-Zeichenkette).
+/// `InvalidSecretRef` nur einen festen Grund, `UnresolvedRef` nur die
+/// Referenz-Zeichenkette).
 pub fn load_config(spec: &RuntimeSpec) -> RuntimeResult<(ResolvedConfig, ConfigTrustReport)> {
     load_config_with_agents(spec).map(|(config, _agents, trust)| (config, trust))
 }

@@ -240,7 +240,9 @@ fn expand_inner(
         let full = token.strip_prefix("full:");
         let resolved = match resolve_with_trim(full.unwrap_or(token), &workspace.canonical_root) {
             Ok(resolved) => resolved,
-            Err(ResolveError::NotFound) if !looks_like_path(token) => continue,
+            Err(ResolveError::NotFound | ResolveError::Unreadable) if !looks_like_path(token) => {
+                continue;
+            }
             Err(error) => {
                 out.rejected.push((token.to_owned(), error.reason_de()));
                 continue;
@@ -565,7 +567,7 @@ pub(crate) fn open_mention(token: &str, root: &Path) -> Result<OpenedMention, Me
             ResolveError::NotFound => MentionError::NotFound,
             ResolveError::OutsideRoot => MentionError::OutsideRoot,
             ResolveError::Denied => MentionError::Denied,
-            ResolveError::NotRegularFile => MentionError::Unreadable,
+            ResolveError::NotRegularFile | ResolveError::Unreadable => MentionError::Unreadable,
         })?;
     let file = workspace
         .open_file(&resolved)
@@ -586,6 +588,8 @@ enum ResolveError {
     OutsideRoot,
     Denied,
     NotRegularFile,
+    /// Vorhanden oder nicht: die Zugriffsrechte verbieten die Prüfung.
+    Unreadable,
 }
 
 impl ResolveError {
@@ -597,7 +601,17 @@ impl ResolveError {
                 "Datei ist gesperrt (Geheimnis/Schlüssel oder .git-Verzeichnis)".to_owned()
             }
             Self::NotRegularFile => "keine reguläre Datei".to_owned(),
+            Self::Unreadable => "Datei ist nicht lesbar (Zugriff verweigert)".to_owned(),
         }
+    }
+}
+
+/// Nur fehlende Rechte sind `Unreadable`. Überlange oder sonderbare `@`-Tokens
+/// lösen andere Fehler aus und bleiben `NotFound`, also gewöhnlicher Text.
+fn resolve_error(error: &std::io::Error) -> ResolveError {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => ResolveError::Unreadable,
+        _ => ResolveError::NotFound,
     }
 }
 
@@ -643,14 +657,14 @@ fn resolve_file(token: &str, canonical_root: &Path) -> Result<ResolvedFile, Reso
         return Err(ResolveError::Denied);
     }
     let joined = canonical_root.join(typed);
-    let canonical = fs::canonicalize(&joined).map_err(|_| ResolveError::NotFound)?;
+    let canonical = fs::canonicalize(&joined).map_err(|error| resolve_error(&error))?;
     let Ok(relative) = canonical.strip_prefix(canonical_root) else {
         return Err(ResolveError::OutsideRoot);
     };
     if is_denied_path(relative) {
         return Err(ResolveError::Denied);
     }
-    let metadata = fs::metadata(&canonical).map_err(|_| ResolveError::NotFound)?;
+    let metadata = fs::metadata(&canonical).map_err(|error| resolve_error(&error))?;
     if !metadata.is_file() {
         return Err(ResolveError::NotRegularFile);
     }
@@ -1136,6 +1150,21 @@ mod tests {
             serde_json::from_str(&out.file_context).map_err(ctx("snapshot JSON"))?;
         assert_eq!(snapshots[0]["utf8_text"], "native target");
         Ok(())
+    }
+
+    #[test]
+    fn missing_rights_are_not_reported_as_a_missing_file() {
+        use std::io::{Error, ErrorKind};
+
+        let denied = resolve_error(&Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(denied, ResolveError::Unreadable);
+        assert_eq!(
+            denied.reason_de(),
+            "Datei ist nicht lesbar (Zugriff verweigert)"
+        );
+        for kind in [ErrorKind::NotFound, ErrorKind::NotADirectory] {
+            assert_eq!(resolve_error(&Error::from(kind)), ResolveError::NotFound);
+        }
     }
 
     #[test]

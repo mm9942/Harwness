@@ -218,8 +218,13 @@ pub(crate) fn setup_language(home: &Path) -> Result<harw_config::UiLanguage, Str
         };
         // Ignore unrelated settings, but preserve typed rejection of invalid
         // language values instead of silently falling back to English.
-        let preferences: Preferences = toml::from_str(&content)
-            .map_err(|error| format!("config parsen ({}): {error}", path.display()))?;
+        let preferences: Preferences = toml::from_str(&content).map_err(|error| {
+            format!(
+                "config parsen ({}): {}",
+                path.display(),
+                harw_config::ConfigError::toml_reason(&content, error.span(), error.message())
+            )
+        })?;
         if let Some(selected) = preferences.tui.and_then(|tui| tui.language) {
             language = selected;
         }
@@ -857,7 +862,13 @@ fn load_auth(path: &Path) -> Result<harw_config::AuthConfig, String> {
     if path.exists() {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("auth lesen ({}): {e}", path.display()))?;
-        toml::from_str(&content).map_err(|e| format!("auth parsen ({}): {e}", path.display()))
+        toml::from_str(&content).map_err(|e| {
+            format!(
+                "auth parsen ({}): {}",
+                path.display(),
+                harw_config::ConfigError::toml_reason(&content, e.span(), e.message())
+            )
+        })
     } else {
         Ok(harw_config::AuthConfig::default())
     }
@@ -869,7 +880,13 @@ fn load_or_default_config(path: &Path) -> Result<HarnessConfig, String> {
     if path.exists() {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("config lesen ({}): {e}", path.display()))?;
-        toml::from_str(&content).map_err(|e| format!("config parsen ({}): {e}", path.display()))
+        toml::from_str(&content).map_err(|e| {
+            format!(
+                "config parsen ({}): {}",
+                path.display(),
+                harw_config::ConfigError::toml_reason(&content, e.span(), e.message())
+            )
+        })
     } else {
         Ok(HarnessConfig::default())
     }
