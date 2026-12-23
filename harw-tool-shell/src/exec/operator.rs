@@ -17,8 +17,8 @@
 //! - Zeitlimit mit SIGKILL des Prozessbaums, Teilausgabe bleibt erhalten.
 //!
 //! Rechte-Werkzeuge (`sudo`, `doas`, `pkexec`, `su`, …) in Befehlsposition
-//! bleiben abgelehnt ([`crate::sudo::escalation_program`]); Root-Befehle
-//! gibt es nur über das sudo-Fenster (`host.sudo_exec`).
+//! bleiben abgelehnt ([`crate::sudo::operator_escalation_program`]);
+//! Root-Befehle gibt es nur über das sudo-Fenster (`host.sudo_exec`).
 //!
 //! Jeder tatsächlich gestartete Befehl erzeugt ein Audit-Ereignis
 //! `shell.operator_exec` (Ziel `harw::audit`) mit Befehl, cwd, Exit-Code und
@@ -248,9 +248,7 @@ impl OperatorCommand {
             return self.denied(started, "Kein Befehl nach `!` angegeben.".to_owned());
         }
         // Den Prozess-Beender darf der Nutzer selbst starten.
-        if let Some(program) = crate::sudo::escalation_program(command)
-            .filter(|program| *program != crate::sudo::KILLER_PROGRAM)
-        {
+        if let Some(program) = crate::sudo::operator_escalation_program(command) {
             return self.denied(started, operator_escalation_message(program));
         }
 
@@ -514,6 +512,7 @@ mod tests {
             "doas ls",
             "pkexec ls",
             "echo x && sudo rm -rf /tmp/x",
+            "killer -p harw-no-such-process -y; sudo ls",
         ] {
             let outcome = run_with_test_port(
                 command,

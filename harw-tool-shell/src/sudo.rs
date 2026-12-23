@@ -138,7 +138,7 @@ const ESCALATION_PROGRAMS: &[&str] = &[
 
 /// Der Prozess-Beender (`killer`, `harw kill`): startet für fremde Prozesse
 /// selbst `sudo`, außer mit einer Option aus [`KILLER_WITHOUT_SUDO`].
-pub(crate) const KILLER_PROGRAM: &str = "killer";
+const KILLER_PROGRAM: &str = "killer";
 
 /// Optionen, mit denen der Prozess-Beender nie `sudo` startet.
 const KILLER_WITHOUT_SUDO: &[&str] = &["--no-sudo", "--dry-run", "--help", "-h"];
@@ -866,11 +866,23 @@ fn command_segments(command: &str) -> Vec<Vec<String>> {
 /// Der Name des gefundenen Werkzeugs, sonst `None`.
 #[must_use]
 pub fn escalation_program(command: &str) -> Option<&'static str> {
-    escalation_program_at_depth(command, 0)
+    escalation_program_at_depth(command, 0, true)
 }
 
-/// [`escalation_program`] mit Rekursionstiefe für `sh -c`.
-fn escalation_program_at_depth(command: &str, depth: u8) -> Option<&'static str> {
+/// Wie [`escalation_program`], aber ohne den Prozess-Beender: den darf der
+/// Nutzer mit `!` selbst starten. Ein Rechte-Werkzeug daneben bleibt ein Treffer.
+#[must_use]
+pub(crate) fn operator_escalation_program(command: &str) -> Option<&'static str> {
+    escalation_program_at_depth(command, 0, false)
+}
+
+/// [`escalation_program`] mit Rekursionstiefe für `sh -c`; `killer_counts`
+/// sagt, ob der Prozess-Beender ein Treffer ist.
+fn escalation_program_at_depth(
+    command: &str,
+    depth: u8,
+    killer_counts: bool,
+) -> Option<&'static str> {
     for segment in command_segments(command) {
         let mut after_wrapper = false;
         let mut words = segment.iter();
@@ -898,7 +910,8 @@ fn escalation_program_at_depth(command: &str, depth: u8) -> Option<&'static str>
                 "harw" => words.clone().any(|arg| arg == "kill"),
                 _ => false,
             };
-            if killer
+            if killer_counts
+                && killer
                 && !words
                     .clone()
                     .any(|arg| KILLER_WITHOUT_SUDO.contains(&arg.as_str()))
@@ -913,7 +926,8 @@ fn escalation_program_at_depth(command: &str, depth: u8) -> Option<&'static str>
                 });
                 if rest.next().is_some()
                     && let Some(script) = rest.next()
-                    && let Some(found) = escalation_program_at_depth(script, depth + 1)
+                    && let Some(found) =
+                        escalation_program_at_depth(script, depth + 1, killer_counts)
                 {
                     return Some(found);
                 }
@@ -2224,6 +2238,30 @@ mod tests {
             "grep killer notes.md",
         ] {
             assert_eq!(escalation_program(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn test_operator_escalation_ignores_only_the_killer() {
+        for command in [
+            "killer -p node -y",
+            "/usr/bin/harw kill --pid 7 -y",
+            "bash -c 'harw kill -p node -y'",
+        ] {
+            assert_eq!(operator_escalation_program(command), None, "{command}");
+        }
+        for command in [
+            "sudo id",
+            "killer -p node -y; sudo id",
+            "harw kill --pid 7 -y && sudo id",
+            "bash -c 'killer -p node -y; sudo id'",
+            "killer -p \"$(sudo id)\" -y",
+        ] {
+            assert_eq!(
+                operator_escalation_program(command),
+                Some("sudo"),
+                "{command}"
+            );
         }
     }
 
