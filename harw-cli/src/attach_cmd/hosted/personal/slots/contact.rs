@@ -12,9 +12,12 @@ use harw_tui::hosted::personal::slots::{
 use harw_types::ItemId;
 use harwness_sdk::{
     AssistantContactAction, AssistantContactChange as Preference, AssistantContactKind as Kind,
+    AssistantContactLookBack as LookBack, AssistantContactLookBackSetting as LookBackSetting,
     AssistantContactMode as Mode, AssistantContactReason, AssistantContactReply,
     AssistantContactRequest, AssistantContactResult as Outcome, AssistantContactRule as Rule,
-    AssistantContactSource as Source, AssistantContactTarget, AssistantContactView,
+    AssistantContactSource as Source, AssistantContactTarget, AssistantContactTopics,
+    AssistantContactTopicsChange as TopicsChange, AssistantContactView, RemoteCallErrorKind,
+    SdkError,
 };
 use jiff::Timestamp;
 use serde_json::json;
@@ -130,6 +133,30 @@ pub(in super::super) struct Arguments {
     /// Weitere Themen hinter dieser Stelle.
     #[arg(long, requires = "review")]
     after: Option<String>,
+    /// Zeigt die Themen dieses Geräts und den täglichen Rückblick.
+    #[arg(long, requires = "review",
+        conflicts_with_all = ["mode", "research", "interval_hours", "unmute"])]
+    topics: bool,
+    /// Dieses Thema nach Vorschau für eigene Nachrichten des Assistenten erlauben.
+    #[arg(long, value_name = "TOPIC", requires = "review",
+        conflicts_with_all = ["mode", "research", "interval_hours", "unmute", "after", "topics"])]
+    allow_topic: Option<String>,
+    /// Die Erlaubnis für dieses Thema nach Vorschau zurückziehen.
+    #[arg(long, value_name = "TOPIC", requires = "review",
+        conflicts_with_all = ["mode", "research", "interval_hours", "unmute", "after", "topics",
+            "allow_topic"])]
+    withdraw_topic: Option<String>,
+    /// Täglicher Rückblick ab HH:MM oder off.
+    #[arg(long, value_name = "HH:MM", requires = "review",
+        conflicts_with_all = ["mode", "research", "interval_hours", "unmute", "after", "topics",
+            "allow_topic", "withdraw_topic"])]
+    look_back: Option<String>,
+    /// IANA-Zeitzone des Rückblicks. Ohne Angabe die dieses Systems.
+    #[arg(long, requires = "look_back")]
+    look_back_zone: Option<String>,
+    /// Der Rückblick liest auch die erlaubten Themen.
+    #[arg(long, requires = "look_back")]
+    look_back_topics: bool,
     /// Prüfwert der letzten Anzeige oder Vorschau.
     #[arg(long)]
     review: Option<String>,
@@ -137,6 +164,38 @@ pub(in super::super) struct Arguments {
 
 impl Arguments {
     pub(in super::super) fn action(self) -> Result<Action, String> {
+        if self.topics {
+            let review = self.review.ok_or(CHANGED)?;
+            return Ok(Action::Topics {
+                after: self.after,
+                review,
+            });
+        }
+        let topics = match (self.allow_topic, self.withdraw_topic, self.look_back) {
+            (Some(topic), None, None) => Some(TopicsChange::Allow { topic }),
+            (None, Some(topic), None) => Some(TopicsChange::Withdraw { topic }),
+            (None, None, Some(time)) => Some(TopicsChange::SetLookBack {
+                setting: match look_back_time(&time)? {
+                    None if self.look_back_zone.is_none() && !self.look_back_topics => None,
+                    None => return Err(CHANGED.into()),
+                    Some(from_minute) => Some(LookBackSetting {
+                        from_minute,
+                        time_zone: self.look_back_zone.or_else(system_zone).ok_or(CHANGED)?,
+                        with_topics: self.look_back_topics,
+                    }),
+                },
+            }),
+            (None, None, None) => None,
+            _ => return Err(CHANGED.into()),
+        };
+        if let Some(change) = topics {
+            let review = self.review.ok_or(CHANGED)?;
+            return Ok(Action::ChangeTopics {
+                change,
+                label: None,
+                review,
+            });
+        }
         let item = |id: String| opening(&id).ok_or(CHANGED);
         let wish = match (self.why, self.mute_message, self.less_often) {
             (Some(id), None, false) => Some(MessageWish::Why { item: item(id)? }),
@@ -207,6 +266,8 @@ enum Seen {
         review: String,
         until: Timestamp,
     },
+    /// The topics and the look back.
+    Topics,
 }
 
 impl Seen {
@@ -226,6 +287,7 @@ impl Seen {
                 change.replace(' ', "="),
                 until.as_nanosecond()
             ),
+            Self::Topics => "topics".into(),
         }
     }
 
@@ -244,6 +306,7 @@ impl Seen {
                 review: (*review).to_owned(),
                 until: Timestamp::from_nanosecond(until.parse().ok()?).ok()?,
             }),
+            ["topics"] => Some(Self::Topics),
             _ => None,
         }
     }
@@ -323,9 +386,92 @@ impl Review {
                     review_until: until,
                 })
             }
-            Seen::Preview { .. } => Err(CHANGED.into()),
+            Seen::Preview { .. } | Seen::Topics => Err(CHANGED.into()),
         }
     }
+
+    /// Every change of the topics is previewed. Only that change is applied.
+    fn topics_action(self, change: TopicsChange) -> Result<AssistantContactAction, String> {
+        let expected = self.expected;
+        match self.seen {
+            Seen::Topics => Ok(AssistantContactAction::PreviewTopics { expected, change }),
+            Seen::Preview {
+                change: previewed,
+                review,
+                until,
+            } if topics_code(&change) == previewed => Ok(AssistantContactAction::ApplyTopics {
+                expected,
+                change,
+                review,
+                review_until: until,
+            }),
+            _ => Err(CHANGED.into()),
+        }
+    }
+}
+
+/// Names one change of the topics inside a review token.
+fn topics_code(change: &TopicsChange) -> String {
+    match change {
+        TopicsChange::Allow { topic } => format!("allow-topic {topic}"),
+        TopicsChange::Withdraw { topic } => format!("withdraw-topic {topic}"),
+        TopicsChange::SetLookBack { setting: None } => "look-back off".into(),
+        TopicsChange::SetLookBack {
+            setting: Some(setting),
+        } => format!(
+            "look-back {} {} {}",
+            setting.from_minute, setting.time_zone, setting.with_topics
+        ),
+    }
+}
+
+/// The arguments that repeat this change after its preview.
+fn topics_arguments(change: &TopicsChange) -> String {
+    match change {
+        TopicsChange::SetLookBack {
+            setting: Some(setting),
+        } => format!(
+            "look-back {} --look-back-zone {}{}",
+            clock(setting.from_minute),
+            setting.time_zone,
+            if setting.with_topics {
+                " --look-back-topics"
+            } else {
+                ""
+            }
+        ),
+        change => topics_code(change),
+    }
+}
+
+/// `HH:MM` in the named zone, or `off`.
+fn look_back_time(text: &str) -> Result<Option<u16>, String> {
+    if text == "off" {
+        return Ok(None);
+    }
+    text.split_once(':')
+        .filter(|(hour, minute)| {
+            // The number parser alone would accept a leading plus sign.
+            [hour, minute]
+                .iter()
+                .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+        .and_then(|(hour, minute)| Some((hour.parse::<u16>().ok()?, minute.parse::<u16>().ok()?)))
+        .filter(|(hour, minute)| *hour < 24 && *minute < 60)
+        .map(|(hour, minute)| Some(hour * 60 + minute))
+        .ok_or_else(|| CHANGED.into())
+}
+
+fn system_zone() -> Option<String> {
+    jiff::tz::TimeZone::system().iana_name().map(str::to_owned)
+}
+
+/// An older host refuses the topics as invalid protocol data.
+fn lacks_topics(action: &AssistantContactAction, error: &SdkError) -> bool {
+    matches!(
+        action,
+        AssistantContactAction::Topics { .. } | AssistantContactAction::PreviewTopics { .. }
+    ) && matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
 }
 
 fn raises(change: &Preference, mode: Mode, research: bool, hours: u16) -> bool {
@@ -364,6 +510,10 @@ impl Chat {
         let selection = selection_review(selected)?;
         let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         let seen = |review: &str| Review::parse(review, self.store.binding(), &selection, grant);
+        let label = match &action {
+            Action::ChangeTopics { label, .. } => label.clone(),
+            _ => None,
+        };
         let (action, sharing_revision) = match action {
             Action::Message(wish) => return self.contact_message(wish, grant, &selection).await,
             Action::Open => (AssistantContactAction::Inspect { after: None }, None),
@@ -376,11 +526,20 @@ impl Chat {
                 let sharing = seen.sharing;
                 (seen.action(change)?, Some(sharing))
             }
+            Action::Topics { after, review } => (
+                AssistantContactAction::Topics { after },
+                Some(seen(&review)?.sharing),
+            ),
+            Action::ChangeTopics { change, review, .. } => {
+                let seen = seen(&review)?;
+                let sharing = seen.sharing;
+                (seen.topics_action(change)?, Some(sharing))
+            }
         };
         let reply = self
             .contact_exchange(grant, sharing_revision, &action)
             .await?;
-        self.contact_rules_report(&action, &reply, &selection, None)
+        self.contact_rules_report(&action, &reply, &selection, None, label.as_deref())
             .map_err(|_| self.contact_failure(&action).to_owned())
     }
 
@@ -414,14 +573,14 @@ impl Chat {
         };
         if action.writes() && !rules.writable {
             rules.result = Outcome::Protected;
-            return self.contact_rules_report(&action, &rules, selection, None);
+            return self.contact_rules_report(&action, &rules, selection, None, None);
         }
         let reply = self
             .contact_exchange(grant, Some(rules.sharing_revision), &action)
             .await?;
         // The values belong to the policy that was read.
         let seen = (reply.policy_revision == expected).then_some(seen);
-        self.contact_rules_report(&action, &reply, selection, seen)
+        self.contact_rules_report(&action, &reply, selection, seen, None)
             .map_err(|_| self.contact_failure(&action).to_owned())
     }
 
@@ -455,6 +614,10 @@ impl Chat {
         };
         request.validate().map_err(|_| CHANGED)?;
         let failure = self.contact_failure(action);
+        let unsupported = self.label(
+            "uia_contact.topics_unsupported",
+            "This server does not support topics on this device yet.",
+        );
         self.verify().await?;
         let start = Instant::now();
         let deadline = self.valid_until.ok_or(CHANGED)?;
@@ -468,7 +631,13 @@ impl Chat {
         let reply = tokio::time::timeout_at(deadline.into(), call)
             .await
             .map_err(|_| failure)?
-            .map_err(|_| failure)?;
+            .map_err(|error| {
+                if lacks_topics(action, &error) {
+                    unsupported
+                } else {
+                    failure
+                }
+            })?;
         self.verify().await.map_err(|_| failure)?;
         self.require_grant(reply.grant_revision)
             .map_err(|_| failure)?;
@@ -480,13 +649,14 @@ impl Chat {
     }
 
     /// `seen` are the values read before a reason, so that the topic can be
-    /// allowed again from there.
+    /// allowed again from there. `label` names the topic of a previewed change.
     fn contact_rules_report(
         &self,
         action: &AssistantContactAction,
         reply: &AssistantContactReply,
         selection: &str,
         seen: Option<Seen>,
+        label: Option<&str>,
     ) -> Result<Report, String> {
         let mut report = self.report(
             title(self.language),
@@ -525,6 +695,40 @@ impl Chat {
                 review_until,
                 ..
             } => {
+                if let AssistantContactAction::PreviewTopics { change, .. } = action {
+                    let token = token(Seen::Preview {
+                        change: topics_code(change),
+                        review: review.clone(),
+                        until: *review_until,
+                    })?;
+                    let (heading, confirm, mut effect) = self.topics_effect(change);
+                    if let Some(name) = label {
+                        let topic = self.translated(
+                            "uia_contact.topic",
+                            "Topic: {topic}",
+                            &[("topic", name)],
+                        );
+                        effect = format!("{topic}\n{effect}");
+                    }
+                    report
+                        .view
+                        .rows
+                        .push(format!("{heading}\n{effect}\n{review_until}"));
+                    report.json["data"]["result"] = json!(reply.result);
+                    report.json["data"]["review"] = json!(token);
+                    report.cli_notes.push(format!(
+                        "contact --{} --review {token}",
+                        topics_arguments(change)
+                    ));
+                    let next = Action::ChangeTopics {
+                        change: change.clone(),
+                        label: label.map(str::to_owned),
+                        review: token,
+                    };
+                    offer(&mut report, confirm.into(), next, Some(effect));
+                    self.contact_back(&mut report);
+                    return Ok(report);
+                }
                 let AssistantContactAction::Preview { change, .. } = action else {
                     return Err(CHANGED.into());
                 };
@@ -585,7 +789,14 @@ impl Chat {
                     "Not allowed for this device, or a step is missing. Set quiet hours and release this device on the server first.",
                 )
                 .into(),
-            Outcome::Topics { .. } => return Err(CHANGED.into()),
+            Outcome::Topics { topics } => {
+                let review = token(Seen::Topics)?;
+                report.json["data"]["topics"] = json!(topics);
+                report.json["data"]["review"] = json!(review);
+                self.contact_topics_view(&mut report, topics, reply.writable, &review);
+                self.contact_back(&mut report);
+                return Ok(report);
+            }
             Outcome::Reason { reason } => {
                 report.json["data"]["reason"] = json!(reason);
                 report.view.rows.extend(self.contact_reason(reason));
@@ -822,11 +1033,8 @@ impl Chat {
         }
         let muted = view.topics.iter().filter(|topic| topic.muted).count();
         rows.push(if view.topics.is_empty() {
-            self.label(
-                "uia_contact.no_topics",
-                "No topics. You allow topics on the server.",
-            )
-            .into()
+            self.label("uia_contact.no_topics", "No topics allowed yet.")
+                .into()
         } else {
             self.translated(
                 "uia_contact.topics",
@@ -880,6 +1088,19 @@ impl Chat {
                 offer(report, label, Action::Change { change, review }, None);
             }
         }
+        report
+            .cli_notes
+            .push(format!("contact --topics --review {review}"));
+        offer(
+            report,
+            self.label("uia_contact.topics_title", "Topics and daily look back")
+                .into(),
+            Action::Topics {
+                after: None,
+                review: review.to_owned(),
+            },
+            None,
+        );
         offer(
             report,
             self.label("uia_contact.refresh", "Refresh").into(),
@@ -940,6 +1161,215 @@ impl Chat {
             choices.push((label, Preference::Unmute { topic }));
         }
         choices
+    }
+
+    /// Heading, button and exact effect of one change of the topics.
+    fn topics_effect(&self, change: &TopicsChange) -> (&'static str, &'static str, String) {
+        let more = (
+            self.label("uia_contact.review_title", "Allow more contact?"),
+            self.label("uia_contact.confirm", "Allow this"),
+        );
+        let less = (
+            self.label("uia_contact.review_change", "Apply this change?"),
+            self.label("uia_contact.confirm_change", "Apply"),
+        );
+        let ((heading, button), text) = match change {
+            TopicsChange::Allow { .. } => (
+                more,
+                self.label(
+                    "uia_contact.confirm_allow_topic",
+                    "The assistant may choose this topic for its own messages. The contact mode, quiet hours and limits still apply.",
+                )
+                .to_owned(),
+            ),
+            TopicsChange::Withdraw { .. } => (
+                less,
+                self.label(
+                    "uia_contact.confirm_withdraw_topic",
+                    "The assistant no longer chooses this topic. Waiting messages from this permission are withdrawn.",
+                )
+                .to_owned(),
+            ),
+            TopicsChange::SetLookBack { setting: None } => (
+                less,
+                self.label(
+                    "uia_contact.confirm_look_back_off",
+                    "The assistant no longer looks back. What the look back noted for itself is deleted.",
+                )
+                .to_owned(),
+            ),
+            TopicsChange::SetLookBack { setting: Some(setting) } => {
+                let mut text = self.translated(
+                    "uia_contact.confirm_look_back",
+                    "Once a day from {time} ({zone}), the model for the look back gets new messages of the main and named conversations and verified results. The assistant can then send you a summary. This holds until you switch it off.",
+                    &[("time", &clock(setting.from_minute)), ("zone", &setting.time_zone)],
+                );
+                if setting.with_topics {
+                    text.push('\n');
+                    text.push_str(self.label(
+                        "uia_contact.look_back_topics",
+                        "It also reads the allowed topics.",
+                    ));
+                }
+                (more, text)
+            }
+        };
+        (heading, button, text)
+    }
+
+    fn contact_topics_view(
+        &self,
+        report: &mut Report,
+        topics: &AssistantContactTopics,
+        writable: bool,
+        review: &str,
+    ) {
+        report.view.rows.push(
+            self.label("uia_contact.topics_title", "Topics and daily look back")
+                .into(),
+        );
+        let mut choices = Vec::new();
+        for row in &topics.offers {
+            let gone = self.label(
+                "uia_contact.topic_gone",
+                "Topic without an available source",
+            );
+            let name = row.label.as_deref().unwrap_or(gone);
+            let args = [("topic", name)];
+            report.view.rows.push(if row.muted {
+                self.translated("uia_contact.topic_muted", "{topic}: muted", &args)
+            } else if row.allowed {
+                self.translated("uia_contact.topic_allowed", "{topic}: allowed", &args)
+            } else {
+                self.translated("uia_contact.topic_open", "{topic}: not allowed", &args)
+            });
+            let topic = row.id.clone();
+            if row.can_allow {
+                let text = self.translated("uia_contact.allow_topic", "Allow: {topic}", &args);
+                choices.push((text, row.label.clone(), TopicsChange::Allow { topic }));
+            } else if row.can_withdraw {
+                let text =
+                    self.translated("uia_contact.withdraw_topic", "Withdraw: {topic}", &args);
+                choices.push((text, row.label.clone(), TopicsChange::Withdraw { topic }));
+            }
+        }
+        if topics.offers.is_empty() {
+            report.view.rows.push(
+                self.label(
+                    "uia_contact.topics_none",
+                    "No topics. First give a memory the outreach right for this device on the server.",
+                )
+                .into(),
+            );
+        }
+        let named = |provider: &Option<String>, model: &Option<String>| {
+            let (provider, model) = (provider.as_ref()?, model.as_ref()?);
+            Some(self.translated(
+                "uia_contact.look_back_model",
+                "Model for the look back: {model} ({provider})",
+                &[("model", model), ("provider", provider)],
+            ))
+        };
+        match &topics.look_back {
+            LookBack::Unknown => report.view.rows.push(
+                self.label(
+                    "uia_contact.look_back_unknown",
+                    "Daily look back: not readable now",
+                )
+                .into(),
+            ),
+            LookBack::OtherDevice => report.view.rows.push(
+                self.label(
+                    "uia_contact.look_back_other",
+                    "Daily look back: switched on by another device",
+                )
+                .into(),
+            ),
+            LookBack::Off {
+                provider,
+                model,
+                can_enable,
+            } => {
+                report.view.rows.push(
+                    self.label("uia_contact.look_back_off", "Daily look back: off")
+                        .into(),
+                );
+                report.view.rows.extend(named(provider, model));
+                if let Some(time_zone) = system_zone().filter(|_| *can_enable) {
+                    let text = self.translated(
+                        "uia_contact.look_back_enable",
+                        "Look back daily from {time}",
+                        &[("time", "04:00")],
+                    );
+                    let setting = LookBackSetting {
+                        from_minute: 240,
+                        time_zone,
+                        with_topics: false,
+                    };
+                    let setting = Some(setting);
+                    choices.push((text, None, TopicsChange::SetLookBack { setting }));
+                }
+            }
+            LookBack::On {
+                setting,
+                provider,
+                model,
+            } => {
+                report.view.rows.push(self.translated(
+                    "uia_contact.look_back_on",
+                    "Daily look back: from {time}, {zone}",
+                    &[
+                        ("time", &clock(setting.from_minute)),
+                        ("zone", &setting.time_zone),
+                    ],
+                ));
+                if setting.with_topics {
+                    report.view.rows.push(
+                        self.label(
+                            "uia_contact.look_back_topics",
+                            "It also reads the allowed topics.",
+                        )
+                        .into(),
+                    );
+                }
+                report.view.rows.extend(named(provider, model));
+                if writable {
+                    let text = self.label(
+                        "uia_contact.look_back_disable",
+                        "Switch off the daily look back",
+                    );
+                    let change = TopicsChange::SetLookBack { setting: None };
+                    choices.push((text.into(), None, change));
+                }
+            }
+        }
+        for (text, label, change) in choices {
+            report.cli_notes.push(format!(
+                "contact --{} --review {review}",
+                topics_arguments(&change)
+            ));
+            let review = review.to_owned();
+            let next = Action::ChangeTopics {
+                change,
+                label,
+                review,
+            };
+            offer(report, text, next, None);
+        }
+        if let Some(after) = &topics.next {
+            report.cli_notes.push(format!(
+                "contact --topics --after {after} --review {review}"
+            ));
+            offer(
+                report,
+                self.label("uia_contact.more", "More topics").into(),
+                Action::Topics {
+                    after: Some(after.clone()),
+                    review: review.to_owned(),
+                },
+                None,
+            );
+        }
     }
 }
 
@@ -1146,5 +1576,144 @@ mod tests {
             assert!(action(wrong).is_err());
         }
         Ok(())
+    }
+
+    fn look_back(from_minute: u16) -> TopicsChange {
+        TopicsChange::SetLookBack {
+            setting: Some(LookBackSetting {
+                from_minute,
+                time_zone: "Europe/Berlin".into(),
+                with_topics: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_topics_is_previewed_and_only_that_change_applies() -> Result<(), String> {
+        let topics = Review {
+            seen: Seen::Topics,
+            ..view()
+        };
+        let previewed = Review {
+            seen: Seen::Preview {
+                change: topics_code(&look_back(240)),
+                review: "ab".repeat(32),
+                until: Timestamp::UNIX_EPOCH,
+            },
+            ..view()
+        };
+        for review in [topics.clone(), previewed.clone()] {
+            let token = review.token("binding", "selection", NonZeroU64::MIN)?;
+            assert!(!token.contains(char::is_whitespace));
+            assert!(Review::parse(&token, "binding", "selection", NonZeroU64::MIN)? == review);
+        }
+        assert!(matches!(
+            topics.clone().topics_action(look_back(240))?,
+            AssistantContactAction::PreviewTopics { expected: 4, .. }
+        ));
+        assert!(matches!(
+            previewed.clone().topics_action(look_back(240))?,
+            AssistantContactAction::ApplyTopics { expected: 4, .. }
+        ));
+        assert!(previewed.clone().topics_action(look_back(300)).is_err());
+        assert!(previewed.action(PERSONAL).is_err());
+        assert!(view().topics_action(look_back(240)).is_err());
+        assert!(topics.action(PERSONAL).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_topics_and_one_of_their_changes_need_a_review() -> Result<(), String> {
+        assert!(matches!(
+            action(&["--topics", "--review", "token"])?,
+            Action::Topics { after: None, .. }
+        ));
+        assert!(matches!(
+            action(&["--allow-topic", "topic", "--review", "token"])?,
+            Action::ChangeTopics { change: TopicsChange::Allow { topic }, .. } if topic == "topic"
+        ));
+        assert!(matches!(
+            action(&["--withdraw-topic", "topic", "--review", "token"])?,
+            Action::ChangeTopics {
+                change: TopicsChange::Withdraw { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            action(&[
+                "--look-back",
+                "04:00",
+                "--look-back-zone",
+                "Europe/Berlin",
+                "--review",
+                "token",
+            ])?,
+            Action::ChangeTopics { change, .. } if change == look_back(240)
+        ));
+        assert!(matches!(
+            action(&["--look-back", "off", "--review", "token"])?,
+            Action::ChangeTopics {
+                change: TopicsChange::SetLookBack { setting: None },
+                ..
+            }
+        ));
+        for wrong in [
+            &["--topics"][..],
+            &["--allow-topic", "topic"],
+            &["--look-back", "24:00", "--review", "token"],
+            &["--look-back", "4:00", "--review", "token"],
+            &["--look-back", "+4:00", "--review", "token"],
+            &[
+                "--allow-topic",
+                "topic",
+                "--withdraw-topic",
+                "topic",
+                "--review",
+                "token",
+            ],
+            &[
+                "--look-back",
+                "off",
+                "--look-back-zone",
+                "Europe/Berlin",
+                "--review",
+                "token",
+            ],
+            &[
+                "--look-back",
+                "off",
+                "--look-back-topics",
+                "--review",
+                "token",
+            ],
+        ] {
+            assert!(action(wrong).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_refused_topics_mean_an_older_host() {
+        let protocol = SdkError::RemoteCall(RemoteCallErrorKind::Protocol);
+        let transport = SdkError::RemoteCall(RemoteCallErrorKind::Transport);
+        let topics = AssistantContactAction::Topics { after: None };
+        let preview = AssistantContactAction::PreviewTopics {
+            expected: 4,
+            change: look_back(240),
+        };
+        for action in [&topics, &preview] {
+            assert!(lacks_topics(action, &protocol));
+            assert!(!lacks_topics(action, &transport));
+        }
+        let apply = AssistantContactAction::ApplyTopics {
+            expected: 4,
+            change: look_back(240),
+            review: "ab".repeat(32),
+            review_until: Timestamp::UNIX_EPOCH,
+        };
+        let inspect = AssistantContactAction::Inspect { after: None };
+        for action in [&apply, &inspect] {
+            assert!(!lacks_topics(action, &protocol));
+        }
     }
 }

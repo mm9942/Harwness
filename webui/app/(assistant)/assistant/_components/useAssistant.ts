@@ -82,7 +82,7 @@ function start(session: Session): Action {
 const domainReads: Record<string, readonly string[]> = {
   approvals: ["inspect", "page"],
   capabilities: ["show"],
-  contact: ["inspect", "preview", "why"],
+  contact: ["inspect", "preview", "topics", "why"],
   // "start" may have had an effect.
   defense: ["ask", "findings", "open", "preview", "state"],
   learning_control: ["activity", "preview", "renew", "show"],

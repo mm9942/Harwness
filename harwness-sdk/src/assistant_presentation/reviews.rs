@@ -16,6 +16,14 @@ macro_rules! review_expired {
                 if jiff::Timestamp::now() >= *review_until
         )
     };
+    // The topics of this kind have a reviewed confirmation of their own.
+    (reviewed_topics, $request:ident, $action:ident) => {
+        matches!(&$request.action,
+            harw_protocol::uia::$action::Apply { review_until, .. }
+            | harw_protocol::uia::$action::ApplyTopics { review_until, .. }
+                if jiff::Timestamp::now() >= *review_until
+        )
+    };
     (read_only, $request:ident, $action:ident) => {
         false
     };
@@ -207,7 +215,7 @@ review_call!(
 review_call!(
     /// Read or change when the assistant may contact its owner. Keep the sharing
     /// revision of the first view.
-    reviewed contact, contact_if_current, connect_assistant_contact,
+    reviewed_topics contact, contact_if_current, connect_assistant_contact,
     AssistantContactRequest, AssistantContactAction, AssistantContactReply,
     [sharing_revision: Option<NonZeroU64>]
 );

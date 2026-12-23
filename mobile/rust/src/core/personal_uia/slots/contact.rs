@@ -14,9 +14,10 @@ use {
     },
     harw_protocol::uia::{
         AssistantCapability, AssistantContactAction, AssistantContactChange, AssistantContactKind,
-        AssistantContactMode, AssistantContactReason, AssistantContactReply,
-        AssistantContactRequest, AssistantContactResult, AssistantContactRule,
-        AssistantContactSource, AssistantContactTarget, AssistantContactView,
+        AssistantContactLookBack, AssistantContactLookBackSetting, AssistantContactMode,
+        AssistantContactReason, AssistantContactReply, AssistantContactRequest,
+        AssistantContactResult, AssistantContactRule, AssistantContactSource,
+        AssistantContactTarget, AssistantContactTopicsChange, AssistantContactView,
         AssistantPermissionsRequest, is_personal_interaction_item_id,
     },
     harw_types::ItemId,
@@ -60,6 +61,44 @@ pub enum MobileContactMode {
     Personal,
 }
 
+/// When the daily look back runs, in the named IANA time zone.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileContactLookBackSetting {
+    /// Local minutes after midnight.
+    pub from_minute: u16,
+    pub time_zone: String,
+    pub with_topics: bool,
+}
+
+/// `label` is None once the source is gone. Names are foreign text.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileContactOffer {
+    pub id: String,
+    pub label: Option<String>,
+    pub allowed: bool,
+    pub muted: bool,
+    pub can_allow: bool,
+    pub can_withdraw: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileContactLookBack {
+    /// Not readable now. This is not "off".
+    Unknown,
+    Off {
+        provider: Option<String>,
+        model: Option<String>,
+        can_enable: bool,
+    },
+    On {
+        setting: MobileContactLookBackSetting,
+        provider: Option<String>,
+        model: Option<String>,
+    },
+    /// Switched on by another device. This one cannot change it.
+    OtherDevice,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileContactChange {
     Mode {
@@ -75,6 +114,20 @@ pub enum MobileContactChange {
     Unmute {
         topic: String,
     },
+    /// Topic changes and the look back always need a preview. A label is only
+    /// shown.
+    AllowTopic {
+        topic: String,
+        label: Option<String>,
+    },
+    WithdrawTopic {
+        topic: String,
+        label: Option<String>,
+    },
+    /// None switches the daily look back off.
+    LookBack {
+        setting: Option<MobileContactLookBackSetting>,
+    },
 }
 
 /// Both can only reduce contact, so they apply at once.
@@ -87,6 +140,10 @@ pub enum MobileContactFeedback {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileContactCommand {
     Inspect,
+    /// Topics of this device and the daily look back.
+    Topics {
+        after: Option<String>,
+    },
     /// Why the assistant sent this visible message.
     Explain {
         selector: String,
@@ -198,6 +255,13 @@ pub enum MobileContactResult {
     Unchanged,
     Conflict,
     Protected,
+    Topics {
+        offers: Vec<MobileContactOffer>,
+        look_back: MobileContactLookBack,
+        next: Option<String>,
+        /// False if this device may only read them.
+        writable: bool,
+    },
 }
 
 /// Single-use permission for the next step on one page.
@@ -220,7 +284,7 @@ pub struct MobileContactPage {
 
 #[uniffi::export]
 impl MobilePersonalUiaVisit {
-    /// `Inspect`, `Explain` and `Feedback` start without a review. Any other
+    /// `Inspect`, `Topics`, `Explain` and `Feedback` start without a review. Any other
     /// command consumes the review of the page before, even if it fails.
     pub async fn contact_rules(
         &self,
@@ -264,6 +328,8 @@ enum Bound {
         research: bool,
         hours: u16,
     },
+    /// The topics were read.
+    Topics,
     Reviewed {
         change: MobileContactChange,
         review: String,
@@ -283,26 +349,55 @@ impl MobileContactChange {
             Self::Mode { mode: next } => rank(*next) > rank(mode),
             Self::Research { enabled } => *enabled && !research,
             Self::Interval { hours: next } => *next < hours,
-            Self::Unmute { .. } => true,
+            Self::Unmute { .. }
+            | Self::AllowTopic { .. }
+            | Self::WithdrawTopic { .. }
+            | Self::LookBack { .. } => true,
         }
     }
 }
 
+/// The two kinds of change have their own host actions.
 #[cfg(feature = "onion")]
-impl From<MobileContactChange> for AssistantContactChange {
+enum Wire {
+    Rules(AssistantContactChange),
+    Topics(AssistantContactTopicsChange),
+}
+
+#[cfg(feature = "onion")]
+impl From<MobileContactChange> for Wire {
     fn from(item: MobileContactChange) -> Self {
-        match item {
-            MobileContactChange::Mode { mode } => Self::SetMode {
+        Self::Rules(match item {
+            MobileContactChange::Mode { mode } => AssistantContactChange::SetMode {
                 mode: match mode {
                     MobileContactMode::Off => AssistantContactMode::Off,
                     MobileContactMode::FollowUps => AssistantContactMode::FollowUps,
                     MobileContactMode::Personal => AssistantContactMode::Personal,
                 },
             },
-            MobileContactChange::Research { enabled } => Self::SetResearch { enabled },
-            MobileContactChange::Interval { hours } => Self::SetInterval { hours },
-            MobileContactChange::Unmute { topic } => Self::Unmute { topic },
-        }
+            MobileContactChange::Research { enabled } => {
+                AssistantContactChange::SetResearch { enabled }
+            }
+            MobileContactChange::Interval { hours } => {
+                AssistantContactChange::SetInterval { hours }
+            }
+            MobileContactChange::Unmute { topic } => AssistantContactChange::Unmute { topic },
+            MobileContactChange::AllowTopic { topic, .. } => {
+                return Self::Topics(AssistantContactTopicsChange::Allow { topic });
+            }
+            MobileContactChange::WithdrawTopic { topic, .. } => {
+                return Self::Topics(AssistantContactTopicsChange::Withdraw { topic });
+            }
+            MobileContactChange::LookBack { setting } => {
+                return Self::Topics(AssistantContactTopicsChange::SetLookBack {
+                    setting: setting.map(|row| AssistantContactLookBackSetting {
+                        from_minute: row.from_minute,
+                        time_zone: row.time_zone,
+                        with_topics: row.with_topics,
+                    }),
+                });
+            }
+        })
     }
 }
 
@@ -408,19 +503,36 @@ impl Bound {
                     hours,
                 },
                 MobileContactCommand::Change { change },
-            ) => Ok(if change.raises(mode, research, hours) {
-                let action = AssistantContactAction::Preview {
-                    expected,
-                    change: change.clone().into(),
+            ) => {
+                let raises = change.raises(mode, research, hours);
+                let Wire::Rules(wire) = Wire::from(change.clone()) else {
+                    return Err(Status::RefreshRequired);
                 };
-                (action, Some(change))
-            } else {
-                let action = AssistantContactAction::Reduce {
-                    expected,
-                    change: change.into(),
+                Ok(if raises {
+                    let action = AssistantContactAction::Preview {
+                        expected,
+                        change: wire,
+                    };
+                    (action, Some(change))
+                } else {
+                    let action = AssistantContactAction::Reduce {
+                        expected,
+                        change: wire,
+                    };
+                    (action, None)
+                })
+            }
+            // Never applied at once, also if it only reduces contact.
+            (Self::Topics, MobileContactCommand::Change { change }) => {
+                let Wire::Topics(wire) = Wire::from(change.clone()) else {
+                    return Err(Status::RefreshRequired);
                 };
-                (action, None)
-            }),
+                let action = AssistantContactAction::PreviewTopics {
+                    expected,
+                    change: wire,
+                };
+                Ok((action, Some(change)))
+            }
             (
                 Self::Reviewed {
                     change,
@@ -429,16 +541,34 @@ impl Bound {
                 },
                 MobileContactCommand::Confirm,
             ) => {
-                let action = AssistantContactAction::Apply {
-                    expected,
-                    change: change.into(),
-                    review,
-                    review_until,
+                let action = match Wire::from(change) {
+                    Wire::Rules(change) => AssistantContactAction::Apply {
+                        expected,
+                        change,
+                        review,
+                        review_until,
+                    },
+                    Wire::Topics(change) => AssistantContactAction::ApplyTopics {
+                        expected,
+                        change,
+                        review,
+                        review_until,
+                    },
                 };
                 Ok((action, None))
             }
             _ => Err(Status::RefreshRequired),
         }
+    }
+}
+
+/// The rules of the same release were just read. An older host cannot decode
+/// the request for the topics, and that looks like a lost read.
+#[cfg(feature = "onion")]
+fn topics_refused(status: Status, first: bool) -> Status {
+    match status {
+        Status::Unavailable if first => Status::Unsupported,
+        status => status,
     }
 }
 
@@ -458,7 +588,51 @@ fn project(
     seen: Option<Bound>,
 ) -> Result<(MobileContactResult, Option<Bound>, Timestamp), Status> {
     Ok(match result {
-        AssistantContactResult::Topics { .. } => return Err(Status::Unavailable),
+        AssistantContactResult::Topics { topics } => {
+            let shown = MobileContactResult::Topics {
+                offers: topics
+                    .offers
+                    .into_iter()
+                    .map(|offer| MobileContactOffer {
+                        id: offer.id,
+                        label: offer.label,
+                        allowed: offer.allowed,
+                        muted: offer.muted,
+                        can_allow: offer.can_allow,
+                        can_withdraw: offer.can_withdraw,
+                    })
+                    .collect(),
+                look_back: match topics.look_back {
+                    AssistantContactLookBack::Unknown => MobileContactLookBack::Unknown,
+                    AssistantContactLookBack::OtherDevice => MobileContactLookBack::OtherDevice,
+                    AssistantContactLookBack::Off {
+                        provider,
+                        model,
+                        can_enable,
+                    } => MobileContactLookBack::Off {
+                        provider,
+                        model,
+                        can_enable,
+                    },
+                    AssistantContactLookBack::On {
+                        setting,
+                        provider,
+                        model,
+                    } => MobileContactLookBack::On {
+                        setting: MobileContactLookBackSetting {
+                            from_minute: setting.from_minute,
+                            time_zone: setting.time_zone,
+                            with_topics: setting.with_topics,
+                        },
+                        provider,
+                        model,
+                    },
+                },
+                next: topics.next,
+                writable,
+            };
+            (shown, writable.then_some(Bound::Topics), expires)
+        }
         AssistantContactResult::View { view } => {
             let AssistantContactView {
                 mode,
@@ -572,6 +746,7 @@ impl MobilePersonalUiaVisit {
                         .await?;
                     self.contact_page(started, reply, false, None, None)
                 }
+                MobileContactCommand::Topics { after } => self.contact_topics(started, after).await,
                 MobileContactCommand::Explain { selector } => {
                     self.contact_message(started, &selector, None).await
                 }
@@ -597,6 +772,31 @@ impl MobilePersonalUiaVisit {
             )
             .await?;
         self.contact_page(started, reply, writing, preview, None)
+    }
+
+    /// Read the release first, because the topics always name it.
+    async fn contact_topics(
+        &self,
+        started: Instant,
+        after: Option<String>,
+    ) -> Result<MobileContactPage, Status> {
+        let (grant, until) = self.contact_grant(started).await?;
+        let inspect = AssistantContactAction::Inspect { after: None };
+        let rules = self
+            .send_contact(grant, None, inspect, (false, Some(until)))
+            .await?;
+        let first = after.is_none();
+        let action = AssistantContactAction::Topics { after };
+        let reply = self
+            .send_contact(
+                rules.grant_revision,
+                Some(rules.sharing_revision),
+                action,
+                (false, Some(until)),
+            )
+            .await
+            .map_err(|status| topics_refused(status, first))?;
+        self.contact_page(started, reply, false, None, None)
     }
 
     /// Read the rules, then send exactly one action for this message. Leaving
@@ -762,7 +962,9 @@ impl MobileContactReview {
 #[cfg(all(test, feature = "onion"))]
 mod tests {
     use super::*;
-    use harw_protocol::uia::AssistantContactTopic;
+    use harw_protocol::uia::{
+        AssistantContactOffer, AssistantContactTopic, AssistantContactTopics,
+    };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -987,5 +1189,147 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    fn topic_changes() -> [(MobileContactChange, AssistantContactTopicsChange); 4] {
+        let topic = "cd".repeat(32);
+        let label = Some(String::from("Garden"));
+        [
+            (
+                MobileContactChange::AllowTopic {
+                    topic: topic.clone(),
+                    label: label.clone(),
+                },
+                AssistantContactTopicsChange::Allow {
+                    topic: topic.clone(),
+                },
+            ),
+            (
+                MobileContactChange::WithdrawTopic {
+                    topic: topic.clone(),
+                    label,
+                },
+                AssistantContactTopicsChange::Withdraw { topic },
+            ),
+            (
+                MobileContactChange::LookBack { setting: None },
+                AssistantContactTopicsChange::SetLookBack { setting: None },
+            ),
+            (
+                MobileContactChange::LookBack {
+                    setting: Some(MobileContactLookBackSetting {
+                        from_minute: 240,
+                        time_zone: "Europe/Berlin".into(),
+                        with_topics: false,
+                    }),
+                },
+                AssistantContactTopicsChange::SetLookBack {
+                    setting: Some(AssistantContactLookBackSetting {
+                        from_minute: 240,
+                        time_zone: "Europe/Berlin".into(),
+                        with_topics: false,
+                    }),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_topic_change_is_always_previewed_and_only_from_the_topics() {
+        for (change, wire) in topic_changes() {
+            let command = MobileContactCommand::Change {
+                change: change.clone(),
+            };
+            assert!(matches!(
+                next(command.clone(), Bound::Topics),
+                Some(AssistantContactAction::PreviewTopics { expected: 4, change })
+                    if change == wire
+            ));
+            assert!(next(command, view()).is_none());
+        }
+        let command = MobileContactCommand::Change { change: PERSONAL };
+        assert!(next(command, Bound::Topics).is_none());
+        assert!(next(MobileContactCommand::Confirm, Bound::Topics).is_none());
+    }
+
+    #[test]
+    fn a_confirmation_sends_the_previewed_topic_change() -> TestResult {
+        let until: Timestamp = "2026-05-01T10:01:30Z".parse()?;
+        let expires: Timestamp = "2026-05-01T10:05:00Z".parse()?;
+        for (change, wire) in topic_changes() {
+            let result = AssistantContactResult::Review {
+                review: "ab".repeat(32),
+                review_until: until,
+                raises: false,
+            };
+            let Ok((_, Some(state), _)) =
+                project(result, expires, true, Some(change.clone()), None)
+            else {
+                return Err("missing review".into());
+            };
+            let command = MobileContactCommand::Change { change };
+            assert!(next(command, state.clone()).is_none());
+            assert!(matches!(
+                next(MobileContactCommand::Confirm, state),
+                Some(AssistantContactAction::ApplyTopics {
+                    expected: 4,
+                    change,
+                    review,
+                    review_until,
+                }) if change == wire && review == "ab".repeat(32) && review_until == until
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_look_back_is_not_off_and_read_only_topics_offer_nothing() -> TestResult {
+        let result = || AssistantContactResult::Topics {
+            topics: Box::new(AssistantContactTopics {
+                offers: vec![AssistantContactOffer {
+                    id: "cd".repeat(32),
+                    label: None,
+                    allowed: true,
+                    muted: false,
+                    can_allow: false,
+                    can_withdraw: true,
+                }],
+                look_back: AssistantContactLookBack::Unknown,
+                next: None,
+            }),
+        };
+        let expires: Timestamp = "2026-05-01T10:05:00Z".parse()?;
+        let Ok((shown, None, _)) = project(result(), expires, false, None, None) else {
+            return Err("read-only topics must offer nothing".into());
+        };
+        assert!(matches!(
+            shown,
+            MobileContactResult::Topics {
+                look_back: MobileContactLookBack::Unknown,
+                writable: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            project(result(), expires, true, None, None),
+            Ok((_, Some(Bound::Topics), _))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_lost_first_read_of_the_topics_means_an_older_host() {
+        assert_eq!(
+            topics_refused(Status::Unavailable, true),
+            Status::Unsupported
+        );
+        for (status, first) in [
+            (Status::Unavailable, false),
+            (Status::Busy, true),
+            (Status::Revoked, true),
+            (Status::Denied, true),
+        ] {
+            assert_eq!(topics_refused(status, first), status);
+        }
     }
 }

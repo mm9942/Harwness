@@ -2,7 +2,7 @@
 
 use crate::i18n::tr_for;
 use harw_config::UiLanguage;
-use harw_protocol::uia::AssistantContactChange;
+use harw_protocol::uia::{AssistantContactChange, AssistantContactTopicsChange};
 use harw_types::ItemId;
 
 /// Typed inputs of this function. The driver checks each one against its
@@ -23,6 +23,18 @@ pub enum Action {
     },
     /// Starts at a message, not at a view. The driver reads the rules first.
     Message(MessageWish),
+    /// The topics that this device may allow or withdraw, and the look back.
+    Topics {
+        after: Option<String>,
+        review: String,
+    },
+    /// `review` comes from the topics or from the preview before. Every change
+    /// is previewed first. `label` is only shown.
+    ChangeTopics {
+        change: AssistantContactTopicsChange,
+        label: Option<String>,
+        review: String,
+    },
 }
 
 /// What the owner wants about a message that the assistant started. The last

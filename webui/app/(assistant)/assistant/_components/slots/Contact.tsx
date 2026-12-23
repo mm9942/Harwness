@@ -16,7 +16,12 @@ type Change =
   | { kind: "mode"; mode: Mode }
   | { kind: "research"; enabled: boolean }
   | { kind: "interval"; hours: number }
-  | { kind: "unmute"; topic: string };
+  | { kind: "unmute"; topic: string }
+  | { kind: "allow_topic"; topic: string }
+  | { kind: "withdraw_topic"; topic: string }
+  | ({ kind: "look_back_on" } & LookBackSetting)
+  | { kind: "look_back_off" };
+type LookBackSetting = { from_minute: number; time_zone: string; with_topics: boolean };
 type Quiet = { time_zone: string; from_minute: number; until_minute: number };
 type Rules = {
   status: "rules"; valid_ms: number; writable: boolean; sharing: string; expected: string;
@@ -40,7 +45,21 @@ type Reason = {
   contact: keyof typeof kindNames; rule: keyof typeof ruleNames;
   source: Source; topic: Topic | null; sent_at: string;
 };
+type Offer = {
+  id: string; label: string | null; allowed: boolean; muted: boolean; can_allow: boolean; can_withdraw: boolean;
+};
+// Unknown is not off.
+type LookBack =
+  | { kind: "unknown" }
+  | { kind: "other_device" }
+  | { kind: "off"; provider: string | null; model: string | null; can_enable: boolean }
+  | { kind: "on"; setting: LookBackSetting; provider: string | null; model: string | null };
+type Topics = {
+  status: "topics"; valid_ms: number; writable: boolean; sharing: string; expected: string;
+  offers: Offer[]; look_back: LookBack; next: string | null;
+};
 type Answer =
+  | Topics
   | Rules
   | Review
   | Reason
@@ -67,6 +86,7 @@ const outcomes = {
     + "Lege zuerst auf dem Server Ruhezeiten fest und gib dieses Gerät frei.",
   uncertain: "Das Ergebnis ist unbekannt. Lade die Regeln neu, bevor du etwas änderst.",
   unavailable: "Diese Ansicht ist auf dem Server nicht freigegeben oder wird nicht unterstützt.",
+  topics_unsupported: "Dieser Server unterstützt Themen auf diesem Gerät noch nicht.",
 };
 
 type Fields = Record<string, unknown>;
@@ -124,6 +144,37 @@ function maybe<T>(value: unknown, read: (item: unknown) => T): T | null {
   return value === null ? null : read(value);
 }
 
+// The host leaves an unknown name out.
+function optional(value: unknown): string | null {
+  return maybe(value ?? null, filled);
+}
+function readSetting(row: Fields): LookBackSetting {
+  return {
+    from_minute: count(row.from_minute, 1439), time_zone: filled(row.time_zone), with_topics: flag(row.with_topics),
+  };
+}
+function readOffer(value: unknown): Offer {
+  const row = fields(value);
+  const offer = {
+    id: token(row.id), label: optional(row.label), allowed: flag(row.allowed), muted: flag(row.muted),
+    can_allow: flag(row.can_allow), can_withdraw: flag(row.can_withdraw),
+  };
+  check(!offer.can_allow || (!offer.allowed && !offer.muted && offer.label !== null));
+  check(!offer.can_withdraw || offer.allowed);
+  return offer;
+}
+function readLookBack(value: unknown): LookBack {
+  const row = fields(value);
+  const named = { provider: optional(row.provider), model: optional(row.model) };
+  switch (row.kind) {
+    case "unknown": return { kind: "unknown" };
+    case "other_device": return { kind: "other_device" };
+    case "off": return { kind: "off", ...named, can_enable: flag(row.can_enable) };
+    case "on": return { kind: "on", ...named, setting: readSetting(fields(row.setting)) };
+    default: throw Error();
+  }
+}
+
 function readChange(value: unknown): Change {
   const change = fields(value);
   switch (change.kind) {
@@ -131,6 +182,10 @@ function readChange(value: unknown): Change {
     case "research": return { kind: "research", enabled: flag(change.enabled) };
     case "interval": return { kind: "interval", hours: hours(change.hours) };
     case "unmute": return { kind: "unmute", topic: token(change.topic) };
+    case "allow_topic": return { kind: "allow_topic", topic: token(change.topic) };
+    case "withdraw_topic": return { kind: "withdraw_topic", topic: token(change.topic) };
+    case "look_back_on": return { kind: "look_back_on", ...readSetting(change) };
+    case "look_back_off": return { kind: "look_back_off" };
     default: throw Error();
   }
 }
@@ -179,6 +234,7 @@ export function readContact(data: unknown): Answer | undefined {
       case "protected":
       case "uncertain":
       case "unavailable":
+      case "topics_unsupported":
         return { status: answer.status, ...about(answer) };
       case "applied":
         return {
@@ -202,6 +258,15 @@ export function readContact(data: unknown): Answer | undefined {
           change: readChange(answer.change), review: token(answer.review),
           review_until: date(answer.review_until), handle: token(answer.handle),
         };
+      case "topics": {
+        const offers: unknown = answer.offers;
+        check(Array.isArray(offers) && offers.length <= 16);
+        return {
+          status: "topics", valid_ms: count(answer.valid_ms, 90_000), writable: flag(answer.writable),
+          sharing: digits(answer.sharing), expected: digits(answer.expected),
+          offers: offers.map(readOffer), look_back: readLookBack(answer.look_back), next: maybe(answer.next, filled),
+        };
+      }
       case "rules": {
         const topics = count(answer.topics, 32);
         const muted = count(answer.muted, topics);
@@ -230,7 +295,13 @@ function raises(rules: Rules, change: Change): boolean {
     case "research": return change.enabled && !rules.research;
     case "interval": return change.hours < rules.interval_hours;
     case "unmute": return true;
+    // Every change of the topics is previewed.
+    case "allow_topic": case "withdraw_topic": case "look_back_on": case "look_back_off": return true;
   }
+}
+
+function clock(minute: number): string {
+  return `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
 }
 
 /** The exact effect, shown before the confirmation. */
@@ -247,11 +318,17 @@ function effect(change: Change): string {
     case "interval": return `Der Assistent darf sich nach ${change.hours} Stunden wieder melden.`;
     case "unmute": return "Der Assistent darf dieses Thema wieder ansprechen. "
       + "Zurückgezogene Nachrichten kommen nicht wieder.";
+    case "allow_topic": return "Der Assistent darf dieses Thema für eigene Nachrichten wählen. "
+      + "Der Kontaktmodus gilt weiter.";
+    case "withdraw_topic": return "Der Assistent wählt dieses Thema nicht mehr. "
+      + "Wartende Nachrichten aus dieser Erlaubnis werden zurückgezogen.";
+    case "look_back_on": return `Einmal am Tag ab ${clock(change.from_minute)} (${change.time_zone}) erhält das Modell `
+      + "für den Rückblick neue Nachrichten aus dem Hauptgespräch und den benannten Gesprächen sowie geprüfte Ergebnisse. "
+      + (change.with_topics ? "Er liest auch die erlaubten Themen. " : "")
+      + "Der Assistent kann dir danach eine Zusammenfassung schicken. Das gilt, bis du es ausschaltest.";
+    case "look_back_off": return "Der Assistent blickt nicht mehr zurück. "
+      + "Was der Rückblick für sich notiert hat, wird gelöscht.";
   }
-}
-
-function clock(minute: number): string {
-  return `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
 }
 
 function Time({ at }: { at: string }) {
@@ -273,7 +350,7 @@ function Facts({ rules }: { rules: Rules }) {
       : <>{clock(quiet.from_minute)}–{clock(quiet.until_minute)} · <bdi>{quiet.time_zone}</bdi></>}</dd></div>
     {paused_until !== null && <div><dt>Pausiert bis</dt><dd><Time at={paused_until} /></dd></div>}
     <div><dt>Themen</dt><dd>{rules.topics === 0
-      ? "Keine. Themen erlaubst du auf dem Server."
+      ? "Noch keine erlaubt."
       : `${rules.topics}, davon stummgeschaltet: ${rules.muted}`}</dd></div>
   </dl>;
 }
@@ -308,7 +385,7 @@ function useExpired(data: unknown, valid_ms: number | undefined): boolean {
   return data !== undefined && data === expired;
 }
 
-function Outcome({ answer }: { answer: Exclude<Answer, Rules | Review | Reason> }) {
+function Outcome({ answer }: { answer: Exclude<Answer, Rules | Review | Reason | Topics> }) {
   return <p role="status">{answer.status !== "applied" ? outcomes[answer.status]
     : <>Die Kontaktregeln wurden geändert.
       {answer.withdrawn !== null && ` Zurückgezogene wartende Nachrichten: ${answer.withdrawn}.`}</>}</p>;
@@ -321,6 +398,53 @@ function SourceText({ source }: { source: Source }) {
     case "conversation": return <>Gespräch vom <Time at={source.recorded_at} /></>;
     case "web": return <><bdi>{source.name}</bdi> · <bdi>{source.url}</bdi>, gelesen <Time at={source.observed_at} /></>;
   }
+}
+
+function LookBackText({ state }: { state: LookBack }) {
+  switch (state.kind) {
+    case "unknown": return <>gerade nicht lesbar</>;
+    case "other_device": return <>von einem anderen Gerät eingeschaltet</>;
+    case "off": return <>aus</>;
+    case "on": return <>ab {clock(state.setting.from_minute)}, <bdi>{state.setting.time_zone}</bdi>
+      {state.setting.with_topics && " · liest auch die erlaubten Themen"}</>;
+  }
+}
+
+function TopicList({ topics, wait, onChange, onMore }: {
+  topics: Topics; wait: boolean; onChange: (change: Change, offer?: Offer) => void; onMore: (after: string) => void;
+}): JSX.Element {
+  const { look_back, next } = topics;
+  const named = look_back.kind === "on" || look_back.kind === "off" ? look_back : null;
+  return <>
+    {topics.offers.length === 0
+      && <p>Keine Themen. Gib zuerst auf dem Server einer Erinnerung das Kontaktrecht für dieses Gerät.</p>}
+    <ul>{topics.offers.map(offer => <li key={offer.id}>
+      <bdi>{offer.label ?? "Thema ohne verfügbare Quelle"}</bdi>
+      {offer.muted ? ": stummgeschaltet " : offer.allowed ? ": erlaubt " : ": nicht erlaubt "}
+      {offer.can_allow && <button disabled={wait}
+        onClick={() => onChange({ kind: "allow_topic", topic: offer.id }, offer)}>Erlauben</button>}
+      {offer.can_withdraw && <button disabled={wait}
+        onClick={() => onChange({ kind: "withdraw_topic", topic: offer.id }, offer)}>Zurückziehen</button>}
+    </li>)}</ul>
+    {next !== null && <div className="assistant-bar">
+      <button disabled={wait} onClick={() => onMore(next)}>Weitere Themen</button>
+    </div>}
+    <dl className="assistant-facts">
+      <div><dt>Täglicher Rückblick</dt><dd><LookBackText state={look_back} /></dd></div>
+      {named !== null && named.model !== null && named.provider !== null && <div>
+        <dt>Modell für den Rückblick</dt><dd><bdi>{named.model}</bdi> (<bdi>{named.provider}</bdi>)</dd>
+      </div>}
+    </dl>
+    <div className="assistant-bar">
+      {look_back.kind === "off" && look_back.can_enable && <button disabled={wait} onClick={() => onChange({
+        kind: "look_back_on", from_minute: 240, with_topics: false,
+        time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+      })}>Täglich ab {clock(240)} zurückblicken</button>}
+      {look_back.kind === "on" && topics.writable && <button disabled={wait}
+        onClick={() => onChange({ kind: "look_back_off" })}>Täglichen Rückblick ausschalten</button>}
+    </div>
+    {!topics.writable && <p>Dieses Gerät darf die Regeln nur ansehen.</p>}
+  </>;
 }
 
 function Opening({ session, state, busy, run, message }: MessageProps): JSX.Element {
@@ -372,10 +496,12 @@ function ContactMessage(props: MessageProps): JSX.Element | null {
 }
 
 function Contact({ session, state, busy, run }: SlotProps): JSX.Element {
+  const [chosen, setChosen] = useState<Offer>(); // Only names the topic in the confirmation.
   const data = state.domains?.contact;
   const answer = useMemo(() => readContact(data), [data]);
   const expired = useExpired(
-    data, answer?.status === "rules" || answer?.status === "review" ? answer.valid_ms : undefined,
+    data, answer?.status === "rules" || answer?.status === "review" || answer?.status === "topics"
+      ? answer.valid_ms : undefined,
   );
   const wait = busy || session.pending;
   const send = (operation: Record<string, unknown>, code?: string) => {
@@ -386,13 +512,15 @@ function Contact({ session, state, busy, run }: SlotProps): JSX.Element {
     <button disabled={wait} onClick={() => read(null, null)}>{label}</button>
   </div>;
 
+  const readTopics = (sharing: string, after: string | null) => send({ op: "topics", sharing, after });
+
   if (data === undefined) return load("Kontaktregeln anzeigen");
   if (!answer) return <><p role="status">Die Antwort konnte nicht gelesen werden.</p>{load("Neu laden")}</>;
   // An answer about a message is shown at that message only.
   if (answer.status === "reason" || ("message" in answer && answer.message !== undefined)) {
     return load("Kontaktregeln anzeigen");
   }
-  if (answer.status !== "rules" && answer.status !== "review") return <>
+  if (answer.status !== "rules" && answer.status !== "review" && answer.status !== "topics") return <>
     <Outcome answer={answer} />
     {load("Neu laden")}
   </>;
@@ -400,12 +528,26 @@ function Contact({ session, state, busy, run }: SlotProps): JSX.Element {
     <p role="status">Die Ansicht ist nicht mehr aktuell.</p>
     {load("Neu laden")}
   </>;
+  if (answer.status === "topics") {
+    const { sharing, expected } = answer;
+    return <>
+      <TopicList topics={answer} wait={wait} onMore={after => readTopics(sharing, after)}
+        onChange={(change, offer) => {
+          setChosen(offer);
+          send({ op: "preview", sharing, expected, change });
+        }} />
+      {load("Zurück zu den Kontaktregeln")}
+    </>;
+  }
   if (answer.status === "review") {
     const { sharing, expected, change, review, review_until, handle } = answer;
-    return <div role="group" aria-label="Mehr Kontakt erlauben">
-      <p>{effect(change)} Ruhezeiten und Grenzen gelten weiter.</p>
+    const less = change.kind === "withdraw_topic" || change.kind === "look_back_off";
+    const named = "topic" in change && chosen?.id === change.topic ? chosen.label : null;
+    return <div role="group" aria-label={less ? "Änderung bestätigen" : "Mehr Kontakt erlauben"}>
+      {named !== null && <p>Thema: <bdi>{named}</bdi></p>}
+      <p>{effect(change)}{!less && " Ruhezeiten und Grenzen gelten weiter."}</p>
       <p>Prüfsumme <code>{handle}</code></p>
-      <CodeForm review={handle} host={session.host} label="Erlauben" disabled={wait}
+      <CodeForm review={handle} host={session.host} label={less ? "Übernehmen" : "Erlauben"} disabled={wait}
         onCode={code => send({ op: "apply", sharing, expected, change, review, review_until, handle }, code)} />
       <div className="assistant-bar">
         <button disabled={wait} onClick={() => read(null, null)}>Verwerfen</button>
@@ -426,6 +568,7 @@ function Contact({ session, state, busy, run }: SlotProps): JSX.Element {
       {answer.next !== null && <button disabled={wait} onClick={() => read(answer.sharing, answer.next)}>
         Weitere Themen
       </button>}
+      <button disabled={wait} onClick={() => readTopics(answer.sharing, null)}>Themen und täglicher Rückblick</button>
       <button disabled={wait} onClick={() => read(null, null)}>Neu laden</button>
     </div>
   </>;

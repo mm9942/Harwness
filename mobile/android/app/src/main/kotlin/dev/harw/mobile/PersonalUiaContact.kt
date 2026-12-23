@@ -36,6 +36,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileContactChange as ContactChange
 import uniffi.harw_mobile_ffi.MobileContactCommand as ContactCommand
+import uniffi.harw_mobile_ffi.MobileContactLookBack as LookBack
+import uniffi.harw_mobile_ffi.MobileContactLookBackSetting as LookBackSetting
 import uniffi.harw_mobile_ffi.MobileContactMode as ContactMode
 import uniffi.harw_mobile_ffi.MobileContactPage
 import uniffi.harw_mobile_ffi.MobileContactResult as ContactResult
@@ -65,7 +67,7 @@ internal class ContactWindow {
     }
 }
 
-/** `Inspect`, `Explain` and `Feedback` start without a review of a page before. */
+/** `Inspect`, `Topics`, `Explain` and `Feedback` start without a review of a page before. */
 private fun ContactCommand.needsReview() = this is ContactCommand.Change || this == ContactCommand.Confirm
 
 /** At most one window with at most one request. No saved state, automatic retry
@@ -96,7 +98,8 @@ internal class ContactSession(
     fun request(window: ContactWindow, command: ContactCommand, expected: ContactRules?) {
         if (active !== window || window.running != null || window.page !== expected ||
             !latest().current() || !latest().idle()) return
-        val writing = command != ContactCommand.Inspect && command !is ContactCommand.Explain
+        val writing = command != ContactCommand.Inspect && command !is ContactCommand.Explain &&
+            command !is ContactCommand.Topics
         if (writing && !latest().canChange()) return
         val reviewed = command.needsReview()
         if (reviewed && (expected?.reply?.review == null || expected.remaining() == 0L)) return
@@ -134,7 +137,13 @@ internal class ContactSession(
                         close()
                         latest().onRetire(managementNotice(status, null))
                     }
-                    Status.UNSUPPORTED, Status.DENIED -> window.status = R.string.uia_contact_unsupported
+                    Status.UNSUPPORTED, Status.DENIED -> window.status =
+                        // The rules of this release were read just before the topics.
+                        if (command is ContactCommand.Topics && status == Status.UNSUPPORTED) {
+                            R.string.uia_contact_topics_unsupported
+                        } else {
+                            R.string.uia_contact_unsupported
+                        }
                     else -> window.status = managementNotice(status, null)
                 }
             } catch (cancelled: CancellationException) {
@@ -223,7 +232,13 @@ internal fun ContactDialog(
     AlertDialog(
         onDismissRequest = { if (!window.writing) session.close() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
-        title = { Text(stringResource(if (review == null) title else R.string.uia_contact_review_title)) },
+        title = {
+            Text(stringResource(when {
+                review == null -> title
+                review.raises -> R.string.uia_contact_review_title
+                else -> R.string.uia_contact_review_change
+            }))
+        },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
@@ -246,6 +261,17 @@ internal fun ContactDialog(
                                 session.request(window, ContactCommand.Change(it), page)
                             }
                         }
+                        if (again != null) OutlinedButton(enabled = enabled, onClick = {
+                            session.request(window, ContactCommand.Topics(null), page)
+                        }) { Text(stringResource(R.string.uia_contact_topics_title)) }
+                    }
+                    is ContactResult.Topics -> {
+                        if (result.writable && !props.canChange()) {
+                            Text(stringResource(R.string.uia_management_pending))
+                        }
+                        ContactTopics(result, canChange, enabled,
+                            onChange = { session.request(window, ContactCommand.Change(it), page) },
+                            onMore = { session.request(window, ContactCommand.Topics(it), page) })
                     }
                     is ContactResult.Reason -> ContactReason(result, page?.reply?.review != null, canChange) {
                         session.request(window, ContactCommand.Change(it), page)
@@ -271,7 +297,11 @@ internal fun ContactDialog(
         confirmButton = {
             if (review != null) TextButton(
                 enabled = canChange, onClick = { session.request(window, ContactCommand.Confirm, page) },
-            ) { Text(stringResource(R.string.uia_contact_confirm)) }
+            ) {
+                Text(stringResource(
+                    if (review.raises) R.string.uia_contact_confirm else R.string.uia_contact_confirm_change,
+                ))
+            }
             if (question != null) TextButton(
                 enabled = enabled && props.canChange(),
                 onClick = { session.request(window, question.command, null) },
@@ -356,6 +386,94 @@ private fun contactEffect(change: ContactChange): String = when (change) {
     )
     is ContactChange.Interval -> stringResource(R.string.uia_contact_confirm_interval, change.hours.toString())
     is ContactChange.Unmute -> stringResource(R.string.uia_contact_confirm_unmute)
+    is ContactChange.AllowTopic -> namedEffect(change.label, R.string.uia_contact_confirm_allow_topic)
+    is ContactChange.WithdrawTopic -> namedEffect(change.label, R.string.uia_contact_confirm_withdraw_topic)
+    is ContactChange.LookBack -> change.setting?.let {
+        val text = stringResource(
+            R.string.uia_contact_confirm_look_back, quietMinuteLabel(it.fromMinute.toInt()), it.timeZone,
+        )
+        if (it.withTopics) text + "\n" + stringResource(R.string.uia_contact_look_back_topics) else text
+    } ?: stringResource(R.string.uia_contact_confirm_look_back_off)
+}
+
+@Composable
+private fun namedEffect(label: String?, effect: Int): String {
+    val text = stringResource(effect)
+    return label?.let { stringResource(R.string.uia_contact_reason_topic, it) + "\n" + text } ?: text
+}
+
+/** Names are foreign text and stay plain text. */
+@Composable
+private fun ContactTopics(
+    topics: ContactResult.Topics,
+    canChange: Boolean,
+    enabled: Boolean,
+    onChange: (ContactChange) -> Unit,
+    onMore: (String) -> Unit,
+) {
+    Text(stringResource(R.string.uia_contact_topics_title), style = MaterialTheme.typography.titleMedium)
+    if (topics.offers.isEmpty()) Text(stringResource(R.string.uia_contact_topics_none))
+    topics.offers.forEach { row ->
+        val name = row.label ?: stringResource(R.string.uia_contact_topic_gone)
+        Text(stringResource(when {
+            row.muted -> R.string.uia_contact_topic_muted
+            row.allowed -> R.string.uia_contact_topic_allowed
+            else -> R.string.uia_contact_topic_open
+        }, name))
+        if (row.canAllow) {
+            OutlinedButton(enabled = canChange, onClick = {
+                onChange(ContactChange.AllowTopic(row.id, row.label))
+            }) { Text(stringResource(R.string.uia_contact_allow_topic, name)) }
+        } else if (row.canWithdraw) {
+            OutlinedButton(enabled = canChange, onClick = {
+                onChange(ContactChange.WithdrawTopic(row.id, row.label))
+            }) { Text(stringResource(R.string.uia_contact_withdraw_topic, name)) }
+        }
+    }
+    topics.next?.let { next ->
+        OutlinedButton(enabled = enabled, onClick = { onMore(next) }) {
+            Text(stringResource(R.string.uia_contact_more_topics))
+        }
+    }
+    when (val state = topics.lookBack) {
+        // Unknown is not "off" and offers nothing.
+        LookBack.Unknown -> Text(stringResource(R.string.uia_contact_look_back_unknown))
+        LookBack.OtherDevice -> Text(stringResource(R.string.uia_contact_look_back_other))
+        is LookBack.Off -> {
+            Text(stringResource(R.string.uia_contact_look_back_off))
+            LookBackModel(state.provider, state.model)
+            if (state.canEnable) {
+                val zone = java.time.ZoneId.systemDefault().id
+                val start: UShort = 240u
+                OutlinedButton(enabled = canChange, onClick = {
+                    onChange(ContactChange.LookBack(LookBackSetting(start, zone, false)))
+                }) {
+                    Text(stringResource(R.string.uia_contact_look_back_enable, quietMinuteLabel(start.toInt())))
+                }
+            }
+        }
+        is LookBack.On -> {
+            Text(stringResource(
+                R.string.uia_contact_look_back_on,
+                quietMinuteLabel(state.setting.fromMinute.toInt()), state.setting.timeZone,
+            ))
+            if (state.setting.withTopics) Text(stringResource(R.string.uia_contact_look_back_topics))
+            LookBackModel(state.provider, state.model)
+            if (topics.writable) {
+                OutlinedButton(enabled = canChange, onClick = { onChange(ContactChange.LookBack(null)) }) {
+                    Text(stringResource(R.string.uia_contact_look_back_disable))
+                }
+            }
+        }
+    }
+    if (!topics.writable) Text(stringResource(R.string.uia_contact_read_only))
+}
+
+@Composable
+private fun LookBackModel(provider: String?, model: String?) {
+    if (provider != null && model != null) {
+        Text(stringResource(R.string.uia_contact_look_back_model, model, provider))
+    }
 }
 
 internal fun ContactMode.contactLabel() = when (this) {

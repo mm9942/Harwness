@@ -13,9 +13,10 @@ use std::{
 use harw_tui::hosted::HostedConnector as _;
 use harw_types::ItemId;
 use harwness_sdk::{
-    AssistantContactAction as Call, AssistantContactChange as Change, AssistantContactMode as Mode,
+    AssistantContactAction as Call, AssistantContactChange as Change,
+    AssistantContactLookBackSetting as LookBackSetting, AssistantContactMode as Mode,
     AssistantContactReply, AssistantContactResult as Outcome, AssistantContactSource as Source,
-    AssistantContactTarget as Target,
+    AssistantContactTarget as Target, AssistantContactTopicsChange as TopicsChange,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,11 @@ const LEASE: Duration = Duration::from_secs(90);
 enum Operation {
     Inspect {
         sharing: Option<String>,
+        after: Option<String>,
+    },
+    /// Topics of this device and the daily look back.
+    Topics {
+        sharing: String,
         after: Option<String>,
     },
     Reduce {
@@ -77,25 +83,97 @@ enum Feedback {
     LessOften,
 }
 
-/// The settings that a device can change here.
+/// The settings, topics and look back that a device can change here.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Wish {
-    Mode { mode: Mode },
-    Research { enabled: bool },
-    Interval { hours: u16 },
-    Unmute { topic: String },
+    Mode {
+        mode: Mode,
+    },
+    Research {
+        enabled: bool,
+    },
+    Interval {
+        hours: u16,
+    },
+    Unmute {
+        topic: String,
+    },
+    AllowTopic {
+        topic: String,
+    },
+    WithdrawTopic {
+        topic: String,
+    },
+    LookBackOn {
+        from_minute: u16,
+        time_zone: String,
+        with_topics: bool,
+    },
+    LookBackOff {},
 }
 
 impl Wish {
-    fn change(&self) -> Change {
-        match self {
+    /// None for a change of the topics or of the look back.
+    fn change(&self) -> Option<Change> {
+        Some(match self {
             Self::Mode { mode } => Change::SetMode { mode: *mode },
             Self::Research { enabled } => Change::SetResearch { enabled: *enabled },
             Self::Interval { hours } => Change::SetInterval { hours: *hours },
             Self::Unmute { topic } => Change::Unmute {
                 topic: topic.clone(),
             },
+            _ => return None,
+        })
+    }
+
+    fn topics(&self) -> Option<TopicsChange> {
+        Some(match self {
+            Self::AllowTopic { topic } => TopicsChange::Allow {
+                topic: topic.clone(),
+            },
+            Self::WithdrawTopic { topic } => TopicsChange::Withdraw {
+                topic: topic.clone(),
+            },
+            Self::LookBackOn {
+                from_minute,
+                time_zone,
+                with_topics,
+            } => TopicsChange::SetLookBack {
+                setting: Some(LookBackSetting {
+                    from_minute: *from_minute,
+                    time_zone: time_zone.clone(),
+                    with_topics: *with_topics,
+                }),
+            },
+            Self::LookBackOff {} => TopicsChange::SetLookBack { setting: None },
+            _ => return None,
+        })
+    }
+
+    fn preview(&self, expected: u64) -> Result<Call> {
+        match (self.change(), self.topics()) {
+            (Some(change), None) => Ok(Call::Preview { expected, change }),
+            (None, Some(change)) => Ok(Call::PreviewTopics { expected, change }),
+            _ => Err(Failure::Invalid),
+        }
+    }
+
+    fn apply(&self, expected: u64, review: String, review_until: Timestamp) -> Result<Call> {
+        match (self.change(), self.topics()) {
+            (Some(change), None) => Ok(Call::Apply {
+                expected,
+                change,
+                review,
+                review_until,
+            }),
+            (None, Some(change)) => Ok(Call::ApplyTopics {
+                expected,
+                change,
+                review,
+                review_until,
+            }),
+            _ => Err(Failure::Invalid),
         }
     }
 
@@ -113,6 +191,26 @@ impl Wish {
             Self::Research { enabled: false } => "Recherche ohne Anfrage ausschalten".into(),
             Self::Interval { hours } => format!("Kontakt: Mindestabstand {hours} Stunden"),
             Self::Unmute { .. } => "Kontakt: stummgeschaltetes Thema wieder erlauben".into(),
+            Self::AllowTopic { .. } => {
+                "Kontakt: Thema für eigene Nachrichten des Assistenten erlauben".into()
+            }
+            Self::WithdrawTopic { .. } => "Kontakt: Erlaubnis für ein Thema zurückziehen".into(),
+            Self::LookBackOn {
+                from_minute,
+                time_zone,
+                with_topics,
+            } => format!(
+                "Täglichen Rückblick ab {:02}:{:02} ({}) einschalten{}",
+                from_minute / 60,
+                from_minute % 60,
+                time_zone.escape_default(),
+                if *with_topics {
+                    ", auch mit erlaubten Themen"
+                } else {
+                    ""
+                }
+            ),
+            Self::LookBackOff {} => "Täglichen Rückblick ausschalten".into(),
         }
     }
 }
@@ -177,6 +275,12 @@ impl Operation {
                 wish: None,
                 confirmed: None,
             },
+            Self::Topics { sharing, after } => Step {
+                sharing: Some(revision(&sharing)?),
+                call: Call::Topics { after },
+                wish: None,
+                confirmed: None,
+            },
             Self::Reduce {
                 sharing,
                 expected,
@@ -185,7 +289,7 @@ impl Operation {
                 sharing: Some(revision(&sharing)?),
                 call: Call::Reduce {
                     expected: number(&expected)?,
-                    change: change.change(),
+                    change: change.change().ok_or(Failure::Invalid)?,
                 },
                 wish: Some(change),
                 confirmed: None,
@@ -196,10 +300,7 @@ impl Operation {
                 change,
             } => Step {
                 sharing: Some(revision(&sharing)?),
-                call: Call::Preview {
-                    expected: number(&expected)?,
-                    change: change.change(),
-                },
+                call: change.preview(number(&expected)?)?,
                 wish: Some(change),
                 confirmed: None,
             },
@@ -219,12 +320,7 @@ impl Operation {
                     .ok_or(Failure::Invalid)?;
                 Step {
                     sharing: Some(revision(&sharing)?),
-                    call: Call::Apply {
-                        expected,
-                        change: change.change(),
-                        review: review.clone(),
-                        review_until: until,
-                    },
+                    call: change.apply(expected, review.clone(), until)?,
                     wish: Some(change.clone()),
                     confirmed: Some(Confirmed {
                         expected,
@@ -353,6 +449,17 @@ async fn visit(
                 "handle":confirmed.handle,
             }))
         }
+        Outcome::Topics { topics } => {
+            let left = lease(session, &reply, reply.expires_at, start)?;
+            Ok(json!({
+                "status":"topics", "valid_ms":left.as_millis(), "writable":reply.writable,
+                "sharing":reply.sharing_revision.to_string(),
+                "expected":reply.policy_revision.to_string(),
+                // A missing label means that the source is gone. An unknown
+                // look back is not off.
+                "offers":topics.offers, "look_back":topics.look_back, "next":topics.next,
+            }))
+        }
         result => settled(result),
     }
 }
@@ -366,6 +473,7 @@ async fn exchange(
     call: Call,
 ) -> Result<std::result::Result<(AssistantContactReply, Instant), &'static str>> {
     let writes = call.writes();
+    let topics = matches!(call, Call::Topics { .. } | Call::PreviewTopics { .. });
     let start = Instant::now();
     let reply = session
         .client
@@ -386,7 +494,7 @@ async fn exchange(
             if matches!(reason, Failure::Denied | Failure::Unsupported) {
                 session.refresh_permissions().await?;
             }
-            failed(writes, sharing.is_some(), reason).map(Err)
+            refused(topics, writes, sharing.is_some(), reason).map(Err)
         }
     }
 }
@@ -543,6 +651,15 @@ fn offer(session: &Session, home: &Path, confirmed: &Confirmed) -> Result<()> {
             }],
         )
         .map_err(|()| Failure::Review)
+}
+
+/// An older host refuses the topics. Only reading or previewing them says so;
+/// every other failure is judged by [`failed`].
+fn refused(topics: bool, writes: bool, continues: bool, reason: Failure) -> Result<&'static str> {
+    match reason {
+        Failure::Unsupported if topics && !writes => Ok("topics_unsupported"),
+        reason => failed(writes, continues, reason),
+    }
 }
 
 /// A missing function must neither end the login nor close the conversation,
@@ -728,6 +845,80 @@ mod tests {
         assert!(matches!(
             failed(false, true, Failure::Offline),
             Err(Failure::Offline)
+        ));
+    }
+
+    #[test]
+    fn the_topics_are_read_and_every_change_of_them_is_previewed() {
+        assert!(matches!(
+            parse(json!({"op":"topics","sharing":"3","after":null})),
+            Ok(Step {
+                sharing: Some(_),
+                call: Call::Topics { after: None },
+                wish: None,
+                confirmed: None,
+            })
+        ));
+        for invalid in [
+            json!({"op":"topics","after":null}),
+            json!({"op":"topics","sharing":"0","after":null}),
+        ] {
+            assert!(matches!(parse(invalid), Err(Failure::Invalid)));
+        }
+        let topic = "cd".repeat(32);
+        for change in [
+            json!({"kind":"allow_topic","topic":topic}),
+            json!({"kind":"withdraw_topic","topic":topic}),
+            json!({"kind":"look_back_on","from_minute":240,"time_zone":"Europe/Berlin",
+                "with_topics":false}),
+            json!({"kind":"look_back_off"}),
+        ] {
+            let send =
+                |op: &str| parse(json!({"op":op,"sharing":"3","expected":"4","change":change}));
+            assert!(matches!(
+                send("preview"),
+                Ok(Step {
+                    call: Call::PreviewTopics { expected: 4, .. },
+                    wish: Some(_),
+                    confirmed: None,
+                    ..
+                })
+            ));
+            assert!(matches!(send("reduce"), Err(Failure::Invalid)));
+            let apply = json!({
+                "op":"apply", "sharing":"3", "expected":"4", "change":change,
+                "review":"ab".repeat(32), "review_until":"2026-05-01T10:00:00Z",
+                "handle":"cd".repeat(32),
+            });
+            assert!((SLOT.needs_device)(&apply));
+            assert!(matches!(
+                parse(apply),
+                Ok(Step {
+                    call: Call::ApplyTopics { expected: 4, .. },
+                    confirmed: Some(_),
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn only_a_read_of_the_topics_names_an_older_host() {
+        assert!(matches!(
+            refused(true, false, true, Failure::Unsupported),
+            Ok("topics_unsupported")
+        ));
+        assert!(matches!(
+            refused(false, false, true, Failure::Unsupported),
+            Ok("unavailable")
+        ));
+        assert!(matches!(
+            refused(true, false, true, Failure::Denied),
+            Ok("conflict")
+        ));
+        assert!(matches!(
+            refused(false, true, true, Failure::Unsupported),
+            Ok("uncertain")
         ));
     }
 }

@@ -357,7 +357,7 @@ A device with the release for watches can also read and change this switch. A sw
 
 ### Look back once a day
 
-Once a day the assistant can look back over your conversation and report what it noticed. This is off by default. Run it on the gateway for an owner device.
+Once a day the assistant can look back over your conversation and report what it noticed. This is off by default. Run it on the gateway for an owner device. A device with the contact release `manage` can also switch it in its contact rules.
 
 ```sh
 harw uia outreach --device DEVICE --instance UIA reflection

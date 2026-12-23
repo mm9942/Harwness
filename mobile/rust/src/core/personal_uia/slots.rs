@@ -59,8 +59,9 @@ pub use chat_settings::{
 };
 pub use contact::{
     MobileContactChange, MobileContactCommand, MobileContactFeedback, MobileContactKind,
-    MobileContactMode, MobileContactPage, MobileContactQuiet, MobileContactResult,
-    MobileContactReview, MobileContactRule, MobileContactSource, MobileContactTopic,
+    MobileContactLookBack, MobileContactLookBackSetting, MobileContactMode, MobileContactOffer,
+    MobileContactPage, MobileContactQuiet, MobileContactResult, MobileContactReview,
+    MobileContactRule, MobileContactSource, MobileContactTopic,
 };
 pub use defense::{
     MobileDefenseAssignment, MobileDefenseChange, MobileDefenseCommand, MobileDefenseDuty,
