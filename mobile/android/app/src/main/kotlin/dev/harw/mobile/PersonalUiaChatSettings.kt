@@ -56,7 +56,7 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 internal val personalUiaChatSettingsSlot = PersonalUiaSlot(management = { PersonalUiaChatSettings(it) })
 
 /** One answer with the time before its request. It owns the review of its reply. */
-private class ChatSettingsPage(val reply: MobileChatSettingsPage, private val started: Long) {
+private class AssistantSettingsPage(val reply: MobileChatSettingsPage, private val started: Long) {
     val view get() = reply.result as? Result.View
     /** The change was possibly stored. Asking for its outcome never expires. */
     val sent get() = reply.status == Status.UNCONFIRMED
@@ -74,12 +74,12 @@ private class ChatSettingsWish(val change: Change, val title: Int, val value: @C
 private enum class ChatSettingsPick { WORKER, REFLECTION, PURPOSE, RESTRICTION }
 
 private class ChatSettingsWindow {
-    var view by mutableStateOf<ChatSettingsPage?>(null)
+    var view by mutableStateOf<AssistantSettingsPage?>(null)
     var pick by mutableStateOf<ChatSettingsPick?>(null)
     var wish by mutableStateOf<ChatSettingsWish?>(null)
-    var review by mutableStateOf<ChatSettingsPage?>(null)
+    var review by mutableStateOf<AssistantSettingsPage?>(null)
     /** A confirmed change without an answer. */
-    var attempt by mutableStateOf<ChatSettingsPage?>(null)
+    var attempt by mutableStateOf<AssistantSettingsPage?>(null)
     var running by mutableStateOf<Job?>(null)
     var writing by mutableStateOf(false)
     var notice by mutableStateOf<Int?>(null)
@@ -171,7 +171,7 @@ private fun PersonalUiaChatSettings(props: PersonalUiaSlotProps) {
         active === window && window.running == null && latest.current() && latest.idle()
 
     /** An answer without a page to continue with. None of them stored anything. */
-    fun answered(window: ChatSettingsWindow, page: ChatSettingsPage, expired: Int) {
+    fun answered(window: ChatSettingsWindow, page: AssistantSettingsPage, expired: Int) {
         when (val status = page.reply.status) {
             Status.READY -> when (val result = page.reply.result) {
                 Result.Unchanged -> window.show(R.string.uia_chat_settings_unchanged)
@@ -209,9 +209,9 @@ private fun PersonalUiaChatSettings(props: PersonalUiaSlotProps) {
         window.show(null)
         val started = SystemClock.elapsedRealtime()
         val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
-            var unused: ChatSettingsPage? = null
+            var unused: AssistantSettingsPage? = null
             try {
-                val page = access.chatSettings(entry, Command.Load, null)?.let { ChatSettingsPage(it, started) }
+                val page = access.chatSettings(entry, Command.Load, null)?.let { AssistantSettingsPage(it, started) }
                 unused = page
                 ensureActive()
                 if (active !== window || !latest.current()) return@launch
@@ -248,10 +248,10 @@ private fun PersonalUiaChatSettings(props: PersonalUiaSlotProps) {
         window.show(null)
         val started = SystemClock.elapsedRealtime()
         val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
-            var unused: ChatSettingsPage? = null
+            var unused: AssistantSettingsPage? = null
             try {
                 val page = access.chatSettings(entry, Command.Preview(wish.change), review)
-                    ?.let { ChatSettingsPage(it, started) }
+                    ?.let { AssistantSettingsPage(it, started) }
                 unused = page
                 ensureActive()
                 if (active !== window || !latest.current()) return@launch
@@ -280,7 +280,7 @@ private fun PersonalUiaChatSettings(props: PersonalUiaSlotProps) {
     }
 
     // Sends once. Only the owner can send the same request again.
-    fun apply(window: ChatSettingsWindow, page: ChatSettingsPage) {
+    fun apply(window: ChatSettingsWindow, page: AssistantSettingsPage) {
         val again = page === window.attempt
         if (!ready(window) || !latest.canChange() || (!again && page !== window.review)) return
         if (!page.sent && !page.live()) return
@@ -291,10 +291,10 @@ private fun PersonalUiaChatSettings(props: PersonalUiaSlotProps) {
         window.writing = true
         val started = SystemClock.elapsedRealtime()
         val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
-            var unused: ChatSettingsPage? = null
+            var unused: AssistantSettingsPage? = null
             try {
                 val next = access.chatSettings(entry, if (again) Command.Retry else Command.Confirm, review)
-                    ?.let { ChatSettingsPage(it, started) }
+                    ?.let { AssistantSettingsPage(it, started) }
                 unused = next
                 ensureActive()
                 if (active !== window) return@launch
@@ -445,7 +445,7 @@ private fun PersonalUiaChatSettings(props: PersonalUiaSlotProps) {
 
 /** The previewed change, or the same change without an answer. */
 @Composable
-private fun ChatSettingsQuestion(wish: ChatSettingsWish, page: ChatSettingsPage, again: Boolean) {
+private fun ChatSettingsQuestion(wish: ChatSettingsWish, page: AssistantSettingsPage, again: Boolean) {
     if (again) Text(stringResource(
         if (page.sent) R.string.uia_chat_settings_uncertain else R.string.uia_chat_settings_not_sent,
     ))

@@ -250,7 +250,7 @@ internal fun cloudUploadPlan(
             // Two providers can hand over the same name. One transfer needs different ones.
             val last = path.substringAfterLast('/')
             val parent = cloudParentPath(path)
-            var free = path
+            var free: String = path
             var number = 2
             while (!taken.add(free)) free = cloudPath(parent, cloudNumberedName(last, number++))
             files += MobileUploadFile(item.place, MobileFilePath(export, free), MobileTargetRule.KeepBoth)
