@@ -193,7 +193,8 @@ fn admits(incidents: &[Incident], alerts: Alerts, key: ContentDigest, now: Times
 }
 
 /// The record of a session that runs on this computer and belongs to the
-/// owner. The conversation of the assistant itself is no source.
+/// owner. The conversation of the assistant itself is no source, and neither
+/// is one of a project with its own memory.
 fn hosted(
     target: &Target,
     record: &PersonalUiaRecord,
@@ -206,6 +207,7 @@ fn hosted(
         .filter(|row| {
             row.tenant.as_ref() == Some(&target.member().tenant)
                 && row.session_id != record.canonical_session
+                && ordinary(target.home(), &row.session_id)
         })
 }
 
@@ -777,6 +779,10 @@ impl Pass<'_> {
             let Some(session) = &grant.session else {
                 return Ok(None);
             };
+            // This also keeps an earlier incident from becoming a notice.
+            if !ordinary(self.home, session) {
+                return Ok(None);
+            }
             if grant.instance != owner.record.instance.instance_id {
                 return Err(HostError::Revoked);
             }

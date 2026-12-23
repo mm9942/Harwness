@@ -24,12 +24,12 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::{
-    BackupArgs, RESTORE_PENDING, TransferLease,
+    BackupArgs, ISOLATED, RESTORE_PENDING, TRANSCRIPTS, TransferLease,
     bundle::{
         self, EntryKind, EntryRow, FORMAT, GrantRow, MAX_DEPTH, MAX_ENTRIES, MAX_WHOLE, Manifest,
         Name, Place, Stamp, WorkRow, Writer, changed, classify, denied, stamp,
     },
-    checkpoint, confirmation, hosted_here,
+    checkpoint, confirmation, hosted_here, project_memories,
     retirement::{self, guarded},
     stored,
 };
@@ -60,6 +60,8 @@ pub(super) struct Listing {
     pub(super) files: Vec<Listed>,
     /// Categories and unknown names, sorted and without duplicates.
     pub(super) not_included: Vec<String>,
+    /// Isolated projects whose memory or conversations stay behind.
+    pub(super) project_memories: usize,
 }
 
 fn refused() -> HostError {
@@ -98,7 +100,8 @@ pub(super) fn list(instance: &File, legacy: bool) -> Result<Listing, HostError> 
         let name = name.into_string().map_err(|_| refused())?;
         let class = classify(&name, legacy);
         let tree = match class {
-            Name::Skipped | Name::Memory => continue,
+            // The number of project memories is taken below.
+            Name::Skipped | Name::Memory | Name::Projects => continue,
             Name::LeftOut(category) => {
                 not_included.insert(category.to_owned());
                 continue;
@@ -132,6 +135,13 @@ pub(super) fn list(instance: &File, legacy: bool) -> Result<Listing, HostError> 
         for entry in walk.by_ref() {
             let entry = entry?;
             let path = entry.rel_path.to_str().ok_or_else(refused)?;
+            if name == TRANSCRIPTS && path.split('/').next() == Some(ISOLATED) {
+                // Only the directory itself can be something else here.
+                if path == ISOLATED && entry.entry_type != EntryType::Dir {
+                    return Err(refused());
+                }
+                continue;
+            }
             match entry.entry_type {
                 EntryType::Dir => {}
                 EntryType::File => {
@@ -147,11 +157,31 @@ pub(super) fn list(instance: &File, legacy: bool) -> Result<Listing, HostError> 
             return Err(refused());
         }
     }
+    let project_memories = project_memories(instance).map_err(|_| refused())?;
+    if project_memories > 0 {
+        not_included.insert("project_memories".to_owned());
+    }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Listing {
         files,
         not_included: not_included.into_iter().collect(),
+        project_memories,
     })
+}
+
+/// A review with isolated projects also covers their number. Without one it
+/// stays as it is.
+fn with_projects(review: ContentDigest, projects: usize) -> Result<ContentDigest, HostError> {
+    if projects == 0 {
+        return Ok(review);
+    }
+    serde_json::to_vec(&(
+        "harw.personal-uia.backup-review-projects/v1",
+        review,
+        projects,
+    ))
+    .map(|bytes| ContentDigest::of(&bytes))
+    .map_err(|_| HostError::Revoked)
 }
 
 /// The state that one confirmation covers.
@@ -236,7 +266,7 @@ impl Review {
             .iter()
             .map(|(kind, bytes)| (kind, ContentDigest::of(bytes)))
             .collect();
-        serde_json::to_vec(&(
+        let review = serde_json::to_vec(&(
             "harw.personal-uia.backup-review/v1",
             files,
             &self.listing.not_included,
@@ -247,7 +277,8 @@ impl Review {
             &self.open_work,
         ))
         .map(|bytes| ContentDigest::of(&bytes))
-        .map_err(|_| HostError::Revoked)
+        .map_err(|_| HostError::Revoked)?;
+        with_projects(review, self.listing.project_memories)
     }
 
     fn bytes(&self) -> u64 {
@@ -259,6 +290,9 @@ impl Review {
         value["entry_bytes"] = json!(self.bytes());
         value["memory_revision"] = json!(self.memory.as_ref().map(|memory| memory.revision));
         value["not_included"] = json!(self.listing.not_included);
+        if self.listing.project_memories > 0 {
+            value["project_memories"] = json!(self.listing.project_memories);
+        }
         value["outside_the_backup"] = json!([
             "provider_credentials",
             "profile_job_store",
@@ -582,6 +616,70 @@ mod tests {
 
         fs::write(root.join("transcripts/a.jsonl"), b"xy")?;
         assert!(list(&instance, true)? != listing);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_projects_stay_behind_and_only_their_number_is_named() -> TestResult {
+        let vault = Vault::new()?;
+        let root = vault.path("instance");
+        fs::create_dir(root.join("transcripts"))?;
+        private(&root.join("transcripts/a.jsonl"), b"x")?;
+        let instance = open_private(&root)?;
+        let plain = list(&instance, false)?;
+        assert_eq!(plain.project_memories, 0);
+        assert!(plain.not_included.is_empty());
+
+        let (both, chats) = ("a1".repeat(32), "b2".repeat(32));
+        let isolated = root.join("transcripts/.isolated");
+        for path in [
+            root.join("project-parts").join(&both),
+            isolated.join(&both),
+            isolated.join(&chats),
+            isolated.join("routes"),
+        ] {
+            fs::create_dir_all(&path)?;
+            private(&path.join("canary.jsonl"), b"x")?;
+        }
+        let listing = list(&instance, false)?;
+        assert_eq!(listing.project_memories, 2);
+        assert_eq!(listing.not_included, ["project_memories"]);
+        assert!(listing.files == plain.files);
+
+        let shown = |listing: &Listing| {
+            let review = Review {
+                listing: listing.clone(),
+                sidecars: Vec::new(),
+                memory: None,
+                grants: Vec::new(),
+                grant_revision: None,
+                open_work: None,
+                unreadable: Vec::new(),
+            };
+            let mut value = json!({});
+            review.describe(&mut value);
+            value
+        };
+        assert!(shown(&plain).get("project_memories").is_none());
+        assert_eq!(shown(&listing)["project_memories"], json!(2));
+        let review = ContentDigest::of(b"review");
+        assert_eq!(with_projects(review, 0)?, review);
+        assert_ne!(with_projects(review, 1)?, review);
+        assert_ne!(with_projects(review, 1)?, with_projects(review, 2)?);
+
+        // What is no part is unknown and refuses the backup.
+        let wrong = root.join("project-parts/short");
+        fs::create_dir(&wrong)?;
+        assert!(list(&instance, false).is_err());
+        fs::remove_dir(&wrong)?;
+        list(&instance, false)?;
+        let elsewhere = root.join("transcripts/moved");
+        fs::rename(&isolated, &elsewhere)?;
+        symlink(&elsewhere, &isolated)?;
+        assert!(list(&instance, false).is_err());
+        fs::remove_file(&isolated)?;
+        private(&isolated, b"x")?;
+        assert!(list(&instance, false).is_err());
         Ok(())
     }
 

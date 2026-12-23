@@ -720,6 +720,15 @@ fn confirmed(given: &str, expected: ContentDigest) -> Result<()> {
     Ok(())
 }
 
+/// Whether a session belongs to no project with its own memory. What cannot be
+/// verified does not count. A session of another server is unknown here and
+/// passes.
+pub(super) fn ordinary(home: &Path, session: &SessionId) -> bool {
+    crate::runtime_entry::profile_sessions_root(home).is_ok_and(|sessions| {
+        harw_session_store::session_part(&sessions, session).is_ok_and(|part| part.is_none())
+    })
+}
+
 async fn allow(home: &Path, target: &Target, args: &Allow) -> Result<Value> {
     let operations: Vec<_> = [
         (args.inspect_session, Operation::Session),
@@ -743,6 +752,14 @@ async fn allow(home: &Path, target: &Target, args: &Allow) -> Result<Value> {
         .map(SessionId::try_from_str)
         .transpose()
         .map_err(|_| denied("Ungültige Sitzungskennung."))?;
+    if session
+        .as_ref()
+        .is_some_and(|session| !ordinary(home, session))
+    {
+        return Err(denied(
+            "Diese Sitzung gehört zu einem Projekt mit eigenem Gedächtnis oder ihre Zuordnung ist nicht prüfbar.",
+        ));
+    }
     // The local authority comes first, and no lock is held for the network.
     let (before, revision) = enrolled(home, target, |owner, session| {
         let next = read(owner.dir, owner.scope)?.next()?;
@@ -1311,6 +1328,27 @@ pub(super) mod tests {
         let left = read(&dir, scope)?;
         assert_eq!(left.receipts[0].state, InvestigationState::Withdrawn);
         assert_eq!(left.receipts[0].answered, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_of_a_project_with_its_own_memory_is_no_source() -> TestResult {
+        use crate::runtime_entry::memory_fixture::World;
+
+        let world = World::new()?;
+        let open = world.folder("open")?;
+        let closed = world.isolated("closed")?;
+        let plain = world.session(&open, "plain")?;
+        let own = world.session(&closed, "own")?;
+        let torn = world.session(&closed, "torn")?;
+        let route = world.sessions()?.join(".isolated/routes/torn.route.json");
+        std::fs::write(route, b"damaged")?;
+        assert!(ordinary(&world.home, &plain));
+        assert!(!ordinary(&world.home, &own));
+        assert!(!ordinary(&world.home, &torn));
+        // Another server knows this session. Nothing here can speak about it.
+        let elsewhere = SessionId::try_from_str("elsewhere")?;
+        assert!(ordinary(&world.home, &elsewhere));
         Ok(())
     }
 }

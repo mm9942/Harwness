@@ -90,6 +90,12 @@ pub(super) async fn run_within(
     request: InvestigationRequest,
     limit: Duration,
 ) -> Result<InvestigationReceipt> {
+    // An older permission can still name a session of an isolated project.
+    if let Some(session) = &grant.session
+        && !super::requester::ordinary(home, session)
+    {
+        return Err(HostError::Revoked);
+    }
     let until = Instant::now() + limit.min(LIMIT).saturating_sub(CLEANUP);
     let (before, directory) = authority(home, target, grant).await?;
     let reservation = Reservation::open(&directory, before.scope, grant, &request)?;

@@ -106,6 +106,8 @@ impl Roots {
         {
             return Err(invalid());
         }
+        crate::runtime_entry::refuse_isolated(home, workspace, "Ziele und Pläne")
+            .map_err(|_| invalid())?;
         let fingerprint = workspace_fingerprint(home, workspace).map_err(|_| invalid())?;
         let anchor = File::from(open_dir_nofollow(workspace).map_err(|_| invalid())?);
         let layers = harw_home::paths::config_layers_report_at_profile(home, profile, workspace)
@@ -327,11 +329,7 @@ impl Selection {
         &self,
         scope: ContentDigest,
     ) -> Result<ContentDigest, HostError> {
-        digest(&(
-            "harw.personal-uia.link.project/v1",
-            scope,
-            &self.workspace,
-        ))
+        digest(&("harw.personal-uia.link.project/v1", scope, &self.workspace))
     }
 
     /// For the preview on the owner device only.
@@ -538,5 +536,61 @@ impl Selection {
                 })),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use harw_plan::{PlanAction, PlanApproval, PlanId, PlanStore as _};
+
+    use super::*;
+    use crate::runtime_entry::memory_fixture::World;
+
+    #[test]
+    fn a_project_with_its_own_memory_is_never_selected() -> Result<(), Box<dyn std::error::Error>> {
+        let world = World::new()?;
+        let tenant = TenantId::try_from_str("fixture")?;
+        let open = world.folder("open")?;
+        let closed = world.isolated("canary-closed")?;
+        for folder in [&open, &closed] {
+            fs::create_dir_all(folder.join(".harw"))?;
+            fs::write(
+                folder.join(".harw/config.toml"),
+                "[tools.plan]\nenabled = true\npersist = true\n",
+            )?;
+            let plans =
+                FilePlanStore::new(folder.join(".harw/plans").join(crate::DEFAULT_PLAN_SPACE))?;
+            let id = PlanId::new("plan");
+            plans.create_for_tenant(
+                id.clone(),
+                "Fixture purpose".into(),
+                Some(tenant.clone()),
+                "human:fixture",
+            )?;
+            let node = harw_plan::testing::base_node("first");
+            plans.apply(PlanAction::AddNode { node }, "human:fixture")?;
+            plans.set_approval(&id, PlanApproval::Proposed, "human:fixture")?;
+            harw_home::trust::trust_project(&world.home, folder)?;
+        }
+        let select = |folder: &Path| Selection::fixture(&world.home, "default", folder, &tenant);
+        for damaged in [false, true] {
+            if damaged {
+                world.damage_registry()?;
+            }
+            assert!(select(&open)?.context_current(&world.home, "default"));
+            let Err(error) = select(&closed) else {
+                return Err("the project was not refused".into());
+            };
+            assert!(!error.to_string().contains("canary"));
+        }
+        // A stored choice does not outlive the change either.
+        let stored = Selection {
+            workspace: closed,
+            ..select(&open)?
+        };
+        assert!(stored.stores(&world.home, "default").is_err());
+        Ok(())
     }
 }

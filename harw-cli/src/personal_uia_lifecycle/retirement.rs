@@ -22,7 +22,7 @@ use std::{
 use clap::ValueEnum;
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_private_regular, open_beneath,
-    same_file_at, write_atomic_at_with_outcome,
+    open_dir_nofollow, same_file_at, write_atomic_at_with_outcome,
 };
 use harw_protocol::uia::AssistantInstanceKey;
 use harw_session_host::{
@@ -37,7 +37,9 @@ use serde_json::{Value, json};
 
 pub(crate) use work::unfinished_jobs;
 
-use super::{RECEIVER_REQUIRED, checkpoint, confirmation, receiver, stored};
+use super::{
+    PROJECT_PARTS, RECEIVER_REQUIRED, checkpoint, confirmation, project_memories, receiver, stored,
+};
 use crate::{
     personal_uia_cycle::require_local_writer,
     personal_uia_defense,
@@ -601,7 +603,7 @@ fn exports(target: &Target) -> Result<Vec<Holding>, HostError> {
     let mut other = 0_usize;
     for name in work::names(&instance_dir)? {
         if name.starts_with('.')
-            || matches!(name.as_str(), "grants" | JOURNAL)
+            || matches!(name.as_str(), "grants" | JOURNAL | PROJECT_PARTS)
             || (legacy && matches!(name.as_str(), "catalog" | "instances"))
         {
             continue;
@@ -647,7 +649,20 @@ fn exports(target: &Target) -> Result<Vec<Holding>, HostError> {
     if other > 0 {
         rows.push(Holding::kept("other", other.to_string()));
     }
+    rows.extend(kept_projects(&instance_dir)?);
     Ok(rows)
+}
+
+/// The number of isolated projects whose memory or conversations stay, None if
+/// there is none.
+pub(super) fn kept_projects(instance_dir: &Path) -> Result<Option<Holding>, HostError> {
+    let instance = match open_dir_nofollow(instance_dir) {
+        Ok(directory) => File::from(directory),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let count = project_memories(&instance)?;
+    Ok((count > 0).then(|| Holding::kept("project_memories", count.to_string())))
 }
 
 fn recovery(

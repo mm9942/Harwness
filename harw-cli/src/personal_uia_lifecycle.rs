@@ -2,6 +2,7 @@
 //! A copied profile or an unreachable peer never authorizes a second writer.
 
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{self, Read, Write},
     num::NonZeroU64,
@@ -10,13 +11,16 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use harw_fsutil::{OpenMode, ensure_private_regular, open_beneath, open_nofollow, same_file_at};
+use harw_fsutil::{
+    EntryType, OpenMode, ensure_private_regular, entry_type_at, open_beneath, open_dir_at,
+    open_nofollow, read_dir_names, same_file_at,
+};
 use harw_session_host::{
     HostError,
     record::RecordStore,
     uia_catalog::{LifecycleChange, PersonalUiaRecord, PersonalUiaState, PersonalUiaWorkIntake},
 };
-use harw_session_store::TranscriptStore;
+use harw_session_store::{PartId, TranscriptStore, list_sessions, part_sessions_root};
 
 mod backup;
 mod bundle;
@@ -37,6 +41,16 @@ use crate::{
     personal_uia_grant::{Target, active_device},
     personal_uia_provision::{INVALID_CONFIRMATION, STORAGE_ERROR, open_private},
 };
+
+/// Conversations of an instance. Those of isolated projects lie below
+/// [`ISOLATED`], one directory for each part, beside the [`ROUTES`] of their
+/// sessions. `harw_session_store` owns this layout.
+const TRANSCRIPTS: &str = "transcripts";
+const ISOLATED: &str = ".isolated";
+const ROUTES: &str = "routes";
+const ROUTE_SUFFIX: &str = ".route.json";
+/// Memories of isolated projects, one directory for each part.
+const PROJECT_PARTS: &str = "project-parts";
 
 const RECEIVER: &str = ".personal-uia-receiver";
 const RECEIVER_REQUIRED: &str =
@@ -528,6 +542,45 @@ fn receiver(home: &Path, create: bool) -> io::Result<Option<ContentDigest>> {
     Ok(Some(ContentDigest::of(&input)))
 }
 
+/// A directory below an open one, None only for a missing one. A link or
+/// another entry of that name is an error.
+fn real_directory(parent: &File, name: &str) -> Result<Option<File>, HostError> {
+    let name = Path::new(name);
+    match entry_type_at(parent.as_fd(), name)? {
+        None => Ok(None),
+        Some(EntryType::Dir) => Ok(Some(open_dir_at(parent.as_fd(), name)?)),
+        Some(_) => Err(HostError::Revoked),
+    }
+}
+
+/// The isolated parts in the directory `name`, sorted. Anything that is no
+/// part, except the routes beside the conversations, is an error.
+fn parts_below(parent: &File, name: &str) -> Result<BTreeSet<PartId>, HostError> {
+    let mut parts = BTreeSet::new();
+    let Some(directory) = real_directory(parent, name)? else {
+        return Ok(parts);
+    };
+    for entry in read_dir_names(directory.as_fd())? {
+        let entry = entry.to_str().ok_or(HostError::Revoked)?;
+        real_directory(&directory, entry)?.ok_or(HostError::Revoked)?;
+        if name == ISOLATED && entry == ROUTES {
+            continue;
+        }
+        parts.insert(PartId::parse(entry).map_err(|_| HostError::Revoked)?);
+    }
+    Ok(parts)
+}
+
+/// How many isolated projects have a memory or conversations in this instance.
+/// A deleted memory whose conversations are kept counts as well.
+fn project_memories(instance: &File) -> Result<usize, HostError> {
+    let mut parts = parts_below(instance, PROJECT_PARTS)?;
+    if let Some(transcripts) = real_directory(instance, TRANSCRIPTS)? {
+        parts.extend(parts_below(&transcripts, ISOLATED)?);
+    }
+    Ok(parts.len())
+}
+
 fn checkpoint(target: &Target) -> Result<ContentDigest, HostError> {
     let record = target.record();
     if !matches!(
@@ -536,7 +589,7 @@ fn checkpoint(target: &Target) -> Result<ContentDigest, HostError> {
     ) {
         return Err(HostError::Revoked);
     }
-    let dir = target.instance_dir().join("transcripts");
+    let dir = target.instance_dir().join(TRANSCRIPTS);
     let store = TranscriptStore::new(&dir);
     let root = open_private(&dir)?;
     let path = store.transcript_path(&record.canonical_session)?;
@@ -557,6 +610,42 @@ fn checkpoint(target: &Target) -> Result<ContentDigest, HostError> {
         &record.model_route,
         &record.profile_policy,
         contents,
+    ))
+    .map_err(|_| HostError::Revoked)?;
+    with_project_transcripts(&dir, ContentDigest::of(&commitment))
+}
+
+/// Extend a checkpoint by the conversations of all isolated projects. Without
+/// one it stays exactly `first`. An unverifiable route is an error.
+fn with_project_transcripts(dir: &Path, first: ContentDigest) -> Result<ContentDigest, HostError> {
+    let store = TranscriptStore::new(dir);
+    let mut rows = Vec::new();
+    for part in parts_below(&open_private(dir)?, ISOLATED)? {
+        let folder = part_sessions_root(dir, &part)
+            .ok()
+            .flatten()
+            .ok_or(HostError::Revoked)?;
+        let directory = open_private(&folder)?;
+        for session in list_sessions(dir, Some(&part)).map_err(|_| HostError::Revoked)? {
+            let path = store
+                .transcript_path(&session)
+                .map_err(|_| HostError::Revoked)?;
+            let name = Path::new(path.file_name().ok_or(HostError::Revoked)?);
+            let file = open_beneath(directory.as_fd(), name, OpenMode::read_only())?;
+            rows.push((
+                part.clone(),
+                session,
+                transcript_digest(&directory, name, file)?,
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return Ok(first);
+    }
+    let commitment = serde_json::to_vec(&(
+        "harw.personal-uia.retained-project-transcripts/v1",
+        first,
+        rows,
     ))
     .map_err(|_| HostError::Revoked)?;
     Ok(ContentDigest::of(&commitment))

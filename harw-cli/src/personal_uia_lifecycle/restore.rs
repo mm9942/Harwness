@@ -39,12 +39,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    RECEIVER_REQUIRED, RESTORE_PENDING, RestoreArgs, Selection, TransferLease, backup,
+    ISOLATED, PROJECT_PARTS, RECEIVER_REQUIRED, RESTORE_PENDING, RestoreArgs, Selection,
+    TRANSCRIPTS, TransferLease, backup,
     bundle::{
         self, EntryKind, Manifest, Piece, Place, REPLACED, STAGING, Verified, WorkRow, denied,
         shared_name,
     },
-    checkpoint, receiver,
+    checkpoint, real_directory, receiver,
     retirement::{self, guarded, pin},
 };
 use crate::{
@@ -176,12 +177,14 @@ fn shift(from: &File, name: &str, to: &File, target: &str) -> Result<(), HostErr
 }
 
 /// Live names that a restore exchanges. The grants stay, because their rows
-/// are revoked in place, and locks stay for their current holders.
+/// are revoked in place, and locks stay for their current holders. Memories of
+/// isolated projects are in no backup and never move.
 fn movable(root: &File, legacy: bool) -> Result<Vec<String>, HostError> {
     Ok(names(root)?
         .into_iter()
         .filter(|name| {
             name != "grants"
+                && name != PROJECT_PARTS
                 && name != STAGING
                 && !name.starts_with(REPLACED)
                 && !name.ends_with(".lock")
@@ -297,19 +300,59 @@ fn discard(instance: &Path) -> Result<(), HostError> {
     Ok(())
 }
 
-/// Exchange the live names. Every one of them is already in the journal.
+/// Exchange the live names. Every one of them is already in the journal. The
+/// conversations of isolated projects are in no backup, so the last step
+/// carries them with their routes into the restored transcripts.
 fn swap(root: &File, work: &File, journal: &Journal) -> Result<(), HostError> {
-    let old = private_child(work, OLD)?;
     let new = open_dir_at(work.as_fd(), Path::new(NEW))?;
+    if let Some(staged) = real_directory(&new, TRANSCRIPTS)?
+        && has(&staged, ISOLATED)?
+    {
+        return Err(storage());
+    }
+    let old = private_child(work, OLD)?;
     for name in &journal.old {
         shift(root, name, &old, name)?;
     }
     for name in &journal.new {
         shift(&new, name, root, name)?;
     }
+    if let Some(replaced) = real_directory(&old, TRANSCRIPTS)?
+        && has(&replaced, ISOLATED)?
+    {
+        let live = real_directory(root, TRANSCRIPTS)?.ok_or_else(storage)?;
+        shift(&replaced, ISOLATED, &live, ISOLATED)?;
+        live.sync_all()?;
+        replaced.sync_all()?;
+    }
     for directory in [&old, &new, root, work] {
         directory.sync_all()?;
     }
+    Ok(())
+}
+
+/// Take back the last step of [`swap`]. It comes before every other move,
+/// because the staged transcripts are thrown away once they are staged again.
+fn uncarry(root: &File, old: &File, new: &File) -> Result<(), HostError> {
+    // The live transcripts are then still or again the original ones.
+    if has(new, TRANSCRIPTS)? {
+        return Ok(());
+    }
+    let (Some(replaced), Some(live)) = (
+        real_directory(old, TRANSCRIPTS)?,
+        real_directory(root, TRANSCRIPTS)?,
+    ) else {
+        return Ok(());
+    };
+    if !has(&live, ISOLATED)? {
+        return Ok(());
+    }
+    if has(&replaced, ISOLATED)? {
+        return Err(storage());
+    }
+    shift(&live, ISOLATED, &replaced, ISOLATED)?;
+    replaced.sync_all()?;
+    live.sync_all()?;
     Ok(())
 }
 
@@ -328,6 +371,7 @@ fn unswap(root: &File, work: &File, journal: &Journal) -> Result<(), HostError> 
         }
         shift(root, name, &aside, &target)
     };
+    uncarry(root, &old, &new)?;
     for name in &journal.new {
         // A staged name that is still staged never became live. The live one
         // of the same name is then the original.
@@ -970,7 +1014,11 @@ impl Site {
     ) -> Result<(), HostError> {
         if let Some(root) = existing(directory)? {
             let legacy = slot == StoreSlot::Legacy;
-            if has(&root, "grants")? || !movable(&root, legacy)?.is_empty() {
+            // A left-over project memory would belong to the restored assistant.
+            if has(&root, "grants")?
+                || has(&root, PROJECT_PARTS)?
+                || !movable(&root, legacy)?.is_empty()
+            {
                 return Err(denied(OCCUPIED));
             }
         }
@@ -1022,7 +1070,9 @@ impl Site {
             return Err(changed());
         }
         stage.finish()?;
-        private_child(&new, "transcripts")?;
+        if has(&private_child(&new, TRANSCRIPTS)?, ISOLATED)? {
+            return Err(storage());
+        }
         if let Some(memory) = &verified.memory {
             personal_uia_memory::restore_whole_memory(
                 &new,
@@ -1528,6 +1578,13 @@ mod tests {
         Ok(())
     }
 
+    /// Files of one isolated project. No backup carries them.
+    const PROJECT: [&str; 3] = [
+        "transcripts/.isolated/a1/talk.jsonl",
+        "transcripts/.isolated/routes/talk.route.json",
+        "project-parts/a1/fact.md",
+    ];
+
     /// An instance with old data and a staged replacement.
     struct Fixture {
         path: PathBuf,
@@ -1545,6 +1602,11 @@ mod tests {
             for name in ["transcripts", "grants", ".uia-key-outreach"] {
                 private_child(&root, name)?;
                 fs::write(path.join(name).join("a"), b"old")?;
+            }
+            for name in PROJECT {
+                let file = path.join(name);
+                fs::create_dir_all(file.parent().ok_or("no parent")?)?;
+                fs::write(file, b"old")?;
             }
             for name in ["future-store.v3", ".outreach.lock", "outreach-v1.sealed"] {
                 fs::write(path.join(name), b"old")?;
@@ -1618,6 +1680,26 @@ mod tests {
                 assert_eq!(self.read(name).as_deref(), Some(&b"old"[..]), "{name}");
             }
             assert!(self.read("persona-a").is_none());
+            self.assert_project();
+        }
+
+        /// The project is still there, and there is no second copy of it.
+        fn assert_project(&self) {
+            for name in PROJECT {
+                assert_eq!(self.read(name).as_deref(), Some(&b"old"[..]), "{name}");
+            }
+            for place in [OLD, NEW, ASIDE] {
+                let place = self.path.join(STAGING).join(place);
+                assert!(!place.join("transcripts/.isolated").exists());
+                assert!(!place.join(PROJECT_PARTS).exists());
+            }
+        }
+
+        /// The last step of an exchange.
+        fn carry(&self, old: &File) -> TestResult {
+            let replaced = real_directory(old, TRANSCRIPTS)?.ok_or("old transcripts")?;
+            let live = real_directory(&self.root, TRANSCRIPTS)?.ok_or("live transcripts")?;
+            Ok(shift(&replaced, ISOLATED, &live, ISOLATED)?)
         }
     }
 
@@ -1632,6 +1714,7 @@ mod tests {
         assert!(fixture.read("future-store.v3").is_none());
         assert!(fixture.read(".uia-key-outreach/a").is_none());
         assert!(fixture.read(".memory.lock").is_none());
+        fixture.assert_project();
         // The replaced data is never thrown away together with the staging.
         assert!(discard(&fixture.path).is_err());
         shift(
@@ -1644,6 +1727,53 @@ mod tests {
         assert!(fixture.read(STAGING).is_none());
         let kept = fixture.path.join(fixture.journal.previous());
         assert_eq!(fs::read(kept.join("future-store.v3"))?, b"old");
+        assert!(!kept.join("transcripts/.isolated").exists());
+        assert!(!kept.join(PROJECT_PARTS).exists());
+        fixture.assert_project();
+        Ok(())
+    }
+
+    #[test]
+    fn staged_conversations_of_a_project_are_refused_before_any_move() -> TestResult {
+        let fixture = Fixture::new()?;
+        let staged = fixture.path.join(STAGING).join(NEW);
+        fs::create_dir(staged.join("transcripts/.isolated"))?;
+        assert!(swap(&fixture.root, &fixture.work, &fixture.journal).is_err());
+        assert!(!has(&fixture.work, OLD)?);
+        fs::remove_dir(staged.join("transcripts/.isolated"))?;
+        fixture.assert_old();
+        Ok(())
+    }
+
+    #[test]
+    fn two_copies_of_the_conversations_of_projects_stop_a_rollback() -> TestResult {
+        let fixture = Fixture::new()?;
+        swap(&fixture.root, &fixture.work, &fixture.journal)?;
+        let replaced = fixture.path.join(STAGING).join(OLD).join(TRANSCRIPTS);
+        fs::create_dir(replaced.join(ISOLATED))?;
+        assert!(unswap(&fixture.root, &fixture.work, &fixture.journal).is_err());
+        for name in PROJECT {
+            assert_eq!(fixture.read(name).as_deref(), Some(&b"old"[..]), "{name}");
+        }
+        // Nothing else has moved, so the rollback goes on once this is solved.
+        fs::remove_dir(replaced.join(ISOLATED))?;
+        unswap(&fixture.root, &fixture.work, &fixture.journal)?;
+        fixture.assert_old();
+        Ok(())
+    }
+
+    #[test]
+    fn a_rollback_goes_on_after_its_first_step() -> TestResult {
+        let fixture = Fixture::new()?;
+        swap(&fixture.root, &fixture.work, &fixture.journal)?;
+        let old = private_child(&fixture.work, OLD)?;
+        let new = private_child(&fixture.work, NEW)?;
+        for _ in 0..2 {
+            uncarry(&fixture.root, &old, &new)?;
+        }
+        assert!(fixture.read(PROJECT[0]).is_none());
+        unswap(&fixture.root, &fixture.work, &fixture.journal)?;
+        fixture.assert_old();
         Ok(())
     }
 
@@ -1653,7 +1783,8 @@ mod tests {
             let fixture = Fixture::new()?;
             fixture.journal.old.len() + fixture.journal.new.len()
         };
-        for stop in 0..=moves {
+        // After all moves the conversations of projects are carried over.
+        for stop in 0..=moves + 1 {
             let fixture = Fixture::new()?;
             let old = private_child(&fixture.work, OLD)?;
             let new = private_child(&fixture.work, NEW)?;
@@ -1665,6 +1796,10 @@ mod tests {
                 } else {
                     shift(&new, name, &fixture.root, name)?;
                 }
+            }
+            if stop > moves {
+                fixture.carry(&old)?;
+                fixture.assert_project();
             }
             unswap(&fixture.root, &fixture.work, &fixture.journal)?;
             fixture.assert_old();
@@ -1707,6 +1842,8 @@ mod tests {
             assert!(!fixture.path.join(STAGING).exists());
             let kept = fixture.path.join(fixture.journal.previous());
             assert_eq!(fs::read(kept.join("transcripts/a"))?, b"old");
+            assert!(!kept.join("transcripts/.isolated").exists());
+            fixture.assert_project();
         }
         Ok(())
     }

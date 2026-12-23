@@ -32,7 +32,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::retirement::{OpenWorkState, WorkKind};
+use super::{
+    ISOLATED, PROJECT_PARTS, TRANSCRIPTS,
+    retirement::{OpenWorkState, WorkKind},
+};
 use crate::personal_uia_memory::{self, custody::RecoveryKey};
 
 pub(super) const FORMAT: &str = "harw.personal-uia.backup/v1";
@@ -148,6 +151,9 @@ pub(super) enum Name {
     File(EntryKind),
     /// Carried only through the memory store itself.
     Memory,
+    /// Memories of isolated projects. They never leave this host, and only
+    /// their number is named.
+    Projects,
     /// Known and left out on purpose, listed under this category.
     LeftOut(&'static str),
     /// Locks, unfinished writes and other work without any state.
@@ -205,6 +211,7 @@ pub(super) fn classify(name: &str, legacy: bool) -> Name {
         "turn-metrics-v1.sealed" => Name::LeftOut("turn_metrics"),
         // An older copy could offer a change again that was already made.
         "intents-v1.sealed" => Name::LeftOut("intent_proposals"),
+        PROJECT_PARTS => Name::Projects,
         _ if name.starts_with(".uia-key-") => Name::LeftOut("local_keys"),
         _ => Name::Unknown,
     }
@@ -229,6 +236,10 @@ pub(super) fn entry_kind(path: &str) -> Option<EntryKind> {
         Some((first, rest)) => (first, Some(rest)),
         None => (path, None),
     };
+    // The conversations of isolated projects stay where their memory is.
+    if first == TRANSCRIPTS && rest.and_then(|rest| rest.split('/').next()) == Some(ISOLATED) {
+        return None;
+    }
     match (classify(first, false), rest) {
         (Name::Tree, Some(rest)) if first == RUNTIME && rest.ends_with(".json") => {
             Some(EntryKind::Runtime)
@@ -1087,6 +1098,10 @@ pub(super) mod tests {
             "outreach-v1.sealed/x",
             "new-store.v2",
             "jobs/1/2/3/4/5/6/7/8",
+            "project-parts",
+            "project-parts/x",
+            "transcripts/.isolated",
+            "transcripts/.isolated/x/y.jsonl",
         ] {
             assert_eq!(entry_kind(path), None, "{path}");
         }
@@ -1097,6 +1112,7 @@ pub(super) mod tests {
             Some(EntryKind::Runtime)
         );
         assert_eq!(entry_kind("outreach-v1.sealed"), Some(EntryKind::Sealed));
+        assert_eq!(classify("project-parts", false), Name::Projects);
         assert_eq!(classify("catalog", true), Name::Skipped);
         assert_eq!(classify("catalog", false), Name::Unknown);
         assert_eq!(

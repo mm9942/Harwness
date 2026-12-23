@@ -14,7 +14,9 @@ use harw_fsutil::{
     OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath, open_dir_nofollow,
     same_file_at,
 };
-use harw_home::{TrustStatus, project_key, project_trust_status, trust::TrustStore};
+use harw_home::{
+    ProjectMemoryState, TrustStatus, project_key, project_trust_status, trust::TrustStore,
+};
 use harw_memory::{FactScope, FactStore, learning_gate::looks_like_instruction};
 
 use super::{
@@ -71,20 +73,33 @@ pub(super) struct Revision {
     updated: Timestamp,
 }
 
+/// Whether the project keeps its facts in its own folder. A project with a
+/// separate, locked or unverifiable memory is no source. With a damaged
+/// registry that applies to every project.
+fn ordinary(home: &Path, root: &Path) -> bool {
+    crate::runtime_entry::profile_memory_context(home, root)
+        .is_ok_and(|context| context.memory.state() == ProjectMemoryState::Ordinary)
+}
+
+/// The keys of all projects that can be mounted now.
+fn trusted_projects(home: &Path) -> Result<Vec<String>, HostError> {
+    Ok(TrustStore::load(home)
+        .map_err(|_| unavailable())?
+        .records()
+        .iter()
+        .filter(|record| {
+            project_trust_status(home, &record.canonical_root).ok() == Some(TrustStatus::Trusted)
+                && ordinary(home, &record.canonical_root)
+        })
+        .map(|record| project_key(&record.canonical_root))
+        .collect())
+}
+
 pub(super) fn sources(context: &Context<'_>, mode: Mode) -> Result<Value, HostError> {
     if mode == Mode::Private {
         return Err(unavailable());
     }
-    let trust = TrustStore::load(context.home).map_err(|_| unavailable())?;
-    let projects = trust
-        .records()
-        .iter()
-        .filter(|record| {
-            project_trust_status(context.home, &record.canonical_root).ok()
-                == Some(TrustStatus::Trusted)
-        })
-        .map(|record| project_key(&record.canonical_root))
-        .collect::<Vec<_>>();
+    let projects = trusted_projects(context.home)?;
     Ok(
         json!({"trusted_projects":projects,"profile":harw_home::active_profile_name(context.home),
         "enabled_automatically":false, "source_writes":false}),
@@ -100,6 +115,7 @@ fn project(home: &Path, key: &str) -> Result<(PathBuf, Source), HostError> {
     let row = matching.next().ok_or_else(unavailable)?;
     if matching.next().is_some()
         || project_trust_status(home, &row.canonical_root).ok() != Some(TrustStatus::Trusted)
+        || !ordinary(home, &row.canonical_root)
     {
         return Err(unavailable());
     }
@@ -546,5 +562,39 @@ impl State {
             json!({"matches":results,"coverage":if partial {"partial"} else {"selected_authorized"},
             "more":more,"query_saved":false,"embedding_provider":false}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_entry::memory_fixture::World;
+
+    #[test]
+    fn only_a_verified_ordinary_project_is_listed_and_mounted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let world = World::new()?;
+        let open = world.folder("open")?;
+        let closed = world.isolated("canary-closed")?;
+        for folder in [&open, &closed] {
+            std::fs::create_dir_all(folder.join(".harw/memories/facts"))?;
+            harw_home::trust_project(&world.home, folder)?;
+        }
+        let home = world.home.as_path();
+        assert_eq!(trusted_projects(home)?, [project_key(&open)]);
+        let (memories, _) = project(home, &project_key(&open))?;
+        assert_eq!(memories, open.join(".harw/memories"));
+        let Err(error) = project(home, &project_key(&closed)) else {
+            return Err("the project was not refused".into());
+        };
+        assert!(!error.to_string().contains("canary"));
+
+        // Without the registry nothing proves that a project is ordinary.
+        world.damage_registry()?;
+        assert!(trusted_projects(home)?.is_empty());
+        for folder in [&open, &closed] {
+            assert!(project(home, &project_key(folder)).is_err());
+        }
+        Ok(())
     }
 }

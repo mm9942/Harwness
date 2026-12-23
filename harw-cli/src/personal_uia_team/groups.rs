@@ -1275,7 +1275,8 @@ pub(super) fn assignment(granted: &PeerReadGrant, change: &Change) -> Option<Con
     })
 }
 
-/// The one trusted project with this key.
+/// The one trusted project with this key. A project with its own memory is no
+/// place for a team.
 pub(super) fn project_root(home: &Path, key: &str) -> Option<PathBuf> {
     let store = TrustStore::load(home).ok()?;
     let mut matching = store
@@ -1284,7 +1285,8 @@ pub(super) fn project_root(home: &Path, key: &str) -> Option<PathBuf> {
         .filter(|row| project_key(&row.canonical_root) == key);
     let root = matching.next()?.canonical_root.clone();
     (matching.next().is_none()
-        && project_trust_status(home, &root).ok() == Some(TrustStatus::Trusted))
+        && project_trust_status(home, &root).ok() == Some(TrustStatus::Trusted)
+        && crate::runtime_entry::refuse_isolated(home, &root, "Team plans").is_ok())
     .then_some(root)
 }
 
@@ -4061,6 +4063,27 @@ pub(super) mod tests {
             &["share", "--instance", "one"],
         ] {
             assert!(!accepted(command), "{command:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_with_its_own_memory_is_no_place_for_a_team() -> TestResult {
+        use crate::runtime_entry::memory_fixture::World;
+
+        let world = World::new()?;
+        let open = world.folder("open")?;
+        let closed = world.isolated("closed")?;
+        for folder in [&open, &closed] {
+            harw_home::trust::trust_project(&world.home, folder)?;
+        }
+        for damaged in [false, true] {
+            if damaged {
+                world.damage_registry()?;
+            }
+            let found = project_root(&world.home, &project_key(&open));
+            assert_eq!(found.as_deref(), Some(open.as_path()));
+            assert!(project_root(&world.home, &project_key(&closed)).is_none());
         }
         Ok(())
     }

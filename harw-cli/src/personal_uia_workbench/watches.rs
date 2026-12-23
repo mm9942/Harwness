@@ -23,6 +23,7 @@ use std::{
 };
 
 use harw_config::UiLanguage;
+use harw_home::ProjectMemoryState;
 use harw_job_runtime::JobDisposition;
 use harw_ops::{
     work_driver::WorkDriverRunInput,
@@ -57,6 +58,7 @@ use harw_session_host::{
 use harw_session_store::{
     JobStore, SessionStoreError,
     meta::{SessionMeta, load_for_catalog},
+    session_part,
 };
 use harw_tui::i18n::tr_for;
 use harw_types::{ContentDigest, SessionId, WorkId};
@@ -255,6 +257,9 @@ struct Folder {
     key: String,
     root: PathBuf,
     reading: Reading,
+    /// The session belongs to a project with its own memory. Its reading is
+    /// never used, but its presence ends a watch of that project.
+    isolated: bool,
 }
 
 fn folder(meta: Option<SessionMeta>, workspace: Option<&str>) -> Option<(String, PathBuf)> {
@@ -333,19 +338,31 @@ impl Sight<'_> {
             && row.session_id != self.record.canonical_session
     }
 
+    /// Whether the session belongs to no project with its own memory. None if
+    /// that cannot be verified.
+    fn ordinary(&self, id: &SessionId) -> Option<bool> {
+        let sessions = crate::runtime_entry::profile_sessions_root(&self.source.home).ok()?;
+        session_part(&sessions, id).ok().map(|part| part.is_none())
+    }
+
     fn session(&self, id: &SessionId) -> Sighting {
         match self.sessions().load(id) {
-            Ok(Some(row)) if self.owns(&row) => Sighting {
-                observation: Observation::Readings(vec![session_reading(&row)]),
-                label: shown(row.title.as_deref()),
+            Ok(Some(row)) if self.owns(&row) => match self.ordinary(id) {
+                Some(true) => Sighting {
+                    observation: Observation::Readings(vec![session_reading(&row)]),
+                    label: shown(row.title.as_deref()),
+                },
+                Some(false) => Sighting::plain(Observation::Lost),
+                None => Sighting::plain(Observation::Unavailable),
             },
             Ok(_) => Sighting::plain(Observation::Lost),
             Err(_) => Sighting::plain(Observation::Unavailable),
         }
     }
 
-    /// None if the sessions cannot be read. A session with damaged metadata
-    /// is left out, and the engine keeps its last known state.
+    /// None if the sessions cannot be read. A session with damaged metadata or
+    /// an unverifiable project is left out, and the engine keeps its last known
+    /// state.
     fn folders(&self) -> Option<&[Folder]> {
         self.folders
             .get_or_init(|| {
@@ -354,6 +371,9 @@ impl Sight<'_> {
                     crate::runtime_entry::profile_sessions_root(&self.source.home).ok()?;
                 let mut folders = Vec::new();
                 for row in rows.iter().filter(|row| self.owns(row)) {
+                    let Ok(part) = session_part(&sessions, &row.session_id) else {
+                        continue;
+                    };
                     let Ok(meta) = load_for_catalog(&sessions, &row.session_id) else {
                         continue;
                     };
@@ -362,6 +382,7 @@ impl Sight<'_> {
                             key,
                             root,
                             reading: session_reading(row),
+                            isolated: part.is_some(),
                         });
                     }
                 }
@@ -378,7 +399,22 @@ impl Sight<'_> {
             .iter()
             .filter(|folder| folder.key == project)
             .collect::<Vec<_>>();
-        for root in own.iter().map(|folder| &folder.root).collect::<HashSet<_>>() {
+        // Empty readings would keep the watch alive, so it has to end here.
+        if own.iter().any(|folder| folder.isolated) {
+            return Sighting::plain(Observation::Lost);
+        }
+        for root in own
+            .iter()
+            .map(|folder| &folder.root)
+            .collect::<HashSet<_>>()
+        {
+            match crate::runtime_entry::profile_memory_context(&self.source.home, root) {
+                Ok(context) if context.memory.state() == ProjectMemoryState::Isolated => {
+                    return Sighting::plain(Observation::Lost);
+                }
+                Ok(_) => {}
+                Err(_) => return Sighting::plain(Observation::Unavailable),
+            }
             let trusted = harw_home::paths::config_layers_report_at_profile(
                 &self.source.home,
                 &self.source.profile,
@@ -628,12 +664,7 @@ impl Outlet<'_> {
         WorkId::try_from_str(format!("watch-{digest}")).map_err(|_| unavailable())
     }
 
-    fn deliver(
-        &self,
-        watch: &Watch,
-        event: &Event,
-        now: Timestamp,
-    ) -> Result<Delivery, HostError> {
+    fn deliver(&self, watch: &Watch, event: &Event, now: Timestamp) -> Result<Delivery, HostError> {
         let key = self.key(watch, event)?;
         // An existing entry can come from another grant or language, so it is
         // recognised by its ID and never written again.
@@ -745,8 +776,7 @@ impl Driver<'_> {
                 .watches
                 .iter()
                 .filter(|watch| {
-                    watch.binding == binding
-                        && watch.due(verified(owner.scope, watch), started)
+                    watch.binding == binding && watch.due(verified(owner.scope, watch), started)
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -847,9 +877,9 @@ fn advance(
         }
         let old = stored.last_verified_at;
         changed |= !next.unchanged_since(stored)
-            || next.last_verified_at.is_some_and(|at| {
-                old.is_none_or(|old| at.duration_since(old) >= VERIFICATION)
-            });
+            || next
+                .last_verified_at
+                .is_some_and(|at| old.is_none_or(|old| at.duration_since(old) >= VERIFICATION));
         *stored = next.clone();
         moved.push(next);
     }
@@ -1740,8 +1770,7 @@ pub(super) fn look(
     if !observe {
         return Err(denied(NOT_OBSERVING));
     }
-    let profile =
-        harw_home::profile_dir(home, target.profile_name()).map_err(|_| unavailable())?;
+    let profile = harw_home::profile_dir(home, target.profile_name()).map_err(|_| unavailable())?;
     let sight = Sight {
         source: &source,
         record: &record,
@@ -2158,7 +2187,10 @@ mod tests {
         };
         assert!(row.expires_at.is_none() && row.max_events.is_none());
         // The same request again is no second watch, also after other saves.
-        assert!(matches!(call(&apply, Some(&seen), 9)?, Reply::Applied { .. }));
+        assert!(matches!(
+            call(&apply, Some(&seen), 9)?,
+            Reply::Applied { .. }
+        ));
         assert!(matches!(
             call(&list(), None, 9)?,
             Reply::Page { rows, total: Some(1), next: None } if rows.len() == 1
@@ -2444,9 +2476,14 @@ mod tests {
         state.watches.push(sample("one")?);
         let reading = || sight(1, fixture.now).observation;
         let mut pass = |seconds: i64| -> TestResult<bool> {
-            let now = fixture.now.checked_add(SignedDuration::from_secs(seconds))?;
+            let now = fixture
+                .now
+                .checked_add(SignedDuration::from_secs(seconds))?;
             let before = state.watches.clone();
-            let seen = before.iter().map(|watch| (watch, Some(reading()))).collect();
+            let seen = before
+                .iter()
+                .map(|watch| (watch, Some(reading())))
+                .collect();
             let (changed, moved) = advance(&mut state, fixture.scope, seen, now);
             for watch in &moved {
                 remember(fixture.scope, watch);
@@ -2529,6 +2566,109 @@ mod tests {
             assert!(shown(Some(title)).is_none());
         }
         assert!(shown(None).is_none());
+    }
+
+    #[test]
+    fn a_project_with_its_own_memory_is_no_source() -> TestResult {
+        use crate::runtime_entry::memory_fixture::World;
+
+        let world = World::new()?;
+        let open = world.folder("open")?;
+        let closed = world.isolated("canary-closed")?;
+        // Only a record names this folder, as if its session had no files yet.
+        let bare = world.isolated("canary-bare")?;
+        world.session(&open, "open")?;
+        world.session(&closed, "closed")?;
+        world.session(&closed, "torn")?;
+        for folder in [&open, &closed, &bare] {
+            harw_home::trust::trust_project(&world.home, folder)?;
+        }
+        let route = world.sessions()?.join(".isolated/routes/torn.route.json");
+        fs::write(route, b"damaged")?;
+
+        let fixture = Fixture::new()?;
+        let source = Source {
+            remote: world.home.join("remote-fixture"),
+            profile: "default".into(),
+            identity: (0, 0),
+            instance: fixture.instance(),
+            directory: Arc::new(File::open(&world.home)?),
+            home: world.home.clone(),
+        };
+        let host = RecordStore::new(&source.remote.join("host"));
+        for (session, folder) in [
+            ("open", &open),
+            ("closed", &closed),
+            ("torn", &closed),
+            ("bare", &bare),
+        ] {
+            host.save(&HostedSessionRecord {
+                session_id: session.try_into()?,
+                tenant: Some(fixture.member.tenant.clone()),
+                owner_principal: "uid:fixture".into(),
+                fresh_human_origin: true,
+                creator_execution: None,
+                manual_cloud_work_receipt: None,
+                exact_rewrites: Vec::new(),
+                workspace: Some(folder.to_string_lossy().into_owned()),
+                title: Some("canary title".into()),
+                created_at: fixture.now,
+                updated_at: fixture.now,
+                state: HostedState::Idle,
+                host_epoch: 1,
+                generation: 1,
+                owner_agent: None,
+                tool_agents: Vec::new(),
+                agent: None,
+            })?;
+        }
+        let profile_dir = world.profile_dir();
+        let jobs = JobStore::new(&profile_dir);
+        let attached = || true;
+        // Everything is read once, so each state needs a new reader.
+        let sight = || Sight {
+            source: &source,
+            record: &fixture.record,
+            member: &fixture.member,
+            grant_revision: NonZeroU64::MIN,
+            grant_expires_at: UNTIL_REVOKED,
+            observe: true,
+            instance_dir: &profile_dir,
+            jobs: &jobs,
+            attached: &attached,
+            work: OnceCell::new(),
+            folders: OnceCell::new(),
+        };
+        let key = |folder: &Path| harw_home::project::project_key(folder);
+        let read = |row: &Sighting| matches!(&row.observation, Observation::Readings(rows) if !rows.is_empty());
+
+        let row = sight().session(&"open".try_into()?);
+        assert!(read(&row));
+        assert_eq!(row.label.as_deref(), Some("canary title"));
+        let row = sight().session(&"closed".try_into()?);
+        assert_eq!((row.observation, row.label), (Observation::Lost, None));
+        let row = sight().session(&"torn".try_into()?);
+        assert_eq!(
+            (row.observation, row.label),
+            (Observation::Unavailable, None)
+        );
+
+        let row = sight().project(&key(&open));
+        assert!(read(&row));
+        assert_eq!(row.label.as_deref(), Some("open"));
+        for folder in [&closed, &bare] {
+            let row = sight().project(&key(folder));
+            assert_eq!((row.observation, row.label), (Observation::Lost, None));
+        }
+
+        world.damage_registry()?;
+        assert!(read(&sight().project(&key(&open))));
+        let row = sight().project(&key(&bare));
+        assert_eq!(
+            (row.observation, row.label),
+            (Observation::Unavailable, None)
+        );
+        Ok(())
     }
 
     #[derive(Parser)]

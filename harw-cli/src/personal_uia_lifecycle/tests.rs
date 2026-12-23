@@ -232,7 +232,12 @@ fn backup_and_restore_require_both_files_and_are_no_transition() -> TestResult {
         ];
         crate::cli::Cli::try_parse_from([&base[..], extra].concat())
     };
-    let files = ["--file", "/media/backup/one", "--key-file", "/media/keys/key"];
+    let files = [
+        "--file",
+        "/media/backup/one",
+        "--key-file",
+        "/media/keys/key",
+    ];
     for command in ["backup", "restore"] {
         assert!(parse(command, &files[..2]).is_err());
         assert!(parse(command, &files[2..]).is_err());
@@ -259,5 +264,152 @@ fn backup_and_restore_require_both_files_and_are_no_transition() -> TestResult {
     let flag = ["--previous-coordinator-retired"];
     assert!(parse("restore", &[&files[..], &flag].concat()).is_ok());
     assert!(parse("backup", &[&files[..], &flag].concat()).is_err());
+    Ok(())
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)?;
+    fs::set_permissions(path, Permissions::from_mode(0o700))
+}
+
+/// A conversation that is bound to an isolated project.
+fn project_session(
+    root: &Path,
+    id: &str,
+    part: &PartId,
+    text: Option<&[u8]>,
+) -> Result<harw_types::SessionId, Box<dyn std::error::Error>> {
+    let session = harw_types::SessionId::try_from_str(id)?;
+    harw_session_store::bind_session(root, &session, part)?;
+    if let Some(text) = text {
+        let path = TranscriptStore::new(root).transcript_path(&session)?;
+        fs::write(&path, text)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    }
+    Ok(session)
+}
+
+fn part(byte: &str) -> Result<PartId, Box<dyn std::error::Error>> {
+    Ok(PartId::parse(&byte.repeat(32))?)
+}
+
+#[test]
+fn a_checkpoint_covers_the_conversations_of_projects() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    private_dir(root)?;
+    let first = ContentDigest::of(b"first");
+    assert_eq!(with_project_transcripts(root, first)?, first);
+    // The route of a deleted conversation changes nothing.
+    project_session(root, "gone", &part("a1")?, None)?;
+    assert_eq!(with_project_transcripts(root, first)?, first);
+
+    let talk = project_session(root, "talk", &part("a1")?, Some(b"one"))?;
+    let one = with_project_transcripts(root, first)?;
+    assert_ne!(one, first);
+    assert_eq!(with_project_transcripts(root, first)?, one);
+    let path = TranscriptStore::new(root).transcript_path(&talk)?;
+    fs::write(&path, b"two")?;
+    let two = with_project_transcripts(root, first)?;
+    assert_ne!(two, one);
+    project_session(root, "other", &part("b2")?, Some(b"one"))?;
+    assert_ne!(with_project_transcripts(root, first)?, two);
+
+    fs::remove_file(root.join(".isolated/routes/talk.route.json"))?;
+    assert!(with_project_transcripts(root, first).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_transfer_takes_the_conversations_of_projects_in_their_own_folder() -> TestResult {
+    use harw_session_store::{HolderKind, SessionLease, lease_path};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    private_dir(root)?;
+    assert!(TransferLease::acquire_projects(root)?.is_empty());
+    let own = part("a1")?;
+    let talk = project_session(root, "talk", &own, Some(b"one"))?;
+    let gone = project_session(root, "gone", &own, None)?;
+    let running = project_session(root, "running", &own, None)?;
+    let writer = SessionLease::acquire(root, &running, HolderKind::Gateway)?;
+    assert!(matches!(
+        TransferLease::acquire_projects(root),
+        Err(HostError::Busy(_))
+    ));
+    // Its lease file stays behind without a transcript.
+    drop(writer);
+
+    let leases = TransferLease::acquire_projects(root)?;
+    assert_eq!(leases.len(), 2);
+    for lease in &leases {
+        lease.validate()?;
+    }
+    let folder = root.join(".isolated").join(own.as_str());
+    assert!(folder.join("talk.lease").exists());
+    assert!(!root.join("talk.lease").exists());
+    assert!(!lease_path(root, &gone)?.exists());
+    assert!(SessionLease::acquire(root, &talk, HolderKind::Gateway).is_err());
+    fs::write(folder.join("talk.jsonl"), b"longer")?;
+    assert!(leases.iter().any(|lease| lease.validate().is_err()));
+    drop(leases);
+
+    // A lease without a route could belong to any project.
+    fs::write(folder.join("stray.lease"), b"")?;
+    assert!(TransferLease::acquire_projects(root).is_err());
+    fs::remove_file(folder.join("stray.lease"))?;
+    TransferLease::acquire_projects(root)?;
+
+    let lost = part("b2")?;
+    project_session(root, "lost", &lost, None)?;
+    fs::remove_dir(root.join(".isolated").join(lost.as_str()))?;
+    assert!(TransferLease::acquire_projects(root).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_transfer_never_takes_a_canonical_conversation_of_a_project() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let record = retirement::tests::paused_record("assistant")?;
+    let root = temp.path().join(TRANSCRIPTS);
+    private_dir(&root)?;
+    project_session(&root, "talk", &part("a1")?, Some(b"one"))?;
+    // The canonical conversation and the one of the project.
+    let leases = TransferLease::acquire_present(temp.path(), &record)?;
+    assert_eq!(leases.len(), 2);
+    drop(leases);
+    let canonical = record.canonical_session.as_str();
+    fs::remove_file(root.join(canonical).with_extension("lease"))?;
+    project_session(&root, canonical, &part("a1")?, None)?;
+    assert!(matches!(
+        TransferLease::acquire_present(temp.path(), &record),
+        Err(HostError::Revoked)
+    ));
+    assert!(!root.join(canonical).with_extension("lease").exists());
+    Ok(())
+}
+
+#[test]
+fn kept_projects_are_counted_once_and_an_unknown_name_is_an_error() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let instance = temp.path();
+    assert!(retirement::kept_projects(&instance.join("missing"))?.is_none());
+    private_dir(&instance.join(TRANSCRIPTS))?;
+    assert!(retirement::kept_projects(instance)?.is_none());
+    let own = part("a1")?;
+    private_dir(&instance.join(PROJECT_PARTS).join(own.as_str()))?;
+    project_session(&instance.join(TRANSCRIPTS), "talk", &own, Some(b"one"))?;
+    project_session(&instance.join(TRANSCRIPTS), "other", &part("b2")?, None)?;
+    let kept = retirement::kept_projects(instance)?.ok_or("no project")?;
+    assert_eq!((kept.kind, kept.id.as_str()), ("project_memories", "2"));
+
+    let wrong = instance.join(PROJECT_PARTS).join("canary");
+    private_dir(&wrong)?;
+    let Err(error) = retirement::kept_projects(instance) else {
+        return Err("an unknown name was counted".into());
+    };
+    assert!(!error.to_string().contains("canary"));
+    fs::remove_dir(&wrong)?;
+    symlink(instance, &wrong)?;
+    assert!(retirement::kept_projects(instance).is_err());
     Ok(())
 }

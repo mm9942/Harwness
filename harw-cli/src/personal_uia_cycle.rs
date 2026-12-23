@@ -824,6 +824,12 @@ pub(crate) fn resolve_workspace(
             "Der exakte Projektpfad benötigt eine aktuelle lokale Harw-Vertrauensfreigabe.".into(),
         ));
     }
+    // The reason can name the folder, so it is never passed on.
+    crate::runtime_entry::refuse_isolated(home, root, "Hintergrundarbeit").map_err(|_| {
+        HostError::Denied(
+            "Hintergrundarbeit ist in einem Projekt mit eigenem oder nicht prüfbarem Gedächtnis nicht verfügbar.".into(),
+        )
+    })?;
     let sandbox = job_sandbox(
         JobEntry::PlanNode {
             kind: PlanNodeKind::Explore,
@@ -1487,5 +1493,35 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn a_project_with_its_own_memory_gives_no_workspace() -> TestResult {
+        use crate::runtime_entry::memory_fixture::World;
+
+        let world = World::new()?;
+        let open = world.folder("open")?;
+        let closed = world.isolated("canary-closed")?;
+        for folder in [&open, &closed] {
+            fs::write(folder.join("README.md"), "# Fixture\n")?;
+            harw_home::trust::trust_project(&world.home, folder)?;
+            assert_eq!(
+                harw_home::trust::project_trust_status(&world.home, folder)?,
+                harw_home::trust::TrustStatus::Trusted
+            );
+        }
+        let tenant = TenantId::try_from_str("fixture")?;
+        for damaged in [false, true] {
+            if damaged {
+                world.damage_registry()?;
+            }
+            resolve_workspace(&world.home, &tenant, &open)?;
+            let Err(HostError::Denied(text)) = resolve_workspace(&world.home, &tenant, &closed)
+            else {
+                return Err("the project was not refused".into());
+            };
+            assert!(text.contains("Gedächtnis") && !text.contains("canary"));
+        }
+        Ok(())
     }
 }

@@ -503,13 +503,18 @@ fn open_plan_at(
     FilePlanStore::with_config(&path, config).map_err(|error| error.to_string())
 }
 
-/// Where [`open_plan_at`] finds the plans. It opens and locks nothing.
+/// Where [`open_plan_at`] finds the plans. It opens and locks nothing. A
+/// project with its own memory has no team plans.
 fn plan_location(
     home: &Path,
     profile: &str,
     root: &Path,
     required_project: &str,
 ) -> Result<(PathBuf, PlanToolConfig), String> {
+    // The reason can name the folder, so it is never passed on.
+    crate::runtime_entry::refuse_isolated(home, root, "Team plans").map_err(|_| {
+        "Team plans are unavailable in a project whose memory is separate or cannot be verified."
+    })?;
     let project =
         harw_home::project::discover_project(root, &[]).map_err(|error| error.to_string())?;
     let project_key = harw_home::project::project_key(&project.root);
@@ -2173,6 +2178,38 @@ mod tests {
                 view.contributions[0].receipt.status,
                 ContributionStatus::Cancelled { started: false }
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_with_its_own_memory_has_no_team_plans() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::runtime_entry::memory_fixture::World;
+
+        let world = World::new()?;
+        let open = world.folder("open")?;
+        let closed = world.isolated("canary-closed")?;
+        for folder in [&open, &closed] {
+            fs::create_dir_all(folder.join(".harw/plans").join(crate::DEFAULT_PLAN_SPACE))?;
+            fs::write(
+                folder.join(".harw/config.toml"),
+                "[tools.plan]\nenabled = true\npersist = true\n",
+            )?;
+            harw_home::trust::trust_project(&world.home, folder)?;
+        }
+        let locate = |folder: &Path| {
+            let key = harw_home::project::project_key(folder);
+            plan_location(&world.home, "default", folder, &key)
+        };
+        for damaged in [false, true] {
+            if damaged {
+                world.damage_registry()?;
+            }
+            assert!(locate(&open)?.0.starts_with(&open));
+            let Err(text) = locate(&closed) else {
+                return Err("the project was not refused".into());
+            };
+            assert!(text.contains("memory") && !text.contains("canary"));
         }
         Ok(())
     }
