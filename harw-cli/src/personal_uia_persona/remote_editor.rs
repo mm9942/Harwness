@@ -491,8 +491,7 @@ impl Editor<'_> {
         }
     }
 
-    /// Compute the candidate again from the stored state. `Err` holds the
-    /// answer when there is nothing to review.
+    /// The learning rule of the owner and what can be chosen. Changes nothing.
     fn learning(&self, ledger: &store::Ledger) -> Outcome {
         let snapshot = ledger.current();
         Outcome::Learning {
@@ -516,6 +515,8 @@ impl Editor<'_> {
         }
     }
 
+    /// Compute the candidate again from the stored state. `Err` holds the
+    /// answer when there is nothing to review.
     fn candidate(
         &self,
         ledger: &store::Ledger,

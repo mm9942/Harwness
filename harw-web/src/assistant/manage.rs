@@ -345,7 +345,6 @@ mod tests {
     fn automation_changes_always_need_the_device() {
         let parse = |change: serde_json::Value| {
             serde_json::from_value::<ManagementCommand>(
-                json!({"kind":"run_automation","handle":"known"}),
                 json!({"op":"apply", "review":"once", "change":change}),
             )
         };
@@ -356,6 +355,7 @@ mod tests {
             json!({"kind":"edit_automation","handle":"known","timing":null,"note":false,
                 "url":null,"term":"t","notify_changes":null}),
             json!({"kind":"resume_automation","handle":"known","expires_at":null}),
+            json!({"kind":"run_automation","handle":"known"}),
         ] {
             assert!(parse(change.clone()).is_ok_and(|op| op.needs_device()));
             for extra in ["expected", "source"] {
