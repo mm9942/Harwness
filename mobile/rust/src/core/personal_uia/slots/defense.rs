@@ -3,6 +3,11 @@
 //! two separate changes, each with its own host preview and confirmation. The
 //! app names rows by position on one page. It never supplies a stored id, a
 //! revision or a review token.
+//!
+//! The owner can also ask for work on one finding of an assignment. That has
+//! its own preview and confirmation. After a lost answer only the owner asks
+//! again, with exactly the confirmed values, which never begins the work twice.
+//! Nothing here isolates, freezes, answers or signs.
 
 use super::super::MobilePersonalUiaSettingsStatus as Status;
 use super::MobilePersonalUiaVisit;
@@ -14,10 +19,11 @@ use {
     harw_protocol::uia::{
         AssistantDefenseAction, AssistantDefenseAssignment, AssistantDefenseChange,
         AssistantDefenseChoices, AssistantDefenseContact, AssistantDefenseDuty,
-        AssistantDefensePolicy, AssistantDefenseProcessor, AssistantDefenseReply,
-        AssistantDefenseRequest, AssistantDefenseResult, AssistantDefenseScope,
-        AssistantDefenseView, AssistantHumanAction, AssistantPermissionsRequest,
-        AssistantQuietHours,
+        AssistantDefenseEvidence, AssistantDefensePolicy, AssistantDefenseProcessor,
+        AssistantDefenseReply, AssistantDefenseRequest, AssistantDefenseResult,
+        AssistantDefenseScope, AssistantDefenseView, AssistantDefenseWork,
+        AssistantDefenseWorkKind, AssistantDefenseWorkState, AssistantHumanAction,
+        AssistantInstanceId, AssistantPermissionsRequest, AssistantQuietHours,
     },
     harw_types::ImpactSeverity,
     jiff::Timestamp,
@@ -31,6 +37,10 @@ use {
 /// Longest display of one answer without a new read.
 #[cfg(feature = "onion")]
 const LEASE_MILLIS: u64 = 90_000;
+/// How long the state of confirmed work can be asked for, like the host's wait
+/// for the limits of the assignment.
+#[cfg(feature = "onion")]
+const WORK_CHECK_MILLIS: u64 = 15 * 60 * 1_000;
 
 /// Always false. This page lives under Settings and DoD, opens its own visit
 /// and has to explain a missing function. The visit holds no local proof that
@@ -70,6 +80,68 @@ pub enum MobileDefenseSeverity {
     Medium,
     High,
     Critical,
+}
+
+/// What a preserved snapshot may hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseEvidence {
+    FindingRecord,
+    DefenseAudit,
+}
+
+/// How far requested work is. It never tells what came out of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseWorkState {
+    /// Waits for the limits of the assignment, at most for a short time.
+    Queued,
+    Running,
+    /// Ended. The result is part of the finding.
+    Done,
+    /// It certainly did not begin.
+    NotStarted,
+    /// The assignment, its duty or the finding does not allow it any more.
+    Refused,
+    /// Begun without a known end. It is never repeated by itself.
+    Unknown,
+}
+
+/// Work that the owner can ask for. None of it changes a target.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDefenseWorkKind {
+    Assess,
+    Recommend,
+    Analyze,
+    Collect {
+        evidence: MobileDefenseEvidence,
+    },
+    /// By another assistant of the owner, without the first opinion.
+    SecondReview {
+        /// Instance of the other assistant.
+        reviewer: String,
+        max_tokens: u32,
+        wall_secs: u32,
+    },
+}
+
+/// One finding exactly as the security page shows it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseFinding {
+    pub finding_id: String,
+    pub sentinel: String,
+    pub sequence: u64,
+    pub record_digest: String,
+    pub rule: String,
+    /// Grant under which the page showed it as assigned.
+    pub grant_revision: u64,
+}
+
+/// Requested work for display.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDefenseWork {
+    /// Start of the id of the assignment.
+    pub reference: String,
+    pub finding: MobileDefenseFinding,
+    pub kind: MobileDefenseWorkKind,
 }
 
 /// Local minutes after midnight. The window may span midnight.
@@ -130,6 +202,9 @@ pub struct MobileDefenseGrant {
     pub duties: Vec<MobileDefenseDuty>,
     /// None is until revoked.
     pub expires_at: Option<String>,
+    /// For matching a finding only.
+    #[uniffi(default = None)]
+    pub revision: Option<u64>,
 }
 
 /// One current assignment of the selected assistant.
@@ -171,8 +246,17 @@ pub enum MobileDefenseCommand {
     PreviewUnassign {
         index: u32,
     },
-    /// Sends exactly the previewed change once.
+    /// Prepares one kind of work on one finding of an assignment.
+    PreviewWork {
+        index: u32,
+        finding: MobileDefenseFinding,
+        kind: MobileDefenseWorkKind,
+    },
+    /// Sends exactly the previewed change or work once.
     Confirm,
+    /// Asks for the state of work that was already confirmed. It repeats the
+    /// exact confirmation, which can never begin the work a second time.
+    CheckWork,
 }
 
 /// Exactly what the host has reviewed.
@@ -226,6 +310,15 @@ pub enum MobileDefenseResult {
     Overlap {
         display_name: String,
     },
+    /// The work exactly as it would be confirmed.
+    WorkReview {
+        work: MobileDefenseWork,
+    },
+    /// Confirmed work, or the same work that was already open.
+    Work {
+        work: MobileDefenseWork,
+        state: MobileDefenseWorkState,
+    },
     Conflict,
     Protected,
 }
@@ -244,7 +337,9 @@ pub struct MobileDefensePage {
     pub status: Status,
     pub valid_for_millis: u64,
     pub result: Option<MobileDefenseResult>,
-    /// Absent if nothing can follow, for example on a read-only page.
+    /// Absent if nothing can follow, for example on a read-only page. Without a
+    /// result the answer to confirmed work was lost, and only `CheckWork` can
+    /// follow.
     pub review: Option<Arc<MobileDefenseReview>>,
     /// Device grant behind this answer. For comparison only, never for display.
     #[uniffi(default = None)]
@@ -256,8 +351,8 @@ pub struct MobileDefensePage {
 
 #[uniffi::export]
 impl MobilePersonalUiaVisit {
-    /// Only `Inspect` starts without a review. Any other command consumes the
-    /// review of the page before, even if it fails.
+    /// Only `Inspect` starts without a review. Any other command, `CheckWork`
+    /// included, consumes the review of the page before, even if it fails.
     pub async fn defense_assignment(
         &self,
         command: MobileDefenseCommand,
@@ -296,6 +391,7 @@ struct Authority {
 enum Bound {
     View(Box<Shown>),
     Reviewed(Box<Reviewed>),
+    Work(Box<Order>),
 }
 
 #[cfg(feature = "onion")]
@@ -312,21 +408,61 @@ struct Reviewed {
     review_until: Timestamp,
 }
 
+/// Reviewed work. Everything sent for it repeats these exact values.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct Order {
+    work: AssistantDefenseWork,
+    shown: MobileDefenseWork,
+    review: String,
+    review_until: Timestamp,
+    /// Confirmed at least once, whatever became of the answer.
+    sent: bool,
+}
+
 #[cfg(feature = "onion")]
 type Preview = (AssistantDefenseChange, MobileDefenseChange);
 
+/// What an answer belongs to.
+#[cfg(feature = "onion")]
+enum Prepared {
+    Change(Box<Preview>),
+    Work(Box<(AssistantDefenseWork, MobileDefenseWork)>),
+    Order {
+        order: Box<Order>,
+        /// It was already sent before.
+        again: bool,
+    },
+}
+
 #[cfg(feature = "onion")]
 impl Bound {
-    /// The next host action, with the display of a preview.
+    /// The next host action, with what its answer belongs to.
     fn action(
         self,
         command: MobileDefenseCommand,
-    ) -> Result<(AssistantDefenseAction, Option<Preview>), Status> {
+    ) -> Result<(AssistantDefenseAction, Option<Prepared>), Status> {
         match self {
             Self::View(shown) => {
+                if let MobileDefenseCommand::PreviewWork {
+                    index,
+                    finding,
+                    kind,
+                } = command
+                {
+                    let prepared = shown.work(index, finding, kind)?;
+                    let work = prepared.0.clone();
+                    return Ok((
+                        AssistantDefenseAction::Ask { work },
+                        Some(Prepared::Work(Box::new(prepared))),
+                    ));
+                }
                 let preview = shown.change(command)?;
                 let change = preview.0.clone();
-                Ok((AssistantDefenseAction::Preview { change }, Some(preview)))
+                Ok((
+                    AssistantDefenseAction::Preview { change },
+                    Some(Prepared::Change(Box::new(preview))),
+                ))
             }
             Self::Reviewed(reviewed) if command == MobileDefenseCommand::Confirm => {
                 let Reviewed {
@@ -342,6 +478,24 @@ impl Bound {
                 Ok((action, None))
             }
             Self::Reviewed(_) => Err(Status::RefreshRequired),
+            Self::Work(mut order) => {
+                let again = order.sent;
+                let expected = if again {
+                    MobileDefenseCommand::CheckWork
+                } else {
+                    MobileDefenseCommand::Confirm
+                };
+                if command != expected {
+                    return Err(Status::RefreshRequired);
+                }
+                order.sent = true;
+                let action = AssistantDefenseAction::Start {
+                    work: order.work.clone(),
+                    review: order.review.clone(),
+                    review_until: order.review_until,
+                };
+                Ok((action, Some(Prepared::Order { order, again })))
+            }
         }
     }
 }
@@ -454,10 +608,81 @@ impl Shown {
                     },
                 ))
             }
-            MobileDefenseCommand::Inspect | MobileDefenseCommand::Confirm => {
-                Err(Status::RefreshRequired)
-            }
+            MobileDefenseCommand::Inspect
+            | MobileDefenseCommand::PreviewWork { .. }
+            | MobileDefenseCommand::Confirm
+            | MobileDefenseCommand::CheckWork => Err(Status::RefreshRequired),
         }
+    }
+
+    /// One kind of work under the grant that the finding was shown with. The
+    /// host checks all of this again and decides.
+    fn work(
+        &self,
+        index: u32,
+        finding: MobileDefenseFinding,
+        kind: MobileDefenseWorkKind,
+    ) -> Result<(AssistantDefenseWork, MobileDefenseWork), Status> {
+        let row = self.row(index)?;
+        let grant = row
+            .grant
+            .as_ref()
+            .filter(|grant| grant.revision.get() == finding.grant_revision)
+            .ok_or(Status::RefreshRequired)?;
+        let duty = |duty| grant.duties.contains(&duty);
+        let (allowed, wanted) = match &kind {
+            // Without a processor there is nobody to assess it.
+            MobileDefenseWorkKind::Assess => (
+                duty(AssistantDefenseDuty::Orient) && row.processor.is_some(),
+                AssistantDefenseWorkKind::Assess {},
+            ),
+            MobileDefenseWorkKind::Recommend => (
+                duty(AssistantDefenseDuty::Recommend),
+                AssistantDefenseWorkKind::Recommend {},
+            ),
+            MobileDefenseWorkKind::Analyze => (
+                duty(AssistantDefenseDuty::Analyze),
+                AssistantDefenseWorkKind::Analyze {},
+            ),
+            MobileDefenseWorkKind::Collect { evidence } => (
+                duty(AssistantDefenseDuty::Custody),
+                AssistantDefenseWorkKind::Collect {
+                    evidence: (*evidence).into(),
+                },
+            ),
+            MobileDefenseWorkKind::SecondReview {
+                reviewer,
+                max_tokens,
+                wall_secs,
+            } => (
+                duty(AssistantDefenseDuty::Orient) || duty(AssistantDefenseDuty::Recommend),
+                AssistantDefenseWorkKind::SecondReview {
+                    reviewer: AssistantInstanceId::parse(reviewer).map_err(|_| Status::Denied)?,
+                    max_tokens: *max_tokens,
+                    wall_secs: *wall_secs,
+                },
+            ),
+        };
+        // Only the host knows which rules a class covers.
+        let covered = row.scope.rules.contains(&finding.rule) || !row.scope.classes.is_empty();
+        let work = AssistantDefenseWork {
+            id: row.id.clone(),
+            expected: row.revision,
+            finding_id: finding.finding_id.clone(),
+            sentinel: finding.sentinel.clone(),
+            sequence: finding.sequence,
+            record_digest: finding.record_digest.clone(),
+            kind: wanted,
+        };
+        if !allowed || !covered || !work.valid() {
+            return Err(Status::Denied);
+        }
+        let shown = MobileDefenseWork {
+            reference: reference(&row.id),
+            finding,
+            kind,
+        };
+        Ok((work, shown))
     }
 
     fn assign(
@@ -551,7 +776,7 @@ fn project(
     checked: Timestamp,
     expires: Timestamp,
     writable: bool,
-    preview: Option<Preview>,
+    preview: Option<Prepared>,
 ) -> Result<(MobileDefenseResult, Option<Bound>, Timestamp), Status> {
     Ok(match result {
         AssistantDefenseResult::View { view } => {
@@ -582,17 +807,30 @@ fn project(
             review,
             review_until,
         } => {
-            let (change, shown) = preview.ok_or(Status::Unavailable)?;
-            let next = Bound::Reviewed(Box::new(Reviewed {
-                change,
-                review,
-                review_until,
-            }));
-            (
-                MobileDefenseResult::Review { change: shown },
-                Some(next),
-                expires.min(review_until),
-            )
+            let (shown, next) = match preview {
+                Some(Prepared::Change(preview)) => {
+                    let (change, shown) = *preview;
+                    let next = Bound::Reviewed(Box::new(Reviewed {
+                        change,
+                        review,
+                        review_until,
+                    }));
+                    (MobileDefenseResult::Review { change: shown }, next)
+                }
+                Some(Prepared::Work(prepared)) => {
+                    let (work, shown) = *prepared;
+                    let next = Bound::Work(Box::new(Order {
+                        work,
+                        shown: shown.clone(),
+                        review,
+                        review_until,
+                        sent: false,
+                    }));
+                    (MobileDefenseResult::WorkReview { work: shown }, next)
+                }
+                Some(Prepared::Order { .. }) | None => return Err(Status::Unavailable),
+            };
+            (shown, Some(next), expires.min(review_until))
         }
         AssistantDefenseResult::Applied { assignment, replay } => (
             MobileDefenseResult::Applied {
@@ -607,13 +845,66 @@ fn project(
         }
         AssistantDefenseResult::Conflict {} => (MobileDefenseResult::Conflict, None, expires),
         AssistantDefenseResult::Protected {} => (MobileDefenseResult::Protected, None, expires),
-        // The page never asks for work, so this answer cannot belong to it.
-        AssistantDefenseResult::Work { .. } => return Err(Status::Unavailable),
+        AssistantDefenseResult::Work { state } => {
+            let (work, next) = match preview {
+                // The same work was already open. Its confirmation is not here.
+                Some(Prepared::Work(prepared)) => {
+                    let (_, shown) = *prepared;
+                    (shown, None)
+                }
+                Some(Prepared::Order { order, .. }) => {
+                    let open = matches!(
+                        state,
+                        AssistantDefenseWorkState::Queued | AssistantDefenseWorkState::Running
+                    );
+                    let shown = order.shown.clone();
+                    (shown, open.then(|| Bound::Work(order)))
+                }
+                Some(Prepared::Change(_)) | None => return Err(Status::Unavailable),
+            };
+            let shown = MobileDefenseResult::Work {
+                work,
+                state: state.into(),
+            };
+            (shown, next, expires)
+        }
+        // This page never asks for these, so such an answer belongs to nothing.
+        AssistantDefenseResult::Checks { .. }
+        | AssistantDefenseResult::Learning { .. }
+        | AssistantDefenseResult::Proposed { .. }
+        | AssistantDefenseResult::Settled { .. }
+        | AssistantDefenseResult::Missing { .. } => return Err(Status::Unavailable),
     })
+}
+
+/// Whether the answer to confirmed work may be lost, so that its state can be
+/// asked for. A first confirmation that certainly was not sent leaves nothing.
+#[cfg(feature = "onion")]
+fn may_have_started(status: Status, again: bool) -> bool {
+    again || status == Status::Unconfirmed
 }
 
 #[cfg(feature = "onion")]
 impl MobilePersonalUiaVisit {
+    /// The handle for the next step of one page.
+    fn defense_review(
+        &self,
+        grant: NonZeroU64,
+        sharing: NonZeroU64,
+        until: Instant,
+        state: Bound,
+    ) -> Arc<MobileDefenseReview> {
+        Arc::new(MobileDefenseReview {
+            reader: Arc::downgrade(&self.reader),
+            page: Mutex::new(Some(Authority {
+                grant,
+                sharing,
+                until,
+                state,
+            })),
+        })
+    }
+
     async fn review_defense(
         &self,
         command: MobileDefenseCommand,
@@ -666,6 +957,30 @@ impl MobilePersonalUiaVisit {
             _ => return Err(Status::RefreshRequired),
         };
         let writing = action.writes();
+        let asking = matches!(action, AssistantDefenseAction::Ask { .. });
+        // A lost answer to confirmed work keeps its handle for the next
+        // question of the owner. Nothing is repeated here.
+        let sent = match &preview {
+            Some(Prepared::Order { order, again }) => Some((order.clone(), *again)),
+            _ => None,
+        };
+        let lost = |status: Status| {
+            let (order, again) = sent?;
+            let sharing = sharing_revision?;
+            if !may_have_started(status, again) || !self.reader.current() {
+                return None;
+            }
+            let until = started + Duration::from_millis(WORK_CHECK_MILLIS);
+            let review = self.defense_review(grant_revision, sharing, until, Bound::Work(order));
+            Some(MobileDefensePage {
+                status,
+                valid_for_millis: WORK_CHECK_MILLIS,
+                result: None,
+                review: Some(review),
+                grant_revision: Some(grant_revision.get()),
+                sharing_revision: Some(sharing.get()),
+            })
+        };
         let request = AssistantDefenseRequest {
             instance: self.reader.expected.clone(),
             definition: self.definition.clone(),
@@ -675,6 +990,35 @@ impl MobilePersonalUiaVisit {
             action,
         };
         request.validate().map_err(|_| Status::Denied)?;
+        let read = asking.then(|| AssistantDefenseRequest {
+            action: AssistantDefenseAction::Inspect {},
+            ..request.clone()
+        });
+        let reply = match self.exchange_defense(request, (writing, Some(until))).await {
+            Ok(reply) => reply,
+            Err(status) => {
+                // An older host refuses to prepare work, which is visible here
+                // only as unavailable. One more read tells it from a lost
+                // connection. Neither of the two stores anything.
+                if status == Status::Unavailable
+                    && let Some(read) = read
+                    && self
+                        .exchange_defense(read, (false, Some(until)))
+                        .await
+                        .is_ok()
+                {
+                    return Err(Status::Unsupported);
+                }
+                // The host can still answer these after it stored the change.
+                let status = match status {
+                    Status::Revoked | Status::Denied | Status::Busy if writing => {
+                        Status::Unconfirmed
+                    }
+                    status => status,
+                };
+                return lost(status).ok_or(status);
+            }
+        };
         let AssistantDefenseReply {
             grant_revision,
             sharing_revision,
@@ -683,39 +1027,27 @@ impl MobilePersonalUiaVisit {
             writable,
             result,
             ..
-        } = self
-            .exchange_defense(request, (writing, Some(until)))
-            .await
-            .map_err(|status| {
-                // The host can still answer these after it stored the change.
-                match status {
-                    Status::Revoked | Status::Denied | Status::Busy if writing => {
-                        Status::Unconfirmed
-                    }
-                    status => status,
-                }
-            })?;
+        } = reply;
         let (result, next, expires) = project(result, checked_at, expires_at, writable, preview)?;
         let valid_for_millis = valid_interval(checked_at, expires).min(LEASE_MILLIS);
         let until = started + Duration::from_millis(valid_for_millis);
         if Instant::now() >= until || !self.reader.current() {
-            return Err(if writing {
+            let status = if writing {
                 Status::Unconfirmed
             } else {
                 Status::RefreshRequired
-            });
+            };
+            return lost(status).ok_or(status);
         }
-        let review = next.map(|state| {
-            Arc::new(MobileDefenseReview {
-                reader: Arc::downgrade(&self.reader),
-                page: Mutex::new(Some(Authority {
-                    grant: grant_revision,
-                    sharing: sharing_revision,
-                    until,
-                    state,
-                })),
-            })
-        });
+        // The state of confirmed work can be asked for longer than one answer
+        // lasts.
+        let valid_for_millis = match &next {
+            Some(Bound::Work(order)) if order.sent => WORK_CHECK_MILLIS,
+            _ => valid_for_millis,
+        };
+        let until = started + Duration::from_millis(valid_for_millis);
+        let review =
+            next.map(|state| self.defense_review(grant_revision, sharing_revision, until, state));
         Ok(MobileDefensePage {
             status: Status::Ready,
             valid_for_millis,
@@ -758,6 +1090,24 @@ mirrored!(
     Diagnose,
     ChatEvidence,
     Custody
+);
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantDefenseEvidence,
+    MobileDefenseEvidence,
+    FindingRecord,
+    DefenseAudit
+);
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantDefenseWorkState,
+    MobileDefenseWorkState,
+    Queued,
+    Running,
+    Done,
+    NotStarted,
+    Refused,
+    Unknown
 );
 #[cfg(feature = "onion")]
 mirrored!(
@@ -866,6 +1216,7 @@ impl From<&AssistantDefenseAssignment> for MobileDefenseAssignment {
             grant: item.grant.as_ref().map(|grant| MobileDefenseGrant {
                 duties: grant.duties.iter().copied().map(Into::into).collect(),
                 expires_at: shown_end(grant.expires_at),
+                revision: Some(grant.revision.get()),
             }),
         }
     }
@@ -953,6 +1304,70 @@ mod tests {
             duties: duties.to_vec(),
             lifetime_secs,
         }
+    }
+
+    /// The shown finding belongs to a grant with this revision.
+    const GRANT: NonZeroU64 = NonZeroU64::MIN.saturating_add(2);
+
+    fn granted(duties: &[AssistantDefenseDuty]) -> AssistantDefenseAssignment {
+        AssistantDefenseAssignment {
+            grant: Some(AssistantDefenseGrant {
+                revision: GRANT,
+                duties: duties.to_vec(),
+                expires_at: Timestamp::MAX,
+            }),
+            ..assignment(Timestamp::MAX, Some(limits()))
+        }
+    }
+
+    fn finding() -> MobileDefenseFinding {
+        MobileDefenseFinding {
+            finding_id: "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".into(),
+            sentinel: "7a2b8c1e-9d4a-4b7e-9a6f-1c2d3e4f5a6b".into(),
+            sequence: 9,
+            record_digest: "cd".repeat(32),
+            rule: "earlier.rule".into(),
+            grant_revision: GRANT.get(),
+        }
+    }
+
+    fn second(max_tokens: u32, wall_secs: u32) -> MobileDefenseWorkKind {
+        MobileDefenseWorkKind::SecondReview {
+            reviewer: "second".into(),
+            max_tokens,
+            wall_secs,
+        }
+    }
+
+    /// The reviewed work on [`finding`], as the page keeps it.
+    fn ordered() -> Result<Bound, Box<dyn std::error::Error>> {
+        let page = shown(vec![granted(&[AssistantDefenseDuty::Recommend])])?;
+        let (_, prepared) = Bound::View(Box::new(page))
+            .action(MobileDefenseCommand::PreviewWork {
+                index: 0,
+                finding: finding(),
+                kind: MobileDefenseWorkKind::Recommend,
+            })
+            .map_err(|_| "ask")?;
+        let result = AssistantDefenseResult::Review {
+            review: "ab".repeat(32),
+            review_until: Timestamp::from_second(1_050)?,
+        };
+        let (shown, next, until) = project(
+            result,
+            Timestamp::from_second(1_000)?,
+            Timestamp::from_second(1_060)?,
+            true,
+            prepared,
+        )
+        .map_err(|_| "review")?;
+        assert!(matches!(
+            shown,
+            MobileDefenseResult::WorkReview { work }
+                if work.finding == finding() && work.kind == MobileDefenseWorkKind::Recommend
+        ));
+        assert_eq!(until, Timestamp::from_second(1_050)?);
+        next.ok_or_else(|| "nothing to confirm".into())
     }
 
     #[test]
@@ -1126,6 +1541,252 @@ mod tests {
     }
 
     #[test]
+    fn work_needs_its_duty_the_shown_grant_and_a_covered_rule() -> TestResult {
+        use AssistantDefenseDuty as Duty;
+        use MobileDefenseWorkKind as Kind;
+        let collect = Kind::Collect {
+            evidence: MobileDefenseEvidence::DefenseAudit,
+        };
+        for (kind, allowing) in [
+            (Kind::Assess, &[Duty::Orient][..]),
+            (Kind::Recommend, &[Duty::Recommend][..]),
+            (Kind::Analyze, &[Duty::Analyze][..]),
+            (collect, &[Duty::Custody][..]),
+            (second(2_048, 10), &[Duty::Orient, Duty::Recommend][..]),
+        ] {
+            for duty in [
+                Duty::Orient,
+                Duty::Recommend,
+                Duty::Analyze,
+                Duty::Recover,
+                Duty::Learn,
+                Duty::Notify,
+                Duty::Correlate,
+                Duty::Diagnose,
+                Duty::ChatEvidence,
+                Duty::Custody,
+            ] {
+                let mut row = granted(&[duty]);
+                row.processor = shown(Vec::new())?.choices.processors.pop();
+                let page = shown(vec![row])?;
+                assert_eq!(
+                    page.work(0, finding(), kind.clone()).is_ok(),
+                    allowing.contains(&duty),
+                    "{kind:?} {duty:?}"
+                );
+            }
+        }
+
+        // Nobody could assess it without a processor.
+        let page = shown(vec![granted(&[Duty::Orient])])?;
+        assert!(matches!(
+            page.work(0, finding(), Kind::Assess),
+            Err(Status::Denied)
+        ));
+        let other_grant = MobileDefenseFinding {
+            grant_revision: GRANT.get() + 1,
+            ..finding()
+        };
+        assert!(matches!(
+            page.work(0, other_grant, second(2_048, 10)),
+            Err(Status::RefreshRequired)
+        ));
+        assert!(matches!(
+            page.work(1, finding(), second(2_048, 10)),
+            Err(Status::RefreshRequired)
+        ));
+        let other_rule = || MobileDefenseFinding {
+            rule: "egress-flow".into(),
+            ..finding()
+        };
+        assert!(matches!(
+            page.work(0, other_rule(), second(2_048, 10)),
+            Err(Status::Denied)
+        ));
+        let mut row = granted(&[Duty::Orient]);
+        row.scope.classes = vec!["egress".into()];
+        let page = shown(vec![row])?;
+        assert!(page.work(0, other_rule(), second(2_048, 10)).is_ok());
+
+        assert!(page.work(0, finding(), second(100_000, 3_600)).is_ok());
+        for (tokens, secs) in [(2_047, 10), (100_001, 10), (2_048, 9), (2_048, 3_601)] {
+            assert!(matches!(
+                page.work(0, finding(), second(tokens, secs)),
+                Err(Status::Denied)
+            ));
+        }
+        let nobody = Kind::SecondReview {
+            reviewer: String::new(),
+            max_tokens: 2_048,
+            wall_secs: 10,
+        };
+        assert!(matches!(
+            page.work(0, finding(), nobody),
+            Err(Status::Denied)
+        ));
+        let mut malformed = finding();
+        malformed.record_digest.truncate(12);
+        assert!(matches!(
+            page.work(0, malformed, second(2_048, 10)),
+            Err(Status::Denied)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_question_names_the_exact_assignment_and_finding() -> TestResult {
+        let page = shown(vec![granted(&[AssistantDefenseDuty::Custody])])?;
+        let kind = MobileDefenseWorkKind::Collect {
+            evidence: MobileDefenseEvidence::FindingRecord,
+        };
+        let (action, prepared) = Bound::View(Box::new(page))
+            .action(MobileDefenseCommand::PreviewWork {
+                index: 0,
+                finding: finding(),
+                kind,
+            })
+            .map_err(|_| "ask")?;
+        assert!(!action.writes());
+        let expected = AssistantDefenseWork {
+            id: "ef".repeat(32),
+            expected: NonZeroU64::MIN.saturating_add(6),
+            finding_id: finding().finding_id,
+            sentinel: finding().sentinel,
+            sequence: 9,
+            record_digest: finding().record_digest,
+            kind: AssistantDefenseWorkKind::Collect {
+                evidence: AssistantDefenseEvidence::FindingRecord,
+            },
+        };
+        assert!(matches!(
+            action,
+            AssistantDefenseAction::Ask { work } if work == expected
+        ));
+        assert!(matches!(
+            prepared,
+            Some(Prepared::Work(prepared)) if prepared.0 == expected
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_work_is_only_ever_repeated_exactly() -> TestResult {
+        assert!(ordered()?.action(MobileDefenseCommand::CheckWork).is_err());
+        assert!(ordered()?.action(MobileDefenseCommand::Inspect).is_err());
+        let (first, prepared) = ordered()?
+            .action(MobileDefenseCommand::Confirm)
+            .map_err(|_| "confirm")?;
+        assert!(matches!(
+            &first,
+            AssistantDefenseAction::Start { work, review, review_until }
+                if work.finding_id == finding().finding_id
+                    && work.kind == AssistantDefenseWorkKind::Recommend {}
+                    && *review == "ab".repeat(32)
+                    && review_until.as_second() == 1_050
+        ));
+        let Some(Prepared::Order { order, again }) = prepared else {
+            return Err("no order".into());
+        };
+        assert!(!again && order.sent);
+        assert!(
+            Bound::Work(order.clone())
+                .action(MobileDefenseCommand::Confirm)
+                .is_err()
+        );
+        let (repeated, prepared) = Bound::Work(order)
+            .action(MobileDefenseCommand::CheckWork)
+            .map_err(|_| "check")?;
+        assert!(repeated == first);
+        assert!(matches!(
+            prepared,
+            Some(Prepared::Order { again: true, .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_open_work_can_be_asked_about_again() -> TestResult {
+        use AssistantDefenseWorkState as State;
+        for (state, open) in [
+            (State::Queued, true),
+            (State::Running, true),
+            (State::Done, false),
+            (State::NotStarted, false),
+            (State::Refused, false),
+            (State::Unknown, false),
+        ] {
+            let (_, prepared) = ordered()?
+                .action(MobileDefenseCommand::Confirm)
+                .map_err(|_| "confirm")?;
+            let (shown, next, _) = project(
+                AssistantDefenseResult::Work { state },
+                Timestamp::UNIX_EPOCH,
+                Timestamp::MAX,
+                true,
+                prepared,
+            )
+            .map_err(|_| "work")?;
+            assert!(matches!(
+                shown,
+                MobileDefenseResult::Work { work, state: told }
+                    if work.finding == finding()
+                        && told == MobileDefenseWorkState::from(state)
+            ));
+            assert_eq!(
+                matches!(next, Some(Bound::Work(order)) if order.sent),
+                open,
+                "{state:?}"
+            );
+        }
+        // Only a confirmation that certainly was not sent leaves no question.
+        assert!(!may_have_started(Status::Unavailable, false));
+        assert!(may_have_started(Status::Unconfirmed, false));
+        assert!(may_have_started(Status::Unavailable, true));
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_without_its_question_is_refused() -> TestResult {
+        let state = AssistantDefenseWorkState::Done;
+        let answer = |result, prepared| {
+            project(
+                result,
+                Timestamp::UNIX_EPOCH,
+                Timestamp::MAX,
+                true,
+                prepared,
+            )
+        };
+        assert!(answer(AssistantDefenseResult::Work { state }, None).is_err());
+        let page = shown(vec![granted(&[])])?;
+        let change = page
+            .change(MobileDefenseCommand::PreviewRevoke { index: 0 })
+            .map_err(|_| "revoke")?;
+        let change = Some(Prepared::Change(Box::new(change)));
+        assert!(answer(AssistantDefenseResult::Work { state }, change).is_err());
+
+        // The same work was already open under another confirmation.
+        let asked = shown(vec![granted(&[AssistantDefenseDuty::Recommend])])?
+            .work(0, finding(), MobileDefenseWorkKind::Recommend)
+            .map_err(|_| "work")?;
+        let asked = Some(Prepared::Work(Box::new(asked)));
+        let (_, next, _) =
+            answer(AssistantDefenseResult::Work { state }, asked).map_err(|_| "open")?;
+        assert!(next.is_none());
+
+        // A confirmation is never answered with a new review.
+        let (_, prepared) = ordered()?
+            .action(MobileDefenseCommand::Confirm)
+            .map_err(|_| "confirm")?;
+        let review = AssistantDefenseResult::Review {
+            review: "ab".repeat(32),
+            review_until: Timestamp::MAX,
+        };
+        assert!(answer(review, prepared).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_read_only_page_allows_no_next_step() -> TestResult {
         for writable in [false, true] {
             let view = AssistantDefenseView {
@@ -1180,6 +1841,26 @@ mod tests {
         ] {
             let mobile = MobileDefenseSeverity::from(severity);
             assert_eq!(ImpactSeverity::from(mobile), severity);
+        }
+        for evidence in [
+            AssistantDefenseEvidence::FindingRecord,
+            AssistantDefenseEvidence::DefenseAudit,
+        ] {
+            let mobile = MobileDefenseEvidence::from(evidence);
+            assert_eq!(format!("{mobile:?}"), format!("{evidence:?}"));
+            assert_eq!(AssistantDefenseEvidence::from(mobile), evidence);
+        }
+        for state in [
+            AssistantDefenseWorkState::Queued,
+            AssistantDefenseWorkState::Running,
+            AssistantDefenseWorkState::Done,
+            AssistantDefenseWorkState::NotStarted,
+            AssistantDefenseWorkState::Refused,
+            AssistantDefenseWorkState::Unknown,
+        ] {
+            let mobile = MobileDefenseWorkState::from(state);
+            assert_eq!(format!("{mobile:?}"), format!("{state:?}"));
+            assert_eq!(AssistantDefenseWorkState::from(mobile), state);
         }
     }
 }

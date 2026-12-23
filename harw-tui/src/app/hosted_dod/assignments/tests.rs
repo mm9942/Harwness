@@ -204,6 +204,7 @@ fn every_part_of_the_assessment_has_its_own_line() -> serde_json::Result<()> {
             "Contradicting evidence",
             "- none known",
             "No known gap in the current data",
+            "Own work on this incident: unknown. The server did not send it.",
             "Past decisions in comparable cases",
             "- Treated as low · 1970-01-01T00:01:20Z · pinned",
             "- 2 more not shown",

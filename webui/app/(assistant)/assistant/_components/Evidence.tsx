@@ -366,10 +366,304 @@ function SecondOpinions({ rows }: { rows: Review[] }) {
   </>;
 }
 
+// What the assistant has stored about a case. An older server leaves it out,
+// and every part has its own reason for being absent.
+const leanings = {
+  likely_harmful: "wahrscheinlich schädlich",
+  likely_legitimate: "wahrscheinlich berechtigt",
+  inconclusive: "nicht entscheidbar",
+};
+const hypotheses = {
+  harmful_activity: "Schädliche Aktivität",
+  legitimate_activity: "Berechtigte Aktivität",
+  incomplete_observation: "Unvollständige Beobachtung",
+};
+const questions = {
+  activity_expected: "War diese Aktivität erwartet?",
+  recent_change_approved: "War eine kürzliche Änderung freigegeben?",
+  target_owner_known: "Wer ist für das Ziel zuständig?",
+  sensor_coverage_restored: "Ist die Sensorabdeckung wiederhergestellt?",
+  receipt_reconciled: "Ist der Originalbeleg geklärt?",
+  similar_findings_elsewhere: "Gibt es anderswo ähnliche Befunde?",
+};
+const linkKinds = { session: "Chat", terminal: "Terminal", work: "Auftrag" };
+const opened = "geöffnet oder verbunden", closed = "geschlossen oder getrennt", withdrawn = "Zugriff entzogen",
+  refused = "abgelehnt", allowed = "zugelassen", noResult = "kein sichtbares Ergebnis";
+// Only the outcome matters here, not the exact event.
+const linkEvents = {
+  device_admitted: opened, terminal_opened: opened, terminal_open_replayed: opened, terminal_attached: opened,
+  terminal_detached: closed, terminal_close_accepted: closed, terminal_exited: closed, terminal_channel_ended: closed,
+  device_revoked: withdrawn, device_policy_invalidated: withdrawn, terminal_revoked: withdrawn,
+  device_refused: refused, terminal_control_refused: refused, command_refused: refused, tool_refused: refused,
+  sandbox_refused: refused,
+  command_admitted: allowed, tool_admitted: allowed,
+  terminal_lost: noResult, command_receipt_only: noResult, command_unavailable: noResult,
+  tool_result_withheld: noResult,
+};
+const checkStates = {
+  running: "läuft",
+  complete: "vollständig",
+  partial: "nur teilweise vollständig",
+  not_allowed: "nicht erlaubt",
+  budget_used: "Grenze ausgeschöpft",
+  permission_busy: "Erlaubnis wird von einer anderen Prüfung benutzt",
+  withdrawn: "Erlaubnis entzogen",
+  outcome_unknown: "Ausgang unbekannt",
+};
+const planTexts = {
+  planned: "",
+  recovered: "Wiederherstellung bestätigt, ",
+  reopened: "wieder offen, weil sich nach der letzten Bestätigung etwas geändert hat. ",
+};
+
+type Source = keyof typeof sources;
+type Absent = "not_granted" | "unreadable" | "none";
+type Part<T extends object> = Absent | T;
+type Limited<T> = { rows: T[]; omitted: number };
+type Held = { source: Source; observed?: number; incomplete: boolean };
+type Assessed = {
+  leaning: keyof typeof leanings; model: string; created: number; stale: boolean;
+  hypotheses: { kind: keyof typeof hypotheses; supporting: Source[]; contradicting: Source[] }[];
+  counterevidence: Source[]; uncertainty: (keyof typeof uncertainties)[]; questions: (keyof typeof questions)[];
+};
+type Link = {
+  kind: keyof typeof linkKinds; reference: string; event: keyof typeof linkEvents; observed: number;
+  certain: boolean; incomplete: boolean; current: boolean;
+};
+type Check = { state: keyof typeof checkStates; started: number; observed?: number; recording: boolean };
+type Analysis = { state: "reserved" | "submitted" | "finished"; succeeded?: boolean; reference?: Held };
+type Plan = { state: keyof typeof planTexts; revision: number; steps: number; done: number; blockers: number };
+type Work = {
+  assessment: Part<Assessed>; links: Part<Limited<Link>>; checks: Part<Limited<Check>>;
+  evidence: Part<Limited<Held>>; analysis: Part<Analysis>; recovery: Part<Plan>;
+};
+type Fields = Record<string, unknown>;
+
+function need(condition: boolean): asserts condition {
+  if (!condition) throw new Error("unreadable work");
+}
+
+function fields(value: unknown): Fields {
+  need(typeof value === "object" && value !== null && !Array.isArray(value));
+  return value as Fields;
+}
+
+function flag(value: unknown): boolean {
+  need(typeof value === "boolean");
+  return value;
+}
+
+function count(value: unknown): number {
+  need(typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
+  return value;
+}
+
+/** Seconds that a date can hold. */
+function second(value: unknown): number {
+  const at = count(value);
+  need(at <= 8_640_000_000_000);
+  return at;
+}
+
+function named<K extends string>(names: Record<K, string>, value: unknown): K {
+  need(typeof value === "string" && Object.hasOwn(names, value));
+  return value as K;
+}
+
+function list<T>(value: unknown, most: number, read: (row: unknown) => T): T[] {
+  need(Array.isArray(value) && value.length <= most);
+  return (value as unknown[]).map(row => read(row));
+}
+
+function held(value: unknown): Held {
+  const row = fields(value);
+  return {
+    source: named(sources, row.source), incomplete: flag(row.incomplete),
+    observed: row.observed_unix == null ? undefined : second(row.observed_unix),
+  };
+}
+
+function part<T extends object>(value: unknown, none: string, read: (row: Fields) => T): Part<T> {
+  const row = fields(value);
+  if (row.state === "not_granted" || row.state === "unreadable") return row.state;
+  return row.state === none ? "none" : read(row);
+}
+
+function some<T>(row: Fields, state: string, most: number, read: (row: unknown) => T): Limited<T> {
+  need(row.state === state);
+  const rows = list(row.rows, most, read);
+  need(rows.length > 0);
+  return { rows, omitted: count(row.omitted ?? 0) };
+}
+
+function assessed(row: Fields): Assessed {
+  need(row.state === "stored" && typeof row.model === "string" && row.model !== "" && row.model.length <= 1024);
+  const result = fields(row.result);
+  const from = (value: unknown) => list(value, 8, item => named(sources, item));
+  const shown = list(result.hypotheses, 3, item => {
+    const hypothesis = fields(item);
+    return {
+      kind: named(hypotheses, hypothesis.kind),
+      supporting: from(hypothesis.supporting), contradicting: from(hypothesis.contradicting),
+    };
+  });
+  need(shown.length > 0);
+  return {
+    leaning: named(leanings, result.assessment), model: row.model,
+    created: second(row.created_unix), stale: flag(row.stale), hypotheses: shown,
+    counterevidence: from(result.counterevidence),
+    uncertainty: list(result.uncertainty, 6, item => named(uncertainties, item)),
+    questions: list(result.next_questions, 4, item => named(questions, item)),
+  };
+}
+
+function link(value: unknown): Link {
+  const row = fields(value);
+  need(typeof row.reference === "string" && /^[0-9a-f]{12}$/.test(row.reference));
+  return {
+    kind: named(linkKinds, row.kind), reference: row.reference, event: named(linkEvents, row.event),
+    observed: second(row.observed_unix), certain: flag(row.certain), incomplete: flag(row.incomplete),
+    current: flag(row.current),
+  };
+}
+
+function checked(value: unknown): Check {
+  const row = fields(value);
+  return {
+    state: named(checkStates, row.state), started: second(row.started_unix),
+    observed: row.observed_unix == null ? undefined : second(row.observed_unix),
+    recording: flag(row.recording_proposed),
+  };
+}
+
+function analysis(row: Fields): Analysis {
+  const { state } = row;
+  if (state === "reserved" || state === "submitted") return { state };
+  need(state === "finished");
+  return {
+    state: "finished",
+    succeeded: row.succeeded == null ? undefined : flag(row.succeeded),
+    reference: row.reference == null ? undefined : held(row.reference),
+  };
+}
+
+function plan(row: Fields): Plan {
+  const read = {
+    state: named(planTexts, row.state), revision: count(row.revision), steps: count(row.steps),
+    done: count(row.done), blockers: count(row.blockers),
+  };
+  need(read.revision > 0 && read.done <= read.steps);
+  return read;
+}
+
+/** Undefined if the server did not send it, null if it cannot be read. */
+function readWork(value: unknown): Work | null | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const work = fields(value);
+    return {
+      assessment: part(work.assessment, "none_stored", assessed),
+      links: part(work.links, "none_observed", row => some(row, "linked", 4, link)),
+      checks: part(work.checks, "none_stored", row => some(row, "stored", 4, checked)),
+      evidence: part(work.evidence, "none_stored", row => some(row, "stored", 8, held)),
+      analysis: part(work.analysis, "none_stored", analysis),
+      recovery: part(work.recovery, "no_plan", plan),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function Moment({ value }: { value?: number }) {
+  return value ? <Time value={value} /> : <>Zeit unbekannt</>;
+}
+
+function Missing({ name, why }: { name: string; why: Absent }) {
+  return <p>{name}: {why === "not_granted" ? "nicht freigegeben"
+    : why === "unreadable" ? "unbekannt, der Eintrag ist nicht lesbar" : "nichts gespeichert"}</p>;
+}
+
+function sourceText(rows: Source[]) {
+  return rows.map(row => sources[row]).join(", ") || "nichts genannt";
+}
+
+/** The answer of the model stays unconfirmed. */
+function ModelAssessment({ value, withheld }: { value: Assessed; withheld: boolean }) {
+  return <>
+    <p>Einschätzung des Modells: {leanings[value.leaning]}, nicht bestätigt</p>
+    <p>Modell <bdi>{value.model}</bdi> · <Moment value={value.created} />{value.stale && " · veraltet"}</p>
+    <ul>{value.hypotheses.map((row, index) => <li key={index}>
+      {hypotheses[row.kind]}: dafür {sourceText(row.supporting)} · dagegen {sourceText(row.contradicting)}
+    </li>)}</ul>
+    {value.counterevidence.length > 0 && <p>Spricht dagegen: {sourceText(value.counterevidence)}</p>}
+    {value.uncertainty.length > 0 && <p>Unsicher: {reasonText(value.uncertainty)}</p>}
+    {value.questions.length > 0 && <p>Offene Fragen: {value.questions.map(row => questions[row]).join(" ")}</p>}
+    {withheld && <p>Operatorantworten sind in dieser Ansicht nicht sichtbar.</p>}
+  </>;
+}
+
+function LimitedList<T>({ title, value, show }: {
+  title: string; value: Limited<T>; show: (row: T) => JSX.Element;
+}) {
+  return <>
+    <h6>{title}</h6>
+    <ul>
+      {value.rows.map((row, index) => <li key={index}>{show(row)}</li>)}
+      {value.omitted > 0 && <li>{value.omitted} weitere nicht gezeigt</li>}
+    </ul>
+  </>;
+}
+
+/** An analysis without a known report is neither a good nor a bad result. */
+function analysisText(value: Analysis): string {
+  switch (value.state) {
+    case "reserved": return "vorgemerkt, Beginn nicht bestätigt";
+    case "submitted": return "übergeben, noch kein Ergebnis";
+    case "finished":
+      if (value.succeeded === undefined) return "beendet, ob es einen geprüften Bericht gibt, ist unbekannt";
+      return value.succeeded ? "beendet, geprüfter Bericht vorhanden" : "beendet, kein geprüfter Bericht";
+  }
+}
+
+/** Shows no digest of an evidence and has no action. */
+function StoredWork({ value, withheld }: { value: Work; withheld: boolean }) {
+  const { assessment, links, checks: rows, evidence, analysis: apart, recovery } = value;
+  const linked = "Verknüpfungen mit deinen Chats, Terminals und Aufträgen";
+  return <>
+    <h5>Von diesem Assistenten gespeichert</h5>
+    {typeof assessment === "string" ? <Missing name="Einschätzung des Modells" why={assessment} />
+      : <ModelAssessment value={assessment} withheld={withheld} />}
+    {typeof links !== "string" ? <LimitedList title={linked} value={links} show={row => <>
+      {linkKinds[row.kind]} <bdi>{row.reference}</bdi> · {linkEvents[row.event]} · <Moment value={row.observed} />
+      {row.certain ? " · sicher" : " · unsicher"}{row.incomplete && " · frühere Beobachtungen fehlen"}
+      {!row.current && " · aus einem früheren Start des Servers"}
+    </>} /> : links === "none" ? <p>Verknüpfungen: keine beobachtet. Das schließt keine aus.</p>
+      : <Missing name={linked} why={links} />}
+    {typeof rows === "string" ? <Missing name="Prüfergebnisse" why={rows} />
+      : <LimitedList title="Prüfergebnisse" value={rows} show={row => <>
+        {checkStates[row.state]} · begonnen <Moment value={row.started} />
+        {row.observed !== undefined && <> · Ergebnis <Moment value={row.observed} /></>}
+        {row.recording && " · schlägt eine Aufzeichnung vor, die deine gesonderte Freigabe braucht"}
+      </>} />}
+    {typeof evidence === "string" ? <Missing name={sources.preserved_snapshot} why={evidence} />
+      : <LimitedList title={sources.preserved_snapshot} value={evidence} show={row => <>
+        {sources[row.source]} · <Moment value={row.observed} />{row.incomplete && " · unvollständig"}
+      </>} />}
+    {typeof apart === "string" ? <Missing name={sources.isolated_analysis} why={apart} />
+      : <p>{sources.isolated_analysis}: {analysisText(apart)}{apart.reference && <>
+        {" · "}<Moment value={apart.reference.observed} />{apart.reference.incomplete && " · unvollständig"}
+      </>}</p>}
+    {typeof recovery === "string" ? <Missing name="Wiederherstellungsplan" why={recovery} />
+      : <p>Wiederherstellungsplan, Fassung {recovery.revision}: {planTexts[recovery.state]}{recovery.done} von{" "}
+        {recovery.steps} Schritten erledigt, offene Hindernisse: {recovery.blockers}</p>}
+  </>;
+}
+
 /** Context beside a case. It has no action and preselects no answer. */
 function Assessment({ value }: { value: Detail | null }) {
   if (value === null) return <p>Für diesen Vorfall sind keine Details freigegeben oder bestätigt.</p>;
   const { coverage = [], evidence } = value;
+  const work = readWork((value as { work?: unknown }).work);
   return <section>
     <h4>Einschätzung zu diesem Vorfall</h4>
     <Recommendation value={value.candidate} />
@@ -378,6 +672,9 @@ function Assessment({ value }: { value: Detail | null }) {
     <References title="Stützende Belege" rows={evidence.supporting} />
     <References title="Widersprechende Belege" rows={evidence.contradicting} withheld={evidence.answers_withheld} />
     <p>{coverage.length ? `Aktuelle Lücken: ${reasonText(coverage)}` : "Keine bekannte Lücke in den aktuellen Daten"}</p>
+    {work ? <StoredWork value={work} withheld={evidence.answers_withheld} />
+      : <p>Eigene Arbeit zu diesem Vorfall: unbekannt. {work === null ? "Die Angaben sind nicht lesbar."
+        : "Der Server hat sie nicht übertragen."}</p>}
     <PriorDecisions value={value.prior} />
     <p>Frühere Entscheidungen sind nur Kontext. Sie wählen keine Antwort vor.</p>
   </section>;
@@ -399,6 +696,7 @@ export function IncidentEvidence({ view, busy, run }: Props & { view?: Incidents
           <p>{advice[row.advice]}</p>
           <p>Zuweisung {row.revision} · gültig bis <Time value={row.expires} /></p>
           <Finding row={row} />
+          <p>Weitere Arbeit zu einem Befund forderst du unter Verwaltung im Abschnitt Serverschutz an.</p>
           {row.detail !== undefined && <Assessment value={row.detail} />}
           {row.review ? <button disabled={busy}
             onClick={() => void run({ action: "original_question", review: row.review! })}>Originalfrage öffnen</button>

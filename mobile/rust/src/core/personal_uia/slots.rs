@@ -64,9 +64,10 @@ pub use contact::{
 };
 pub use defense::{
     MobileDefenseAssignment, MobileDefenseChange, MobileDefenseCommand, MobileDefenseDuty,
-    MobileDefenseGrant, MobileDefenseHumanAction, MobileDefenseLimits, MobileDefensePage,
-    MobileDefenseProcessor, MobileDefenseQuiet, MobileDefenseResult, MobileDefenseReview,
-    MobileDefenseScope, MobileDefenseSeverity, MobileDefenseTerms,
+    MobileDefenseEvidence, MobileDefenseFinding, MobileDefenseGrant, MobileDefenseHumanAction,
+    MobileDefenseLimits, MobileDefensePage, MobileDefenseProcessor, MobileDefenseQuiet,
+    MobileDefenseResult, MobileDefenseReview, MobileDefenseScope, MobileDefenseSeverity,
+    MobileDefenseTerms, MobileDefenseWork, MobileDefenseWorkKind, MobileDefenseWorkState,
 };
 pub use devices::{
     MobilePersonalUiaDevice, MobilePersonalUiaDeviceRight, MobilePersonalUiaDeviceState,

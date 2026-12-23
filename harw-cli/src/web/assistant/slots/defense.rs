@@ -2,6 +2,8 @@
 //! assistant accompanies and with which duties. The browser only sees random
 //! handles. Assignment ids, the sharing revision and the review token stay in
 //! this bridge. A change is previewed against a fresh read and sent once.
+//! Work on a current finding goes the same way, and after a lost answer only
+//! its state is asked for.
 
 use std::{
     num::NonZeroU64,
@@ -11,12 +13,14 @@ use std::{
 
 use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
-    AssistantDefenseAction as Call, AssistantDefenseAssignment as Assignment,
+    AssignedIncident, AssistantDefenseAction as Call, AssistantDefenseAssignment as Assignment,
     AssistantDefenseChange as Change, AssistantDefenseChoices as Choices,
-    AssistantDefenseDuty as Duty, AssistantDefensePolicy as Policy,
-    AssistantDefenseProcessor as Processor, AssistantDefenseReply as Reply,
-    AssistantDefenseResult as Outcome, AssistantDefenseScope as Scope, AssistantDefenseView,
-    RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
+    AssistantDefenseDuty as Duty, AssistantDefenseEvidence as Evidence,
+    AssistantDefensePolicy as Policy, AssistantDefenseProcessor as Processor,
+    AssistantDefenseReply as Reply, AssistantDefenseResult as Outcome,
+    AssistantDefenseScope as Scope, AssistantDefenseView, AssistantDefenseWork,
+    AssistantDefenseWorkKind as Kind, AssistantInstanceId, DodError, RemoteCallErrorKind,
+    RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -27,6 +31,7 @@ use super::super::{
     BrowserAccess, Capability, Failure, Result, Session, grant_deadline, pairing, token,
 };
 use super::{Handled, Slot};
+use crate::attach_cmd::hosted::discovery::Roster;
 
 pub(super) const SLOT: Slot = Slot {
     available,
@@ -42,6 +47,9 @@ pub(in super::super) struct State {
     refused: Refusal,
     visit: Option<Visit>,
     proposal: Option<Proposal>,
+    board: Option<Board>,
+    order: Option<Order>,
+    asked: Option<Asked>,
 }
 
 /// A refused function explains itself once and is hidden afterwards, until the
@@ -59,6 +67,9 @@ impl State {
     pub(in super::super) fn withdraw(&mut self) {
         self.visit = None;
         self.proposal = None;
+        self.board = None;
+        self.order = None;
+        self.asked = None;
         if self.refused == Refusal::Explained {
             self.refused = Refusal::Hidden;
         }
@@ -87,12 +98,156 @@ struct Proposal {
     device: bool,
 }
 
+/// The current findings on display and what may be asked for each of them.
+struct Board {
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    until: Instant,
+    findings: Vec<Finding>,
+    /// None if the assistants could not be read, which is not an empty list.
+    reviewers: Option<Vec<Reviewer>>,
+}
+
+/// One live finding of the selected assistant.
+struct Finding {
+    handle: String,
+    rule: String,
+    /// None if not exactly one assignment covers it. Then nothing is offered.
+    terms: Option<Covered>,
+    finding_id: String,
+    sentinel: String,
+    sequence: u64,
+    record_digest: String,
+}
+
+/// The assignment as it was read together with the finding.
+struct Covered {
+    id: String,
+    /// Revision of the state. The finding itself only names that of the terms.
+    revision: NonZeroU64,
+    processor: Option<Processor>,
+    offers: Vec<Offer>,
+}
+
+struct Reviewer {
+    handle: String,
+    instance: AssistantInstanceId,
+    name: String,
+}
+
+/// One host preview of work. It is sent at most once.
+struct Order {
+    handle: String,
+    digest: blake3::Hash,
+    work: AssistantDefenseWork,
+    review: String,
+    review_until: Timestamp,
+    until: Instant,
+    grant: NonZeroU64,
+    share: NonZeroU64,
+}
+
+/// The last work that was asked for. It is kept only to ask for its state.
+struct Asked {
+    work: AssistantDefenseWork,
+    grant: NonZeroU64,
+    share: NonZeroU64,
+}
+
+/// Work that the effective duties allow, in the words of the browser.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Offer {
+    Assess,
+    Recommend,
+    Analyze,
+    FindingRecord,
+    DefenseAudit,
+    SecondReview,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
     Open {},
-    Preview { change: Wish },
-    Apply { review: String, change: Wish },
+    Preview {
+        change: Wish,
+    },
+    Apply {
+        review: String,
+        change: Wish,
+    },
+    /// The current findings of this assistant.
+    Findings {},
+    /// Prepares work on one of them. Nothing starts.
+    Ask {
+        finding: String,
+        work: Task,
+    },
+    Start {
+        review: String,
+        finding: String,
+        work: Task,
+    },
+    /// How far the last sent work is. It is never sent again.
+    State {},
+}
+
+/// Work in the words of the browser. `reviewer` is a handle and never an id.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Task {
+    Assess {},
+    Recommend {},
+    Analyze {},
+    Collect {
+        evidence: Evidence,
+    },
+    SecondReview {
+        reviewer: String,
+        max_tokens: u32,
+        wall_secs: u32,
+    },
+}
+
+impl Task {
+    fn offer(&self) -> Offer {
+        match self {
+            Self::Assess {} => Offer::Assess,
+            Self::Recommend {} => Offer::Recommend,
+            Self::Analyze {} => Offer::Analyze,
+            Self::Collect {
+                evidence: Evidence::FindingRecord,
+            } => Offer::FindingRecord,
+            Self::Collect {
+                evidence: Evidence::DefenseAudit,
+            } => Offer::DefenseAudit,
+            Self::SecondReview { .. } => Offer::SecondReview,
+        }
+    }
+
+    /// Shown on the enrolled device next to the checksum. Names stay in the
+    /// page.
+    fn summary(&self) -> String {
+        match self {
+            Self::Assess {} => "Serverschutz, Einschätzung zu einem Befund".to_owned(),
+            Self::Recommend {} => "Serverschutz, Empfehlung zu einem Befund".to_owned(),
+            Self::Analyze {} => "Serverschutz, isolierte Auswertung eines Befunds".to_owned(),
+            Self::Collect {
+                evidence: Evidence::FindingRecord,
+            } => "Serverschutz, Befundeintrag sichern".to_owned(),
+            Self::Collect {
+                evidence: Evidence::DefenseAudit,
+            } => "Serverschutz, Protokoll der Schutzaktionen sichern".to_owned(),
+            Self::SecondReview {
+                max_tokens,
+                wall_secs,
+                ..
+            } => format!(
+                "Serverschutz, zweite Prüfung eines Befunds: höchstens {max_tokens} Tokens und {wall_secs} Sekunden"
+            ),
+        }
+    }
 }
 
 /// A change in the words of the browser. Without `lifetime_secs` it lasts until
@@ -145,11 +300,21 @@ fn available(session: &Session) -> bool {
         })
 }
 
+/// Work can use tokens and store evidence, so starting it always needs the
+/// device.
 fn needs_device(operation: &Value) -> bool {
-    matches!(
-        Operation::deserialize(operation),
-        Ok(Operation::Apply { change, .. }) if change.needs_device()
-    )
+    match Operation::deserialize(operation) {
+        Ok(Operation::Apply { change, .. }) => change.needs_device(),
+        Ok(Operation::Start { .. }) => true,
+        Ok(
+            Operation::Open {}
+            | Operation::Preview { .. }
+            | Operation::Findings {}
+            | Operation::Ask { .. }
+            | Operation::State {},
+        )
+        | Err(_) => false,
+    }
 }
 
 fn run<'a>(
@@ -169,6 +334,7 @@ async fn handle(
 ) -> Result<Value> {
     // Any further step ends an earlier preview, even an unreadable one.
     let proposal = session.defense.proposal.take();
+    let order = session.defense.order.take();
     let operation: Operation = serde_json::from_value(operation).map_err(|_| Failure::Invalid)?;
     if session.chat.pending() {
         return Err(Failure::Unknown);
@@ -180,6 +346,17 @@ async fn handle(
             let proposal = proposal.ok_or(Failure::Review)?;
             apply(session, home, access, proposal, &review, &change).await
         }
+        Operation::Findings {} => findings(session, home).await,
+        Operation::Ask { finding, work } => ask(session, home, &finding, &work).await,
+        Operation::Start {
+            review,
+            finding,
+            work,
+        } => {
+            let order = order.ok_or(Failure::Review)?;
+            start_work(session, home, access, order, &review, (&finding, &work)).await
+        }
+        Operation::State {} => work_state(session, home).await,
     }
 }
 
@@ -218,6 +395,12 @@ fn missing(error: &SdkError) -> Option<Missing> {
     }
 }
 
+/// An older host cannot read `Ask` and answers with a plain protocol error. The
+/// same error on any other call says nothing of that kind.
+fn unsupported(error: &SdkError, asking: bool) -> bool {
+    asking && matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+}
+
 fn uncertain() -> Value {
     json!({"status":"uncertain"})
 }
@@ -250,6 +433,7 @@ async fn exchange(
         .min(start + LEASE);
     let until = limit.map_or(lease, |limit| limit.min(lease));
     let writing = action.writes();
+    let asking = matches!(action, Call::Ask { .. });
     let current = || {
         session.source.verify().is_ok()
             && session.binding.current(home)
@@ -269,6 +453,9 @@ async fn exchange(
     let reply = match result {
         Ok(reply) => reply,
         Err(_) if writing => return Ok(Answer::Status(uncertain())),
+        Err(error) if unsupported(&error, asking) => {
+            return Ok(Answer::Status(json!({"status":"work_unsupported"})));
+        }
         Err(error) => return refused(session, error).await.map(Answer::Status),
     };
     if reply.grant_revision != grant || share.is_some_and(|share| share != reply.sharing_revision) {
@@ -334,6 +521,8 @@ fn millis(until: Instant) -> u128 {
 
 async fn open(session: &mut Session, home: &Path) -> Result<Value> {
     session.defense.visit = None;
+    session.defense.board = None;
+    session.defense.asked = None;
     let (reply, start) = match exchange(session, home, None, Call::Inspect {}, None).await? {
         Answer::Reply(reply, start) => (*reply, start),
         Answer::Status(status) => return Ok(status),
@@ -510,6 +699,457 @@ async fn apply(
     }
 }
 
+/// Work that the effective duties of one assignment allow. The host decides
+/// again for the exact finding.
+fn offers(assignment: &Assignment) -> Vec<Offer> {
+    let Some(grant) = &assignment.grant else {
+        return Vec::new();
+    };
+    let has = |duty| grant.duties.contains(&duty);
+    [
+        (
+            Offer::Assess,
+            has(Duty::Orient) && assignment.processor.is_some(),
+        ),
+        (Offer::Recommend, has(Duty::Recommend)),
+        (Offer::Analyze, has(Duty::Analyze)),
+        (Offer::FindingRecord, has(Duty::Custody)),
+        (Offer::DefenseAudit, has(Duty::Custody)),
+        (
+            Offer::SecondReview,
+            has(Duty::Orient) || has(Duty::Recommend),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(offer, allowed)| allowed.then_some(offer))
+    .collect()
+}
+
+/// Binds two reads by the revision of the grant and the covered rule, and only
+/// if exactly one assignment fits. The revision in a finding is that of the
+/// terms and not the one to expect.
+fn covered(view: &AssistantDefenseView, row: &AssignedIncident) -> Option<Covered> {
+    let mut hits = view.assignments.iter().filter(|assignment| {
+        assignment
+            .grant
+            .as_ref()
+            .is_some_and(|grant| grant.revision.get() == row.grant_revision)
+            && harw_ops::dod_assignment::covered_rules(
+                &assignment.scope.rules,
+                &assignment.scope.classes,
+            )
+            .is_some_and(|rules| rules.contains(&row.rule))
+    });
+    match (hits.next(), hits.next()) {
+        (Some(assignment), None) => Some(Covered {
+            id: assignment.id.clone(),
+            revision: assignment.revision,
+            processor: assignment.processor.clone(),
+            offers: offers(assignment),
+        }),
+        _ => None,
+    }
+}
+
+impl Finding {
+    fn new(handle: String, view: &AssistantDefenseView, row: &AssignedIncident) -> Self {
+        Self {
+            handle,
+            rule: row.rule.clone(),
+            terms: covered(view, row),
+            finding_id: row.finding_id.clone(),
+            sentinel: row.sentinel.clone(),
+            sequence: row.sequence,
+            record_digest: row.record_digest.clone(),
+        }
+    }
+
+    fn offers(&self) -> &[Offer] {
+        self.terms
+            .as_ref()
+            .map_or(&[], |terms| terms.offers.as_slice())
+    }
+
+    fn processor(&self) -> Option<&Processor> {
+        self.terms
+            .as_ref()
+            .and_then(|terms| terms.processor.as_ref())
+    }
+}
+
+impl Board {
+    fn finding(&self, handle: &str) -> Option<&Finding> {
+        self.findings.iter().find(|row| row.handle == handle)
+    }
+
+    fn reviewer(&self, handle: &str) -> Option<&Reviewer> {
+        self.reviewers
+            .as_ref()?
+            .iter()
+            .find(|row| row.handle == handle)
+    }
+
+    /// None if this work was not offered for the finding.
+    fn work(&self, finding: &Finding, task: &Task) -> Option<AssistantDefenseWork> {
+        let terms = finding
+            .terms
+            .as_ref()
+            .filter(|terms| terms.offers.contains(&task.offer()))?;
+        let kind = match task {
+            Task::Assess {} => Kind::Assess {},
+            Task::Recommend {} => Kind::Recommend {},
+            Task::Analyze {} => Kind::Analyze {},
+            Task::Collect { evidence } => Kind::Collect {
+                evidence: *evidence,
+            },
+            Task::SecondReview {
+                reviewer,
+                max_tokens,
+                wall_secs,
+            } => Kind::SecondReview {
+                reviewer: self.reviewer(reviewer)?.instance.clone(),
+                max_tokens: *max_tokens,
+                wall_secs: *wall_secs,
+            },
+        };
+        let work = AssistantDefenseWork {
+            id: terms.id.clone(),
+            expected: terms.revision,
+            finding_id: finding.finding_id.clone(),
+            sentinel: finding.sentinel.clone(),
+            sequence: finding.sequence,
+            record_digest: finding.record_digest.clone(),
+            kind,
+        };
+        work.valid().then_some(work)
+    }
+
+    /// Handles and rules only. No id and no revision reaches the browser.
+    fn show(&self, writable: bool) -> Value {
+        let findings: Vec<_> = self
+            .findings
+            .iter()
+            .map(|row| {
+                json!({
+                    "finding":row.handle, "rule":row.rule, "work":row.offers(),
+                    "processor":row.processor().map(show_processor),
+                })
+            })
+            .collect();
+        let reviewers = self.reviewers.as_ref().map(|rows| {
+            rows.iter()
+                .map(|row| json!({"reviewer":row.handle, "name":row.name}))
+                .collect::<Vec<_>>()
+        });
+        json!({
+            "status":"findings", "writable":writable, "valid_ms":millis(self.until),
+            "findings":findings, "reviewers":reviewers,
+        })
+    }
+}
+
+impl Order {
+    /// Exactly the previewed values, together with the work kept for its state.
+    fn start(self) -> (Call, Asked) {
+        let asked = Asked {
+            work: self.work.clone(),
+            grant: self.grant,
+            share: self.share,
+        };
+        let action = Call::Start {
+            work: self.work,
+            review: self.review,
+            review_until: self.review_until,
+        };
+        (action, asked)
+    }
+}
+
+/// Reads the assignments and the live findings again.
+async fn findings(session: &mut Session, home: &Path) -> Result<Value> {
+    session.defense.visit = None;
+    session.defense.board = None;
+    session.defense.asked = None;
+    let (reply, start) = match exchange(session, home, None, Call::Inspect {}, None).await? {
+        Answer::Reply(reply, start) => (*reply, start),
+        Answer::Status(status) => return Ok(status),
+    };
+    session.defense.refused = Refusal::No;
+    let until = deadline(session, &reply, reply.expires_at, start)?;
+    let Outcome::View { view } = reply.result else {
+        return Err(Failure::Changed);
+    };
+    let Some((mut rows, ends)) = live(session, &view).await? else {
+        return Ok(json!({"status":"findings_unavailable"}));
+    };
+    if !reply.writable {
+        for terms in rows.iter_mut().filter_map(|row| row.terms.as_mut()) {
+            terms.offers.clear();
+        }
+    }
+    let second = rows
+        .iter()
+        .any(|row| row.offers().contains(&Offer::SecondReview));
+    let board = Board {
+        grant: reply.grant_revision,
+        share: reply.sharing_revision,
+        until: until.min(ends),
+        findings: rows,
+        reviewers: if second {
+            reviewers(session, home).await?
+        } else {
+            None
+        },
+    };
+    let data = board.show(reply.writable);
+    session.defense.board = Some(board);
+    Ok(data)
+}
+
+/// The current findings of this assistant and when the first of them ends.
+/// None if the host did not release or confirm them, which is not "none".
+async fn live(
+    session: &mut Session,
+    view: &AssistantDefenseView,
+) -> Result<Option<(Vec<Finding>, Instant)>> {
+    // Dropping the reader would retire the rows before they are matched.
+    let Ok(reader) = session.client.open_dod_reader() else {
+        return Ok(None);
+    };
+    let start = Instant::now();
+    let snapshot = match reader.read_assignments().await {
+        Ok(snapshot) => snapshot,
+        Err(DodError::PeerRevoked) => return Err(Failure::Denied),
+        Err(_) => return Ok(None),
+    };
+    if !snapshot.assignments_supported {
+        return Ok(None);
+    }
+    // A grant change on the assistant channel invalidates the selection.
+    session.refresh_permissions().await?;
+    let label = session.selection.presentation().ok_or(Failure::Changed)?;
+    let checked = Timestamp::from_second(snapshot.as_of_unix).map_err(|_| Failure::Changed)?;
+    let mut until = start + LEASE;
+    let mut rows = Vec::new();
+    for row in snapshot.current_assignments() {
+        if row.assistant_instance != label.instance.key.instance_id.as_str()
+            || row.assistant_name != label.display_name
+            || row.coordinator_epoch != label.instance.coordinator.epoch.get()
+        {
+            continue;
+        }
+        let expires = Timestamp::from_second(row.expires_unix).map_err(|_| Failure::Changed)?;
+        // It ended on the way here.
+        let Ok(end) = grant_deadline(start, checked, expires) else {
+            continue;
+        };
+        until = until.min(end);
+        rows.push(Finding::new(token()?, view, row));
+    }
+    Ok(Some((rows, until)))
+}
+
+/// The other assistants of the same owner. None if they could not be read. The
+/// list for selecting an assistant stays as it is.
+async fn reviewers(session: &mut Session, home: &Path) -> Result<Option<Vec<Reviewer>>> {
+    let Some(mut roster) = Roster::start() else {
+        return Ok(None);
+    };
+    let snapshots = loop {
+        session.verify(home).await?;
+        let Ok(page) = session.client.discover(roster.request()).await else {
+            return Ok(None);
+        };
+        session.verify(home).await?;
+        match roster.accept(page) {
+            Ok(Some(rows)) => break rows,
+            Ok(None) => {}
+            Err(_) => return Ok(None),
+        }
+    };
+    let own = &session
+        .selection
+        .presentation()
+        .ok_or(Failure::Changed)?
+        .instance
+        .key;
+    let mut rows = Vec::new();
+    for row in snapshots {
+        let key = row.instance.key;
+        if key.instance_id != own.instance_id && key.scope == own.scope {
+            rows.push(Reviewer {
+                handle: token()?,
+                instance: key.instance_id,
+                name: row.display_name,
+            });
+        }
+    }
+    Ok(Some(rows))
+}
+
+/// The host preview of exactly one kind of work on one finding.
+async fn ask(session: &mut Session, home: &Path, finding: &str, task: &Task) -> Result<Value> {
+    session.defense.asked = None;
+    let grant = grant_revision(session)?;
+    let Some(board) = session
+        .defense
+        .board
+        .take()
+        .filter(|board| board.grant == grant && board.until > Instant::now())
+    else {
+        return Ok(changed());
+    };
+    let row = board.finding(finding).ok_or(Failure::Invalid)?;
+    let work = board.work(row, task).ok_or(Failure::Invalid)?;
+    let action = Call::Ask { work: work.clone() };
+    let (reply, start) = match exchange(session, home, Some(board.share), action, None).await? {
+        Answer::Reply(reply, start) => (*reply, start),
+        Answer::Status(status) => return Ok(status),
+    };
+    let (review, review_until) = match &reply.result {
+        Outcome::Review {
+            review,
+            review_until,
+        } => (review.clone(), *review_until),
+        result => {
+            // The same work is already open. Nothing new was stored.
+            if matches!(result, Outcome::Work { .. }) {
+                session.defense.asked = Some(Asked {
+                    work,
+                    grant,
+                    share: board.share,
+                });
+            }
+            return outcome(result);
+        }
+    };
+    let until = deadline(session, &reply, reply.expires_at.min(review_until), start)?;
+    let digest = work_proof(session, grant, board.share, finding, task)?;
+    let handle = token()?;
+    let label = session.selection.presentation().ok_or(Failure::Changed)?;
+    session
+        .binding
+        .reviews(
+            home,
+            vec![pairing::Review {
+                id: handle.clone(),
+                summary: format!(
+                    "UIA {} · {} · Prüfsumme {}",
+                    label.instance.key.instance_id.as_str(),
+                    task.summary(),
+                    digest.to_hex()
+                ),
+            }],
+        )
+        .map_err(|_| Failure::Review)?;
+    let reviewer = match task {
+        Task::SecondReview { reviewer, .. } => board.reviewer(reviewer).map(|row| &row.name),
+        Task::Assess {} | Task::Recommend {} | Task::Analyze {} | Task::Collect { .. } => None,
+    };
+    let data = json!({
+        "status":"work_review", "review":handle, "device":true,
+        "finding":finding, "rule":row.rule, "work":task,
+        "processor":row.processor().map(show_processor), "reviewer":reviewer,
+        "fingerprint":digest.to_hex().to_string(), "valid_ms":millis(until),
+    });
+    session.defense.order = Some(Order {
+        handle,
+        digest,
+        work,
+        review,
+        review_until,
+        until,
+        grant,
+        share: board.share,
+    });
+    session.defense.board = Some(board);
+    Ok(data)
+}
+
+/// Sends the previewed work once. Afterwards only its state can be asked for.
+async fn start_work(
+    session: &mut Session,
+    home: &Path,
+    access: &BrowserAccess,
+    order: Order,
+    review: &str,
+    (finding, task): (&str, &Task),
+) -> Result<Value> {
+    session.defense.board = None;
+    let grant = grant_revision(session)?;
+    if order.handle != review
+        || order.grant != grant
+        || order.digest != work_proof(session, grant, order.share, finding, task)?
+    {
+        return Err(Failure::Review);
+    }
+    if order.until <= Instant::now() {
+        return Err(Failure::Page);
+    }
+    session
+        .binding
+        .authorize(home, review, access.code.as_deref().ok_or(Failure::Review)?)
+        .map_err(|_| Failure::Review)?;
+    let (share, until) = (order.share, order.until);
+    let (action, asked) = order.start();
+    session.defense.asked = Some(asked);
+    match exchange(session, home, Some(share), action, Some(until)).await? {
+        Answer::Reply(reply, _) => Ok(outcome(&reply.result).unwrap_or_else(|_| work_lost())),
+        // A failed write has no other answer than an uncertain one.
+        Answer::Status(_) => Ok(work_lost()),
+    }
+}
+
+/// Asks again and never starts. A review in the answer is dropped, because it
+/// would be for new work.
+async fn work_state(session: &mut Session, home: &Path) -> Result<Value> {
+    let grant = grant_revision(session)?;
+    let Some(asked) = session
+        .defense
+        .asked
+        .as_ref()
+        .filter(|asked| asked.grant == grant)
+    else {
+        return Ok(changed());
+    };
+    let share = asked.share;
+    let action = Call::Ask {
+        work: asked.work.clone(),
+    };
+    match exchange(session, home, Some(share), action, None).await? {
+        Answer::Reply(reply, _) => match &reply.result {
+            Outcome::Review { .. } => Ok(json!({"status":"work_not_open"})),
+            result => outcome(result),
+        },
+        Answer::Status(status) => Ok(status),
+    }
+}
+
+fn work_lost() -> Value {
+    json!({"status":"work_lost"})
+}
+
+/// Like [`proof`], for work on one shown finding.
+fn work_proof(
+    session: &Session,
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    finding: &str,
+    task: &Task,
+) -> Result<blake3::Hash> {
+    let bytes = serde_json::to_vec(&(
+        "web/defense-work/v1",
+        &session.binding,
+        &session.selected,
+        grant,
+        share,
+        finding,
+        task,
+    ))
+    .map_err(|_| Failure::Invalid)?;
+    Ok(blake3::hash(&Zeroizing::new(bytes)))
+}
+
 /// Binds the confirmation to this login, selection, grant, release and change.
 fn proof(
     session: &Session,
@@ -584,9 +1224,15 @@ fn outcome(result: &Outcome) -> Result<Value> {
         }
         Outcome::Conflict {} => json!({"status":"conflict"}),
         Outcome::Protected {} => json!({"status":"protected"}),
-        Outcome::View { .. } | Outcome::Review { .. } | Outcome::Work { .. } => {
-            return Err(Failure::Changed);
-        }
+        Outcome::Work { state } => json!({"status":"work", "state":state}),
+        // Answers to requests that this page never sends.
+        Outcome::View { .. }
+        | Outcome::Review { .. }
+        | Outcome::Checks { .. }
+        | Outcome::Learning { .. }
+        | Outcome::Proposed { .. }
+        | Outcome::Settled { .. }
+        | Outcome::Missing { .. } => return Err(Failure::Changed),
     })
 }
 
@@ -934,6 +1580,18 @@ mod tests {
         for other in [json!({"op":"open"}), json!({"op":"apply"}), Value::Null] {
             assert!(!needs_device(&other));
         }
+        let work = json!({"kind":"recommend"});
+        assert!(needs_device(
+            &json!({"op":"start", "review":"r", "finding":"f", "work":work})
+        ));
+        for other in [
+            json!({"op":"findings"}),
+            json!({"op":"ask", "finding":"f", "work":work}),
+            json!({"op":"state"}),
+            json!({"op":"start", "review":"r", "finding":"f", "work":{"kind":"isolate"}}),
+        ] {
+            assert!(!needs_device(&other), "{other}");
+        }
     }
 
     #[test]
@@ -943,10 +1601,195 @@ mod tests {
             json!({"op":"preview", "change":{"kind":"revoke", "assignment":"h", "id":"x"}}),
             json!({"op":"preview", "change":{"kind":"enforce", "assignment":"h"}}),
             json!({"op":"preview", "change":{"kind":"grant", "assignment":"h", "duties":["sign"]}}),
+            json!({"op":"findings", "finding":"f"}),
+            json!({"op":"state", "work":{"kind":"assess"}}),
+            json!({"op":"ask", "finding":"f", "work":{"kind":"isolate"}}),
+            json!({"op":"ask", "finding":"f", "work":{"kind":"assess", "id":"x"}}),
+            json!({"op":"ask", "finding":"f", "work":{"kind":"collect", "evidence":"journal"}}),
+            json!({"op":"start", "finding":"f", "work":{"kind":"assess"}}),
         ] {
             assert!(serde_json::from_value::<Operation>(operation).is_err());
         }
-        assert!(serde_json::from_value::<Operation>(json!({"op":"open"})).is_ok());
+        for operation in [
+            json!({"op":"open"}),
+            json!({"op":"findings"}),
+            json!({"op":"state"}),
+            json!({"op":"ask", "finding":"f", "work":{"kind":"collect", "evidence":"defense_audit"}}),
+        ] {
+            assert!(serde_json::from_value::<Operation>(operation).is_ok());
+        }
+    }
+
+    fn incident(rule: &str, grant: u64) -> AssignedIncident {
+        AssignedIncident {
+            finding_id: "00000000-0000-4000-8000-000000000001".into(),
+            record_digest: "ab".repeat(32),
+            rule: rule.into(),
+            assistant_instance: "one".into(),
+            assistant_name: "Sol".into(),
+            source: "source".into(),
+            coordinator_epoch: 1,
+            sentinel: "00000000-0000-4000-8000-000000000002".into(),
+            sequence: 5,
+            // The revision of the terms, not the one of the state.
+            assignment_revision: 3,
+            grant_revision: grant,
+            expires_unix: 1_900_000_000,
+            advice: harwness_sdk::AssignmentAdvice::MonitorOnly,
+            ticket: None,
+        }
+    }
+
+    fn board(
+        view: &AssistantDefenseView,
+        row: &AssignedIncident,
+    ) -> std::result::Result<Board, Box<dyn std::error::Error>> {
+        Ok(Board {
+            grant: NonZeroU64::MIN,
+            share: NonZeroU64::MIN,
+            until: Instant::now() + LEASE,
+            findings: vec![Finding::new("finding-handle".into(), view, row)],
+            reviewers: Some(vec![Reviewer {
+                handle: "reviewer-handle".into(),
+                instance: AssistantInstanceId::parse("peer-01").map_err(|_| "peer")?,
+                name: "Luna".into(),
+            }]),
+        })
+    }
+
+    #[test]
+    fn a_finding_is_bound_by_its_grant_and_shows_no_id() -> TestResult {
+        let shown = row(None, Timestamp::MAX, Some(vec![Duty::Recommend]));
+        let (_, mut view) = visit(shown.clone());
+        let known = board(&view, &incident("kept.rule", 1))?;
+        let finding = known.finding("finding-handle").ok_or("finding")?;
+        let work = known.work(finding, &Task::Recommend {}).ok_or("work")?;
+        assert_eq!(work.expected.get(), 9);
+        assert!(known.work(finding, &Task::Analyze {}).is_none());
+        let review = |reviewer: &str, max_tokens| Task::SecondReview {
+            reviewer: reviewer.into(),
+            max_tokens,
+            wall_secs: 300,
+        };
+        assert!(
+            known
+                .work(finding, &review("reviewer-handle", 16_000))
+                .is_some()
+        );
+        // Neither an id in place of the handle nor a limit beyond the bounds.
+        assert!(known.work(finding, &review("peer-01", 16_000)).is_none());
+        assert!(
+            known
+                .work(finding, &review("reviewer-handle", 100_001))
+                .is_none()
+        );
+        let data = known.show(true);
+        assert_eq!(
+            data["findings"][0]["work"],
+            json!(["recommend", "second_review"])
+        );
+        assert_eq!(
+            data["reviewers"],
+            json!([{"reviewer":"reviewer-handle", "name":"Luna"}])
+        );
+        let text = data.to_string();
+        for hidden in [
+            shown.id.as_str(),
+            &work.record_digest,
+            &work.finding_id,
+            &work.sentinel,
+            "peer-01",
+            "revision",
+        ] {
+            assert!(!text.contains(hidden), "{hidden}");
+        }
+
+        for other in [incident("kept.rule", 2), incident("other.rule", 1)] {
+            assert!(covered(&view, &other).is_none());
+        }
+        // Two possible assignments are as good as none.
+        view.assignments.push(shown);
+        let double = board(&view, &incident("kept.rule", 1))?;
+        assert_eq!(double.show(true)["findings"][0]["work"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn every_kind_of_work_needs_its_own_duty() {
+        for (duties, expected) in [
+            (None, Vec::new()),
+            (Some(vec![Duty::Notify, Duty::Recover]), Vec::new()),
+            (Some(vec![Duty::Analyze]), vec![Offer::Analyze]),
+            (
+                Some(vec![Duty::Custody]),
+                vec![Offer::FindingRecord, Offer::DefenseAudit],
+            ),
+            // Without a chosen model there is nobody who could assess.
+            (Some(vec![Duty::Orient]), vec![Offer::SecondReview]),
+        ] {
+            assert_eq!(offers(&row(None, Timestamp::MAX, duties)), expected);
+        }
+        let mut chosen = row(None, Timestamp::MAX, Some(vec![Duty::Orient]));
+        chosen.processor = Some(Processor {
+            route: "route".into(),
+            model: "model".into(),
+            destination: "place".into(),
+            revision: NonZeroU64::MIN,
+        });
+        assert_eq!(offers(&chosen), [Offer::Assess, Offer::SecondReview]);
+    }
+
+    #[test]
+    fn a_start_repeats_the_preview_and_leaving_the_page_forgets_the_work() -> TestResult {
+        let (_, view) = visit(row(None, Timestamp::MAX, Some(vec![Duty::Recommend])));
+        let known = board(&view, &incident("kept.rule", 1))?;
+        let work = known
+            .work(&known.findings[0], &Task::Recommend {})
+            .ok_or("work")?;
+        let review_until = Timestamp::from_second(7_060)?;
+        let order = || Order {
+            handle: "order-handle".into(),
+            digest: blake3::hash(b"order"),
+            work: work.clone(),
+            review: "cd".repeat(32),
+            review_until,
+            until: Instant::now() + LEASE,
+            grant: NonZeroU64::MIN,
+            share: NonZeroU64::MIN,
+        };
+        let (action, asked) = order().start();
+        assert!(
+            action
+                == Call::Start {
+                    work: work.clone(),
+                    review: "cd".repeat(32),
+                    review_until,
+                }
+        );
+        assert!(asked.work == work);
+        let mut state = State {
+            board: Some(known),
+            order: Some(order()),
+            asked: Some(asked),
+            ..State::default()
+        };
+        state.withdraw();
+        assert!(state.board.is_none() && state.order.is_none() && state.asked.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_unreadable_question_means_an_older_host() {
+        let protocol = SdkError::RemoteCall(RemoteCallErrorKind::Protocol);
+        assert!(unsupported(&protocol, true));
+        assert!(!unsupported(&protocol, false));
+        for kind in [
+            RemoteCallErrorKind::Transport,
+            RemoteCallErrorKind::AuthorityRevoked,
+            RemoteCallErrorKind::Busy,
+        ] {
+            assert!(!unsupported(&SdkError::RemoteCall(kind), true));
+        }
     }
 
     #[test]

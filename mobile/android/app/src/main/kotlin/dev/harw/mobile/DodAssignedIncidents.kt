@@ -24,25 +24,40 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import uniffi.harw_mobile_ffi.MobileDodAnalysis
 import uniffi.harw_mobile_ffi.MobileDodAnswer
+import uniffi.harw_mobile_ffi.MobileDodAssessmentQuestion
+import uniffi.harw_mobile_ffi.MobileDodAssessmentState
 import uniffi.harw_mobile_ffi.MobileDodAssignedIncident
+import uniffi.harw_mobile_ffi.MobileDodAssignedWork
 import uniffi.harw_mobile_ffi.MobileDodAssignmentAdvice
 import uniffi.harw_mobile_ffi.MobileDodAssignmentDetail
 import uniffi.harw_mobile_ffi.MobileDodCandidate
 import uniffi.harw_mobile_ffi.MobileDodCandidateOperation
 import uniffi.harw_mobile_ffi.MobileDodCandidateProgress
 import uniffi.harw_mobile_ffi.MobileDodCandidateState
+import uniffi.harw_mobile_ffi.MobileDodCheckState
+import uniffi.harw_mobile_ffi.MobileDodChecks
 import uniffi.harw_mobile_ffi.MobileDodConsequence
 import uniffi.harw_mobile_ffi.MobileDodContainmentPlan
 import uniffi.harw_mobile_ffi.MobileDodDefenseAction
 import uniffi.harw_mobile_ffi.MobileDodEvidence
 import uniffi.harw_mobile_ffi.MobileDodEvidenceSource
+import uniffi.harw_mobile_ffi.MobileDodHypothesisKind
+import uniffi.harw_mobile_ffi.MobileDodLeaning
+import uniffi.harw_mobile_ffi.MobileDodLink
+import uniffi.harw_mobile_ffi.MobileDodLinkEvent
+import uniffi.harw_mobile_ffi.MobileDodLinkKind
+import uniffi.harw_mobile_ffi.MobileDodLinks
 import uniffi.harw_mobile_ffi.MobileDodPlanStepState
 import uniffi.harw_mobile_ffi.MobileDodPreference
+import uniffi.harw_mobile_ffi.MobileDodPreserved
 import uniffi.harw_mobile_ffi.MobileDodPrior
 import uniffi.harw_mobile_ffi.MobileDodProtectedTarget
 import uniffi.harw_mobile_ffi.MobileDodProtectionKind
 import uniffi.harw_mobile_ffi.MobileDodProtectionState
+import uniffi.harw_mobile_ffi.MobileDodRecovery
+import uniffi.harw_mobile_ffi.MobileDodRecoveryPlan
 import uniffi.harw_mobile_ffi.MobileDodRequiredApproval
 import uniffi.harw_mobile_ffi.MobileDodReversibility
 import uniffi.harw_mobile_ffi.MobileDodReview
@@ -50,6 +65,7 @@ import uniffi.harw_mobile_ffi.MobileDodReviewOutcome
 import uniffi.harw_mobile_ffi.MobileDodReviewReading
 import uniffi.harw_mobile_ffi.MobileDodSnapshot
 import uniffi.harw_mobile_ffi.MobileDodStepBlock
+import uniffi.harw_mobile_ffi.MobileDodStoredAssessment
 import uniffi.harw_mobile_ffi.MobileDodTargetClass
 import uniffi.harw_mobile_ffi.MobileDodTicket
 import uniffi.harw_mobile_ffi.MobileDodUncertainty
@@ -111,6 +127,7 @@ internal fun DodAssignedIncident(
     row: MobileDodAssignedIncident,
     requestedAt: Long,
     onOpen: ((MobileDodAssignedIncident) -> Unit)?,
+    onAsk: ((MobileDodAssignedIncident) -> Unit)? = null,
 ) {
     val dispatch = snapshot.inbox ?: return
     val asOf = maxOf(snapshot.asOfUnix, dispatch.asOfUnix)
@@ -139,6 +156,9 @@ internal fun DodAssignedIncident(
             currentSample(asOf, sample, requestedAt, plannedEnd = expires)
         ) {
             OutlinedButton(onClick = { onOpen(row) }) { Text(stringResource(R.string.dod_assigned_open)) }
+        }
+        if (onAsk != null) {
+            OutlinedButton(onClick = { onAsk(row) }) { Text(stringResource(R.string.uia_defense_work_open)) }
         }
         Text(stringResource(R.string.dod_assigned_rights), style = MaterialTheme.typography.bodySmall)
         DodTechnicalDetails("assignment:" + row.sentinel + ":" + row.sequence) {
@@ -189,6 +209,7 @@ private fun DodAssessment(detail: MobileDodAssignmentDetail?, nowUnix: Long) {
         MobileDodPrior.NotComparable -> DodFactRow(past, stringResource(R.string.dod_case_prior_not_comparable))
         is MobileDodPrior.Compared -> DodPastDecisions(past, prior, nowUnix)
     }
+    DodStoredWork(detail.work, detail.answersWithheld, nowUnix)
 }
 
 @Composable
@@ -398,6 +419,261 @@ private fun DodPastDecisions(label: String, prior: MobileDodPrior.Compared, nowU
             prior.preferences.map { stringResource(it.label()) }.joinToString(", "),
         )
     }
+}
+
+/** What the assistant has stored. Not released, unreadable and empty differ in every part, and nothing here is a verdict. */
+@Composable
+private fun DodStoredWork(work: MobileDodAssignedWork?, withheld: Boolean, nowUnix: Long) {
+    Text(
+        stringResource(R.string.uia_defense_work_stored), Modifier.semantics { heading() },
+        style = MaterialTheme.typography.titleSmall,
+    )
+    if (work == null) {
+        Text(stringResource(R.string.uia_defense_work_unknown))
+        return
+    }
+    val notGranted = stringResource(R.string.dod_case_rec_not_granted)
+    val unreadable = stringResource(R.string.dod_case_rec_unreadable)
+    val none = stringResource(R.string.dod_case_rec_none)
+
+    val assessed = stringResource(R.string.uia_defense_work_assessment)
+    when (val state = work.assessment) {
+        MobileDodAssessmentState.NotGranted -> DodFactRow(assessed, notGranted)
+        MobileDodAssessmentState.Unreadable -> DodFactRow(assessed, unreadable)
+        MobileDodAssessmentState.NoneStored -> DodFactRow(assessed, none)
+        is MobileDodAssessmentState.Stored -> DodModelAssessment(assessed, state.assessment, withheld, nowUnix)
+    }
+
+    val linked = stringResource(R.string.uia_defense_work_links)
+    when (val state = work.links) {
+        MobileDodLinks.NotGranted -> DodFactRow(linked, notGranted)
+        MobileDodLinks.Unreadable -> DodFactRow(linked, unreadable)
+        MobileDodLinks.NoneObserved -> DodFactRow(linked, stringResource(R.string.uia_defense_work_links_none))
+        is MobileDodLinks.Linked -> DodWorkRows(linked, state.rows.map { dodLinkText(it, nowUnix) }, state.omitted)
+    }
+
+    val checked = stringResource(R.string.uia_defense_work_checks)
+    when (val state = work.checks) {
+        MobileDodChecks.NotGranted -> DodFactRow(checked, notGranted)
+        MobileDodChecks.Unreadable -> DodFactRow(checked, unreadable)
+        MobileDodChecks.NoneStored -> DodFactRow(checked, none)
+        is MobileDodChecks.Stored -> DodWorkRows(
+            checked,
+            state.rows.map { row ->
+                listOfNotNull(
+                    stringResource(row.state.label()),
+                    stringResource(R.string.uia_defense_work_check_started, dodWhenText(row.startedUnix, nowUnix)),
+                    stringResource(R.string.uia_defense_work_check_observed, dodObservedText(row.observedUnix, nowUnix)),
+                    if (row.recordingProposed) stringResource(R.string.uia_defense_work_check_recording) else null,
+                ).joinToString(" · ")
+            },
+            state.omitted,
+        )
+    }
+
+    val preserved = stringResource(R.string.uia_defense_work_evidence)
+    when (val state = work.evidence) {
+        MobileDodPreserved.NotGranted -> DodFactRow(preserved, notGranted)
+        MobileDodPreserved.Unreadable -> DodFactRow(preserved, unreadable)
+        MobileDodPreserved.NoneStored -> DodFactRow(preserved, none)
+        is MobileDodPreserved.Stored -> DodWorkRows(
+            preserved,
+            state.rows.map { row ->
+                listOfNotNull(
+                    dodObservedText(row.observedUnix, nowUnix),
+                    if (row.incomplete) stringResource(R.string.dod_case_mark_incomplete) else null,
+                ).joinToString(" · ")
+            },
+            state.omitted,
+        )
+    }
+
+    val analyzed = stringResource(R.string.uia_defense_work_analysis)
+    when (val state = work.analysis) {
+        MobileDodAnalysis.NotGranted -> DodFactRow(analyzed, notGranted)
+        MobileDodAnalysis.Unreadable -> DodFactRow(analyzed, unreadable)
+        MobileDodAnalysis.NoneStored -> DodFactRow(analyzed, none)
+        MobileDodAnalysis.Reserved ->
+            DodFactRow(analyzed, stringResource(R.string.uia_defense_work_analysis_reserved))
+        MobileDodAnalysis.Submitted ->
+            DodFactRow(analyzed, stringResource(R.string.uia_defense_work_analysis_submitted))
+        is MobileDodAnalysis.Finished -> DodFactRow(
+            analyzed,
+            stringResource(
+                when (state.succeeded) {
+                    true -> R.string.uia_defense_work_analysis_report
+                    false -> R.string.uia_defense_work_analysis_failed
+                    null -> R.string.uia_defense_work_analysis_unknown
+                },
+            ),
+            note = state.reference?.let { row ->
+                listOfNotNull(
+                    dodObservedText(row.observedUnix, nowUnix),
+                    if (row.incomplete) stringResource(R.string.dod_case_mark_incomplete) else null,
+                ).joinToString(" · ")
+            },
+        )
+    }
+
+    val planned = stringResource(R.string.uia_defense_work_recovery)
+    when (val state = work.recovery) {
+        MobileDodRecovery.NotGranted -> DodFactRow(planned, notGranted)
+        MobileDodRecovery.Unreadable -> DodFactRow(planned, unreadable)
+        MobileDodRecovery.NoPlan -> DodFactRow(planned, stringResource(R.string.uia_defense_work_recovery_none))
+        is MobileDodRecovery.Planned ->
+            DodRecoveryPlan(planned, R.string.uia_defense_work_recovery_planned, state.plan)
+        is MobileDodRecovery.Recovered ->
+            DodRecoveryPlan(planned, R.string.uia_defense_work_recovery_recovered, state.plan)
+        is MobileDodRecovery.Reopened ->
+            DodRecoveryPlan(planned, R.string.uia_defense_work_recovery_reopened, state.plan)
+    }
+}
+
+/** The unconfirmed answer of one model. */
+@Composable
+private fun DodModelAssessment(label: String, stored: MobileDodStoredAssessment, withheld: Boolean, nowUnix: Long) {
+    DodFactRow(
+        label, stringResource(stored.leaning.label()),
+        note = listOfNotNull(
+            stringResource(
+                R.string.uia_defense_work_opinion, dodVisibleText(stored.model), dodWhenText(stored.createdUnix, nowUnix),
+            ),
+            if (stored.stale) stringResource(R.string.uia_defense_work_opinion_stale) else null,
+        ).joinToString("\n"),
+    )
+    stored.hypotheses.forEach { row ->
+        DodFactRow(
+            stringResource(row.kind.label()),
+            stringResource(
+                R.string.uia_defense_work_hypothesis,
+                dodSourcesText(row.supporting, withheld), dodSourcesText(row.contradicting, withheld),
+            ),
+        )
+    }
+    DodFactRow(
+        stringResource(R.string.uia_defense_work_counterevidence), dodSourcesText(stored.counterevidence, withheld),
+        note = if (withheld) stringResource(R.string.dod_case_answers_withheld) else null,
+    )
+    if (stored.uncertainty.isNotEmpty()) {
+        DodFactRow(
+            stringResource(R.string.dod_case_uncertain),
+            stored.uncertainty.map { stringResource(it.label()) }.joinToString(", "),
+        )
+    }
+    if (stored.questions.isNotEmpty()) {
+        DodFactRow(
+            stringResource(R.string.uia_defense_work_questions),
+            stored.questions.map { stringResource(it.label()) }.joinToString("\n"),
+        )
+    }
+}
+
+/** With withheld answers an empty list is unknown. */
+@Composable
+private fun dodSourcesText(sources: List<MobileDodEvidenceSource>, withheld: Boolean): String = when {
+    sources.isNotEmpty() -> sources.map { stringResource(it.label()) }.joinToString(", ")
+    withheld -> dodValue(null)
+    else -> stringResource(R.string.dod_case_evidence_none)
+}
+
+@Composable
+private fun dodObservedText(unix: Long?, nowUnix: Long): String =
+    if (unix == null) stringResource(R.string.dod_case_time_unknown) else dodWhenText(unix, nowUnix)
+
+@Composable
+private fun dodLinkText(link: MobileDodLink, nowUnix: Long): String = listOfNotNull(
+    stringResource(link.kind.label(), dodVisibleText(link.reference)),
+    stringResource(link.event.label()),
+    dodWhenText(link.observedUnix, nowUnix),
+    if (link.certain) null else stringResource(R.string.uia_defense_work_link_uncertain),
+    if (link.incomplete) stringResource(R.string.uia_defense_work_link_incomplete) else null,
+    if (link.current) null else stringResource(R.string.uia_defense_work_link_earlier),
+).joinToString(" · ")
+
+@Composable
+private fun DodWorkRows(label: String, rows: List<String>, omitted: UInt) {
+    val more = if (omitted > 0u) stringResource(R.string.dod_case_prior_more, omitted.toString()) else null
+    DodFactRow(label, (rows + listOfNotNull(more)).joinToString("\n"))
+}
+
+/** Only the stored state of the plan. It approves no step. */
+@Composable
+private fun DodRecoveryPlan(label: String, @StringRes state: Int, plan: MobileDodRecoveryPlan) {
+    DodFactRow(
+        label,
+        listOfNotNull(
+            stringResource(state),
+            stringResource(R.string.uia_defense_work_recovery_steps, plan.done.toString(), plan.steps.toString()),
+            if (plan.blockers > 0u) {
+                stringResource(R.string.uia_defense_work_recovery_blockers, plan.blockers.toString())
+            } else null,
+        ).joinToString(" · "),
+        note = stringResource(R.string.uia_defense_work_recovery_note),
+    )
+}
+
+private fun MobileDodLeaning.label(): Int = when (this) {
+    MobileDodLeaning.LIKELY_HARMFUL -> R.string.uia_defense_work_leaning_harmful
+    MobileDodLeaning.LIKELY_LEGITIMATE -> R.string.uia_defense_work_leaning_legitimate
+    MobileDodLeaning.INCONCLUSIVE -> R.string.uia_defense_work_leaning_open
+}
+
+private fun MobileDodHypothesisKind.label(): Int = when (this) {
+    MobileDodHypothesisKind.HARMFUL_ACTIVITY -> R.string.uia_defense_work_why_harmful
+    MobileDodHypothesisKind.LEGITIMATE_ACTIVITY -> R.string.uia_defense_work_why_legitimate
+    MobileDodHypothesisKind.INCOMPLETE_OBSERVATION -> R.string.uia_defense_work_why_incomplete
+}
+
+private fun MobileDodAssessmentQuestion.label(): Int = when (this) {
+    MobileDodAssessmentQuestion.ACTIVITY_EXPECTED -> R.string.uia_defense_work_ask_expected
+    MobileDodAssessmentQuestion.RECENT_CHANGE_APPROVED -> R.string.uia_defense_work_ask_change
+    MobileDodAssessmentQuestion.TARGET_OWNER_KNOWN -> R.string.uia_defense_work_ask_target
+    MobileDodAssessmentQuestion.SENSOR_COVERAGE_RESTORED -> R.string.uia_defense_work_ask_sensors
+    MobileDodAssessmentQuestion.RECEIPT_RECONCILED -> R.string.uia_defense_work_ask_receipt
+    MobileDodAssessmentQuestion.SIMILAR_FINDINGS_ELSEWHERE -> R.string.uia_defense_work_ask_similar
+}
+
+/** Each text takes the short alias. */
+private fun MobileDodLinkKind.label(): Int = when (this) {
+    MobileDodLinkKind.SESSION -> R.string.uia_defense_work_link_chat
+    MobileDodLinkKind.TERMINAL -> R.string.uia_defense_work_link_terminal
+    MobileDodLinkKind.WORK -> R.string.uia_defense_work_link_task
+}
+
+private fun MobileDodLinkEvent.label(): Int = when (this) {
+    MobileDodLinkEvent.DEVICE_ADMITTED -> R.string.uia_defense_work_event_device_admitted
+    MobileDodLinkEvent.DEVICE_REFUSED -> R.string.uia_defense_work_event_device_refused
+    MobileDodLinkEvent.DEVICE_REVOKED, MobileDodLinkEvent.DEVICE_POLICY_INVALIDATED ->
+        R.string.uia_defense_work_event_device_revoked
+    MobileDodLinkEvent.TERMINAL_OPENED, MobileDodLinkEvent.TERMINAL_OPEN_REPLAYED ->
+        R.string.uia_defense_work_event_terminal_opened
+    MobileDodLinkEvent.TERMINAL_ATTACHED -> R.string.uia_defense_work_event_terminal_attached
+    MobileDodLinkEvent.TERMINAL_DETACHED, MobileDodLinkEvent.TERMINAL_CHANNEL_ENDED ->
+        R.string.uia_defense_work_event_terminal_detached
+    MobileDodLinkEvent.TERMINAL_CLOSE_ACCEPTED -> R.string.uia_defense_work_event_terminal_closing
+    MobileDodLinkEvent.TERMINAL_EXITED -> R.string.uia_defense_work_event_terminal_exited
+    MobileDodLinkEvent.TERMINAL_REVOKED -> R.string.uia_defense_work_event_terminal_revoked
+    MobileDodLinkEvent.TERMINAL_LOST -> R.string.uia_defense_work_event_terminal_lost
+    MobileDodLinkEvent.TERMINAL_CONTROL_REFUSED -> R.string.uia_defense_work_event_terminal_refused
+    MobileDodLinkEvent.COMMAND_ADMITTED -> R.string.uia_defense_work_event_command_admitted
+    MobileDodLinkEvent.COMMAND_REFUSED, MobileDodLinkEvent.COMMAND_UNAVAILABLE ->
+        R.string.uia_defense_work_event_command_refused
+    MobileDodLinkEvent.COMMAND_RECEIPT_ONLY -> R.string.uia_defense_work_event_command_receipt
+    MobileDodLinkEvent.TOOL_ADMITTED -> R.string.uia_defense_work_event_tool_admitted
+    MobileDodLinkEvent.TOOL_REFUSED -> R.string.uia_defense_work_event_tool_refused
+    MobileDodLinkEvent.TOOL_RESULT_WITHHELD -> R.string.uia_defense_work_event_tool_withheld
+    MobileDodLinkEvent.SANDBOX_REFUSED -> R.string.uia_defense_work_event_sandbox_refused
+}
+
+private fun MobileDodCheckState.label(): Int = when (this) {
+    MobileDodCheckState.RUNNING -> R.string.uia_defense_work_check_running
+    MobileDodCheckState.COMPLETE -> R.string.uia_defense_work_check_complete
+    MobileDodCheckState.PARTIAL -> R.string.uia_defense_work_check_partial
+    MobileDodCheckState.NOT_ALLOWED -> R.string.uia_defense_work_check_not_allowed
+    MobileDodCheckState.BUDGET_USED -> R.string.uia_defense_work_check_budget
+    MobileDodCheckState.PERMISSION_BUSY -> R.string.uia_defense_work_check_busy
+    MobileDodCheckState.WITHDRAWN -> R.string.uia_defense_work_check_withdrawn
+    MobileDodCheckState.OUTCOME_UNKNOWN -> R.string.uia_defense_work_check_unknown
 }
 
 private fun MobileDodDefenseAction.label(): Int = when (this) {

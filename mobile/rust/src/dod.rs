@@ -810,6 +810,10 @@ pub struct MobileDodAssignmentDetail {
     /// Second opinions, oldest first. They change nothing.
     #[uniffi(default = [])]
     pub reviews: Vec<MobileDodReview>,
+    /// What the assistant has stored about the incident. None on an older
+    /// server, which is unknown and not nothing.
+    #[uniffi(default = None)]
+    pub work: Option<MobileDodAssignedWork>,
 }
 
 /// An unreadable record is not an empty one.
@@ -1076,6 +1080,243 @@ pub enum MobileDodReviewReading {
     Unresolved,
 }
 
+/// What the assistant has stored about one incident. Each part follows its own
+/// duty. None of them is a verdict or starts anything.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodAssignedWork {
+    pub assessment: MobileDodAssessmentState,
+    pub links: MobileDodLinks,
+    pub checks: MobileDodChecks,
+    pub evidence: MobileDodPreserved,
+    pub analysis: MobileDodAnalysis,
+    pub recovery: MobileDodRecovery,
+}
+
+/// An unreadable assessment is not a missing one.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodAssessmentState {
+    NotGranted,
+    Unreadable,
+    NoneStored,
+    Stored {
+        assessment: MobileDodStoredAssessment,
+    },
+}
+
+/// The latest answer of the chosen model. It stays unconfirmed.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodStoredAssessment {
+    pub leaning: MobileDodLeaning,
+    pub hypotheses: Vec<MobileDodHypothesis>,
+    pub counterevidence: Vec<MobileDodEvidenceSource>,
+    pub uncertainty: Vec<MobileDodUncertainty>,
+    pub questions: Vec<MobileDodAssessmentQuestion>,
+    pub model: String,
+    pub created_unix: i64,
+    /// The facts of the incident have moved on.
+    pub stale: bool,
+}
+
+/// One possible explanation with the kinds of evidence behind it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodHypothesis {
+    pub kind: MobileDodHypothesisKind,
+    pub supporting: Vec<MobileDodEvidenceSource>,
+    pub contradicting: Vec<MobileDodEvidenceSource>,
+}
+
+/// What this device did on the gateway around the finding.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodLinks {
+    NotGranted,
+    Unreadable,
+    /// No entry. Whether there was anything to observe is unknown.
+    NoneObserved,
+    Linked {
+        /// Newest first.
+        rows: Vec<MobileDodLink>,
+        omitted: u32,
+    },
+}
+
+/// One linked activity without its title or content.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodLink {
+    pub kind: MobileDodLinkKind,
+    /// Short alias, not a locator.
+    pub reference: String,
+    pub event: MobileDodLinkEvent,
+    pub observed_unix: i64,
+    /// False leaves the connection to the finding open.
+    pub certain: bool,
+    /// Earlier observations were lost.
+    pub incomplete: bool,
+    /// False for an alias of an earlier start, which names nothing any more.
+    pub current: bool,
+}
+
+/// Results of the read-only checks.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodChecks {
+    NotGranted,
+    Unreadable,
+    NoneStored,
+    Stored {
+        /// Newest first.
+        rows: Vec<MobileDodCheck>,
+        omitted: u32,
+    },
+}
+
+/// One check without what it read.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodCheck {
+    pub state: MobileDodCheckState,
+    pub started_unix: i64,
+    /// None is an unknown time.
+    pub observed_unix: Option<i64>,
+    /// The assistant proposes one recording. It needs its own approval.
+    pub recording_proposed: bool,
+}
+
+/// Preserved evidence without its content or digest.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodWorkEvidence {
+    /// None is an unknown time.
+    pub observed_unix: Option<i64>,
+    pub incomplete: bool,
+}
+
+/// Snapshots in the sealed evidence store.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodPreserved {
+    NotGranted,
+    Unreadable,
+    NoneStored,
+    Stored {
+        /// Newest first.
+        rows: Vec<MobileDodWorkEvidence>,
+        omitted: u32,
+    },
+}
+
+/// How far the isolated analysis is.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodAnalysis {
+    NotGranted,
+    Unreadable,
+    NoneStored,
+    Reserved,
+    Submitted,
+    Finished {
+        /// Whether a checked report exists. None is unknown.
+        succeeded: Option<bool>,
+        reference: Option<MobileDodWorkEvidence>,
+    },
+}
+
+/// Size and progress of the recovery plan without its steps.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodRecoveryPlan {
+    pub revision: u64,
+    pub steps: u32,
+    pub done: u32,
+    pub blockers: u32,
+}
+
+/// The stored recovery plan. It approves no step.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodRecovery {
+    NotGranted,
+    Unreadable,
+    NoPlan,
+    Planned {
+        plan: MobileDodRecoveryPlan,
+    },
+    Recovered {
+        plan: MobileDodRecoveryPlan,
+    },
+    /// Something changed after the last verification.
+    Reopened {
+        plan: MobileDodRecoveryPlan,
+    },
+}
+
+/// How the model leans. Unconfirmed and never a verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodLeaning {
+    LikelyHarmful,
+    LikelyLegitimate,
+    Inconclusive,
+}
+
+/// A possible explanation, never a confirmed one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodHypothesisKind {
+    HarmfulActivity,
+    LegitimateActivity,
+    IncompleteObservation,
+}
+
+/// A fixed question for the owner. It is shown and not answered here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodAssessmentQuestion {
+    ActivityExpected,
+    RecentChangeApproved,
+    TargetOwnerKnown,
+    SensorCoverageRestored,
+    ReceiptReconciled,
+    SimilarFindingsElsewhere,
+}
+
+/// What a linked activity belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodLinkKind {
+    Session,
+    Terminal,
+    Work,
+}
+
+/// What the gateway noted. Admitted is accepted, not carried out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodLinkEvent {
+    DeviceAdmitted,
+    DeviceRefused,
+    DeviceRevoked,
+    DevicePolicyInvalidated,
+    TerminalOpened,
+    TerminalOpenReplayed,
+    TerminalAttached,
+    TerminalDetached,
+    TerminalCloseAccepted,
+    TerminalExited,
+    TerminalRevoked,
+    TerminalLost,
+    TerminalControlRefused,
+    TerminalChannelEnded,
+    CommandAdmitted,
+    CommandRefused,
+    CommandReceiptOnly,
+    CommandUnavailable,
+    ToolAdmitted,
+    ToolRefused,
+    ToolResultWithheld,
+    SandboxRefused,
+}
+
+/// How far a read-only check came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodCheckState {
+    Running,
+    Complete,
+    Partial,
+    NotAllowed,
+    BudgetUsed,
+    PermissionBusy,
+    Withdrawn,
+    OutcomeUnknown,
+}
+
 /// Every protection in wire order.
 const PROTECTIONS: [dod::incident::ContainmentDimension; 10] = {
     use dod::incident::ContainmentDimension as Wire;
@@ -1108,6 +1349,7 @@ impl From<dod::AssignedIncidentDetail> for MobileDodAssignmentDetail {
             prior: detail.prior.into(),
             containment: detail.containment.map(Into::into),
             reviews: detail.reviews.into_iter().map(Into::into).collect(),
+            work: detail.work.map(|work| (*work).into()),
         }
     }
 }
@@ -1434,6 +1676,276 @@ impl From<dod::ReviewedPreference> for MobileDodPreference {
             Wire::SummaryFirst => Self::SummaryFirst,
             Wire::ExplainImpact => Self::ExplainImpact,
             Wire::ExplainUncertainty => Self::ExplainUncertainty,
+        }
+    }
+}
+
+impl From<dod::AssignedWork> for MobileDodAssignedWork {
+    fn from(work: dod::AssignedWork) -> Self {
+        Self {
+            assessment: work.assessment.into(),
+            links: work.links.into(),
+            checks: work.checks.into(),
+            evidence: work.evidence.into(),
+            analysis: work.analysis.into(),
+            recovery: work.recovery.into(),
+        }
+    }
+}
+
+impl From<dod::AssignedAssessmentState> for MobileDodAssessmentState {
+    fn from(state: dod::AssignedAssessmentState) -> Self {
+        use dod::AssignedAssessmentState as Wire;
+        match state {
+            Wire::NotGranted => Self::NotGranted,
+            Wire::Unreadable => Self::Unreadable,
+            Wire::NoneStored => Self::NoneStored,
+            Wire::Stored(assessment) => Self::Stored {
+                assessment: (*assessment).into(),
+            },
+        }
+    }
+}
+
+impl From<dod::AssignedAssessment> for MobileDodStoredAssessment {
+    fn from(stored: dod::AssignedAssessment) -> Self {
+        let result = stored.result;
+        Self {
+            leaning: result.assessment.into(),
+            hypotheses: result.hypotheses.into_iter().map(Into::into).collect(),
+            counterevidence: result.counterevidence.into_iter().map(Into::into).collect(),
+            uncertainty: result.uncertainty.into_iter().map(Into::into).collect(),
+            questions: result.next_questions.into_iter().map(Into::into).collect(),
+            model: stored.model,
+            created_unix: stored.created_unix,
+            stale: stored.stale,
+        }
+    }
+}
+
+impl From<dod::incident::AssessedHypothesis> for MobileDodHypothesis {
+    fn from(row: dod::incident::AssessedHypothesis) -> Self {
+        Self {
+            kind: row.kind.into(),
+            supporting: row.supporting.into_iter().map(Into::into).collect(),
+            contradicting: row.contradicting.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<dod::AssignedLinks> for MobileDodLinks {
+    fn from(state: dod::AssignedLinks) -> Self {
+        use dod::AssignedLinks as Wire;
+        match state {
+            Wire::NotGranted => Self::NotGranted,
+            Wire::Unreadable => Self::Unreadable,
+            Wire::NoneObserved => Self::NoneObserved,
+            Wire::Linked { rows, omitted } => Self::Linked {
+                rows: rows.into_iter().map(Into::into).collect(),
+                omitted,
+            },
+        }
+    }
+}
+
+impl From<dod::AssignedLink> for MobileDodLink {
+    fn from(link: dod::AssignedLink) -> Self {
+        Self {
+            kind: link.kind.into(),
+            reference: link.reference,
+            event: link.event.into(),
+            observed_unix: link.observed_unix,
+            certain: link.certain,
+            incomplete: link.incomplete,
+            current: link.current,
+        }
+    }
+}
+
+impl From<dod::AssignedChecks> for MobileDodChecks {
+    fn from(state: dod::AssignedChecks) -> Self {
+        use dod::AssignedChecks as Wire;
+        match state {
+            Wire::NotGranted => Self::NotGranted,
+            Wire::Unreadable => Self::Unreadable,
+            Wire::NoneStored => Self::NoneStored,
+            Wire::Stored { rows, omitted } => Self::Stored {
+                rows: rows.into_iter().map(Into::into).collect(),
+                omitted,
+            },
+        }
+    }
+}
+
+impl From<dod::AssignedCheck> for MobileDodCheck {
+    fn from(check: dod::AssignedCheck) -> Self {
+        Self {
+            state: check.state.into(),
+            started_unix: check.started_unix,
+            observed_unix: check.observed_unix,
+            recording_proposed: check.recording_proposed,
+        }
+    }
+}
+
+impl From<dod::incident::EvidenceRef> for MobileDodWorkEvidence {
+    fn from(reference: dod::incident::EvidenceRef) -> Self {
+        Self {
+            observed_unix: reference.observed_unix,
+            incomplete: reference.incomplete,
+        }
+    }
+}
+
+impl From<dod::AssignedPreserved> for MobileDodPreserved {
+    fn from(state: dod::AssignedPreserved) -> Self {
+        use dod::AssignedPreserved as Wire;
+        match state {
+            Wire::NotGranted => Self::NotGranted,
+            Wire::Unreadable => Self::Unreadable,
+            Wire::NoneStored => Self::NoneStored,
+            Wire::Stored { rows, omitted } => Self::Stored {
+                rows: rows.into_iter().map(Into::into).collect(),
+                omitted,
+            },
+        }
+    }
+}
+
+impl From<dod::AssignedAnalysis> for MobileDodAnalysis {
+    fn from(state: dod::AssignedAnalysis) -> Self {
+        use dod::AssignedAnalysis as Wire;
+        match state {
+            Wire::NotGranted => Self::NotGranted,
+            Wire::Unreadable => Self::Unreadable,
+            Wire::NoneStored => Self::NoneStored,
+            Wire::Reserved => Self::Reserved,
+            Wire::Submitted => Self::Submitted,
+            Wire::Finished {
+                succeeded,
+                reference,
+            } => Self::Finished {
+                succeeded,
+                reference: reference.map(Into::into),
+            },
+        }
+    }
+}
+
+impl From<dod::AssignedPlan> for MobileDodRecoveryPlan {
+    fn from(plan: dod::AssignedPlan) -> Self {
+        Self {
+            revision: plan.revision,
+            steps: plan.steps,
+            done: plan.done,
+            blockers: plan.blockers,
+        }
+    }
+}
+
+impl From<dod::AssignedRecovery> for MobileDodRecovery {
+    fn from(state: dod::AssignedRecovery) -> Self {
+        use dod::AssignedRecovery as Wire;
+        match state {
+            Wire::NotGranted => Self::NotGranted,
+            Wire::Unreadable => Self::Unreadable,
+            Wire::NoPlan => Self::NoPlan,
+            Wire::Planned(plan) => Self::Planned { plan: plan.into() },
+            Wire::Recovered(plan) => Self::Recovered { plan: plan.into() },
+            Wire::Reopened(plan) => Self::Reopened { plan: plan.into() },
+        }
+    }
+}
+
+impl From<dod::incident::AssessmentLeaning> for MobileDodLeaning {
+    fn from(leaning: dod::incident::AssessmentLeaning) -> Self {
+        use dod::incident::AssessmentLeaning as Wire;
+        match leaning {
+            Wire::LikelyHarmful => Self::LikelyHarmful,
+            Wire::LikelyLegitimate => Self::LikelyLegitimate,
+            Wire::Inconclusive => Self::Inconclusive,
+        }
+    }
+}
+
+impl From<dod::incident::HypothesisKind> for MobileDodHypothesisKind {
+    fn from(kind: dod::incident::HypothesisKind) -> Self {
+        use dod::incident::HypothesisKind as Wire;
+        match kind {
+            Wire::HarmfulActivity => Self::HarmfulActivity,
+            Wire::LegitimateActivity => Self::LegitimateActivity,
+            Wire::IncompleteObservation => Self::IncompleteObservation,
+        }
+    }
+}
+
+impl From<dod::incident::AssessmentQuestion> for MobileDodAssessmentQuestion {
+    fn from(question: dod::incident::AssessmentQuestion) -> Self {
+        use dod::incident::AssessmentQuestion as Wire;
+        match question {
+            Wire::ActivityExpected => Self::ActivityExpected,
+            Wire::RecentChangeApproved => Self::RecentChangeApproved,
+            Wire::TargetOwnerKnown => Self::TargetOwnerKnown,
+            Wire::SensorCoverageRestored => Self::SensorCoverageRestored,
+            Wire::ReceiptReconciled => Self::ReceiptReconciled,
+            Wire::SimilarFindingsElsewhere => Self::SimilarFindingsElsewhere,
+        }
+    }
+}
+
+impl From<dod::AssignedLinkKind> for MobileDodLinkKind {
+    fn from(kind: dod::AssignedLinkKind) -> Self {
+        use dod::AssignedLinkKind as Wire;
+        match kind {
+            Wire::Session => Self::Session,
+            Wire::Terminal => Self::Terminal,
+            Wire::Work => Self::Work,
+        }
+    }
+}
+
+impl From<dod::ApplicationEvent> for MobileDodLinkEvent {
+    fn from(event: dod::ApplicationEvent) -> Self {
+        use dod::ApplicationEvent as Wire;
+        match event {
+            Wire::DeviceAdmitted => Self::DeviceAdmitted,
+            Wire::DeviceRefused => Self::DeviceRefused,
+            Wire::DeviceRevoked => Self::DeviceRevoked,
+            Wire::DevicePolicyInvalidated => Self::DevicePolicyInvalidated,
+            Wire::TerminalOpened => Self::TerminalOpened,
+            Wire::TerminalOpenReplayed => Self::TerminalOpenReplayed,
+            Wire::TerminalAttached => Self::TerminalAttached,
+            Wire::TerminalDetached => Self::TerminalDetached,
+            Wire::TerminalCloseAccepted => Self::TerminalCloseAccepted,
+            Wire::TerminalExited => Self::TerminalExited,
+            Wire::TerminalRevoked => Self::TerminalRevoked,
+            Wire::TerminalLost => Self::TerminalLost,
+            Wire::TerminalControlRefused => Self::TerminalControlRefused,
+            Wire::TerminalChannelEnded => Self::TerminalChannelEnded,
+            Wire::CommandAdmitted => Self::CommandAdmitted,
+            Wire::CommandRefused => Self::CommandRefused,
+            Wire::CommandReceiptOnly => Self::CommandReceiptOnly,
+            Wire::CommandUnavailable => Self::CommandUnavailable,
+            Wire::ToolAdmitted => Self::ToolAdmitted,
+            Wire::ToolRefused => Self::ToolRefused,
+            Wire::ToolResultWithheld => Self::ToolResultWithheld,
+            Wire::SandboxRefused => Self::SandboxRefused,
+        }
+    }
+}
+
+impl From<dod::AssignedCheckState> for MobileDodCheckState {
+    fn from(state: dod::AssignedCheckState) -> Self {
+        use dod::AssignedCheckState as Wire;
+        match state {
+            Wire::Running => Self::Running,
+            Wire::Complete => Self::Complete,
+            Wire::Partial => Self::Partial,
+            Wire::NotAllowed => Self::NotAllowed,
+            Wire::BudgetUsed => Self::BudgetUsed,
+            Wire::PermissionBusy => Self::PermissionBusy,
+            Wire::Withdrawn => Self::Withdrawn,
+            Wire::OutcomeUnknown => Self::OutcomeUnknown,
         }
     }
 }
@@ -2790,6 +3302,7 @@ mod tests {
                 },
                 containment: None,
                 reviews: Vec::new(),
+                work: None,
             }]
         );
     }
@@ -2835,10 +3348,14 @@ mod tests {
     fn every_detail_value_keeps_its_meaning() {
         use dod::containment_plan::{PlanStepState, ProtectedTarget, StepBlock, TargetClass};
         use dod::incident::{
-            Consequence, DimensionState, EvidenceSource, RequiredApproval, Reversibility,
-            ReviewOutcome, ReviewReading, Uncertainty,
+            AssessmentLeaning, AssessmentQuestion, Consequence, DimensionState, EvidenceSource,
+            HypothesisKind, RequiredApproval, Reversibility, ReviewOutcome, ReviewReading,
+            Uncertainty,
         };
-        use dod::{AssignedOperation, CandidateProgress, ReviewedPreference, TriageAnswer};
+        use dod::{
+            ApplicationEvent, AssignedCheckState, AssignedLinkKind, AssignedOperation,
+            CandidateProgress, ReviewedPreference, TriageAnswer,
+        };
         use harw_types::dod_audit::DefenseAction;
 
         fn same<W, M>(values: &[W])
@@ -2971,6 +3488,251 @@ mod tests {
             ReviewReading::NotHarmful,
             ReviewReading::Unresolved,
         ]);
+        same::<_, MobileDodLeaning>(&[
+            AssessmentLeaning::LikelyHarmful,
+            AssessmentLeaning::LikelyLegitimate,
+            AssessmentLeaning::Inconclusive,
+        ]);
+        same::<_, MobileDodHypothesisKind>(&[
+            HypothesisKind::HarmfulActivity,
+            HypothesisKind::LegitimateActivity,
+            HypothesisKind::IncompleteObservation,
+        ]);
+        same::<_, MobileDodAssessmentQuestion>(&[
+            AssessmentQuestion::ActivityExpected,
+            AssessmentQuestion::RecentChangeApproved,
+            AssessmentQuestion::TargetOwnerKnown,
+            AssessmentQuestion::SensorCoverageRestored,
+            AssessmentQuestion::ReceiptReconciled,
+            AssessmentQuestion::SimilarFindingsElsewhere,
+        ]);
+        same::<_, MobileDodLinkKind>(&[
+            AssignedLinkKind::Session,
+            AssignedLinkKind::Terminal,
+            AssignedLinkKind::Work,
+        ]);
+        same::<_, MobileDodLinkEvent>(&[
+            ApplicationEvent::DeviceAdmitted,
+            ApplicationEvent::DeviceRefused,
+            ApplicationEvent::DeviceRevoked,
+            ApplicationEvent::DevicePolicyInvalidated,
+            ApplicationEvent::TerminalOpened,
+            ApplicationEvent::TerminalOpenReplayed,
+            ApplicationEvent::TerminalAttached,
+            ApplicationEvent::TerminalDetached,
+            ApplicationEvent::TerminalCloseAccepted,
+            ApplicationEvent::TerminalExited,
+            ApplicationEvent::TerminalRevoked,
+            ApplicationEvent::TerminalLost,
+            ApplicationEvent::TerminalControlRefused,
+            ApplicationEvent::TerminalChannelEnded,
+            ApplicationEvent::CommandAdmitted,
+            ApplicationEvent::CommandRefused,
+            ApplicationEvent::CommandReceiptOnly,
+            ApplicationEvent::CommandUnavailable,
+            ApplicationEvent::ToolAdmitted,
+            ApplicationEvent::ToolRefused,
+            ApplicationEvent::ToolResultWithheld,
+            ApplicationEvent::SandboxRefused,
+        ]);
+        same::<_, MobileDodCheckState>(&[
+            AssignedCheckState::Running,
+            AssignedCheckState::Complete,
+            AssignedCheckState::Partial,
+            AssignedCheckState::NotAllowed,
+            AssignedCheckState::BudgetUsed,
+            AssignedCheckState::PermissionBusy,
+            AssignedCheckState::Withdrawn,
+            AssignedCheckState::OutcomeUnknown,
+        ]);
+    }
+
+    /// Every part with the same `state`, except where a part names it
+    /// differently.
+    fn work_wire(state: &str, links: &str, recovery: &str) -> serde_json::Value {
+        serde_json::json!({
+            "assessment": {"state": state}, "links": {"state": links},
+            "checks": {"state": state}, "evidence": {"state": state},
+            "analysis": {"state": state}, "recovery": {"state": recovery},
+        })
+    }
+
+    fn worked(work: Option<serde_json::Value>) -> Option<MobileDodAssignedWork> {
+        let mut wire = detail_wire(
+            serde_json::json!({"state": "none_stored"}),
+            serde_json::json!({"state": "not_granted"}),
+        );
+        if let Some(work) = work {
+            wire["work"] = work;
+        }
+        let detail = details(vec![wire]).remove(0);
+        let digest = harw_types::ContentDigest::of(b"observation").to_string();
+        assert!(!format!("{detail:?}").contains(&digest));
+        detail.work
+    }
+
+    #[test]
+    fn stored_work_arrives_complete_and_without_a_digest() {
+        let digest = harw_types::ContentDigest::of(b"observation");
+        let work = worked(Some(serde_json::json!({
+            "assessment": {
+                "state": "stored",
+                "result": {
+                    "assessment": "likely_harmful",
+                    "hypotheses": [{"kind": "harmful_activity",
+                                    "supporting": ["finding_record"], "contradicting": []}],
+                    "counterevidence": [], "uncertainty": ["source_gap"],
+                    "next_questions": ["activity_expected"],
+                },
+                "model": "m", "created_unix": 20, "stale": true,
+            },
+            "links": {
+                "state": "linked", "omitted": 3,
+                "rows": [{"kind": "terminal", "reference": "0123456789ab",
+                          "event": "terminal_detached", "observed_unix": 21,
+                          "certain": false, "incomplete": true, "current": false}],
+            },
+            "checks": {
+                "state": "stored", "omitted": 1,
+                "rows": [{"state": "partial", "started_unix": 22, "recording_proposed": true}],
+            },
+            "evidence": {
+                "state": "stored", "omitted": 2,
+                "rows": [{"source": "preserved_snapshot", "digest": digest,
+                          "observed_unix": 23, "incomplete": true}],
+            },
+            "analysis": {
+                "state": "finished", "succeeded": false,
+                "reference": {"source": "isolated_analysis", "digest": digest,
+                              "incomplete": false},
+            },
+            "recovery": {"state": "planned", "revision": 2, "steps": 3, "done": 1, "blockers": 0},
+        })));
+        assert_eq!(
+            work,
+            Some(MobileDodAssignedWork {
+                assessment: MobileDodAssessmentState::Stored {
+                    assessment: MobileDodStoredAssessment {
+                        leaning: MobileDodLeaning::LikelyHarmful,
+                        hypotheses: vec![MobileDodHypothesis {
+                            kind: MobileDodHypothesisKind::HarmfulActivity,
+                            supporting: vec![MobileDodEvidenceSource::FindingRecord],
+                            contradicting: Vec::new(),
+                        }],
+                        counterevidence: Vec::new(),
+                        uncertainty: vec![MobileDodUncertainty::SourceGap],
+                        questions: vec![MobileDodAssessmentQuestion::ActivityExpected],
+                        model: "m".into(),
+                        created_unix: 20,
+                        stale: true,
+                    },
+                },
+                links: MobileDodLinks::Linked {
+                    rows: vec![MobileDodLink {
+                        kind: MobileDodLinkKind::Terminal,
+                        reference: "0123456789ab".into(),
+                        event: MobileDodLinkEvent::TerminalDetached,
+                        observed_unix: 21,
+                        certain: false,
+                        incomplete: true,
+                        current: false,
+                    }],
+                    omitted: 3,
+                },
+                checks: MobileDodChecks::Stored {
+                    rows: vec![MobileDodCheck {
+                        state: MobileDodCheckState::Partial,
+                        started_unix: 22,
+                        observed_unix: None,
+                        recording_proposed: true,
+                    }],
+                    omitted: 1,
+                },
+                evidence: MobileDodPreserved::Stored {
+                    rows: vec![MobileDodWorkEvidence {
+                        observed_unix: Some(23),
+                        incomplete: true,
+                    }],
+                    omitted: 2,
+                },
+                analysis: MobileDodAnalysis::Finished {
+                    succeeded: Some(false),
+                    reference: Some(MobileDodWorkEvidence {
+                        observed_unix: None,
+                        incomplete: false,
+                    }),
+                },
+                recovery: MobileDodRecovery::Planned {
+                    plan: MobileDodRecoveryPlan {
+                        revision: 2,
+                        steps: 3,
+                        done: 1,
+                        blockers: 0,
+                    },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_missing_unreadable_and_empty_work_stay_distinct() {
+        assert_eq!(worked(None), None);
+        for (state, links, recovery, expected) in [
+            (
+                "not_granted",
+                "not_granted",
+                "not_granted",
+                MobileDodAssignedWork {
+                    assessment: MobileDodAssessmentState::NotGranted,
+                    links: MobileDodLinks::NotGranted,
+                    checks: MobileDodChecks::NotGranted,
+                    evidence: MobileDodPreserved::NotGranted,
+                    analysis: MobileDodAnalysis::NotGranted,
+                    recovery: MobileDodRecovery::NotGranted,
+                },
+            ),
+            (
+                "unreadable",
+                "unreadable",
+                "unreadable",
+                MobileDodAssignedWork {
+                    assessment: MobileDodAssessmentState::Unreadable,
+                    links: MobileDodLinks::Unreadable,
+                    checks: MobileDodChecks::Unreadable,
+                    evidence: MobileDodPreserved::Unreadable,
+                    analysis: MobileDodAnalysis::Unreadable,
+                    recovery: MobileDodRecovery::Unreadable,
+                },
+            ),
+            (
+                "none_stored",
+                "none_observed",
+                "no_plan",
+                MobileDodAssignedWork {
+                    assessment: MobileDodAssessmentState::NoneStored,
+                    links: MobileDodLinks::NoneObserved,
+                    checks: MobileDodChecks::NoneStored,
+                    evidence: MobileDodPreserved::NoneStored,
+                    analysis: MobileDodAnalysis::NoneStored,
+                    recovery: MobileDodRecovery::NoPlan,
+                },
+            ),
+        ] {
+            assert_eq!(
+                worked(Some(work_wire(state, links, recovery))),
+                Some(expected)
+            );
+        }
+        // A result without its report is unknown and not a failure.
+        let mut finished = work_wire("not_granted", "not_granted", "not_granted");
+        finished["analysis"] = serde_json::json!({"state": "finished"});
+        assert_eq!(
+            worked(Some(finished)).map(|work| work.analysis),
+            Some(MobileDodAnalysis::Finished {
+                succeeded: None,
+                reference: None,
+            })
+        );
     }
 
     #[test]

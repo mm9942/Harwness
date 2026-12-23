@@ -1,28 +1,32 @@
 //! Protection state of the server. The draft is plain local data. Terms and
 //! duties are two changes, and only a fresh read followed by a host preview
-//! makes one of them confirmable. Nothing is sent twice.
+//! makes one of them confirmable. Work on a finding is asked for the same way:
+//! a fresh list, a host preview and one start. After a lost answer only the
+//! state is asked for. Nothing is sent twice.
 
 use std::{num::NonZeroU64, time::Instant};
 
 use harw_tui::hosted::personal::slots::{
     Domain,
-    defense::{Action, Step, duty, human, severity, title},
+    defense::{Action, Step, Work, duty, human, severity, title, work, work_effect, work_state},
 };
 use harw_types::ImpactSeverity as Severity;
 use harwness_sdk::{
-    ASSISTANT_DEFENSE_ASSIGNMENTS, AssistantDefenseAction as Call,
+    ASSISTANT_DEFENSE_ASSIGNMENTS, AssignedIncident, AssistantDefenseAction as Call,
     AssistantDefenseAssignment as Assignment, AssistantDefenseChange as Change,
-    AssistantDefenseContact, AssistantDefenseDuty as Duty, AssistantDefensePolicy as Policy,
-    AssistantDefenseProcessor as Processor, AssistantDefenseReply as Reply,
-    AssistantDefenseRequest, AssistantDefenseResult as Outcome, AssistantDefenseScope as Scope,
-    AssistantDefenseView, AssistantQuietHours, RemoteCallErrorKind, RemoteConnectErrorKind,
-    RemoteConnectStage, RolloverFailure, SdkError,
+    AssistantDefenseContact, AssistantDefenseDuty as Duty, AssistantDefenseEvidence as Evidence,
+    AssistantDefensePolicy as Policy, AssistantDefenseProcessor as Processor,
+    AssistantDefenseReply as Reply, AssistantDefenseRequest, AssistantDefenseResult as Outcome,
+    AssistantDefenseScope as Scope, AssistantDefenseView, AssistantDefenseWork,
+    AssistantDefenseWorkKind as Kind, AssistantDefenseWorkState as Progress, AssistantInstanceId,
+    AssistantQuietHours, RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage,
+    RolloverFailure, SdkError,
 };
 use jiff::Timestamp;
 use serde_json::json;
 
 use super::super::{
-    CHANGED, Capability, Chat, Command, OptionRow, Report, UNAVAILABLE, digest,
+    CHANGED, Capability, Chat, Command, OptionRow, Report, UNAVAILABLE, assigned::current, digest,
     projection_deadline, selection_review,
 };
 use super::{Handled, Slot};
@@ -44,6 +48,9 @@ const SEVERITIES: [Severity; 5] = [
 const QUIET: [Option<(u16, u16)>; 3] = [None, Some((22 * 60, 7 * 60)), Some((23 * 60, 6 * 60))];
 /// None is the retention of the host, or an end by revocation only.
 const SPANS: [Option<u32>; 4] = [None, Some(7 * DAY), Some(30 * DAY), Some(90 * DAY)];
+/// Limits of one second review.
+const REVIEW_TOKENS: [u32; 3] = [16_000, 32_000, 100_000];
+const REVIEW_SECS: [u32; 3] = [300, 900, HOUR];
 const DUTIES: [Duty; 10] = [
     Duty::Orient,
     Duty::Recommend,
@@ -75,6 +82,8 @@ pub(in super::super) struct State {
     /// The host has refused the function for this selection.
     refused: bool,
     page: Option<Page>,
+    /// The findings with the work on them. Only one of the two is on display.
+    board: Option<Board>,
     /// Separates two pages with otherwise equal content.
     rendered: u64,
 }
@@ -120,16 +129,97 @@ struct Terms {
     lifetime: Option<u32>,
 }
 
+/// Like [`Page`], for the current findings instead of the assignments.
+struct Board {
+    token: String,
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    checked: Timestamp,
+    /// End of the reads behind the page. A sent order has none, because its
+    /// state may be asked for later.
+    until: Option<Instant>,
+    findings: Vec<Finding>,
+    stage: Stage,
+}
+
+/// One live finding of the selected assistant.
+struct Finding {
+    rule: String,
+    /// None if not exactly one assignment covers it. Then nothing is offered.
+    terms: Option<Covered>,
+    finding_id: String,
+    sentinel: String,
+    sequence: u64,
+    record_digest: String,
+}
+
+/// The assignment as it was read together with the finding.
+struct Covered {
+    index: usize,
+    id: String,
+    /// Revision of the state. The finding itself only names that of the terms.
+    revision: NonZeroU64,
+    processor: Option<Processor>,
+    offers: Vec<Work>,
+}
+
+enum Stage {
+    List,
+    Kinds(usize),
+    Form(usize, Form),
+    Review(usize, Order),
+    Sent(usize, Sent),
+}
+
+/// Limits of a second review.
+struct Form {
+    peers: Vec<(AssistantInstanceId, String)>,
+    reviewer: Option<usize>,
+    max_tokens: u32,
+    wall_secs: u32,
+}
+
+/// One host preview of work. It is sent at most once and with these values.
+struct Order {
+    work: AssistantDefenseWork,
+    kind: Work,
+    /// Name and limits of a second review, as shown.
+    limits: Vec<String>,
+    review: String,
+    review_until: Timestamp,
+    until: Instant,
+}
+
+/// What was asked for last. It is kept only to ask for its state.
+struct Sent {
+    work: AssistantDefenseWork,
+    kind: Work,
+    answer: Heard,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Heard {
+    State(Progress),
+    /// The order may have been stored.
+    Lost,
+    /// The host knows no open order for this work.
+    NotOpen,
+}
+
 enum Refusal {
     /// The function is not installed for this device.
     NotOffered,
     /// The owner has not released it for this device.
     NotShared,
+    /// An older host does not know requested work. The rest still works.
+    NoWork,
 }
 
 enum Answer {
     Reply(Box<Reply>, Instant),
     Refused(Refusal),
+    /// Only for a start that was already on its way.
+    Lost,
 }
 
 /// Only the refusal of the session itself means a missing function. A refused
@@ -151,6 +241,179 @@ fn refusal(error: &SdkError) -> Option<Refusal> {
             RemoteCallErrorKind::AuthorityRevoked | RemoteCallErrorKind::AuthorityDenied,
         ) => Some(Refusal::NotShared),
         _ => None,
+    }
+}
+
+/// An older host cannot read `Ask` and answers with a plain protocol error. The
+/// same error on any other call says nothing of that kind.
+fn unsupported(error: &SdkError, action: &Call) -> bool {
+    matches!(action, Call::Ask { .. })
+        && matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+}
+
+/// Work that the effective duties of one assignment allow. The host decides
+/// again for the exact finding.
+fn offers(assignment: &Assignment) -> Vec<Work> {
+    let Some(grant) = &assignment.grant else {
+        return Vec::new();
+    };
+    let has = |duty| grant.duties.contains(&duty);
+    [
+        (
+            Work::Assess,
+            has(Duty::Orient) && assignment.processor.is_some(),
+        ),
+        (Work::Recommend, has(Duty::Recommend)),
+        (Work::Analyze, has(Duty::Analyze)),
+        (Work::FindingRecord, has(Duty::Custody)),
+        (Work::DefenseAudit, has(Duty::Custody)),
+        (
+            Work::SecondReview,
+            has(Duty::Orient) || has(Duty::Recommend),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(work, allowed)| allowed.then_some(work))
+    .collect()
+}
+
+/// Binds two reads by the revision of the grant and the covered rule. The
+/// revision in a finding is that of the terms and not the one to expect.
+fn findings(view: &AssistantDefenseView, rows: &[&AssignedIncident]) -> Vec<Finding> {
+    let covers = |assignment: &Assignment, row: &AssignedIncident| {
+        assignment
+            .grant
+            .as_ref()
+            .is_some_and(|grant| grant.revision.get() == row.grant_revision)
+            && harw_ops::dod_assignment::covered_rules(
+                &assignment.scope.rules,
+                &assignment.scope.classes,
+            )
+            .is_some_and(|rules| rules.contains(&row.rule))
+    };
+    rows.iter()
+        .map(|row| {
+            let mut hits = view
+                .assignments
+                .iter()
+                .enumerate()
+                .filter(|(_, assignment)| covers(assignment, row));
+            let terms = match (hits.next(), hits.next()) {
+                (Some((index, assignment)), None) => Some(Covered {
+                    index,
+                    id: assignment.id.clone(),
+                    revision: assignment.revision,
+                    processor: assignment.processor.clone(),
+                    offers: offers(assignment),
+                }),
+                _ => None,
+            };
+            Finding {
+                rule: row.rule.clone(),
+                terms,
+                finding_id: row.finding_id.clone(),
+                sentinel: row.sentinel.clone(),
+                sequence: row.sequence,
+                record_digest: row.record_digest.clone(),
+            }
+        })
+        .collect()
+}
+
+impl Finding {
+    fn offers(&self) -> &[Work] {
+        self.terms
+            .as_ref()
+            .map_or(&[], |terms| terms.offers.as_slice())
+    }
+
+    /// None if the page did not offer this work or the form is not complete.
+    fn order(&self, work: Work, form: Option<&Form>) -> Option<AssistantDefenseWork> {
+        let terms = self
+            .terms
+            .as_ref()
+            .filter(|terms| terms.offers.contains(&work))?;
+        let kind = match work {
+            Work::Assess => Kind::Assess {},
+            Work::Recommend => Kind::Recommend {},
+            Work::Analyze => Kind::Analyze {},
+            Work::FindingRecord => Kind::Collect {
+                evidence: Evidence::FindingRecord,
+            },
+            Work::DefenseAudit => Kind::Collect {
+                evidence: Evidence::DefenseAudit,
+            },
+            Work::SecondReview => {
+                let form = form?;
+                let (reviewer, _) = form.peers.get(form.reviewer?)?;
+                Kind::SecondReview {
+                    reviewer: reviewer.clone(),
+                    max_tokens: form.max_tokens,
+                    wall_secs: form.wall_secs,
+                }
+            }
+        };
+        Some(AssistantDefenseWork {
+            id: terms.id.clone(),
+            expected: terms.revision,
+            finding_id: self.finding_id.clone(),
+            sentinel: self.sentinel.clone(),
+            sequence: self.sequence,
+            record_digest: self.record_digest.clone(),
+            kind,
+        })
+    }
+}
+
+impl Form {
+    fn new(peers: Vec<(AssistantInstanceId, String)>) -> Self {
+        Self {
+            peers,
+            reviewer: None,
+            max_tokens: REVIEW_TOKENS[0],
+            wall_secs: REVIEW_SECS[0],
+        }
+    }
+
+    /// Applies one local step. False if the form did not offer it.
+    fn step(&mut self, step: &Step) -> bool {
+        match step {
+            Step::Reviewer(at) if *at < self.peers.len() => self.reviewer = Some(*at),
+            Step::ReviewTokens => self.max_tokens = next(self.max_tokens, &REVIEW_TOKENS),
+            Step::ReviewTime => self.wall_secs = next(self.wall_secs, &REVIEW_SECS),
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Order {
+    /// Exactly the previewed values, together with the order kept for its state.
+    fn start(self) -> (Call, Sent, Instant) {
+        let sent = Sent {
+            work: self.work.clone(),
+            kind: self.kind,
+            answer: Heard::Lost,
+        };
+        let action = Call::Start {
+            work: self.work,
+            review: self.review,
+            review_until: self.review_until,
+        };
+        (action, sent, self.until)
+    }
+}
+
+impl Sent {
+    /// Only an order that may still move is worth another question.
+    fn open(&self) -> bool {
+        match self.answer {
+            Heard::Lost | Heard::State(Progress::Queued | Progress::Running) => true,
+            Heard::NotOpen
+            | Heard::State(
+                Progress::Done | Progress::NotStarted | Progress::Refused | Progress::Unknown,
+            ) => false,
+        }
     }
 }
 
@@ -553,13 +816,34 @@ impl Chat {
         })
     }
 
+    /// The way to the findings from the list of assigned incidents.
+    pub(in super::super) fn defense_findings_row(&self) -> Option<OptionRow> {
+        self.offers(&SLOT).then(|| {
+            self.defense_findings_option("uia_defense.work_open", "Ask for work on a finding")
+        })
+    }
+
+    fn defense_findings_option(&self, key: &str, english: &'static str) -> OptionRow {
+        OptionRow {
+            label: self.label(key, english).into(),
+            command: Command::Domain(Domain::Defense(Action::Findings)),
+            confirmation: None,
+        }
+    }
+
     async fn defense_step(&mut self, action: Action) -> Result<Report, String> {
         self.require(Capability::ReadConversation)?;
         let page = self.defense.page.take();
+        let board = self.defense.board.take();
         let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
-        let Action::Step { review, step } = action else {
-            return self.defense_open().await;
+        let (review, step) = match action {
+            Action::Open => return self.defense_open().await,
+            Action::Findings => return self.defense_findings().await,
+            Action::Step { review, step } => (review, step),
         };
+        if let Some(board) = board.filter(|board| board.token == review && board.grant == grant) {
+            return self.defense_board_step(board, step).await;
+        }
         let mut page = page
             .filter(|page| page.token == review && page.grant == grant)
             .ok_or(CHANGED)?;
@@ -586,6 +870,7 @@ impl Chat {
     }
 
     /// One exchange. After a sent confirmation every failure is unconfirmed.
+    /// For a start that is an answer of its own, so that the order is kept.
     async fn defense_call(
         &self,
         share: Option<NonZeroU64>,
@@ -604,6 +889,7 @@ impl Chat {
         };
         request.validate().map_err(|_| CHANGED)?;
         let writes = request.action.writes();
+        let starts = matches!(request.action, Call::Start { .. });
         let failure = if writes {
             self.label(
                 "personal.review_lost",
@@ -629,24 +915,42 @@ impl Chat {
         let reply = match tokio::time::timeout_at(deadline.into(), call).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) if !writes => {
-                let refused = refusal(&error).ok_or(failure)?;
+                let refused = if unsupported(&error, &request.action) {
+                    Refusal::NoWork
+                } else {
+                    refusal(&error).ok_or(failure)?
+                };
                 self.verify().await?;
                 return Ok(Answer::Refused(refused));
             }
+            _ if starts => return Ok(Answer::Lost),
             _ => return Err(failure.into()),
         };
-        self.verify().await.map_err(|_| failure)?;
-        self.require_grant(reply.grant_revision)
-            .map_err(|_| failure)?;
-        reply.validate_for(&request).map_err(|_| failure)?;
-        projection_deadline(start, reply.checked_at, reply.expires_at).map_err(|_| failure)?;
-        Ok(Answer::Reply(Box::new(reply), start))
+        match self.defense_checked(&request, &reply, start).await {
+            Ok(()) => Ok(Answer::Reply(Box::new(reply), start)),
+            Err(_) if starts => Ok(Answer::Lost),
+            Err(_) => Err(failure.into()),
+        }
+    }
+
+    async fn defense_checked(
+        &self,
+        request: &AssistantDefenseRequest,
+        reply: &Reply,
+        start: Instant,
+    ) -> Result<(), String> {
+        self.verify().await?;
+        self.require_grant(reply.grant_revision)?;
+        reply.validate_for(request).map_err(|_| CHANGED)?;
+        projection_deadline(start, reply.checked_at, reply.expires_at)?;
+        Ok(())
     }
 
     async fn defense_open(&mut self) -> Result<Report, String> {
         let reply = match self.defense_call(None, Call::Inspect {}, None).await? {
             Answer::Reply(reply, _) => *reply,
             Answer::Refused(refusal) => return self.defense_refused(&refusal),
+            Answer::Lost => return Err(UNAVAILABLE.into()),
         };
         let Outcome::View { view } = reply.result else {
             return Err(UNAVAILABLE.into());
@@ -668,6 +972,7 @@ impl Chat {
         let fresh = match self.defense_call(None, Call::Inspect {}, None).await? {
             Answer::Reply(reply, _) => *reply,
             Answer::Refused(refusal) => return self.defense_refused(&refusal),
+            Answer::Lost => return Err(UNAVAILABLE.into()),
         };
         let Outcome::View { view } = fresh.result else {
             return Err(UNAVAILABLE.into());
@@ -687,6 +992,7 @@ impl Chat {
         {
             Answer::Reply(reply, start) => (*reply, start),
             Answer::Refused(refusal) => return self.defense_refused(&refusal),
+            Answer::Lost => return Err(UNAVAILABLE.into()),
         };
         let (review, review_until) = match reply.result {
             Outcome::Review {
@@ -728,8 +1034,246 @@ impl Chat {
             .await?
         {
             Answer::Reply(reply, _) => self.defense_outcome(reply.result),
-            Answer::Refused(_) => Err(UNAVAILABLE.into()),
+            Answer::Refused(_) | Answer::Lost => Err(UNAVAILABLE.into()),
         }
+    }
+
+    /// Reads the assignments and the live findings again. A failed read of the
+    /// findings is unknown and neither an error nor an empty list.
+    async fn defense_findings(&mut self) -> Result<Report, String> {
+        let (reply, start) = match self.defense_call(None, Call::Inspect {}, None).await? {
+            Answer::Reply(reply, start) => (*reply, start),
+            Answer::Refused(refusal) => return self.defense_refused(&refusal),
+            Answer::Lost => return Err(UNAVAILABLE.into()),
+        };
+        let Outcome::View { view } = reply.result else {
+            return Err(UNAVAILABLE.into());
+        };
+        if !reply.writable {
+            return self.defense_notice("read_only", self.defense_read_only()?);
+        }
+        let Some((findings, ends)) = self.defense_rows(&view).await? else {
+            return self.defense_notice(
+                "findings_unavailable",
+                self.label(
+                    "uia_defense.work_findings_unavailable",
+                    "The findings are unknown right now. The server did not release or confirm them. Nothing was sent.",
+                )
+                .into(),
+            );
+        };
+        let until = projection_deadline(start, reply.checked_at, reply.expires_at)?;
+        self.defense_board(Board {
+            token: String::new(),
+            grant: reply.grant_revision,
+            share: reply.sharing_revision,
+            checked: reply.checked_at,
+            until: Some(ends.map_or(until, |ends| ends.min(until))),
+            findings,
+            stage: Stage::List,
+        })
+    }
+
+    /// The current findings of this assistant and when the first of them ends.
+    /// None if the host did not release or confirm them.
+    async fn defense_rows(
+        &self,
+        view: &AssistantDefenseView,
+    ) -> Result<Option<(Vec<Finding>, Option<Instant>)>, String> {
+        let target = self.selected()?;
+        self.verify().await?;
+        // Dropping the reader would retire the rows before they are matched.
+        let Ok(reader) = self.client.open_dod_reader() else {
+            return Ok(None);
+        };
+        let start = Instant::now();
+        let read = reader.read_assignments().await;
+        self.verify().await?;
+        let Ok(snapshot) = read else {
+            return Ok(None);
+        };
+        let Ok(rows) = current(target, &snapshot) else {
+            return Ok(None);
+        };
+        let checked = Timestamp::from_second(snapshot.as_of_unix).map_err(|_| CHANGED)?;
+        let mut ends: Option<Instant> = None;
+        for row in &rows {
+            let expiry = Timestamp::from_second(row.expires_unix).map_err(|_| CHANGED)?;
+            let Ok(end) = projection_deadline(start, checked, expiry) else {
+                return Ok(None);
+            };
+            ends = Some(ends.map_or(end, |ends| ends.min(end)));
+        }
+        Ok(Some((findings(view, &rows), ends)))
+    }
+
+    async fn defense_board_step(&mut self, mut board: Board, step: Step) -> Result<Report, String> {
+        if board.until.is_some_and(|until| Instant::now() >= until) {
+            return Err(CHANGED.into());
+        }
+        let stage = std::mem::replace(&mut board.stage, Stage::List);
+        match (stage, step) {
+            (Stage::List, Step::Finding(at))
+                if board
+                    .findings
+                    .get(at)
+                    .is_some_and(|finding| !finding.offers().is_empty()) =>
+            {
+                board.stage = Stage::Kinds(at);
+                self.defense_board(board)
+            }
+            (Stage::Kinds(at), Step::Ask(Work::SecondReview)) => {
+                let own = &self.selected()?.instance.key;
+                let peers: Vec<_> = self
+                    .directory()
+                    .await?
+                    .into_iter()
+                    .filter(|row| {
+                        let key = &row.instance.key;
+                        key.instance_id != own.instance_id && key.scope == own.scope
+                    })
+                    .map(|row| (row.instance.key.instance_id, row.display_name))
+                    .collect();
+                if peers.is_empty() {
+                    let mut report =
+                        self.report(title(self.language), json!({ "status": "no_reviewer" }))?;
+                    report.view.rows.push(
+                        self.label(
+                            "uia_defense.work_no_peer",
+                            "No other assistant of yours is visible for a second review.",
+                        )
+                        .into(),
+                    );
+                    report.view.options.push(self.defense_back());
+                    return Ok(report);
+                }
+                board.stage = Stage::Form(at, Form::new(peers));
+                self.defense_board(board)
+            }
+            (Stage::Kinds(at), Step::Ask(kind)) => self.defense_ask(board, at, kind, None).await,
+            (Stage::Form(at, form), Step::Check) => {
+                self.defense_ask(board, at, Work::SecondReview, Some(&form))
+                    .await
+            }
+            (Stage::Form(at, mut form), step) => {
+                if !form.step(&step) {
+                    return Err(CHANGED.into());
+                }
+                board.stage = Stage::Form(at, form);
+                self.defense_board(board)
+            }
+            (Stage::Review(at, order), Step::Confirm) => self.defense_start(board, at, order).await,
+            (Stage::Sent(at, sent), Step::State) if sent.open() => {
+                self.defense_state(board, at, sent).await
+            }
+            _ => Err(CHANGED.into()),
+        }
+    }
+
+    /// The host preview of exactly one kind of work on one finding.
+    async fn defense_ask(
+        &mut self,
+        mut board: Board,
+        at: usize,
+        kind: Work,
+        form: Option<&Form>,
+    ) -> Result<Report, String> {
+        let work = board
+            .findings
+            .get(at)
+            .and_then(|finding| finding.order(kind, form))
+            .ok_or(CHANGED)?;
+        let action = Call::Ask { work: work.clone() };
+        let (reply, start) = match self.defense_call(Some(board.share), action, None).await? {
+            Answer::Reply(reply, start) => (*reply, start),
+            Answer::Refused(refusal) => return self.defense_refused(&refusal),
+            Answer::Lost => return Err(UNAVAILABLE.into()),
+        };
+        board.checked = reply.checked_at;
+        board.until = None;
+        board.stage = match reply.result {
+            Outcome::Review {
+                review,
+                review_until,
+            } => {
+                let end = reply.expires_at.min(review_until);
+                let until = projection_deadline(start, reply.checked_at, end)?;
+                let until = self.valid_until.map_or(until, |lease| lease.min(until));
+                self.valid_until = Some(until);
+                Stage::Review(
+                    at,
+                    Order {
+                        work,
+                        kind,
+                        limits: form.map_or_else(Vec::new, |form| self.defense_review_limits(form)),
+                        review,
+                        review_until,
+                        until,
+                    },
+                )
+            }
+            // The same work is already open. Nothing new was stored.
+            Outcome::Work { state } => Stage::Sent(
+                at,
+                Sent {
+                    work,
+                    kind,
+                    answer: Heard::State(state),
+                },
+            ),
+            result => return self.defense_outcome(result),
+        };
+        self.defense_board(board)
+    }
+
+    /// Sends the previewed order once. A lost answer keeps it, only to ask how
+    /// far it is.
+    async fn defense_start(
+        &mut self,
+        mut board: Board,
+        at: usize,
+        order: Order,
+    ) -> Result<Report, String> {
+        let (action, mut sent, until) = order.start();
+        sent.answer = match self
+            .defense_call(Some(board.share), action, Some(until))
+            .await?
+        {
+            Answer::Reply(reply, _) => match reply.result {
+                Outcome::Work { state } => Heard::State(state),
+                result => return self.defense_outcome(result),
+            },
+            Answer::Lost => Heard::Lost,
+            Answer::Refused(_) => return Err(UNAVAILABLE.into()),
+        };
+        board.until = None;
+        board.stage = Stage::Sent(at, sent);
+        self.defense_board(board)
+    }
+
+    /// Asks again and never starts. A review in the answer is dropped, because
+    /// it would be for new work.
+    async fn defense_state(
+        &mut self,
+        mut board: Board,
+        at: usize,
+        mut sent: Sent,
+    ) -> Result<Report, String> {
+        let action = Call::Ask {
+            work: sent.work.clone(),
+        };
+        sent.answer = match self.defense_call(Some(board.share), action, None).await {
+            Ok(Answer::Reply(reply, _)) => match reply.result {
+                Outcome::Work { state } => Heard::State(state),
+                Outcome::Review { .. } => Heard::NotOpen,
+                result => return self.defense_outcome(result),
+            },
+            Ok(Answer::Refused(refusal)) => return self.defense_refused(&refusal),
+            // An error would drop the order, and then nobody could ask again.
+            Ok(Answer::Lost) | Err(_) => Heard::Lost,
+        };
+        board.stage = Stage::Sent(at, sent);
+        self.defense_board(board)
     }
 
     fn defense_changed(&self) -> &'static str {
@@ -789,9 +1333,17 @@ impl Chat {
                 )
                 .into(),
             ),
-            Outcome::View { .. } | Outcome::Review { .. } | Outcome::Work { .. } => {
-                Err(UNAVAILABLE.into())
+            Outcome::Work { state } => {
+                self.defense_notice("work", work_state(self.language, state).into())
             }
+            // Answers to requests that this page never sends.
+            Outcome::View { .. }
+            | Outcome::Review { .. }
+            | Outcome::Checks { .. }
+            | Outcome::Learning { .. }
+            | Outcome::Proposed { .. }
+            | Outcome::Settled { .. }
+            | Outcome::Missing { .. } => Err(UNAVAILABLE.into()),
         }
     }
 
@@ -830,7 +1382,26 @@ impl Chat {
                 );
                 Ok(report)
             }
+            Refusal::NoWork => self.defense_notice(
+                "work_unsupported",
+                self.label(
+                    "uia_defense.work_unsupported",
+                    "Asking for work is not available on this server.",
+                )
+                .into(),
+            ),
         }
+    }
+
+    fn defense_read_only(&self) -> Result<String, String> {
+        Ok(format!(
+            "{}\n{}",
+            self.label(
+                "uia_defense.read_only",
+                "View only. To allow changes from this device, run this on the server and confirm its preview:",
+            ),
+            self.defense_command()?
+        ))
     }
 
     /// Runs on the server only. It is shown and never executed here.
@@ -1218,14 +1789,7 @@ impl Chat {
         );
         report.view.rows.push(only.join("\n"));
         if !page.writable {
-            report.view.rows.push(format!(
-                "{}\n{}",
-                self.label(
-                    "uia_defense.read_only",
-                    "View only. To allow changes from this device, run this on the server and confirm its preview:",
-                ),
-                self.defense_command()?
-            ));
+            report.view.rows.push(self.defense_read_only()?);
             return Ok(());
         }
         if page.may_create() {
@@ -1256,7 +1820,254 @@ impl Chat {
                 Step::End(index),
             );
         }
+        if page
+            .view
+            .assignments
+            .iter()
+            .any(|row| !offers(row).is_empty())
+        {
+            report.view.options.extend(self.defense_findings_row());
+        }
         Ok(())
+    }
+
+    /// Renders the findings under a new token, like [`Self::defense_page`].
+    fn defense_board(&mut self, mut board: Board) -> Result<Report, String> {
+        self.defense.rendered = self.defense.rendered.checked_add(1).ok_or(CHANGED)?;
+        board.token = digest(&(
+            "harw.cli.defense.work/v1",
+            self.store.binding(),
+            selection_review(self.selected()?)?,
+            board.grant,
+            board.share,
+            board.checked,
+            self.defense.rendered,
+        ))?;
+        let status = match &board.stage {
+            Stage::List => "findings",
+            Stage::Kinds(_) | Stage::Form(..) => "work_draft",
+            Stage::Review(..) => "work_review",
+            Stage::Sent(_, sent) => match sent.answer {
+                Heard::State(_) => "work",
+                Heard::Lost => "work_lost",
+                Heard::NotOpen => "work_not_open",
+            },
+        };
+        let mut report = self.report(
+            title(self.language),
+            json!({ "status": status, "findings": board.findings.len() }),
+        )?;
+        if let Some(until) = board.until {
+            report.view.valid_until =
+                Some(report.view.valid_until.map_or(until, |end| end.min(until)));
+        }
+        match &board.stage {
+            Stage::List => self.defense_finding_list(&mut report, &board),
+            Stage::Kinds(at) => {
+                let finding = board.findings.get(*at).ok_or(CHANGED)?;
+                report.view.rows.push(self.defense_finding(*at, finding));
+                for kind in finding.offers() {
+                    let label = work(self.language, *kind).into();
+                    offer(&mut report, &board.token, label, Step::Ask(*kind));
+                }
+            }
+            Stage::Form(at, form) => {
+                let finding = board.findings.get(*at).ok_or(CHANGED)?;
+                report.view.rows.push(self.defense_finding(*at, finding));
+                self.defense_review_form(&mut report, &board.token, form);
+            }
+            Stage::Review(at, order) => {
+                let finding = board.findings.get(*at).ok_or(CHANGED)?;
+                self.defense_order(&mut report, &board.token, (*at, finding), order);
+            }
+            Stage::Sent(at, sent) => {
+                let finding = board.findings.get(*at).ok_or(CHANGED)?;
+                self.defense_sent(&mut report, &board.token, (*at, finding), sent);
+            }
+        }
+        report.view.options.push(match &board.stage {
+            Stage::List => self.defense_findings_option("uia_defense.refresh", "Read again"),
+            Stage::Kinds(_) | Stage::Form(..) | Stage::Review(..) | Stage::Sent(..) => {
+                self.defense_back()
+            }
+        });
+        self.defense.board = Some(board);
+        Ok(report)
+    }
+
+    fn defense_back(&self) -> OptionRow {
+        self.defense_findings_option("uia_defense.work_back", "Back to the findings")
+    }
+
+    /// Position and rule. The assignment is named only if it is certain.
+    fn defense_finding(&self, index: usize, finding: &Finding) -> String {
+        let name = self.translated(
+            "uia_defense.work_finding",
+            "Finding {number}: {rule}",
+            &[
+                ("number", &(index + 1).to_string()),
+                ("rule", &finding.rule),
+            ],
+        );
+        match &finding.terms {
+            Some(terms) => format!("{name} · {}", self.defense_number(terms.index)),
+            None => name,
+        }
+    }
+
+    fn defense_finding_list(&self, report: &mut Report, board: &Board) {
+        if board.findings.is_empty() {
+            report.view.rows.push(
+                self.label(
+                    "uia_defense.work_no_findings",
+                    "No current finding is visible for this assistant.",
+                )
+                .into(),
+            );
+        }
+        for (index, finding) in board.findings.iter().enumerate() {
+            let name = self.defense_finding(index, finding);
+            if finding.offers().is_empty() {
+                report.view.rows.push(format!(
+                    "{name}\n{}",
+                    self.label(
+                        "uia_defense.work_no_duty",
+                        "No effective duty allows work on this finding from here.",
+                    )
+                ));
+            } else {
+                offer(report, &board.token, name, Step::Finding(index));
+            }
+        }
+    }
+
+    fn defense_review_tokens(&self, count: u32) -> String {
+        self.translated(
+            "uia_defense.work_review_tokens",
+            "Tokens: {count}",
+            &[("count", &count.to_string())],
+        )
+    }
+
+    fn defense_review_time(&self, secs: u32) -> String {
+        self.translated(
+            "uia_defense.work_review_time",
+            "Time: {span}",
+            &[("span", &self.defense_span(secs))],
+        )
+    }
+
+    fn defense_review_form(&self, report: &mut Report, token: &str, form: &Form) {
+        report.view.rows.push(
+            self.label(
+                "uia_defense.work_pick_reviewer",
+                "Choose the assistant for the second review and its limits.",
+            )
+            .into(),
+        );
+        for (index, (_, name)) in form.peers.iter().enumerate() {
+            let text = check(form.reviewer == Some(index), name);
+            offer(report, token, text, Step::Reviewer(index));
+        }
+        let tokens = self.defense_review_tokens(form.max_tokens);
+        offer(report, token, tokens, Step::ReviewTokens);
+        let time = self.defense_review_time(form.wall_secs);
+        offer(report, token, time, Step::ReviewTime);
+        if form.reviewer.is_some() {
+            self.defense_check_row(report, token);
+        }
+    }
+
+    fn defense_review_limits(&self, form: &Form) -> Vec<String> {
+        let name = form
+            .reviewer
+            .and_then(|at| form.peers.get(at))
+            .map_or("", |(_, name)| name.as_str());
+        vec![
+            self.translated(
+                "uia_defense.work_reviewer",
+                "Second review by {name}",
+                &[("name", name)],
+            ),
+            self.defense_review_tokens(form.max_tokens),
+            self.defense_review_time(form.wall_secs),
+        ]
+    }
+
+    /// Exactly the previewed work, first as text and then as the one control.
+    fn defense_order(
+        &self,
+        report: &mut Report,
+        token: &str,
+        (index, finding): (usize, &Finding),
+        order: &Order,
+    ) {
+        let mut lines = vec![
+            self.defense_finding(index, finding),
+            work(self.language, order.kind).to_owned(),
+            work_effect(self.language, order.kind).to_owned(),
+        ];
+        if order.kind == Work::Assess {
+            let processor = finding
+                .terms
+                .as_ref()
+                .and_then(|terms| terms.processor.as_ref());
+            lines.push(self.defense_processor(processor));
+        }
+        lines.extend(order.limits.iter().cloned());
+        lines.push(
+            self.label(
+                "uia_defense.work_limits",
+                "Nothing is isolated, paused or answered by this. The order waits at most 15 minutes for the limits of the assignment.",
+            )
+            .into(),
+        );
+        let summary = lines.join("\n");
+        let start = self.label("uia_defense.work_start", "Start this work");
+        report.view.rows.push(summary.clone());
+        report.view.rows.push(self.translated(
+            "uia_defense.confirm_until",
+            "Confirm by {time}",
+            &[("time", &order.review_until.to_string())],
+        ));
+        report.view.options.push(OptionRow {
+            label: start.into(),
+            command: Command::Domain(Domain::Defense(Action::Step {
+                review: token.to_owned(),
+                step: Step::Confirm,
+            })),
+            confirmation: Some(format!("{summary}\n\n{start}?")),
+        });
+    }
+
+    fn defense_sent(
+        &self,
+        report: &mut Report,
+        token: &str,
+        (index, finding): (usize, &Finding),
+        sent: &Sent,
+    ) {
+        report.view.rows.push(format!(
+            "{}\n{}",
+            self.defense_finding(index, finding),
+            work(self.language, sent.kind)
+        ));
+        let text = match sent.answer {
+            Heard::State(state) => work_state(self.language, state),
+            Heard::Lost => self.label(
+                "uia_defense.work_lost",
+                "The answer was lost. The order may have been stored. Ask only for its state.",
+            ),
+            Heard::NotOpen => self.label(
+                "uia_defense.work_not_open",
+                "No open order for this work. It was either never stored or has already ended. Look at the finding first.",
+            ),
+        };
+        report.view.rows.push(text.into());
+        if sent.open() {
+            let label = self.label("uia_defense.work_ask_state", "Ask for the state");
+            offer(report, token, label.into(), Step::State);
+        }
     }
 
     fn defense_mandatory(&self) -> &'static str {
@@ -1657,5 +2468,197 @@ mod tests {
         for kind in [RemoteCallErrorKind::Transport, RemoteCallErrorKind::Busy] {
             assert!(refusal(&SdkError::RemoteCall(kind)).is_none());
         }
+    }
+
+    fn granted(grant: u64, duties: Vec<Duty>) -> Option<AssistantDefenseGrant> {
+        Some(AssistantDefenseGrant {
+            revision: NonZeroU64::new(grant)?,
+            duties,
+            expires_at: Timestamp::MAX,
+        })
+    }
+
+    fn incident(rule: &str, grant: u64) -> AssignedIncident {
+        AssignedIncident {
+            finding_id: "00000000-0000-4000-8000-000000000001".into(),
+            record_digest: "cd".repeat(32),
+            rule: rule.into(),
+            assistant_instance: "one".into(),
+            assistant_name: "Sol".into(),
+            source: "A".into(),
+            coordinator_epoch: 1,
+            sentinel: "00000000-0000-4000-8000-000000000002".into(),
+            sequence: 9,
+            // The revision of the terms, not the one of the state.
+            assignment_revision: 1,
+            grant_revision: grant,
+            expires_unix: 1_900_000_000,
+            advice: harwness_sdk::AssignmentAdvice::MonitorOnly,
+            ticket: None,
+        }
+    }
+
+    #[test]
+    fn a_finding_is_bound_by_its_grant_and_expects_the_state_revision() -> TestResult {
+        let mut row = assignment(Some(defaults()), Timestamp::MAX);
+        row.grant = granted(7, vec![Duty::Recommend]);
+        let mut view = page(vec![row.clone()])?.view;
+        let known = incident("kept.rule", 7);
+        let listed = findings(&view, &[&known]);
+        let order = listed[0].order(Work::Recommend, None).ok_or("order")?;
+        assert_eq!(order.expected.get(), 4);
+        assert!(order.id == row.id && order.record_digest == known.record_digest);
+        assert!(listed[0].order(Work::Analyze, None).is_none());
+        // Another grant or rule is listed, but nothing can be asked for.
+        for other in [incident("kept.rule", 6), incident("other.rule", 7)] {
+            let listed = findings(&view, &[&other]);
+            assert_eq!(listed.len(), 1);
+            assert!(listed[0].terms.is_none() && listed[0].offers().is_empty());
+        }
+        // Two possible assignments are as good as none.
+        row.id = "ef".repeat(32);
+        view.assignments.push(row);
+        assert!(findings(&view, &[&known])[0].terms.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn every_kind_of_work_needs_its_own_duty() {
+        let mut row = assignment(Some(defaults()), Timestamp::MAX);
+        assert!(offers(&row).is_empty());
+        for (duty, expected) in [
+            (Duty::Orient, vec![Work::SecondReview]),
+            (Duty::Recommend, vec![Work::Recommend, Work::SecondReview]),
+            (Duty::Analyze, vec![Work::Analyze]),
+            (Duty::Custody, vec![Work::FindingRecord, Work::DefenseAudit]),
+            (Duty::Notify, Vec::new()),
+            (Duty::Recover, Vec::new()),
+        ] {
+            row.grant = granted(7, vec![duty]);
+            assert_eq!(offers(&row), expected);
+        }
+        // Without a chosen model there is nobody who could assess.
+        row.grant = granted(7, vec![Duty::Orient]);
+        row.processor = Some(Processor {
+            route: "route".into(),
+            model: "model".into(),
+            destination: "place".into(),
+            revision: NonZeroU64::MIN,
+        });
+        assert_eq!(offers(&row), [Work::Assess, Work::SecondReview]);
+    }
+
+    #[test]
+    fn a_second_review_needs_a_listed_reviewer() -> TestResult {
+        let mut row = assignment(Some(defaults()), Timestamp::MAX);
+        row.grant = granted(7, vec![Duty::Orient]);
+        let view = page(vec![row])?.view;
+        let listed = findings(&view, &[&incident("kept.rule", 7)]);
+        let peer = AssistantInstanceId::parse("peer-01").map_err(|_| "peer")?;
+        let mut form = Form::new(vec![(peer.clone(), "Luna".into())]);
+        assert!(listed[0].order(Work::SecondReview, None).is_none());
+        assert!(listed[0].order(Work::SecondReview, Some(&form)).is_none());
+        assert!(!form.step(&Step::Reviewer(1)));
+        assert!(form.step(&Step::Reviewer(0)));
+        assert!(form.step(&Step::ReviewTokens) && form.step(&Step::ReviewTime));
+        assert!(!form.step(&Step::Confirm));
+        let order = listed[0]
+            .order(Work::SecondReview, Some(&form))
+            .ok_or("order")?;
+        assert!(
+            order.kind
+                == Kind::SecondReview {
+                    reviewer: peer,
+                    max_tokens: 32_000,
+                    wall_secs: 900,
+                }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_start_repeats_the_previewed_order_and_keeps_it_for_its_state() -> TestResult {
+        let mut row = assignment(Some(defaults()), Timestamp::MAX);
+        row.grant = granted(7, vec![Duty::Custody]);
+        let view = page(vec![row])?.view;
+        let work = findings(&view, &[&incident("kept.rule", 7)])[0]
+            .order(Work::DefenseAudit, None)
+            .ok_or("order")?;
+        let (review, review_until) = ("ab".repeat(32), Timestamp::from_second(5_060)?);
+        let order = Order {
+            work: work.clone(),
+            kind: Work::DefenseAudit,
+            limits: Vec::new(),
+            review: review.clone(),
+            review_until,
+            until: Instant::now(),
+        };
+        let (action, sent, _) = order.start();
+        assert!(
+            action
+                == Call::Start {
+                    work: work.clone(),
+                    review,
+                    review_until,
+                }
+        );
+        assert!(sent.work == work && sent.answer == Heard::Lost && sent.open());
+        for (answer, open) in [
+            (Heard::NotOpen, false),
+            (Heard::State(Progress::Queued), true),
+            (Heard::State(Progress::Running), true),
+            (Heard::State(Progress::Done), false),
+            (Heard::State(Progress::NotStarted), false),
+            (Heard::State(Progress::Refused), false),
+            (Heard::State(Progress::Unknown), false),
+        ] {
+            let sent = Sent {
+                work: work.clone(),
+                kind: Work::DefenseAudit,
+                answer,
+            };
+            assert_eq!(sent.open(), open, "{answer:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_unreadable_question_means_an_older_host() -> TestResult {
+        let mut row = assignment(Some(defaults()), Timestamp::MAX);
+        row.grant = granted(7, vec![Duty::Recommend]);
+        let view = page(vec![row])?.view;
+        let work = findings(&view, &[&incident("kept.rule", 7)])[0]
+            .order(Work::Recommend, None)
+            .ok_or("order")?;
+        let protocol = SdkError::RemoteCall(RemoteCallErrorKind::Protocol);
+        let ask = Call::Ask { work: work.clone() };
+        assert!(unsupported(&protocol, &ask));
+        for kind in [
+            RemoteCallErrorKind::Transport,
+            RemoteCallErrorKind::AuthorityRevoked,
+            RemoteCallErrorKind::Busy,
+        ] {
+            assert!(!unsupported(&SdkError::RemoteCall(kind), &ask));
+        }
+        let review_until = Timestamp::from_second(5_060)?;
+        for other in [
+            Call::Inspect {},
+            Call::Start {
+                work,
+                review: "ab".repeat(32),
+                review_until,
+            },
+            Call::Apply {
+                change: Change::Revoke {
+                    id: "ab".repeat(32),
+                    expected: 4,
+                },
+                review: "ab".repeat(32),
+                review_until,
+            },
+        ] {
+            assert!(!unsupported(&protocol, &other));
+        }
+        Ok(())
     }
 }

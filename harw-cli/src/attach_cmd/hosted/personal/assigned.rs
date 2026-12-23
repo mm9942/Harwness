@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use harw_protocol::dod::{AssignedIncidentDetail, AssignedReference};
+use harw_protocol::dod::{
+    AssignedAnalysis, AssignedIncidentDetail, AssignedPreserved, AssignedReference, AssignedWork,
+    incident::EvidenceRef,
+};
 use harw_tui::{hosted::HostedConnector as _, hosted_dod::detail_lines};
 use harwness_sdk::{AssignedIncident, AssignmentAdvice, DodSnapshot};
 use serde_json::json;
@@ -40,7 +43,8 @@ fn selected<'a>(
     Ok(matched)
 }
 
-fn current<'a>(
+/// The live rows of the selected assistant. The visit has to stay open.
+pub(super) fn current<'a>(
     selected_row: &Snapshot,
     page: &'a DodSnapshot,
 ) -> Result<Vec<&'a AssignedIncident>, String> {
@@ -81,9 +85,9 @@ fn public_row(
     view
 }
 
-/// Neither the position nor a digest of the evidence. A plan and second
-/// opinions appear only when the host sent them, and the free texts of the
-/// other assistant stay out.
+/// Neither the position nor a digest of the evidence. A plan, second opinions
+/// and stored work appear only when the host sent them, and the free texts of
+/// the other assistant stay out.
 fn public_detail(detail: &AssignedIncidentDetail) -> serde_json::Value {
     let references = |rows: &[AssignedReference]| -> Vec<serde_json::Value> {
         rows.iter()
@@ -127,7 +131,48 @@ fn public_detail(detail: &AssignedIncidentDetail) -> serde_json::Value {
             .collect();
         view["reviews"] = json!(rows);
     }
+    if let Some(work) = &detail.work {
+        view["work"] = public_work(work);
+    }
     view
+}
+
+/// The stored work without the digests of its evidence. An absent part keeps
+/// its own state.
+fn public_work(work: &AssignedWork) -> serde_json::Value {
+    let public = |reference: &EvidenceRef| {
+        json!({
+            "source": reference.source, "observed_unix": reference.observed_unix,
+            "incomplete": reference.incomplete,
+        })
+    };
+    let evidence = match &work.evidence {
+        AssignedPreserved::Stored { rows, omitted } => {
+            let rows: Vec<_> = rows.iter().map(public).collect();
+            json!({"state": "stored", "rows": rows, "omitted": omitted})
+        }
+        state @ (AssignedPreserved::NotGranted
+        | AssignedPreserved::Unreadable
+        | AssignedPreserved::NoneStored) => json!(state),
+    };
+    let analysis = match &work.analysis {
+        AssignedAnalysis::Finished {
+            succeeded,
+            reference,
+        } => json!({
+            "state": "finished", "succeeded": succeeded,
+            "reference": reference.as_ref().map(public),
+        }),
+        state @ (AssignedAnalysis::NotGranted
+        | AssignedAnalysis::Unreadable
+        | AssignedAnalysis::NoneStored
+        | AssignedAnalysis::Reserved
+        | AssignedAnalysis::Submitted) => json!(state),
+    };
+    json!({
+        "assessment": work.assessment, "links": work.links, "checks": work.checks,
+        "evidence": evidence, "analysis": analysis, "recovery": work.recovery,
+    })
 }
 
 impl Chat {
@@ -225,6 +270,9 @@ impl Chat {
             output.push(public_row(row, index, expiry, detail));
         }
         report.view.options.extend(self.defense_row());
+        if count > 0 {
+            report.view.options.extend(self.defense_findings_row());
+        }
         report.json["data"] = json!({
             "current_guidance": output, "observed_unix": visit.as_of_unix, "read_only": true,
         });
@@ -343,6 +391,7 @@ mod tests {
         // An older host sends neither a plan nor a second opinion.
         assert!(output["detail"].get("containment").is_none());
         assert!(output["detail"].get("reviews").is_none());
+        assert!(output["detail"].get("work").is_none());
         let text = output.to_string();
         for hidden in ["private-", &digest, "sequence", "instance"] {
             assert!(!text.contains(hidden), "{hidden}");
@@ -357,6 +406,21 @@ mod tests {
             "limitations": ["free model text"], "conclusion_included": true, "stale": false,
             "created_unix": 1_799_999_000,
         }))?];
+        detail.work = Some(serde_json::from_value(json!({
+            "assessment": {"state": "not_granted"},
+            "links": {"state": "none_observed"},
+            "checks": {"state": "unreadable"},
+            "evidence": {"state": "stored", "omitted": 1, "rows": [{
+                "source": "preserved_snapshot", "digest": digest, "incomplete": true,
+            }]},
+            "analysis": {"state": "finished", "succeeded": false, "reference": {
+                "source": "isolated_analysis", "digest": digest,
+                "observed_unix": 1_799_999_500, "incomplete": false,
+            }},
+            "recovery": {
+                "state": "planned", "revision": 1, "steps": 3, "done": 0, "blockers": 0,
+            },
+        }))?);
         let output = public_row(&item, 1, expiry, Some(Some(&detail)));
         let plan = &output["detail"]["containment"];
         for unknown in ["class", "protected", "tasks"] {
@@ -371,6 +435,24 @@ mod tests {
                 "author": "second-01", "outcome": "disagrees", "reading": "not_harmful",
                 "conclusion_included": true, "stale": false, "created_unix": 1_799_999_000,
             }])
+        );
+        assert_eq!(
+            output["detail"]["work"],
+            json!({
+                "assessment": {"state": "not_granted"},
+                "links": {"state": "none_observed"},
+                "checks": {"state": "unreadable"},
+                "evidence": {"state": "stored", "omitted": 1, "rows": [{
+                    "source": "preserved_snapshot", "observed_unix": null, "incomplete": true,
+                }]},
+                "analysis": {"state": "finished", "succeeded": false, "reference": {
+                    "source": "isolated_analysis", "observed_unix": 1_799_999_500,
+                    "incomplete": false,
+                }},
+                "recovery": {
+                    "state": "planned", "revision": 1, "steps": 3, "done": 0, "blockers": 0,
+                },
+            })
         );
         let text = output.to_string();
         for hidden in [

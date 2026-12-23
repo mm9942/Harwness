@@ -83,7 +83,8 @@ const domainReads: Record<string, readonly string[]> = {
   approvals: ["inspect", "page"],
   capabilities: ["show"],
   contact: ["inspect", "preview", "why"],
-  defense: ["open", "preview"],
+  // "start" may have had an effect.
+  defense: ["ask", "findings", "open", "preview", "state"],
   learning_control: ["activity", "preview", "renew", "show"],
   memory_profile: ["preview", "show"],
   notices: ["page"],

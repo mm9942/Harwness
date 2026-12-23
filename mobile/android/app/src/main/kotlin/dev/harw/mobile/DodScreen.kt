@@ -276,6 +276,7 @@ internal fun DodScreen(
         mutableStateOf((destination as? DodAlertDestination.Question)?.ticket)
     }
     var handoff by remember(scope, route.visit) { mutableStateOf<MobileDodAssignedIncident?>(null) }
+    var asking by remember(scope, route.visit) { mutableStateOf<MobileDodAssignedIncident?>(null) }
     var entered by remember(scope, route.visit) { mutableStateOf(destination == null) }
     // A linked alert is checked on its own page first, also after a rotation. Only then the kept tab is shown.
     fun liveSection() = if (destination == null || entered) sections.section else destination.section
@@ -550,6 +551,9 @@ internal fun DodScreen(
     if (allowOverview && assignmentOpen) {
         DodAssistantAssignmentDialog(connection, onProtect = {}) { assignmentOpen = false }
     }
+    asking?.let { finding ->
+        DodAssistantAssignmentDialog(connection, onProtect = {}, finding = finding) { asking = null }
+    }
 
     fun dismissNotice(states: List<DodSourceState>, now: Long) {
         noticeJobs.launch {
@@ -652,9 +656,17 @@ internal fun DodScreen(
                                     }
                                 }
                             } else null
+                            val ask: ((MobileDodAssignedIncident) -> Unit)? = if (ready != null) {
+                                { selected ->
+                                    if (current() && read === ready && snapshot.currentAssignment(
+                                            selected, android.os.SystemClock.elapsedRealtime() - ready.observedAt,
+                                        )
+                                    ) asking = selected
+                                }
+                            } else null
                             val rows: LazyListScope.() -> Unit = {
                                 items(snapshot.assignments.orEmpty()) { assignment ->
-                                    DodAssignedIncident(snapshot, assignment, answered.observedAt, open)
+                                    DodAssignedIncident(snapshot, assignment, answered.observedAt, open, ask)
                                 }
                             }
                             if (selectedSection == DodSection.Overview) assigned = rows else rows()

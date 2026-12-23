@@ -214,8 +214,8 @@ fn steps_view(steps: &AssistantSetupSteps) -> Value {
 
 /// One row of the overview. `detail` is None when the host does not offer it,
 /// and null in the result when it released or confirmed nothing.
-/// A plan and second opinions appear only when the host sent them. The free
-/// texts of the other assistant stay out.
+/// A plan, second opinions and stored work appear only when the host sent
+/// them. The free texts of the other assistant stay out.
 fn detail_view(detail: &AssignedIncidentDetail) -> Value {
     let mut view = json!({
         "observed_unix":detail.observed_unix, "candidate":detail.candidate,
@@ -242,6 +242,9 @@ fn detail_view(detail: &AssignedIncidentDetail) -> Value {
                 })
             })
             .collect();
+    }
+    if let Some(work) = &detail.work {
+        view["work"] = json!(work);
     }
     view
 }
@@ -710,13 +713,25 @@ mod tests {
             "candidate":{"state":"unreadable"}, "evidence":{"answers_withheld":true},
             "prior":{"state":"not_comparable"},
         });
-        let detail: AssignedIncidentDetail = serde_json::from_value(detail)?;
+        let mut detail: AssignedIncidentDetail = serde_json::from_value(detail)?;
         assert_eq!(
             assignment_view(&row, None, Some(Some(&detail)))["detail"],
             json!({
                 "observed_unix":50, "candidate":{"state":"unreadable"}, "coverage":[],
                 "evidence":{"answers_withheld":true}, "prior":{"state":"not_comparable"},
             })
+        );
+        // Stored work crosses with the state of every part.
+        let work = json!({
+            "assessment":{"state":"not_granted"}, "links":{"state":"none_observed"},
+            "checks":{"state":"unreadable"}, "evidence":{"state":"none_stored"},
+            "analysis":{"state":"reserved"},
+            "recovery":{"state":"planned", "revision":1, "steps":3, "done":0, "blockers":0},
+        });
+        detail.work = Some(serde_json::from_value(work.clone())?);
+        assert_eq!(
+            assignment_view(&row, None, Some(Some(&detail)))["detail"]["work"],
+            work
         );
         Ok(())
     }

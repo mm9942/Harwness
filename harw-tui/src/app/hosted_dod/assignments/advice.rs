@@ -5,15 +5,19 @@
 
 use harw_config::UiLanguage;
 use harw_protocol::dod::{
-    AssignedCandidate, AssignedCandidateState, AssignedIncidentDetail, AssignedOperation,
-    AssignedPrior, AssignedReference, AssignedReview, CandidateProgress, PriorDecision,
-    ReviewedPreference, TriageAnswer,
+    ApplicationEvent, AssignedAnalysis, AssignedAssessmentState, AssignedCandidate,
+    AssignedCandidateState, AssignedCheck, AssignedCheckState, AssignedChecks,
+    AssignedIncidentDetail, AssignedLink, AssignedLinkKind, AssignedLinks, AssignedOperation,
+    AssignedPlan, AssignedPreserved, AssignedPrior, AssignedRecovery, AssignedReference,
+    AssignedReview, AssignedWork, CandidateProgress, PriorDecision, ReviewedPreference,
+    TriageAnswer,
     containment_plan::{
         AssignedContainment, PlanStepState, ProtectedTarget, StepBlock, TargetClass,
     },
     incident::{
-        Consequence, ContainmentDimension, DimensionState, EvidenceSource, RequiredApproval,
-        Reversibility, ReviewOutcome, ReviewReading, Uncertainty,
+        AssessmentLeaning, AssessmentQuestion, Consequence, ContainmentDimension, DimensionState,
+        EvidenceRef, EvidenceSource, HypothesisKind, RequiredApproval, Reversibility,
+        ReviewOutcome, ReviewReading, Uncertainty,
     },
 };
 use harw_types::dod_audit::DefenseAction;
@@ -78,12 +82,25 @@ pub fn detail_lines(language: UiLanguage, detail: Option<&AssignedIncidentDetail
             &[("reasons", &text.reasons(&detail.coverage))],
         )
     });
+    text.work(
+        detail.work.as_deref(),
+        evidence.answers_withheld,
+        &mut lines,
+    );
     text.prior(&detail.prior, &mut lines);
     lines.push(text.label(
         "uia_defense.advice_context",
         "Past decisions are only context. They do not preselect an answer.",
     ));
     lines
+}
+
+/// Why a part of the stored work has no content. Each reason has its own words.
+#[derive(Clone, Copy)]
+enum Absent {
+    NotGranted,
+    Unreadable,
+    NoneStored,
 }
 
 struct Text(UiLanguage);
@@ -754,6 +771,482 @@ impl Text {
         }
     }
 
+    /// What this assistant has stored about the incident. An older host sends
+    /// none of it, which is unknown and not nothing.
+    fn work(&self, work: Option<&AssignedWork>, withheld: bool, lines: &mut Vec<String>) {
+        let Some(work) = work else {
+            lines.push(self.label(
+                "uia_defense.work_unknown",
+                "Own work on this incident: unknown. The server did not send it.",
+            ));
+            return;
+        };
+        lines.push(self.label("uia_defense.work_heading", "Stored by this assistant"));
+        self.assessment(&work.assessment, withheld, lines);
+        self.links(&work.links, lines);
+        self.checks(&work.checks, lines);
+        self.preserved(&work.evidence, lines);
+        lines.push(self.analysis(&work.analysis));
+        lines.push(self.recovery(&work.recovery));
+    }
+
+    fn absent(&self, part: &str, why: Absent) -> String {
+        let (key, english) = match why {
+            Absent::NotGranted => ("uia_defense.work_not_granted", "{part}: not released"),
+            Absent::Unreadable => (
+                "uia_defense.work_unreadable",
+                "{part}: unknown, the record is not readable",
+            ),
+            Absent::NoneStored => ("uia_defense.work_none", "{part}: none stored"),
+        };
+        self.fill(key, english, &[("part", part)])
+    }
+
+    /// Rows beyond the limit of the reply.
+    fn more(&self, omitted: u32, lines: &mut Vec<String>) {
+        if omitted > 0 {
+            let more = self.fill(
+                "uia_defense.advice_prior_more",
+                "{count} more not shown",
+                &[("count", &omitted.to_string())],
+            );
+            lines.push(format!("- {more}"));
+        }
+    }
+
+    /// The answer of the model stays unconfirmed. `withheld` makes a missing
+    /// operator answer unknown in every list here.
+    fn assessment(&self, state: &AssignedAssessmentState, withheld: bool, lines: &mut Vec<String>) {
+        let part = self.label(
+            "uia_defense.work_part_assessment",
+            "Assessment by the model",
+        );
+        let stored = match state {
+            AssignedAssessmentState::NotGranted => {
+                lines.push(self.absent(&part, Absent::NotGranted));
+                return;
+            }
+            AssignedAssessmentState::Unreadable => {
+                lines.push(self.absent(&part, Absent::Unreadable));
+                return;
+            }
+            AssignedAssessmentState::NoneStored => {
+                lines.push(self.absent(&part, Absent::NoneStored));
+                return;
+            }
+            AssignedAssessmentState::Stored(stored) => stored.as_ref(),
+        };
+        let result = &stored.result;
+        let leaning = match result.assessment {
+            AssessmentLeaning::LikelyHarmful => {
+                self.label("uia_defense.work_lean_harmful", "probably harmful")
+            }
+            AssessmentLeaning::LikelyLegitimate => {
+                self.label("uia_defense.work_lean_legitimate", "probably legitimate")
+            }
+            AssessmentLeaning::Inconclusive => {
+                self.label("uia_defense.work_lean_open", "cannot be decided")
+            }
+        };
+        lines.push(self.fill(
+            "uia_defense.work_leaning",
+            "Assessment by the model: {leaning}, not confirmed",
+            &[("leaning", &leaning)],
+        ));
+        let mut model = self.fill(
+            "uia_defense.work_model",
+            "Model {model} · {time}",
+            &[
+                ("model", &sanitize_inline(&stored.model)),
+                ("time", &self.time(Some(stored.created_unix))),
+            ],
+        );
+        if stored.stale {
+            model.push_str(" · ");
+            model.push_str(&self.label("uia_defense.advice_mark_stale", "outdated"));
+        }
+        lines.push(model);
+        for hypothesis in &result.hypotheses {
+            let kind = match hypothesis.kind {
+                HypothesisKind::HarmfulActivity => {
+                    self.label("uia_defense.work_hyp_harmful", "Harmful activity")
+                }
+                HypothesisKind::LegitimateActivity => {
+                    self.label("uia_defense.work_hyp_legitimate", "Legitimate activity")
+                }
+                HypothesisKind::IncompleteObservation => {
+                    self.label("uia_defense.work_hyp_incomplete", "Incomplete observation")
+                }
+            };
+            let row = self.fill(
+                "uia_defense.work_hypothesis",
+                "{kind}: for it {supporting} · against it {contradicting}",
+                &[
+                    ("kind", &kind),
+                    ("supporting", &self.sources(&hypothesis.supporting)),
+                    ("contradicting", &self.sources(&hypothesis.contradicting)),
+                ],
+            );
+            lines.push(format!("- {row}"));
+        }
+        if !result.counterevidence.is_empty() {
+            lines.push(self.fill(
+                "uia_defense.work_counter",
+                "Speaks against it: {list}",
+                &[("list", &self.sources(&result.counterevidence))],
+            ));
+        }
+        if !result.uncertainty.is_empty() {
+            lines.push(self.fill(
+                "uia_defense.advice_uncertain",
+                "Uncertain: {reasons}",
+                &[("reasons", &self.reasons(&result.uncertainty))],
+            ));
+        }
+        if !result.next_questions.is_empty() {
+            let list: Vec<_> = result
+                .next_questions
+                .iter()
+                .map(|question| self.question(*question))
+                .collect();
+            lines.push(self.fill(
+                "uia_defense.work_questions",
+                "Open questions: {list}",
+                &[("list", &list.join(" "))],
+            ));
+        }
+        if withheld {
+            lines.push(format!(
+                "- {}",
+                self.label(
+                    "uia_defense.advice_answers_withheld",
+                    "Operator answers are not visible in this view.",
+                )
+            ));
+        }
+    }
+
+    fn sources(&self, sources: &[EvidenceSource]) -> String {
+        if sources.is_empty() {
+            return self.label("uia_defense.work_none_named", "nothing named");
+        }
+        let names: Vec<_> = sources.iter().map(|source| self.source(*source)).collect();
+        names.join(", ")
+    }
+
+    fn question(&self, question: AssessmentQuestion) -> String {
+        match question {
+            AssessmentQuestion::ActivityExpected => {
+                self.label("uia_defense.work_q_expected", "Was this activity expected?")
+            }
+            AssessmentQuestion::RecentChangeApproved => {
+                self.label("uia_defense.work_q_change", "Was a recent change approved?")
+            }
+            AssessmentQuestion::TargetOwnerKnown => self.label(
+                "uia_defense.work_q_owner",
+                "Who is responsible for the target?",
+            ),
+            AssessmentQuestion::SensorCoverageRestored => self.label(
+                "uia_defense.work_q_coverage",
+                "Does the sensor cover everything again?",
+            ),
+            AssessmentQuestion::ReceiptReconciled => self.label(
+                "uia_defense.work_q_receipt",
+                "Is the original receipt settled?",
+            ),
+            AssessmentQuestion::SimilarFindingsElsewhere => self.label(
+                "uia_defense.work_q_similar",
+                "Are there similar findings elsewhere?",
+            ),
+        }
+    }
+
+    /// Without an entry nobody knows whether there was anything to observe, so
+    /// that has a sentence of its own.
+    fn links(&self, links: &AssignedLinks, lines: &mut Vec<String>) {
+        let part = self.label(
+            "uia_defense.work_part_links",
+            "Links to your chats, terminals and work",
+        );
+        match links {
+            AssignedLinks::NotGranted => lines.push(self.absent(&part, Absent::NotGranted)),
+            AssignedLinks::Unreadable => lines.push(self.absent(&part, Absent::Unreadable)),
+            AssignedLinks::NoneObserved => lines.push(self.label(
+                "uia_defense.work_links_none",
+                "Links: none observed. That does not rule one out.",
+            )),
+            AssignedLinks::Linked { rows, omitted } => {
+                lines.push(part);
+                lines.extend(rows.iter().map(|row| self.link(row)));
+                self.more(*omitted, lines);
+            }
+        }
+    }
+
+    fn link(&self, link: &AssignedLink) -> String {
+        let kind = match link.kind {
+            AssignedLinkKind::Session => self.label("uia_defense.work_link_session", "Chat"),
+            AssignedLinkKind::Terminal => self.label("uia_defense.work_link_terminal", "Terminal"),
+            AssignedLinkKind::Work => self.label("uia_defense.work_link_work", "Work"),
+        };
+        let mut line = self.fill(
+            "uia_defense.work_link",
+            "{kind} {reference} · {event} · {time}",
+            &[
+                ("kind", &kind),
+                ("reference", &sanitize_inline(&link.reference)),
+                ("event", &self.event(link.event)),
+                ("time", &self.time(Some(link.observed_unix))),
+            ],
+        );
+        line.push_str(" · ");
+        line.push_str(&if link.certain {
+            self.label("uia_defense.work_link_certain", "certain")
+        } else {
+            self.label("uia_defense.work_link_uncertain", "uncertain")
+        });
+        if link.incomplete {
+            line.push_str(" · ");
+            line.push_str(&self.label(
+                "uia_defense.work_link_incomplete",
+                "earlier observations are missing",
+            ));
+        }
+        if !link.current {
+            line.push_str(" · ");
+            line.push_str(&self.label(
+                "uia_defense.work_link_former",
+                "from an earlier start of the server",
+            ));
+        }
+        format!("- {line}")
+    }
+
+    /// Six groups. Only the outcome matters here, not the exact event.
+    fn event(&self, event: ApplicationEvent) -> String {
+        match event {
+            ApplicationEvent::DeviceAdmitted
+            | ApplicationEvent::TerminalOpened
+            | ApplicationEvent::TerminalOpenReplayed
+            | ApplicationEvent::TerminalAttached => {
+                self.label("uia_defense.work_event_opened", "opened or connected")
+            }
+            ApplicationEvent::TerminalDetached
+            | ApplicationEvent::TerminalCloseAccepted
+            | ApplicationEvent::TerminalExited
+            | ApplicationEvent::TerminalChannelEnded => {
+                self.label("uia_defense.work_event_closed", "closed or disconnected")
+            }
+            ApplicationEvent::DeviceRevoked
+            | ApplicationEvent::DevicePolicyInvalidated
+            | ApplicationEvent::TerminalRevoked => {
+                self.label("uia_defense.work_event_withdrawn", "access withdrawn")
+            }
+            ApplicationEvent::DeviceRefused
+            | ApplicationEvent::TerminalControlRefused
+            | ApplicationEvent::CommandRefused
+            | ApplicationEvent::ToolRefused
+            | ApplicationEvent::SandboxRefused => {
+                self.label("uia_defense.work_event_refused", "refused")
+            }
+            ApplicationEvent::CommandAdmitted | ApplicationEvent::ToolAdmitted => {
+                self.label("uia_defense.work_event_allowed", "allowed")
+            }
+            ApplicationEvent::TerminalLost
+            | ApplicationEvent::CommandReceiptOnly
+            | ApplicationEvent::CommandUnavailable
+            | ApplicationEvent::ToolResultWithheld => {
+                self.label("uia_defense.work_event_no_result", "no visible result")
+            }
+        }
+    }
+
+    fn checks(&self, checks: &AssignedChecks, lines: &mut Vec<String>) {
+        let part = self.label("uia_defense.work_part_checks", "Check results");
+        match checks {
+            AssignedChecks::NotGranted => lines.push(self.absent(&part, Absent::NotGranted)),
+            AssignedChecks::Unreadable => lines.push(self.absent(&part, Absent::Unreadable)),
+            AssignedChecks::NoneStored => lines.push(self.absent(&part, Absent::NoneStored)),
+            AssignedChecks::Stored { rows, omitted } => {
+                lines.push(part);
+                lines.extend(rows.iter().map(|row| self.check(*row)));
+                self.more(*omitted, lines);
+            }
+        }
+    }
+
+    fn check(&self, check: AssignedCheck) -> String {
+        let state = match check.state {
+            AssignedCheckState::Running => self.label("uia_defense.work_check_running", "running"),
+            AssignedCheckState::Complete => {
+                self.label("uia_defense.work_check_complete", "complete")
+            }
+            AssignedCheckState::Partial => {
+                self.label("uia_defense.work_check_partial", "only partly complete")
+            }
+            AssignedCheckState::NotAllowed => {
+                self.label("uia_defense.work_check_not_allowed", "not allowed")
+            }
+            AssignedCheckState::BudgetUsed => {
+                self.label("uia_defense.work_check_budget", "limit used up")
+            }
+            AssignedCheckState::PermissionBusy => self.label(
+                "uia_defense.work_check_busy",
+                "permission is in use by another check",
+            ),
+            AssignedCheckState::Withdrawn => {
+                self.label("uia_defense.work_check_withdrawn", "permission withdrawn")
+            }
+            AssignedCheckState::OutcomeUnknown => {
+                self.label("uia_defense.work_check_unknown", "outcome unknown")
+            }
+        };
+        let mut line = self.fill(
+            "uia_defense.work_check",
+            "{state} · started {time}",
+            &[
+                ("state", &state),
+                ("time", &self.time(Some(check.started_unix))),
+            ],
+        );
+        if check.observed_unix.is_some() {
+            line.push_str(" · ");
+            line.push_str(&self.fill(
+                "uia_defense.work_check_observed",
+                "result {time}",
+                &[("time", &self.time(check.observed_unix))],
+            ));
+        }
+        if check.recording_proposed {
+            line.push_str(" · ");
+            line.push_str(&self.label(
+                "uia_defense.work_check_recording",
+                "proposes one recording, which needs your separate approval",
+            ));
+        }
+        format!("- {line}")
+    }
+
+    fn preserved(&self, evidence: &AssignedPreserved, lines: &mut Vec<String>) {
+        let part = self.source(EvidenceSource::PreservedSnapshot);
+        match evidence {
+            AssignedPreserved::NotGranted => lines.push(self.absent(&part, Absent::NotGranted)),
+            AssignedPreserved::Unreadable => lines.push(self.absent(&part, Absent::Unreadable)),
+            AssignedPreserved::NoneStored => lines.push(self.absent(&part, Absent::NoneStored)),
+            AssignedPreserved::Stored { rows, omitted } => {
+                lines.push(part);
+                lines.extend(rows.iter().map(|row| format!("- {}", self.evidence(row))));
+                self.more(*omitted, lines);
+            }
+        }
+    }
+
+    /// A row without its digest.
+    fn evidence(&self, reference: &EvidenceRef) -> String {
+        let mut line = self.fill(
+            "uia_defense.advice_evidence_row",
+            "{source} · {time}",
+            &[
+                ("source", &self.source(reference.source)),
+                ("time", &self.time(reference.observed_unix)),
+            ],
+        );
+        if reference.incomplete {
+            line.push_str(" · ");
+            line.push_str(&self.label("uia_defense.advice_mark_incomplete", "incomplete"));
+        }
+        line
+    }
+
+    /// An analysis without a known report is neither a good nor a bad result.
+    fn analysis(&self, analysis: &AssignedAnalysis) -> String {
+        let part = self.source(EvidenceSource::IsolatedAnalysis);
+        let (succeeded, reference) = match analysis {
+            AssignedAnalysis::NotGranted => return self.absent(&part, Absent::NotGranted),
+            AssignedAnalysis::Unreadable => return self.absent(&part, Absent::Unreadable),
+            AssignedAnalysis::NoneStored => return self.absent(&part, Absent::NoneStored),
+            AssignedAnalysis::Reserved => {
+                return self.label(
+                    "uia_defense.work_analysis_reserved",
+                    "Isolated analysis: reserved, not confirmed as started",
+                );
+            }
+            AssignedAnalysis::Submitted => {
+                return self.label(
+                    "uia_defense.work_analysis_submitted",
+                    "Isolated analysis: submitted, no result yet",
+                );
+            }
+            AssignedAnalysis::Finished {
+                succeeded,
+                reference,
+            } => (*succeeded, reference),
+        };
+        let mut line = match succeeded {
+            Some(true) => self.label(
+                "uia_defense.work_analysis_report",
+                "Isolated analysis: ended with a checked report",
+            ),
+            Some(false) => self.label(
+                "uia_defense.work_analysis_no_report",
+                "Isolated analysis: ended without a checked report",
+            ),
+            None => self.label(
+                "uia_defense.work_analysis_unknown",
+                "Isolated analysis: ended, whether a checked report exists is unknown",
+            ),
+        };
+        if let Some(reference) = reference {
+            line.push_str(" · ");
+            line.push_str(&self.time(reference.observed_unix));
+            if reference.incomplete {
+                line.push_str(" · ");
+                line.push_str(&self.label("uia_defense.advice_mark_incomplete", "incomplete"));
+            }
+        }
+        line
+    }
+
+    fn recovery(&self, recovery: &AssignedRecovery) -> String {
+        let part = self.label("uia_defense.work_part_recovery", "Recovery plan");
+        let (key, english, plan) = match recovery {
+            AssignedRecovery::NotGranted => return self.absent(&part, Absent::NotGranted),
+            AssignedRecovery::Unreadable => return self.absent(&part, Absent::Unreadable),
+            AssignedRecovery::NoPlan => return self.absent(&part, Absent::NoneStored),
+            AssignedRecovery::Planned(plan) => (
+                "uia_defense.work_plan_planned",
+                "Recovery plan, version {revision}: {done} of {steps} steps done, open obstacles: {blockers}",
+                plan,
+            ),
+            AssignedRecovery::Recovered(plan) => (
+                "uia_defense.work_plan_recovered",
+                "Recovery plan, version {revision}: recovery verified, {done} of {steps} steps done, open obstacles: {blockers}",
+                plan,
+            ),
+            AssignedRecovery::Reopened(plan) => (
+                "uia_defense.work_plan_reopened",
+                "Recovery plan, version {revision}: open again, because something changed after the last verification. {done} of {steps} steps done, open obstacles: {blockers}",
+                plan,
+            ),
+        };
+        let AssignedPlan {
+            revision,
+            steps,
+            done,
+            blockers,
+        } = *plan;
+        self.fill(
+            key,
+            english,
+            &[
+                ("revision", &revision.to_string()),
+                ("done", &done.to_string()),
+                ("steps", &steps.to_string()),
+                ("blockers", &blockers.to_string()),
+            ],
+        )
+    }
+
     fn prior(&self, prior: &AssignedPrior, lines: &mut Vec<String>) {
         let (decisions, omitted, preferences) = match prior {
             AssignedPrior::NotGranted => {
@@ -788,14 +1281,7 @@ impl Text {
             ));
             lines.extend(decisions.iter().map(|decision| self.decision(decision)));
         }
-        if omitted > 0 {
-            let more = self.fill(
-                "uia_defense.advice_prior_more",
-                "{count} more not shown",
-                &[("count", &omitted.to_string())],
-            );
-            lines.push(format!("- {more}"));
-        }
+        self.more(omitted, lines);
         if !preferences.is_empty() {
             let list: Vec<_> = preferences
                 .iter()
@@ -1121,6 +1607,183 @@ mod tests {
             ]
         );
         assert!(!shown.iter().any(|line| line.contains("free model text")));
+        Ok(())
+    }
+
+    /// The lines of the stored work alone.
+    fn work_lines(work: Value) -> serde_json::Result<Vec<String>> {
+        let detail = serde_json::from_value(json!({
+            "incident": {"instance": "00000000-0000-4000-8000-000000000002", "sequence": 10},
+            "observed_unix": 150,
+            "candidate": {"state": "none_stored"},
+            "evidence": {"answers_withheld": true},
+            "prior": {"state": "not_granted"},
+            "work": work,
+        }))?;
+        let mut shown = detail_lines(UiLanguage::English, Some(&detail));
+        let start = shown
+            .iter()
+            .position(|line| line == "Stored by this assistant");
+        Ok(shown.split_off(start.unwrap_or(shown.len())))
+    }
+
+    fn empty_work() -> Value {
+        json!({
+            "assessment": {"state": "none_stored"}, "links": {"state": "none_observed"},
+            "checks": {"state": "none_stored"}, "evidence": {"state": "none_stored"},
+            "analysis": {"state": "none_stored"}, "recovery": {"state": "no_plan"},
+        })
+    }
+
+    #[test]
+    fn work_that_an_older_host_leaves_out_is_unknown() -> serde_json::Result<()> {
+        let old = lines(Value::Null, Value::Null)?;
+        let named: Vec<_> = old
+            .iter()
+            .filter(|line| line.starts_with("Own work"))
+            .collect();
+        assert_eq!(
+            named,
+            ["Own work on this incident: unknown. The server did not send it."]
+        );
+        assert!(!has(&old, "Stored by this assistant"));
+        Ok(())
+    }
+
+    #[test]
+    fn not_released_unreadable_and_empty_differ_for_every_part() -> serde_json::Result<()> {
+        let empty = work_lines(empty_work())?;
+        assert_eq!(
+            empty[..7],
+            [
+                "Stored by this assistant",
+                "Assessment by the model: none stored",
+                "Links: none observed. That does not rule one out.",
+                "Check results: none stored",
+                "Preserved evidence: none stored",
+                "Isolated analysis: none stored",
+                "Recovery plan: none stored",
+            ]
+        );
+        for (index, part) in [
+            "assessment",
+            "links",
+            "checks",
+            "evidence",
+            "analysis",
+            "recovery",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut work = empty_work();
+            work[part] = json!({"state": "not_granted"});
+            let closed = work_lines(work.clone())?;
+            work[part] = json!({"state": "unreadable"});
+            let unreadable = work_lines(work)?;
+            assert!(closed[index + 1].ends_with(": not released"));
+            assert!(unreadable[index + 1].ends_with(": unknown, the record is not readable"));
+            assert_ne!(empty[index + 1], closed[index + 1]);
+            assert_ne!(empty[index + 1], unreadable[index + 1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_work_keeps_its_limits_and_shows_no_digest() -> serde_json::Result<()> {
+        let digest = "ef".repeat(32);
+        let shown = work_lines(json!({
+            "assessment": {
+                "state": "stored",
+                "result": {
+                    "assessment": "likely_harmful",
+                    "hypotheses": [{
+                        "kind": "harmful_activity",
+                        "supporting": ["finding_record"], "contradicting": [],
+                    }],
+                    "counterevidence": ["operator_answer"],
+                    "uncertainty": ["source_gap"],
+                    "next_questions": ["activity_expected"],
+                },
+                "model": "model\u{202e}\nx", "created_unix": 100, "stale": true,
+            },
+            "links": {
+                "state": "linked", "omitted": 2,
+                "rows": [{
+                    "kind": "terminal", "reference": "0123456789ab", "event": "terminal_lost",
+                    "observed_unix": 90, "certain": false, "incomplete": true, "current": false,
+                }],
+            },
+            "checks": {
+                "state": "stored", "omitted": 0,
+                "rows": [
+                    {"state": "running", "started_unix": 90, "recording_proposed": false},
+                    {"state": "partial", "started_unix": 90, "observed_unix": 100,
+                        "recording_proposed": true},
+                ],
+            },
+            "evidence": {
+                "state": "stored", "omitted": 1,
+                "rows": [{"source": "preserved_snapshot", "digest": digest,
+                    "observed_unix": 90, "incomplete": true}],
+            },
+            "analysis": {
+                "state": "finished", "succeeded": true,
+                "reference": {"source": "isolated_analysis", "digest": digest,
+                    "observed_unix": 100, "incomplete": false},
+            },
+            "recovery": {"state": "planned", "revision": 2, "steps": 3, "done": 0, "blockers": 0},
+        }))?;
+        let (early, late) = ("1970-01-01T00:01:30Z", "1970-01-01T00:01:40Z");
+        for line in [
+            "Assessment by the model: probably harmful, not confirmed".to_owned(),
+            format!("Model model⟨U+202E⟩ x · {late} · outdated"),
+            "- Harmful activity: for it Finding record · against it nothing named".to_owned(),
+            "Open questions: Was this activity expected?".to_owned(),
+            "- Operator answers are not visible in this view.".to_owned(),
+            format!(
+                "- Terminal 0123456789ab · no visible result · {early} · uncertain · \
+                 earlier observations are missing · from an earlier start of the server"
+            ),
+            "- 2 more not shown".to_owned(),
+            format!("- running · started {early}"),
+            format!(
+                "- only partly complete · started {early} · result {late} · \
+                 proposes one recording, which needs your separate approval"
+            ),
+            format!("- Preserved evidence · {early} · incomplete"),
+            "- 1 more not shown".to_owned(),
+            format!("Isolated analysis: ended with a checked report · {late}"),
+            "Recovery plan, version 2: 0 of 3 steps done, open obstacles: 0".to_owned(),
+        ] {
+            assert!(has(&shown, &line), "{line}");
+        }
+        assert!(!shown.iter().any(|line| line.contains(&digest[..12])));
+        assert!(
+            !shown
+                .iter()
+                .any(|line| line.contains(|c: char| c.is_control() || c == '\u{202e}'))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_analysis_without_a_known_report_is_neither_good_nor_bad() -> serde_json::Result<()> {
+        let mut seen = Vec::new();
+        for analysis in [
+            json!({"state": "reserved"}),
+            json!({"state": "submitted"}),
+            json!({"state": "finished", "succeeded": true}),
+            json!({"state": "finished", "succeeded": false}),
+            json!({"state": "finished"}),
+        ] {
+            let mut work = empty_work();
+            work["analysis"] = analysis;
+            let shown = work_lines(work)?;
+            assert!(!seen.contains(&shown[5]), "{}", shown[5]);
+            seen.push(shown[5].clone());
+        }
+        assert!(seen[4].contains("unknown"));
         Ok(())
     }
 }

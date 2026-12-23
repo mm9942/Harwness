@@ -5,8 +5,10 @@ import type { Slot, SlotProps } from "./slot";
 
 // Protection state of the server: which security findings the assistant
 // accompanies and with which duties. New terms and new duties are two separate
-// changes. The bridge previews each one against a fresh read. Names, models and
-// destinations are foreign text and only ever rendered as text.
+// changes. The bridge previews each one against a fresh read. Work on a current
+// finding is previewed the same way and started once. After a lost answer only
+// its state is asked for. Names, models and destinations are foreign text and
+// only ever rendered as text.
 
 const duties = [
   "orient", "recommend", "analyze", "recover", "learn",
@@ -19,6 +21,17 @@ const severities = ["info", "low", "medium", "high", "critical"] as const;
 type Severity = (typeof severities)[number];
 const humans = ["answer_tickets", "enforce", "sign"] as const;
 type Human = (typeof humans)[number];
+// Work on one finding. None of it isolates, freezes or answers anything.
+const works = [
+  "assess", "recommend", "analyze", "finding_record", "defense_audit", "second_review",
+] as const;
+type Work = (typeof works)[number];
+const workStates = ["queued", "running", "done", "not_started", "refused", "unknown"] as const;
+type WorkState = (typeof workStates)[number];
+// Duties that allow any of it.
+const suited: readonly Duty[] = ["orient", "recommend", "analyze", "custody"];
+const reviewTokens = [16_000, 32_000, 100_000] as const;
+const reviewSecs = [300, 900, 3_600] as const;
 
 type Scope = { rules: string[]; classes: string[]; sources: string[] };
 type Quiet = { time_zone: string; from_minute: number; until_minute: number };
@@ -45,8 +58,24 @@ type View = {
 type Review = {
   status: "review"; review: string; device: boolean; change: Change; fingerprint: string; valid_ms: number;
 };
+type Task =
+  | { kind: "assess" | "recommend" | "analyze" }
+  | { kind: "collect"; evidence: "finding_record" | "defense_audit" }
+  | { kind: "second_review"; reviewer: string; max_tokens: number; wall_secs: number };
+type Finding = { finding: string; rule: string; work: Work[]; processor: Processor | null };
+type Reviewer = { reviewer: string; name: string };
+type Findings = {
+  // Null reviewers could not be read, which is not the same as none.
+  status: "findings"; writable: boolean; valid_ms: number; findings: Finding[]; reviewers: Reviewer[] | null;
+};
+type WorkReview = {
+  status: "work_review"; review: string; finding: string; rule: string; work: Task;
+  processor: Processor | null; reviewer: string | null; fingerprint: string; valid_ms: number;
+};
 type Defense =
-  | View | Review
+  | View | Review | Findings | WorkReview
+  | { status: "work"; state: WorkState }
+  | { status: "work_lost" | "work_not_open" | "work_unsupported" | "findings_unavailable" }
   | { status: "applied"; replay: boolean; assignment: Assignment | null }
   | { status: "overlap"; display_name: string }
   | { status: "not_shared"; instance: string }
@@ -165,6 +194,47 @@ const de = {
   level: {
     info: "Hinweis", low: "Niedrig", medium: "Mittel", high: "Hoch", critical: "Kritisch",
   } as Record<Severity, string>,
+  requestWork: "Arbeit zu einem Befund anfordern",
+  findings: "Befunde erneut abrufen",
+  noFindings: "Für diesen Assistenten ist gerade kein Befund sichtbar.",
+  findingsUnavailable: "Die Befunde sind gerade unbekannt. Der Server hat sie nicht freigegeben oder bestätigt. Es wurde nichts gesendet.",
+  findingsStale: "Diese Liste ist abgelaufen. Rufe die Befunde erneut ab.",
+  noWork: "Keine wirksame Aufgabe erlaubt von hier aus Arbeit zu diesem Befund.",
+  reviewer: "Assistent für die zweite Prüfung",
+  chooseReviewer: "Bitte wählen",
+  reviewersUnknown: "Deine anderen Assistenten sind gerade unbekannt. Rufe die Befunde erneut ab, um eine zweite Prüfung anzufordern.",
+  noReviewers: "Für eine zweite Prüfung ist kein anderer Assistent von dir sichtbar.",
+  reviewLimitTokens: "Höchstens so viele Tokens",
+  reviewLimitTime: "Höchstens so viele Minuten",
+  startWork: "Diese Arbeit anfordern",
+  workLimits: "Dadurch wird nichts isoliert, angehalten oder beantwortet. Die Anforderung wartet höchstens 15 Minuten auf die Grenzen der Zuweisung.",
+  workLost: "Die Antwort ging verloren. Die Anforderung wurde vielleicht gespeichert. Frage nur ihren Stand ab.",
+  askState: "Stand abfragen",
+  workNotOpen: "Keine offene Anforderung für diese Arbeit. Sie wurde nie gespeichert oder ist schon beendet. Sieh dir zuerst den Befund an.",
+  workGone: "Der Stand dieser Anforderung lässt sich hier nicht mehr abfragen. Sieh dir zuerst den Befund an.",
+  workUnsupported: "Arbeit anfordern ist auf diesem Server nicht verfügbar.",
+  work: {
+    assess:
+      ["Einschätzung durch das gewählte Modell", "Das gewählte Modell schätzt diesen Befund einmal ein. Seine Antwort bleibt unbestätigt."],
+    recommend:
+      ["Empfehlung", "Der Assistent speichert eine Empfehlung zu diesem Befund. Er führt nichts aus."],
+    analyze:
+      ["Isolierte Auswertung (nur erste Regel)", "Ein getrennter Auftrag wertet diesen Befund ohne Zugriff auf das Ziel aus. Der Server nimmt das nur für die erste Regel der Zuweisung an."],
+    finding_record:
+      ["Befundeintrag sichern", "Der Server bewahrt eine versiegelte Kopie des Befundeintrags auf."],
+    defense_audit:
+      ["Protokoll der Schutzaktionen sichern", "Der Server bewahrt eine versiegelte Kopie des Protokolls der Schutzaktionen auf."],
+    second_review:
+      ["Zweite Prüfung durch einen anderen Assistenten", "Ein anderer Assistent von dir sieht sich diesen Befund ohne die erste Meinung an. Er verbraucht Tokens bis zur gezeigten Grenze."],
+  } satisfies Record<Work, [string, string]> as Record<Work, readonly [string, string]>,
+  workState: {
+    queued: "Wartet auf die Grenzen der Zuweisung.",
+    running: "Läuft. Es gibt noch kein Ergebnis.",
+    done: "Beendet. Das Ergebnis steht beim Befund.",
+    not_started: "Hat sicher nicht begonnen.",
+    refused: "Abgelehnt. Die Zuweisung, ihre Aufgabe oder der Befund lässt es nicht mehr zu.",
+    unknown: "Begonnen, aber der Ausgang ist unbekannt. Es wird nicht wiederholt.",
+  } as Record<WorkState, string>,
 };
 type Texts = typeof de;
 
@@ -264,6 +334,47 @@ const en: Texts = {
     answer_tickets: "Answer decision requests", enforce: "Carry out protective measures", sign: "Sign decisions",
   },
   level: { info: "Information", low: "Low", medium: "Medium", high: "High", critical: "Critical" },
+  requestWork: "Ask for work on a finding",
+  findings: "Read the findings again",
+  noFindings: "No current finding is visible for this assistant.",
+  findingsUnavailable: "The findings are unknown right now. The server did not release or confirm them. Nothing was sent.",
+  findingsStale: "This list has expired. Read the findings again.",
+  noWork: "No effective duty allows work on this finding from here.",
+  reviewer: "Assistant for the second review",
+  chooseReviewer: "Please choose",
+  reviewersUnknown: "Your other assistants are unknown right now. Read the findings again to ask for a second review.",
+  noReviewers: "No other assistant of yours is visible for a second review.",
+  reviewLimitTokens: "At most this many tokens",
+  reviewLimitTime: "At most this many minutes",
+  startWork: "Start this work",
+  workLimits: "Nothing is isolated, paused or answered by this. The order waits at most 15 minutes for the limits of the assignment.",
+  workLost: "The answer was lost. The order may have been stored. Ask only for its state.",
+  askState: "Ask for the state",
+  workNotOpen: "No open order for this work. It was either never stored or has already ended. Look at the finding first.",
+  workGone: "The state of this order can no longer be asked for here. Look at the finding first.",
+  workUnsupported: "Asking for work is not available on this server.",
+  work: {
+    assess:
+      ["Assessment by the chosen model", "The chosen model assesses this finding once. Its answer stays unconfirmed."],
+    recommend:
+      ["Recommendation", "The assistant stores one recommendation for this finding. It carries out nothing."],
+    analyze:
+      ["Isolated analysis (first rule only)", "One separate job analyzes this finding without access to the target. The server accepts it only for the first rule of the assignment."],
+    finding_record:
+      ["Preserve the finding record", "The server keeps one sealed copy of the finding record."],
+    defense_audit:
+      ["Preserve the record of protective actions", "The server keeps one sealed copy of the record of protective actions."],
+    second_review:
+      ["Second review by another assistant", "Another assistant of yours looks at this finding without the first opinion. It uses tokens up to the shown limit."],
+  },
+  workState: {
+    queued: "Waiting for the limits of the assignment.",
+    running: "Running. There is no result yet.",
+    done: "Ended. The result is part of the finding.",
+    not_started: "It certainly did not begin.",
+    refused: "Refused. The assignment, its duty or the finding does not allow it any more.",
+    unknown: "Begun, but the end is unknown. It is not repeated.",
+  },
 };
 
 const es: Texts = {
@@ -362,6 +473,47 @@ const es: Texts = {
     answer_tickets: "Responder a las solicitudes de decisión", enforce: "Ejecutar medidas de protección", sign: "Firmar decisiones",
   },
   level: { info: "Información", low: "Baja", medium: "Media", high: "Alta", critical: "Crítica" },
+  requestWork: "Pedir trabajo sobre un hallazgo",
+  findings: "Volver a leer los hallazgos",
+  noFindings: "Ahora no hay ningún hallazgo visible para este asistente.",
+  findingsUnavailable: "Ahora se desconocen los hallazgos. El servidor no los autorizó ni los confirmó. No se envió nada.",
+  findingsStale: "Esta lista ha caducado. Vuelve a leer los hallazgos.",
+  noWork: "Ninguna tarea vigente permite pedir desde aquí trabajo sobre este hallazgo.",
+  reviewer: "Asistente para la segunda revisión",
+  chooseReviewer: "Elige uno",
+  reviewersUnknown: "Ahora se desconocen tus otros asistentes. Vuelve a leer los hallazgos para pedir una segunda revisión.",
+  noReviewers: "No hay otro asistente tuyo visible para una segunda revisión.",
+  reviewLimitTokens: "Como máximo estos tokens",
+  reviewLimitTime: "Como máximo estos minutos",
+  startWork: "Iniciar este trabajo",
+  workLimits: "Con esto no se aísla, pausa ni responde nada. La solicitud espera como máximo 15 minutos a los límites de la asignación.",
+  workLost: "Se perdió la respuesta. Puede que la solicitud se guardara. Consulta solo su estado.",
+  askState: "Consultar el estado",
+  workNotOpen: "No hay ninguna solicitud abierta para este trabajo. Nunca se guardó o ya terminó. Mira primero el hallazgo.",
+  workGone: "Aquí ya no se puede consultar el estado de esta solicitud. Mira primero el hallazgo.",
+  workUnsupported: "Pedir trabajo no está disponible en este servidor.",
+  work: {
+    assess:
+      ["Evaluación del modelo elegido", "El modelo elegido evalúa este hallazgo una vez. Su respuesta queda sin confirmar."],
+    recommend:
+      ["Recomendación", "El asistente guarda una recomendación para este hallazgo. No ejecuta nada."],
+    analyze:
+      ["Análisis aislado (solo la primera regla)", "Una tarea separada analiza este hallazgo sin acceso al objetivo. El servidor solo lo acepta para la primera regla de la asignación."],
+    finding_record:
+      ["Conservar el registro del hallazgo", "El servidor conserva una copia sellada del registro del hallazgo."],
+    defense_audit:
+      ["Conservar el registro de las acciones de protección", "El servidor conserva una copia sellada del registro de las acciones de protección."],
+    second_review:
+      ["Segunda revisión por otro asistente", "Otro asistente tuyo examina este hallazgo sin la primera opinión. Usa tokens hasta el límite mostrado."],
+  },
+  workState: {
+    queued: "Espera a los límites de la asignación.",
+    running: "En curso. Aún no hay resultado.",
+    done: "Terminado. El resultado figura en el hallazgo.",
+    not_started: "Con seguridad no empezó.",
+    refused: "Rechazado. La asignación, su tarea o el hallazgo ya no lo permiten.",
+    unknown: "Empezó, pero se desconoce el final. No se repite.",
+  },
 };
 
 const fr: Texts = {
@@ -460,6 +612,47 @@ const fr: Texts = {
     answer_tickets: "Répondre aux demandes de décision", enforce: "Exécuter des mesures de protection", sign: "Signer les décisions",
   },
   level: { info: "Information", low: "Faible", medium: "Moyenne", high: "Élevée", critical: "Critique" },
+  requestWork: "Demander un travail sur un constat",
+  findings: "Relire les constats",
+  noFindings: "Aucun constat n’est visible pour cet assistant en ce moment.",
+  findingsUnavailable: "Les constats sont inconnus pour le moment. Le serveur ne les a ni autorisés ni confirmés. Rien n’a été envoyé.",
+  findingsStale: "Cette liste a expiré. Relisez les constats.",
+  noWork: "Aucune tâche en vigueur ne permet de demander ici un travail sur ce constat.",
+  reviewer: "Assistant pour le deuxième examen",
+  chooseReviewer: "Veuillez choisir",
+  reviewersUnknown: "Vos autres assistants sont inconnus pour le moment. Relisez les constats pour demander un deuxième examen.",
+  noReviewers: "Aucun autre de vos assistants n’est visible pour un deuxième examen.",
+  reviewLimitTokens: "Au plus ce nombre de jetons",
+  reviewLimitTime: "Au plus ce nombre de minutes",
+  startWork: "Lancer ce travail",
+  workLimits: "Cela n’isole, ne suspend et ne répond à rien. La demande attend au plus 15 minutes les limites de l’affectation.",
+  workLost: "La réponse a été perdue. La demande a peut-être été enregistrée. Demandez seulement son état.",
+  askState: "Demander l’état",
+  workNotOpen: "Aucune demande ouverte pour ce travail. Elle n’a jamais été enregistrée ou est déjà terminée. Consultez d’abord le constat.",
+  workGone: "L’état de cette demande ne peut plus être demandé ici. Consultez d’abord le constat.",
+  workUnsupported: "La demande de travail n’est pas disponible sur ce serveur.",
+  work: {
+    assess:
+      ["Évaluation par le modèle choisi", "Le modèle choisi évalue ce constat une fois. Sa réponse reste non confirmée."],
+    recommend:
+      ["Recommandation", "L’assistant enregistre une recommandation pour ce constat. Il n’exécute rien."],
+    analyze:
+      ["Analyse isolée (première règle seulement)", "Une tâche séparée analyse ce constat sans accès à la cible. Le serveur ne l’accepte que pour la première règle de l’affectation."],
+    finding_record:
+      ["Conserver l’enregistrement du constat", "Le serveur conserve une copie scellée de l’enregistrement du constat."],
+    defense_audit:
+      ["Conserver le journal des actions de protection", "Le serveur conserve une copie scellée du journal des actions de protection."],
+    second_review:
+      ["Deuxième examen par un autre assistant", "Un autre de vos assistants examine ce constat sans le premier avis. Il utilise des jetons jusqu’à la limite affichée."],
+  },
+  workState: {
+    queued: "En attente des limites de l’affectation.",
+    running: "En cours. Il n’y a pas encore de résultat.",
+    done: "Terminé. Le résultat figure dans le constat.",
+    not_started: "N’a certainement pas commencé.",
+    refused: "Refusé. L’affectation, sa tâche ou le constat ne le permet plus.",
+    unknown: "Commencé, mais la fin est inconnue. Ce n’est pas répété.",
+  },
 };
 
 const TEXTS: Record<"de" | "en" | "es" | "fr", Texts> = { de, en, es, fr };
@@ -593,6 +786,41 @@ function readChange(value: unknown): Change {
   }
 }
 
+function readHandle(value: unknown): string {
+  const handle = text(value);
+  check(/^[a-f0-9]{64}$/.test(handle));
+  return handle;
+}
+function readTask(value: unknown): Task {
+  const task = fields(value);
+  const { kind } = task;
+  switch (kind) {
+    case "assess":
+    case "recommend":
+    case "analyze": return { kind };
+    case "collect":
+      return { kind, evidence: known(["finding_record", "defense_audit"] as const)(task.evidence) };
+    case "second_review":
+      return {
+        kind, reviewer: readHandle(task.reviewer),
+        max_tokens: count(task.max_tokens, 2_048, 100_000), wall_secs: count(task.wall_secs, 10, 3_600),
+      };
+    default: throw Error();
+  }
+}
+function readFinding(value: unknown): Finding {
+  const row = fields(value);
+  return {
+    finding: readHandle(row.finding), rule: text(row.rule),
+    work: distinct(list(row.work, works.length, known(works))),
+    processor: missing(row.processor) ? null : readProcessor(row.processor),
+  };
+}
+function readReviewer(value: unknown): Reviewer {
+  const row = fields(value);
+  return { reviewer: readHandle(row.reviewer), name: text(row.name) };
+}
+
 /** `undefined` means unreadable. This never throws. */
 export function readDefense(value: unknown): Defense | undefined {
   try {
@@ -626,6 +854,28 @@ export function readDefense(value: unknown): Defense | undefined {
           status, replay: flag(answer.replay),
           assignment: missing(answer.assignment) ? null : readAssignment(answer.assignment),
         };
+      case "findings": {
+        const findings = list(answer.findings, 16, readFinding);
+        distinct(findings.map(row => row.finding));
+        check(answer.reviewers !== undefined);
+        return {
+          status, writable: flag(answer.writable), valid_ms: count(answer.valid_ms, 0, 90_000), findings,
+          reviewers: answer.reviewers === null ? null : list(answer.reviewers, 64, readReviewer),
+        };
+      }
+      case "work_review": {
+        const work = readTask(answer.work);
+        const reviewer = missing(answer.reviewer) ? null : text(answer.reviewer);
+        const processor = missing(answer.processor) ? null : readProcessor(answer.processor);
+        check(answer.device === true && (work.kind === "second_review") === (reviewer !== null)
+          && (work.kind !== "assess" || processor !== null));
+        return {
+          status, review: readHandle(answer.review), finding: readHandle(answer.finding), rule: text(answer.rule),
+          work, processor, reviewer, fingerprint: readHandle(answer.fingerprint),
+          valid_ms: count(answer.valid_ms, 0, 90_000),
+        };
+      }
+      case "work": return { status, state: known(workStates)(answer.state) };
       case "overlap": return { status, display_name: text(answer.display_name) };
       case "not_shared": return { status, instance: text(answer.instance) };
       case "conflict":
@@ -633,6 +883,10 @@ export function readDefense(value: unknown): Defense | undefined {
       case "changed":
       case "uncertain":
       case "unavailable":
+      case "work_lost":
+      case "work_not_open":
+      case "work_unsupported":
+      case "findings_unavailable":
       case "not_offered": return { status };
       default: return undefined;
     }
@@ -718,6 +972,12 @@ function ScopeFacts({ scope }: { scope: Scope }) {
   </>;
 }
 
+function ProcessorText({ value }: { value: Processor | null }) {
+  const t = texts();
+  if (!value) return <>{t.local}</>;
+  return <><bdi>{value.route}</bdi> · <bdi>{value.model}</bdi> · {t.destination} <bdi>{value.destination}</bdi></>;
+}
+
 function TermFacts({ terms }: { terms: Terms }) {
   const t = texts();
   const { policy, processor } = terms;
@@ -736,9 +996,7 @@ function TermFacts({ terms }: { terms: Terms }) {
       <div><dt>{t.retention}</dt><dd>{policy.retain_secs === undefined
         ? t.retentionHost : `${amount(policy.retain_secs / DAY)} ${t.days}`}</dd></div>
     </>}
-    <div><dt>{t.processor}</dt><dd>{processor
-      ? <><bdi>{processor.route}</bdi> · <bdi>{processor.model}</bdi> · {t.destination} <bdi>{processor.destination}</bdi></>
-      : t.local}</dd></div>
+    <div><dt>{t.processor}</dt><dd><ProcessorText value={processor} /></dd></div>
     <div><dt>{t.end}</dt><dd><Ending value={terms.end} /></dd></div>
   </dl>;
 }
@@ -981,6 +1239,89 @@ function AssignmentFacts({ row, label }: { row: Assignment; label: ReactNode }) 
   </>;
 }
 
+function offered(task: Task): Work {
+  return task.kind === "collect" ? task.evidence : task.kind;
+}
+
+/** Both sides are built in the same order of fields. */
+function sameTask(left: Task, right: Task): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function SecondReviewForm({ reviewers, disabled, onAsk }: {
+  reviewers: Reviewer[] | null; disabled: boolean; onAsk: (task: Task) => void;
+}) {
+  const t = texts();
+  const [reviewer, setReviewer] = useState("");
+  const [tokens, setTokens] = useState<number>(reviewTokens[0]);
+  const [secs, setSecs] = useState<number>(reviewSecs[0]);
+  const [name, effect] = t.work.second_review;
+  return <fieldset disabled={disabled}>
+    <legend>{name}</legend>
+    <p>{effect}</p>
+    {reviewers === null ? <p>{t.reviewersUnknown}</p> : !reviewers.length ? <p>{t.noReviewers}</p> : <>
+      <label>{t.reviewer}
+        <select value={reviewer} onChange={event => setReviewer(event.currentTarget.value)}>
+          <option value="">{t.chooseReviewer}</option>
+          {reviewers.map(row => <option key={row.reviewer} value={row.reviewer}>{row.name}</option>)}
+        </select>
+      </label>
+      <label>{t.reviewLimitTokens}
+        <select value={tokens} onChange={event => setTokens(Number(event.currentTarget.value))}>
+          {reviewTokens.map(value => <option key={value} value={value}>{amount(value)}</option>)}
+        </select>
+      </label>
+      <label>{t.reviewLimitTime}
+        <select value={secs} onChange={event => setSecs(Number(event.currentTarget.value))}>
+          {reviewSecs.map(value => <option key={value} value={value}>{amount(value / 60)}</option>)}
+        </select>
+      </label>
+      <button disabled={disabled || !reviewers.some(row => row.reviewer === reviewer)} onClick={() => onAsk({
+        kind: "second_review", reviewer, max_tokens: tokens, wall_secs: secs,
+      })}>{t.check}</button>
+    </>}
+  </fieldset>;
+}
+
+function FindingWork({ row, reviewers, disabled, onAsk }: {
+  row: Finding; reviewers: Reviewer[] | null; disabled: boolean; onAsk: (task: Task) => void;
+}) {
+  const t = texts();
+  if (!row.work.length) return <p>{t.noWork}</p>;
+  return <>
+    {row.work.map(kind => {
+      if (kind === "second_review") {
+        return <SecondReviewForm key={kind} reviewers={reviewers} disabled={disabled} onAsk={onAsk} />;
+      }
+      const task: Task = kind === "finding_record" || kind === "defense_audit"
+        ? { kind: "collect", evidence: kind } : { kind };
+      const [name, effect] = t.work[kind];
+      return <p key={kind}>
+        <button disabled={disabled} onClick={() => onAsk(task)}>{name}</button> <small>{effect}</small>
+      </p>;
+    })}
+  </>;
+}
+
+/** Exactly the previewed work. */
+function WorkFacts({ value }: { value: WorkReview }) {
+  const t = texts();
+  const { work } = value;
+  const [name, effect] = t.work[offered(work)];
+  return <>
+    <h5><bdi>{value.rule}</bdi></h5>
+    <p>{name}</p>
+    <p>{effect}</p>
+    {work.kind === "assess" && <p>{t.processor}: <ProcessorText value={value.processor} /></p>}
+    {work.kind === "second_review" && <dl className="assistant-facts">
+      <div><dt>{t.reviewer}</dt><dd><bdi>{value.reviewer}</bdi></dd></div>
+      <div><dt>{t.reviewLimitTokens}</dt><dd>{amount(work.max_tokens)}</dd></div>
+      <div><dt>{t.reviewLimitTime}</dt><dd>{amount(work.wall_secs / 60)}</dd></div>
+    </dl>}
+    <p>{t.workLimits}</p>
+  </>;
+}
+
 type Form = { kind: "assign"; row?: Assignment } | { kind: "grant"; row: Assignment & { assignment: string } };
 
 function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
@@ -995,12 +1336,17 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const [wish, setWish] = useState<Wish>();
   const [closed, setClosed] = useState<unknown>();
   const [sent, setSent] = useState<unknown>();
+  // The work that was asked for last, and whether only its state was read.
+  const [order, setOrder] = useState<{ finding: string; work: Task }>();
+  const [stateOnly, setStateOnly] = useState(false);
   const disabled = busy || session.pending;
   const instance = session.view?.instance ?? "";
 
   function open() {
     setForm(undefined);
     setWish(undefined);
+    setOrder(undefined);
+    setStateOnly(false);
     void run({ action: "domain", domain: "defense", operation: { op: "open" } });
   }
   function preview(change: Wish) {
@@ -1015,12 +1361,41 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
     setForm(undefined);
     void run({ action: "domain", domain: "defense", operation: { op: "apply", review: review.review, change: wish } }, code);
   }
+  function findings() {
+    setForm(undefined);
+    setWish(undefined);
+    setOrder(undefined);
+    setStateOnly(false);
+    void run({ action: "domain", domain: "defense", operation: { op: "findings" } });
+  }
+  function ask(finding: string, work: Task) {
+    setOrder({ finding, work });
+    void run({ action: "domain", domain: "defense", operation: { op: "ask", finding, work } });
+  }
+  function start(review: WorkReview, code: string) {
+    if (!order) return;
+    // Like a change. Afterwards only the state can be asked for.
+    setSent(data);
+    void run({
+      action: "domain", domain: "defense",
+      operation: { op: "start", review: review.review, finding: order.finding, work: order.work },
+    }, code);
+  }
+  function askState() {
+    setStateOnly(true);
+    void run({ action: "domain", domain: "defense", operation: { op: "state" } });
+  }
+  const toFindings = <button disabled={disabled} onClick={findings}>{t.findings}</button>;
+  const stateButton = <button disabled={disabled} onClick={askState}>{t.askState}</button>;
   const again = <button disabled={disabled} onClick={open}>{t.again}</button>;
 
   if (data === undefined) {
     return <><p>{t.intro}</p><button disabled={disabled} onClick={open}>{t.open}</button></>;
   }
   if (!answer) return <><p role="alert">{t.unreadable}</p>{again}</>;
+  if (sent === data && answer.status === "work_review") {
+    return <>{!busy && <><p role="alert">{t.workLost}</p>{stateButton}</>}{toFindings}</>;
+  }
   if (sent === data) return <>{!busy && <p role="alert">{t.uncertain}</p>}{again}</>;
 
   const live = answer.status === "review" && fresh && closed !== data && wish?.kind === answer.change.kind;
@@ -1053,8 +1428,39 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
           : shown.choices.rules.length + shown.choices.classes.length === 0 ? <p>{t.noChoices}</p>
             : shown.assignments.length < 16
               && <button disabled={disabled} onClick={() => setForm({ kind: "assign" })}>{t.create}</button>}
+        {shown.writable && shown.assignments.some(row => row.grant?.duties.some(duty => suited.includes(duty)))
+          && <button disabled={disabled} onClick={findings}>{t.requestWork}</button>}
         {again}
       </>;
+      case "findings": return <>
+        {!fresh && <p role="status">{t.findingsStale}</p>}
+        {!shown.writable && <><p>{t.readOnly}</p><Command instance={instance} /></>}
+        {!shown.findings.length && <p>{t.noFindings}</p>}
+        {shown.findings.map(row => <article key={row.finding}>
+          <h4><bdi>{row.rule}</bdi></h4>
+          {shown.writable && <FindingWork row={row} reviewers={shown.reviewers} disabled={disabled || !fresh}
+            onAsk={work => ask(row.finding, work)} />}
+        </article>)}
+        {toFindings}{again}
+      </>;
+      case "work_review": return !fresh || order?.finding !== shown.finding || !sameTask(order.work, shown.work)
+        ? <><p role="status">{t.expired}</p>{toFindings}</> : <>
+          <h4>{t.review}</h4>
+          <p>{session.view?.name}</p>
+          <WorkFacts value={shown} />
+          <p>{t.fingerprint} <code>{shown.fingerprint}</code></p>
+          <CodeForm review={shown.review} host={session.host} label={t.startWork} disabled={disabled}
+            onCode={code => start(shown, code)} />
+          {toFindings}
+        </>;
+      case "work": return <>
+        <p role="status">{t.workState[shown.state]}</p>
+        {(shown.state === "queued" || shown.state === "running") && stateButton}{toFindings}
+      </>;
+      case "work_lost": return <><p role="alert">{t.workLost}</p>{stateButton}{toFindings}</>;
+      case "work_not_open": return <><p role="status">{t.workNotOpen}</p>{toFindings}</>;
+      case "work_unsupported": return <><p>{t.workUnsupported}</p>{again}</>;
+      case "findings_unavailable": return <><p role="alert">{t.findingsUnavailable}</p>{toFindings}{again}</>;
       case "review": return !live ? <>{!fresh && <p role="status">{t.expired}</p>}{next}</> : <>
         <h4>{t.review}</h4>
         <p>{session.view?.name}</p>
@@ -1081,7 +1487,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
       </>;
       case "not_offered": return <p>{t.notOffered}</p>;
       case "conflict":
-      case "changed": return <><p role="alert">{t.changed}</p>{again}</>;
+      // Without the kept order nobody knows what became of it.
+      case "changed": return <><p role="alert">{stateOnly ? t.workGone : t.changed}</p>{again}</>;
       case "uncertain": return <><p role="alert">{t.uncertain}</p>{again}</>;
       case "unavailable": return <><p role="alert">{t.unavailable}</p>{again}</>;
     }

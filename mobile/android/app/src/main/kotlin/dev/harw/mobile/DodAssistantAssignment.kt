@@ -66,6 +66,8 @@ import uniffi.harw_mobile_ffi.MobileDefenseAssignment as Assignment
 import uniffi.harw_mobile_ffi.MobileDefenseChange as Change
 import uniffi.harw_mobile_ffi.MobileDefenseCommand as Command
 import uniffi.harw_mobile_ffi.MobileDefenseDuty as Duty
+import uniffi.harw_mobile_ffi.MobileDefenseEvidence as Evidence
+import uniffi.harw_mobile_ffi.MobileDefenseFinding
 import uniffi.harw_mobile_ffi.MobileDefenseHumanAction as HumanAction
 import uniffi.harw_mobile_ffi.MobileDefenseLimits as Limits
 import uniffi.harw_mobile_ffi.MobileDefensePage as Response
@@ -76,6 +78,10 @@ import uniffi.harw_mobile_ffi.MobileDefenseReview
 import uniffi.harw_mobile_ffi.MobileDefenseScope as Scope
 import uniffi.harw_mobile_ffi.MobileDefenseSeverity as Severity
 import uniffi.harw_mobile_ffi.MobileDefenseTerms as Terms
+import uniffi.harw_mobile_ffi.MobileDefenseWork
+import uniffi.harw_mobile_ffi.MobileDefenseWorkKind as WorkKind
+import uniffi.harw_mobile_ffi.MobileDefenseWorkState as WorkState
+import uniffi.harw_mobile_ffi.MobileDodAssignedIncident
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.MobilePersonalUiaChoice
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSelection
@@ -86,6 +92,9 @@ private const val MAX_ASSIGNMENTS = 16
 private const val MINUTE = 60u
 private const val DAY = 86_400u
 private const val MAX_DAYS = 3_650u
+// What the host accepts for one second review.
+private val REVIEW_TOKENS = 2_048u..100_000u
+private val REVIEW_SECONDS = 10u..3_600u
 
 /** When a change ends. Until revoked is always the first choice, never a preselected date. */
 internal enum class DefenseEnd { UntilRevoked, Week, Month, Quarter, Own, Retention }
@@ -193,6 +202,88 @@ internal fun defenseHumanLabel(action: HumanAction): Int = when (action) {
     HumanAction.SIGN -> R.string.uia_defense_human_sign
 }
 
+/** The finding exactly as the security page shows it. */
+internal fun MobileDodAssignedIncident.defenseFinding() = MobileDefenseFinding(
+    findingId = findingId, sentinel = sentinel, sequence = sequence, recordDigest = recordDigest, rule = rule,
+    grantRevision = grantRevision,
+)
+
+/** The kind of finding that a rule belongs to on the server. It only picks a row, the server decides. */
+internal fun defenseRuleClass(rule: String): String? = when (rule) {
+    "egress-flow", "listener-new" -> "egress"
+    "exec-writable-path", "persistence-write" -> "endpoint"
+    "structure-drift", "advisory-correlate" -> "structure"
+    "baseline-deviation" -> "baseline"
+    "sensor-degraded", "spool-degraded", "dispatch-starved" -> "sensor-health"
+    else -> null
+}
+
+/** Null unless exactly one assignment has the grant and the rule of [finding]. The revision of a row counts
+ * something else than the assignment revision of a finding, so these two are never compared. */
+internal fun defenseWorkRow(view: Outcome.View, finding: MobileDodAssignedIncident): Assignment? {
+    val ruleClass = defenseRuleClass(finding.rule)
+    return view.assignments.filter { row ->
+        row.grant?.revision == finding.grantRevision &&
+            (finding.rule in row.scope.rules || (ruleClass != null && ruleClass in row.scope.classes))
+    }.singleOrNull()
+}
+
+/** What the duties allow, without a second review. */
+internal fun defenseWorkKinds(row: Assignment): List<WorkKind> {
+    val duties = row.grant?.duties.orEmpty()
+    return buildList {
+        if (Duty.ORIENT in duties && row.processor != null) add(WorkKind.Assess)
+        if (Duty.RECOMMEND in duties) add(WorkKind.Recommend)
+        if (Duty.ANALYZE in duties) add(WorkKind.Analyze)
+        if (Duty.CUSTODY in duties) Evidence.entries.forEach { add(WorkKind.Collect(it)) }
+    }
+}
+
+/** A second review has no duty of its own and needs one of these. */
+internal fun defenseMayReview(row: Assignment): Boolean =
+    row.grant?.duties.orEmpty().any { it == Duty.ORIENT || it == Duty.RECOMMEND }
+
+/** Text for an answer about requested work without a result. Only a confirmation can lose its answer. */
+internal fun defenseWorkNotice(status: Status, writing: Boolean): Int = when (status) {
+    Status.UNSUPPORTED -> R.string.uia_defense_work_not_available
+    Status.DENIED -> R.string.uia_defense_work_refused
+    Status.REVOKED -> R.string.uia_defense_not_shared
+    Status.UNCONFIRMED -> if (writing) R.string.uia_defense_work_lost else managementNotice(status, null)
+    else -> managementNotice(status, null)
+}
+
+/** None of these tells what came out of the work. */
+internal fun defenseWorkStateLabel(state: WorkState): Int = when (state) {
+    WorkState.QUEUED -> R.string.uia_defense_work_state_queued
+    WorkState.RUNNING -> R.string.uia_defense_work_state_running
+    WorkState.DONE -> R.string.uia_defense_work_state_done
+    WorkState.NOT_STARTED -> R.string.uia_defense_work_state_not_started
+    WorkState.REFUSED -> R.string.uia_defense_work_state_refused
+    WorkState.UNKNOWN -> R.string.uia_defense_work_state_unknown
+}
+
+private fun workLabel(kind: WorkKind): Int = when (kind) {
+    WorkKind.Assess -> R.string.uia_defense_work_kind_assess
+    WorkKind.Recommend -> R.string.uia_defense_work_kind_recommend
+    WorkKind.Analyze -> R.string.uia_defense_work_kind_analyze
+    is WorkKind.Collect -> when (kind.evidence) {
+        Evidence.FINDING_RECORD -> R.string.uia_defense_work_kind_finding
+        Evidence.DEFENSE_AUDIT -> R.string.uia_defense_work_kind_audit
+    }
+    is WorkKind.SecondReview -> R.string.uia_defense_work_kind_review
+}
+
+private fun workDetail(kind: WorkKind): Int = when (kind) {
+    WorkKind.Assess -> R.string.uia_defense_work_detail_assess
+    WorkKind.Recommend -> R.string.uia_defense_work_detail_recommend
+    WorkKind.Analyze -> R.string.uia_defense_work_detail_analyze
+    is WorkKind.Collect -> when (kind.evidence) {
+        Evidence.FINDING_RECORD -> R.string.uia_defense_work_detail_finding
+        Evidence.DEFENSE_AUDIT -> R.string.uia_defense_work_detail_audit
+    }
+    is WorkKind.SecondReview -> R.string.uia_defense_work_detail_review
+}
+
 private fun clock(minute: UShort): String =
     "%02d:%02d".format(java.util.Locale.ROOT, minute.toInt() / 60, minute.toInt() % 60)
 
@@ -285,6 +376,20 @@ private class DutiesDraft(val row: Assignment) {
     }
 }
 
+/** Who looks at the finding a second time, and with which limits. */
+private class ReviewDraft {
+    var reviewer by mutableStateOf<String?>(null)
+    var tokens by mutableStateOf("16000")
+    var seconds by mutableStateOf("300")
+
+    /** Null while any entry is unfinished. */
+    fun kind(): WorkKind? = WorkKind.SecondReview(
+        reviewer = reviewer ?: return null,
+        maxTokens = defenseSeconds(tokens, 1u, REVIEW_TOKENS) ?: return null,
+        wallSecs = defenseSeconds(seconds, 1u, REVIEW_SECONDS) ?: return null,
+    )
+}
+
 /** Device grant and sharing behind one page. Only compared, never shown. */
 private data class DefenseBasis(val grant: ULong, val sharing: ULong)
 
@@ -293,10 +398,16 @@ private fun defenseBasis(page: Response?): DefenseBasis? {
     return DefenseBasis(page?.grantRevision ?: return null, page?.sharingRevision ?: return null)
 }
 
-/** One preview with its own end. */
-private class DefensePreview(val change: Change, val row: Assignment?, private val response: Response, private val started: Long) {
+/** One preview with its own end. [shown] is a change or requested work. */
+private class DefensePreview(val shown: Outcome, val row: Assignment?, private val response: Response, private val started: Long) {
     val review: MobileDefenseReview? get() = response.review
     fun remaining() = remainingPersonalUiaGrant(started, response.validForMillis, SystemClock.elapsedRealtime())
+    fun close() { response.review?.close() }
+}
+
+/** Confirmed work. A null [state] is a lost answer. With a [review] the owner can ask for the state. */
+private class WorkProgress(val work: MobileDefenseWork, val state: WorkState?, private val response: Response) {
+    val review: MobileDefenseReview? get() = response.review
     fun close() { response.review?.close() }
 }
 
@@ -321,8 +432,13 @@ private class DefenseSession {
     private var basis: DefenseBasis? = null
     var terms by mutableStateOf<TermsDraft?>(null)
     var duties by mutableStateOf<DutiesDraft?>(null)
+    var second by mutableStateOf<ReviewDraft?>(null)
     var preview by mutableStateOf<DefensePreview?>(null)
         private set
+    var progress by mutableStateOf<WorkProgress?>(null)
+        private set
+    /** Confirmed work whose answer was lost and whose state is still unknown here. */
+    val lost get() = progress?.let { it.state == null } == true
     /** Answer of a confirmation, or a refusal without any change. */
     var outcome by mutableStateOf<Outcome?>(null)
         private set
@@ -345,15 +461,23 @@ private class DefenseSession {
         closing?.close()
     }
 
+    private fun closeProgress() {
+        val closing = progress
+        progress = null
+        closing?.close()
+    }
+
     fun closeForms() {
         terms = null
         duties = null
+        second = null
         discard = false
     }
 
     /** Back to the list of assistants. */
     fun closeVisit() {
         closePreview()
+        closeProgress()
         closeForms()
         view = null
         basis = null
@@ -379,7 +503,7 @@ private class DefenseSession {
     }
 
     /** One action at a time. A cancelled action touches nothing afterwards. */
-    fun launch(scope: CoroutineScope, write: Boolean = false, action: suspend () -> Unit) {
+    fun launch(scope: CoroutineScope, write: Boolean, unconfirmed: Int, action: suspend () -> Unit) {
         if (busy) return
         notice = null
         writing = write
@@ -392,7 +516,7 @@ private class DefenseSession {
                 throw cancelled
             } catch (_: Exception) {
                 if (running === own) {
-                    notice = if (write) R.string.uia_management_unconfirmed else R.string.uia_management_unavailable
+                    notice = if (write) unconfirmed else R.string.uia_management_unavailable
                 }
             } finally {
                 if (running === own) {
@@ -471,6 +595,7 @@ private class DefenseSession {
     suspend fun refresh() {
         val owner = visit ?: return
         closePreview()
+        closeProgress()
         closeForms()
         view = null
         basis = null
@@ -489,10 +614,12 @@ private class DefenseSession {
         notice = defenseNotice(status, false)
     }
 
-    /** Fresh read, then the preview of exactly one change against the unchanged row, grant and sharing. */
-    suspend fun check(row: Assignment?, command: (Outcome.View, UInt?) -> Command?) {
+    /** Fresh read, then the preview of exactly one change or [work] against the unchanged row, grant and sharing. */
+    suspend fun check(row: Assignment?, work: Boolean = false, command: (Outcome.View, UInt?) -> Command?) {
         val owner = visit ?: return
+        val changed = if (work) R.string.uia_defense_work_conflict else R.string.uia_defense_conflict
         closePreview()
+        closeProgress()
         outcome = null
         val fresh = call(owner, Command.Inspect, null)
         val review = fresh?.review
@@ -506,14 +633,14 @@ private class DefenseSession {
             // A grant or sharing replaced since the form was opened is never adopted silently.
             val read = defenseBasis(fresh)
             if (read == null || read != basis) {
-                notice = R.string.uia_defense_conflict
+                notice = changed
                 return
             }
             val matches = shown.assignments.withIndex().filter { it.value.reference == row?.reference }
             val same = matches.singleOrNull()?.takeIf { it.value.revision == row?.revision }
             val next = if (row != null && same == null) null else command(shown, same?.index?.toUInt())
             if (next == null || review == null) {
-                notice = R.string.uia_defense_conflict
+                notice = changed
                 return
             }
             val started = SystemClock.elapsedRealtime()
@@ -522,8 +649,16 @@ private class DefenseSession {
                 return
             }
             val result = reply.result
-            if (reply.status == Status.READY && result is Outcome.Review && reply.review != null) {
-                val shownNext = DefensePreview(result.change, row, reply, started)
+            // The same work was already open, so there is nothing to confirm.
+            if (reply.status == Status.READY && result is Outcome.Work) {
+                closeForms()
+                progress = WorkProgress(result.work, result.state, reply)
+                return
+            }
+            if (reply.status == Status.READY && reply.review != null &&
+                (result is Outcome.Review || result is Outcome.WorkReview)
+            ) {
+                val shownNext = DefensePreview(result, row, reply, started)
                 if (shownNext.remaining() > 0L) {
                     preview = shownNext
                 } else {
@@ -535,6 +670,7 @@ private class DefenseSession {
             reply.review?.close()
             when {
                 reply.status == Status.READY && result != null -> outcome = result
+                work -> notice = defenseWorkNotice(reply.status.takeIf { it != Status.READY } ?: Status.UNAVAILABLE, false)
                 reply.status == Status.DENIED -> notice = R.string.uia_defense_refused
                 else -> notice = defenseNotice(reply.status.takeIf { it != Status.READY } ?: Status.UNAVAILABLE, false)
             }
@@ -547,24 +683,72 @@ private class DefenseSession {
     suspend fun confirm(expected: DefensePreview) {
         val owner = visit ?: return
         val review = expected.review ?: return
+        val shown = expected.shown
         preview = null
+        closeProgress()
         closeForms()
         view = null
         basis = null
         outcome = null
         assigned = null
         try {
+            if (shown is Outcome.WorkReview) {
+                sendWork(owner, shown.work, Command.Confirm, review)
+                return
+            }
             val reply = call(owner, Command.Confirm, review)
             reply?.review?.close()
             val result = reply?.result
             if (reply?.status == Status.READY && result != null) {
                 outcome = result
-                assigned = (result as? Outcome.Applied)?.assignment?.takeIf { expected.change is Change.Assign }
+                assigned = (result as? Outcome.Applied)?.assignment
+                    ?.takeIf { (shown as? Outcome.Review)?.change is Change.Assign }
             } else {
                 notice = defenseNotice(reply?.status?.takeIf { it != Status.READY } ?: Status.UNCONFIRMED, true)
             }
         } finally {
             expected.close()
+        }
+    }
+
+    /** Only for a tap of the owner. The same confirmation never begins the work twice. */
+    suspend fun checkWork(expected: WorkProgress) {
+        val owner = visit ?: return
+        val review = expected.review ?: return
+        if (progress !== expected) return
+        progress = null
+        outcome = null
+        try {
+            sendWork(owner, expected.work, Command.CheckWork, review)
+        } finally {
+            expected.close()
+        }
+    }
+
+    /** One exchange for confirmed [work]. Its review is consumed, and only the answer may bring a new one. */
+    private suspend fun sendWork(
+        owner: DefenseVisit, work: MobileDefenseWork, command: Command, review: MobileDefenseReview,
+    ) {
+        val reply = call(owner, command, review)
+        val ready = reply?.status == Status.READY
+        val result = reply?.result
+        if (reply != null && ready && result is Outcome.Work) {
+            progress = WorkProgress(result.work, result.state, reply)
+            return
+        }
+        if (reply != null && result == null && reply.review != null) {
+            progress = WorkProgress(work, null, reply)
+            return
+        }
+        reply?.review?.close()
+        val status = reply?.status?.takeIf { !ready } ?: Status.UNCONFIRMED
+        when {
+            ready && (result == Outcome.Conflict || result == Outcome.Protected) ->
+                // After a confirmation nothing was started. Later the server only has no state any more.
+                if (command == Command.CheckWork) notice = R.string.uia_defense_work_gone else outcome = result
+            // Without a handle the state cannot be asked for here.
+            status == Status.UNCONFIRMED -> notice = R.string.uia_defense_work_interrupted
+            else -> notice = defenseWorkNotice(status, true)
         }
     }
 }
@@ -574,9 +758,12 @@ private val assignmentDialog = DialogProperties(
 )
 
 /** Which assistant accompanies the security findings of the connected server. Opening this neither
- * selects an assistant nor touches an open conversation. */
+ * selects an assistant nor touches an open conversation. With a [finding] the owner instead asks the
+ * assistant of that finding for work. Nothing here isolates, freezes or answers. */
 @Composable
-internal fun DodAssistantAssignmentDialog(connection: HarwConnection, onProtect: () -> Unit, onClose: () -> Unit) {
+internal fun DodAssistantAssignmentDialog(
+    connection: HarwConnection, onProtect: () -> Unit, finding: MobileDodAssignedIncident? = null, onClose: () -> Unit,
+) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val jobs = rememberCoroutineScope()
     val state by connection.state.collectAsState()
@@ -596,7 +783,8 @@ internal fun DodAssistantAssignmentDialog(connection: HarwConnection, onProtect:
 
     DisposableEffect(session, lifecycle) {
         fun release() {
-            if (session.writing) interrupted = true
+            // A lost answer whose state was not asked for yet counts as well.
+            if (session.writing || session.lost) interrupted = true
             session.clear()
         }
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) release() }
@@ -625,7 +813,9 @@ internal fun DodAssistantAssignmentDialog(connection: HarwConnection, onProtect:
     fun act(write: Boolean = false, action: suspend () -> Unit) {
         if (session.busy || !current()) return
         interrupted = false
-        session.launch(jobs, write, action)
+        val unconfirmed =
+            if (finding == null) R.string.uia_management_unconfirmed else R.string.uia_defense_work_interrupted
+        session.launch(jobs, write, unconfirmed, action)
     }
 
     fun dismiss() {
@@ -635,7 +825,13 @@ internal fun DodAssistantAssignmentDialog(connection: HarwConnection, onProtect:
             session.discard -> session.discard = false
             session.preview != null -> session.closePreview()
             session.terms != null || session.duties != null -> session.discard = true
+            session.second != null -> {
+                session.closeForms()
+                session.notice = null
+            }
             session.visit != null -> {
+                // Going back gives up the only handle that can ask for the state.
+                if (session.lost) interrupted = true
                 session.closeVisit()
                 session.notice = null
             }
@@ -645,6 +841,8 @@ internal fun DodAssistantAssignmentDialog(connection: HarwConnection, onProtect:
 
     val terms = session.terms
     val duties = session.duties
+    val second = session.second
+    val progress = session.progress
     val view = session.view
     val outcome = session.outcome
     // Compose dialogs install their own saveable registry. No entry of this form is ever saved.
@@ -652,12 +850,19 @@ internal fun DodAssistantAssignmentDialog(connection: HarwConnection, onProtect:
         AlertDialog(
             properties = assignmentDialog,
             onDismissRequest = ::dismiss,
-            title = { Text(stringResource(R.string.uia_defense_title)) },
+            title = {
+                Text(stringResource(if (finding == null) R.string.uia_defense_title else R.string.uia_defense_work_title))
+            },
             text = {
                 CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-                    key(preview, terms, duties, session.visit) {
+                    key(preview, progress, terms, duties, second, session.visit) {
                         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (interrupted) Text(stringResource(R.string.uia_management_unconfirmed))
+                            if (interrupted) {
+                                Text(stringResource(
+                                    if (finding == null) R.string.uia_management_unconfirmed
+                                    else R.string.uia_defense_work_interrupted,
+                                ))
+                            }
                             session.visit?.let {
                                 Text(it.name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
                             }
@@ -675,12 +880,46 @@ internal fun DodAssistantAssignmentDialog(connection: HarwConnection, onProtect:
                                 session.discard -> Text(stringResource(R.string.uia_defense_discard))
                                 preview != null -> {
                                     Text(stringResource(R.string.uia_defense_preview, session.visit?.name.orEmpty()))
-                                    ChangeFacts(preview.change, preview.row)
+                                    when (val shown = preview.shown) {
+                                        is Outcome.Review -> ChangeFacts(shown.change, preview.row)
+                                        is Outcome.WorkReview -> WorkFacts(shown.work, preview.row, rows)
+                                        else -> Text(stringResource(R.string.uia_management_unavailable))
+                                    }
                                     Text(stringResource(R.string.uia_notes_lifetime, ((remaining + 999L) / 1_000L).toString()))
                                 }
                                 else -> {
-                                    outcome?.let { OutcomeText(it) }
+                                    outcome?.let { OutcomeText(it, finding != null) }
+                                    progress?.let {
+                                        WorkFacts(it.work, null, rows)
+                                        val told = it.state
+                                        if (told == null) Text(stringResource(R.string.uia_defense_work_lost))
+                                        else Fact(R.string.uia_defense_work_state, stringResource(defenseWorkStateLabel(told)))
+                                    }
                                     when {
+                                        finding != null -> when {
+                                            progress != null -> Unit
+                                            view != null && second != null -> SecondReviewForm(second, rows, finding)
+                                            view != null && outcome == null -> WorkChoices(
+                                                view, finding, source, session.instance,
+                                                onSecond = {
+                                                    session.notice = null
+                                                    session.second = ReviewDraft()
+                                                },
+                                                onKind = { row, kind ->
+                                                    act {
+                                                        session.check(row, work = true) { _, index ->
+                                                            index?.let { Command.PreviewWork(it, finding.defenseFinding(), kind) }
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                            session.visit == null -> WorkStart(finding, rows) { list, choice ->
+                                                act {
+                                                    session.open(connection, source, choice, ::current, { rows.contains(list) }, onProtect)
+                                                }
+                                            }
+                                            else -> Unit
+                                        }
                                         view != null && terms != null -> TermsForm(terms, view)
                                         view != null && duties != null -> DutiesForm(duties)
                                         view != null && outcome == null -> Overview(
@@ -725,6 +964,22 @@ internal fun DodAssistantAssignmentDialog(connection: HarwConnection, onProtect:
                             act(write = true) { session.confirm(preview) }
                         }
                     }) { Text(stringResource(R.string.uia_defense_confirm)) }
+                    progress != null && progress.review != null -> Button(onClick = {
+                        if (session.progress === progress) act(write = true) { session.checkWork(progress) }
+                    }) { Text(stringResource(R.string.uia_defense_work_check_state)) }
+                    finding != null && second != null && view != null -> {
+                        val kind = second.kind()
+                        val row = defenseWorkRow(view, finding)
+                        Button(enabled = kind != null && row != null, onClick = {
+                            if (kind != null && row != null) {
+                                act {
+                                    session.check(row, work = true) { _, index ->
+                                        index?.let { Command.PreviewWork(it, finding.defenseFinding(), kind) }
+                                    }
+                                }
+                            }
+                        }) { Text(stringResource(R.string.uia_defense_check)) }
+                    }
                     terms != null && view != null -> Button(enabled = terms.ready(), onClick = {
                         act { session.check(terms.row) { fresh, index -> terms.command(fresh, index) } }
                     }) { Text(stringResource(R.string.uia_defense_check)) }
@@ -783,6 +1038,122 @@ private fun AssistantChoices(rows: PersonalUiaDirectoryRows<CloudUiaRows>, onCho
                 }
             }
         }
+    }
+}
+
+/** The finding and its assistant. The other assistants of the server are not offered here. */
+@Composable
+private fun WorkStart(
+    finding: MobileDodAssignedIncident, rows: PersonalUiaDirectoryRows<CloudUiaRows>,
+    onOpen: (CloudUiaRows, MobilePersonalUiaChoice) -> Unit,
+) {
+    Fact(R.string.uia_defense_work_rule, ruleText(finding.rule))
+    Fact(R.string.uia_defense_work_assistant, dodVisibleText(finding.assistantName))
+    val list = rows.entries?.firstOrNull()
+    val choice = list?.choices?.singleOrNull { it.instanceId == finding.assistantInstance }
+    when {
+        rows.loading -> Text(stringResource(R.string.personal_uia_directory_loading))
+        list == null -> Text(stringResource(R.string.personal_uia_directory_server_failed))
+        choice == null -> Text(stringResource(R.string.uia_defense_work_no_assistant))
+        else -> Button(onClick = { onOpen(list, choice) }, modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.uia_defense_check))
+        }
+    }
+}
+
+/** Only what the effective duties allow. The server still decides on every request. */
+@Composable
+private fun WorkChoices(
+    view: Outcome.View, finding: MobileDodAssignedIncident, source: PersonalUiaSource, instance: String?,
+    onSecond: () -> Unit, onKind: (Assignment, WorkKind) -> Unit,
+) {
+    Fact(R.string.uia_defense_work_rule, ruleText(finding.rule))
+    if (!view.writable) {
+        Text(stringResource(R.string.uia_defense_read_only))
+        if (instance != null) {
+            Text(stringResource(R.string.uia_defense_not_shared_steps))
+            ShareCommand(source, instance)
+        }
+        return
+    }
+    val row = defenseWorkRow(view, finding)
+    if (row == null) {
+        Text(stringResource(R.string.uia_defense_work_no_assignment))
+        return
+    }
+    Text(stringResource(R.string.uia_defense_work_scope))
+    val kinds = defenseWorkKinds(row)
+    kinds.forEach { kind ->
+        WorkButton(workLabel(kind), workDetail(kind)) { onKind(row, kind) }
+    }
+    val second = defenseMayReview(row)
+    if (second) {
+        WorkButton(R.string.uia_defense_work_kind_review, R.string.uia_defense_work_detail_review, onSecond)
+    }
+    if (row.processor == null && Duty.ORIENT in row.grant?.duties.orEmpty()) {
+        Text(stringResource(R.string.uia_defense_work_needs_model))
+    }
+    if (kinds.isEmpty() && !second) Text(stringResource(R.string.uia_defense_work_no_duty))
+}
+
+@Composable
+private fun WorkButton(label: Int, detail: Int, onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick, modifier = Modifier.fillMaxWidth()) { Text(stringResource(label)) }
+    Text(stringResource(detail), style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+private fun SecondReviewForm(
+    draft: ReviewDraft, rows: PersonalUiaDirectoryRows<CloudUiaRows>, finding: MobileDodAssignedIncident,
+) {
+    SectionHeading(stringResource(R.string.uia_defense_work_kind_review))
+    Text(stringResource(R.string.uia_defense_work_detail_review))
+    val list = rows.entries?.firstOrNull()
+    val others = list?.choices.orEmpty().filter { it.instanceId != finding.assistantInstance }
+    when {
+        rows.loading -> Text(stringResource(R.string.personal_uia_directory_loading))
+        list == null -> Text(stringResource(R.string.personal_uia_directory_server_failed))
+        others.isEmpty() -> Text(stringResource(R.string.uia_defense_work_no_reviewer))
+        else -> {
+            SectionHeading(stringResource(R.string.uia_defense_work_reviewer))
+            others.forEach { choice ->
+                RadioRow(draft.reviewer == choice.instanceId, reviewerText(rows, choice.instanceId)) {
+                    draft.reviewer = choice.instanceId
+                }
+            }
+        }
+    }
+    NumberField(stringResource(R.string.uia_defense_work_tokens), draft.tokens, 1u, REVIEW_TOKENS) { draft.tokens = it }
+    NumberField(stringResource(R.string.uia_defense_work_seconds), draft.seconds, 1u, REVIEW_SECONDS) { draft.seconds = it }
+}
+
+/** The numbered name, or the instance while the list does not have it. */
+@Composable
+private fun reviewerText(rows: PersonalUiaDirectoryRows<CloudUiaRows>, instance: String): String {
+    val choices = rows.entries?.firstOrNull()?.choices.orEmpty()
+    val index = choices.indexOfFirst { it.instanceId == instance }
+    if (index < 0) return dodVisibleText(instance)
+    val ordinals = personalUiaNameOrdinals(choices.map { it.displayName }, choices.map { it.instanceId })
+    return personalUiaChoiceLabel(choices[index].displayName, ordinals[index])
+}
+
+/** Renders the work that the server has reviewed or confirmed and never the form. */
+@Composable
+private fun WorkFacts(work: MobileDefenseWork, row: Assignment?, rows: PersonalUiaDirectoryRows<CloudUiaRows>) {
+    val kind = work.kind
+    SectionHeading(stringResource(workLabel(kind)))
+    Fact(R.string.uia_defense_work_rule, ruleText(work.finding.rule))
+    Fact(R.string.uia_defense_work_finding, dodVisibleText(work.finding.findingId))
+    if (kind is WorkKind.SecondReview) {
+        Fact(R.string.uia_defense_work_reviewer, reviewerText(rows, kind.reviewer))
+        Fact(R.string.uia_defense_work_tokens, kind.maxTokens.toString())
+        Fact(R.string.uia_defense_work_seconds, kind.wallSecs.toString())
+    }
+    // Only a preview has its row.
+    if (row != null) {
+        if (kind == WorkKind.Assess) Fact(R.string.uia_defense_processor, processorText(row.processor))
+        Text(stringResource(workDetail(kind)))
+        Text(stringResource(R.string.uia_defense_work_scope))
     }
 }
 
@@ -978,17 +1349,21 @@ private fun ChangeFacts(change: Change, row: Assignment?) {
     }
 }
 
+/** A refusal of requested [work] says that nothing was started. */
 @Composable
-private fun OutcomeText(outcome: Outcome) {
+private fun OutcomeText(outcome: Outcome, work: Boolean) {
     when (outcome) {
         is Outcome.Applied -> {
             Text(stringResource(if (outcome.replay) R.string.uia_defense_applied_before else R.string.uia_defense_applied))
             outcome.assignment?.let { AssignmentFacts(it) }
         }
         is Outcome.Overlap -> Text(stringResource(R.string.uia_defense_overlap, outcome.displayName))
-        Outcome.Conflict -> Text(stringResource(R.string.uia_defense_conflict))
-        Outcome.Protected -> Text(stringResource(R.string.uia_defense_protected))
-        is Outcome.View, is Outcome.Review -> Text(stringResource(R.string.uia_management_unavailable))
+        Outcome.Conflict ->
+            Text(stringResource(if (work) R.string.uia_defense_work_conflict else R.string.uia_defense_conflict))
+        Outcome.Protected ->
+            Text(stringResource(if (work) R.string.uia_defense_work_protected else R.string.uia_defense_protected))
+        is Outcome.View, is Outcome.Review, is Outcome.WorkReview, is Outcome.Work ->
+            Text(stringResource(R.string.uia_management_unavailable))
     }
 }
 
