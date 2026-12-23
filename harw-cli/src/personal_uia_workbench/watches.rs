@@ -1290,9 +1290,7 @@ fn released<'a>(
     state
         .scheduling
         .iter()
-        .find(|grant| {
-            &grant.binding == binding && grant.watches && grant.config_revision == config_revision
-        })
+        .find(|grant| &grant.binding == binding && grant.watches && grant.covers(config_revision))
         .ok_or(HostError::Revoked)
 }
 
@@ -2326,7 +2324,16 @@ mod tests {
             grant.watches = true;
         }
         assert!(released(&state, &binding, config).is_ok());
-        assert!(released(&state, &binding, NonZeroU64::new(2).ok_or("config")?).is_err());
+        // A later revision of the instance keeps the release, an earlier one has none.
+        let later = NonZeroU64::new(2).ok_or("config")?;
+        assert!(released(&state, &binding, later).is_ok());
+        for grant in &mut state.scheduling {
+            grant.config_revision = later;
+        }
+        assert!(released(&state, &binding, config).is_err());
+        for grant in &mut state.scheduling {
+            grant.config_revision = config;
+        }
 
         let mut foreign = sample("foreign")?;
         foreign.binding.device = DeviceId::try_from_str("tablet")?;
@@ -2376,6 +2383,35 @@ mod tests {
         );
         assert_eq!(taken.err(), Some(Refusal::Conflict));
         assert_eq!(state.watches.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_still_manages_its_watches_after_a_model_change_or_a_pause() -> TestResult {
+        let mut fixture = Fixture::new()?;
+        let mut state = fixture.state()?;
+        let seen = sight(1, fixture.now);
+        let change = create("one", None)?;
+        let preview = Action::Preview {
+            change: change.clone(),
+        };
+        let review = fixture.call(&mut state, preview.clone(), Some(&seen), 5, UNTIL_REVOKED)?;
+        let earlier = reviewed(&change, review)?;
+
+        fixture.record.config_revision = NonZeroU64::new(3).ok_or("config")?;
+        // The review from before the change stays invalid.
+        assert!(matches!(
+            fixture.call(&mut state, earlier, Some(&seen), 5, UNTIL_REVOKED)?,
+            Reply::Conflict
+        ));
+        assert!(state.watches.is_empty());
+        let review = fixture.call(&mut state, preview, Some(&seen), 5, UNTIL_REVOKED)?;
+        let apply = reviewed(&change, review)?;
+        assert!(matches!(
+            fixture.call(&mut state, apply, Some(&seen), 5, UNTIL_REVOKED)?,
+            Reply::Applied { .. }
+        ));
+        assert_eq!(state.watches.len(), 1);
         Ok(())
     }
 

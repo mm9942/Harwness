@@ -1175,7 +1175,7 @@ impl Source {
             || request.definition != record.definition
             || !record.is_active()
             || checked_at >= expires_at
-            || grant.config_revision != record.config_revision
+            || !grant.covers(record.config_revision)
             || request.grant_revision != binding.grant_revision
             || request
                 .sharing_revision

@@ -114,9 +114,11 @@ impl Turn {
 
     /// An approval that names no note field permits nothing here.
     fn require_permission(&self, row: &StandingPersona) -> Result<(), HostError> {
-        if row.permits(
+        let config = self.processor.load()?;
+        if row.permits_installed(
             &self.record,
             self.admission.member(),
+            &config,
             &self.route,
             self.purpose.into(),
             &approved_note_fields(&row.fields),

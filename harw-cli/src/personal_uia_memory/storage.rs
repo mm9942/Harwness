@@ -21,7 +21,7 @@ use harw_protocol::uia::{
 use harw_runtime::{
     PersonalUiaBinding,
     personal_persona::PreferenceScope,
-    personal_recall::{PersonalFactNamespace, fact_projection_digest},
+    personal_recall::{PersonalFactNamespace, fact_projection_digest, processor_route_unchanged},
 };
 use harw_session_host::{
     HostError,
@@ -565,6 +565,30 @@ impl StandingPersona {
             && !fields.is_empty()
             && fields.is_subset(&self.fields)
     }
+
+    /// Like `permits`, also for an approval from before a pause and resume.
+    /// `processor_route` is the current route of this installed configuration.
+    /// Another model or destination still needs a new approval.
+    pub(crate) fn permits_installed(
+        &self,
+        catalog: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+        config: &harw_config::ResolvedConfig,
+        processor_route: &str,
+        purpose: PreferenceScope,
+        fields: &BTreeSet<String>,
+    ) -> bool {
+        catalog.model_route.as_ref().is_some_and(|route| {
+            processor_route_unchanged(
+                config,
+                &route.provider,
+                &route.model,
+                catalog.config_revision,
+                processor_route,
+                &self.processor_route,
+            )
+        }) && self.permits(catalog, member, &self.processor_route, purpose, fields)
+    }
 }
 
 /// The exact private instance directory opened during authorized mounting.
@@ -1028,6 +1052,31 @@ impl StandingContext {
     -> Result<(PersonalUiaRecord, VerifiedUserMembership), Box<dyn std::error::Error>> {
         let (uia, member, _, _) = policy_fixture()?;
         Ok((uia, member))
+    }
+
+    /// A configuration that serves the model of `test_authority`.
+    #[cfg(test)]
+    pub(crate) fn test_config() -> Result<harw_config::ResolvedConfig, Box<dyn std::error::Error>> {
+        let mut config = harw_config::ResolvedConfig::default();
+        for model in ["fixture-model", "other-model"] {
+            config.models.insert(
+                model.to_owned(),
+                serde_json::from_value(serde_json::json!({
+                    "id": model,
+                    "provider": "fixture-provider",
+                }))?,
+            );
+        }
+        config.providers.insert(
+            "fixture-provider".to_owned(),
+            serde_json::from_value(serde_json::json!({
+                "name": "fixture-provider",
+                "api": "openai-chat",
+                "base_url": "https://fixture.invalid/v1",
+                "auth": "env:SYNTHETIC_REFERENCE",
+            }))?,
+        );
+        Ok(config)
     }
 }
 
@@ -1529,7 +1578,7 @@ mod tests {
     use crate::personal_uia_context::ContextField;
     use crate::test_support::{TestResult, ctx, some_or};
     use harw_protocol::uia::{AssistantCapability, AssistantInstanceId, AssistantScope};
-    use harw_runtime::personal_recall::fact_text_projection_digest;
+    use harw_runtime::personal_recall::{fact_text_projection_digest, processor_route_for_config};
     use harw_session_host::uia_grants::PersonalUiaGrantState;
     use harw_types::{ModelId, ProviderId, TenantId};
     use jiff::SignedDuration;
@@ -2850,6 +2899,69 @@ mod tests {
                 .is_err()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn standing_persona_outlasts_a_pause_but_no_other_model_or_destination() -> TestResult {
+        use PreferenceScope::{Converse, Plan};
+
+        let (mut uia, member, _, _) = fixture().map_err(ctx("fixture authority"))?;
+        let mut config = StandingContext::test_config().map_err(ctx("fixture configuration"))?;
+        let route = |config: &harw_config::ResolvedConfig, uia: &PersonalUiaRecord| {
+            let model = some_or(uia.model_route.as_ref(), "model route")?;
+            processor_route_for_config(config, &model.provider, &model.model, uia.config_revision)
+                .map_err(ctx("processor route"))
+        };
+        let reviewed = categories(&["name"]);
+        let row = StandingPersona::grant(
+            &uia,
+            &member,
+            route(&config, &uia)?,
+            BTreeSet::from([Converse]),
+            reviewed.clone(),
+            NonZeroU64::MIN,
+        )
+        .map_err(ctx("standing approval"))?;
+
+        // A pause and a resume are two revisions.
+        uia.config_revision = some_or(uia.config_revision.checked_add(2), "later revision")?;
+        let current = route(&config, &uia)?;
+        assert!(!row.permits(&uia, &member, &current, Converse, &reviewed));
+        assert!(row.permits_installed(&uia, &member, &config, &current, Converse, &reviewed));
+
+        // The stored form stays as it was and works after a restart.
+        let stored = serde_json::to_value(&row).map_err(ctx("encode approval"))?;
+        let names = some_or(stored.as_object(), "stored approval")?;
+        assert_eq!(names.len(), 17);
+        let loaded: StandingPersona =
+            serde_json::from_value(stored).map_err(ctx("decode approval"))?;
+        assert!(loaded.permits_installed(&uia, &member, &config, &current, Converse, &reviewed));
+
+        for (purpose, fields) in [
+            (Plan, reviewed.clone()),
+            (Converse, categories(&["name", "language"])),
+            (Converse, BTreeSet::new()),
+        ] {
+            assert!(!row.permits_installed(&uia, &member, &config, &current, purpose, &fields));
+        }
+        // The passed route must be the current one of this configuration.
+        let earlier = row.processor_route.as_str();
+        assert!(!row.permits_installed(&uia, &member, &config, earlier, Converse, &reviewed));
+        let revoked = row.revoke(some_or(row.revision.checked_add(1), "next revision")?);
+        assert!(!revoked.permits_installed(&uia, &member, &config, &current, Converse, &reviewed));
+        let mut other = member.clone();
+        other.key_fingerprint = [9; 32];
+        assert!(!row.permits_installed(&uia, &other, &config, &current, Converse, &reviewed));
+
+        let mut changed = uia.clone();
+        some_or(changed.model_route.as_mut(), "model route")?.model = ModelId::from("other-model");
+        let moved = route(&config, &changed)?;
+        assert!(!row.permits_installed(&changed, &member, &config, &moved, Converse, &reviewed));
+        let provider = some_or(config.providers.get_mut("fixture-provider"), "provider")?;
+        provider.base_url = "https://elsewhere.invalid/v1".to_owned();
+        let moved = route(&config, &uia)?;
+        assert!(!row.permits_installed(&uia, &member, &config, &moved, Converse, &reviewed));
         Ok(())
     }
 

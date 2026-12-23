@@ -940,14 +940,16 @@ impl BoundStanding {
         effect: impl FnOnce() -> Result<(), HostError>,
     ) -> Result<(), HostError> {
         let request = &self.request;
+        let config = self.processor.load()?;
         request.directory.revalidate_standing_persona(
             &request.record,
             &self.persona.snapshot,
             &self.approval,
             |current| {
-                if !current.permits(
+                if !current.permits_installed(
                     &request.record,
                     request.admission.member(),
+                    &config,
                     &request.route,
                     request.purpose.into(),
                     &self.persona.fields,

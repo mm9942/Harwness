@@ -28,6 +28,18 @@ Reopen clients that hold an older selection. `retire` permanently closes a
 paused instance and keeps its records. See
 [Retire an assistant](#retire-an-assistant).
 
+Work that was already admitted keeps the model it was started with. It cannot
+use that model while the assistant is paused, and a request during the pause
+can end the job. Prepared work and work without such a request can continue
+after the resume. A model change does not move admitted work to the new model.
+It stops if you withdraw its model, its provider destination or the device
+grant it needs, and after a handover or a restore.
+
+Reminders, schedules and watches created from a device wait while the
+assistant is paused and continue after the resume, unless their own end has
+passed. A model change does not end them. Standing approvals for Persona and
+working context also continue while the model and its destination are the same.
+
 The catalog stores each instance independently. A profile has a bounded
 roster of 64 installed entries and paginated discovery. Device grants filter
 the directory before display. A name never replaces the exact instance ID.

@@ -86,6 +86,23 @@ pub(super) struct Grant {
     pub(super) watches: bool,
 }
 
+impl Grant {
+    /// A model change, a pause and a resume raise the revision of the instance
+    /// and end no release. The binding already names the owner, the device and
+    /// its grant. A release from a later revision than the record is refused.
+    pub(super) fn covers(&self, config_revision: NonZeroU64) -> bool {
+        self.config_revision <= config_revision
+    }
+}
+
+/// Whether the device release behind this schedule no longer covers the instance.
+pub(super) fn withdrawn(state: &State, id: &WorkId, config_revision: NonZeroU64) -> bool {
+    state
+        .scheduling
+        .iter()
+        .any(|grant| grant.reminders.contains(id) && !grant.covers(config_revision))
+}
+
 impl Drop for Grant {
     fn drop(&mut self) {
         self.key.zeroize();
@@ -176,7 +193,7 @@ pub(super) fn manage(
         .scheduling
         .iter()
         .find(|row| &row.binding == binding);
-    let current = prior.is_some_and(|grant| grant.config_revision == owner.record.config_revision);
+    let current = prior.is_some_and(|grant| grant.covers(owner.record.config_revision));
     if args.access.is_none() && args.confirm.is_some() {
         return Err(denied(
             "Für die Bestätigung muss eine Änderung ausgewählt sein.",
@@ -265,7 +282,7 @@ fn enroll(
         .state
         .scheduling
         .iter()
-        .find(|row| &row.binding == binding && row.config_revision == owner.record.config_revision)
+        .find(|row| &row.binding == binding && row.covers(owner.record.config_revision))
         .ok_or_else(|| {
             denied("Dieses Gerät zuerst mit scheduling --access on für Termine freigeben.")
         })?;
@@ -456,6 +473,39 @@ mod tests {
         watching.watches = true;
         let loaded: Grant = serde_json::from_str(&serde_json::to_string(&watching)?)?;
         assert!(!loaded.automation_reminders && !loaded.automation_research && loaded.watches);
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_outlasts_later_revisions_and_never_an_earlier_one() -> TestResult {
+        let revision = |value| NonZeroU64::new(value).ok_or("revision");
+        let listed = WorkId::try_from_str("listed")?;
+        let other = WorkId::try_from_str("other")?;
+        let mut held = grant()?;
+        held.reminders.push(listed.clone());
+        assert!(held.covers(NonZeroU64::MIN) && held.covers(revision(3)?));
+        let scope = AssistantScope::from_catalog_digest(ContentDigest::of(b"instance"));
+        let mut state = State {
+            notes: Notebook::new(scope),
+            setup_proposal: None,
+            setup_steps: Vec::new(),
+            agenda: Agenda::default(),
+            enrolled: vec![binding()?],
+            sharing: Vec::new(),
+            planning: Vec::new(),
+            scheduling: vec![held],
+            diagnosis: Default::default(),
+            watches: Vec::new(),
+        };
+        // A pause and a resume are two revisions.
+        assert!(!withdrawn(&state, &listed, revision(3)?));
+
+        let held = state.scheduling.first_mut().ok_or("grant")?;
+        held.config_revision = revision(3)?;
+        assert!(!held.covers(revision(2)?) && held.covers(revision(3)?));
+        assert!(withdrawn(&state, &listed, revision(2)?));
+        // A local schedule has no release that could end.
+        assert!(!withdrawn(&state, &other, revision(2)?));
         Ok(())
     }
 

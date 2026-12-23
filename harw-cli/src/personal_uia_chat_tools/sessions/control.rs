@@ -200,7 +200,8 @@ impl Adapter for SessionActions {
     }
 
     fn offered(&self) -> Vec<ToolSpec> {
-        if controller(&self.context).is_none() {
+        // The local listing runs outside the gateway, which holds the session host.
+        if !self.context.listing && controller(&self.context).is_none() {
             return Vec::new();
         }
         access(&self.context)

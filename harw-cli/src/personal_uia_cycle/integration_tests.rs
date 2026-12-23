@@ -191,6 +191,45 @@ fn paused_new_work_refuses_a_further_work_driver_binding() -> TestResult {
 }
 
 #[test]
+fn prepared_work_outlives_a_model_change_and_a_pause_but_binds_nothing_new() -> TestResult {
+    use harw_session_host::uia_catalog::LifecycleChange;
+
+    let root = tempfile::tempdir()?;
+    let owner = owner_fixture(root.path())?;
+    let epoch = NonZeroU64::new(RecordStore::new(&owner.remote.join("host")).next_epoch()?)
+        .ok_or("fixture epoch")?;
+    let device = DeviceId::try_from_str(ORIGIN)?;
+    let target = owner
+        .authhub
+        .block_on(Target::open(&owner.home, &device, Some(INSTANCE)))?;
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace)?;
+    harw_home::trust::trust_project(&owner.home, &workspace)?;
+    let launch =
+        crate::personal_uia_capabilities::launch_fixture(&owner.home, &workspace, &target)?;
+    let bound = WorkId::new();
+    launch(&bound, WorkDriverLaunchPhase::Prepare)?;
+
+    let catalog = PersonalUiaCatalog::open(&owner.remote.join(STORE).join("catalog"))?;
+    let mut changed = owner.record.clone();
+    changed.config_revision = changed.config_revision.checked_add(1).ok_or("revision")?;
+    changed.model_route = Some(PersonalUiaModelRoute {
+        provider: ProviderId::try_from_str(DEFAULT_PROVIDER)?,
+        model: ModelId::try_from_str(DEFAULT_MODEL)?,
+    });
+    catalog.compare_and_set(Some(owner.record.config_revision), &changed)?;
+    launch(&bound, WorkDriverLaunchPhase::Launch)?;
+    assert!(launch(&WorkId::new(), WorkDriverLaunchPhase::Prepare).is_err());
+
+    let paused = catalog.change_lifecycle(&changed, LifecycleChange::Pause, epoch, None)?;
+    assert!(launch(&bound, WorkDriverLaunchPhase::Launch).is_err());
+    catalog.change_lifecycle(&paused, LifecycleChange::Resume, epoch, None)?;
+    launch(&bound, WorkDriverLaunchPhase::Launch)
+        .map_err(|error| format!("after the resume: {error}"))?;
+    Ok(())
+}
+
+#[test]
 fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> TestResult {
     let root = tempfile::tempdir()?;
     let OwnerFixture {
@@ -1121,8 +1160,7 @@ fn followed_workdriver_rechecks_the_effective_endpoint_role_and_signer() -> Test
     let provider = reopen()?;
     assert!(eligible());
 
-    let denied = |switch: Option<String>| -> TestResult {
-        let path = config_file.clone();
+    let denied = |switch: Option<(PathBuf, String)>| -> TestResult {
         let request = harw_core::ModelRequest::new(
             harw_extension_api::LoadedInstructions::default(),
             Vec::new(),
@@ -1138,7 +1176,7 @@ fn followed_workdriver_rechecks_the_effective_endpoint_role_and_signer() -> Test
                     move || {
                         switch
                             .as_ref()
-                            .is_none_or(|text| fs::write(&path, text).is_ok())
+                            .is_none_or(|(path, text)| fs::write(path, text).is_ok())
                     },
                     provider.respond(request),
                 ),
@@ -1153,10 +1191,16 @@ fn followed_workdriver_rechecks_the_effective_endpoint_role_and_signer() -> Test
     };
     let changed =
         format!("uia_provider = {PERSONAL_PROVIDER:?}\nuia_model = {PERSONAL_MODEL:?}\n{defaults}");
-    denied(Some(changed.clone()))?;
-    assert_eq!(fs::read_to_string(&config_file)?, changed);
-    assert!(!eligible() && reopen().is_err());
+    // Another followed model leaves admitted work on its own route.
+    fs::write(&config_file, &changed)?;
+    assert!(eligible() && reopen().is_ok());
     fs::write(&config_file, &defaults)?;
+    // A moved destination stops it, also directly before the dispatch.
+    let moved = fs::read_to_string(&provider_file)?.replace(&endpoint, REPLACEMENT_ENDPOINT);
+    denied(Some((provider_file.clone(), moved.clone())))?;
+    assert_eq!(fs::read_to_string(&provider_file)?, moved);
+    assert!(!eligible() && reopen().is_err());
+    write_provider(&provider_file, DEFAULT_PROVIDER, &endpoint)?;
     assert!(eligible() && reopen().is_ok());
 
     fs::write(harw_home::active_profile_path(&home), "other-profile")?;

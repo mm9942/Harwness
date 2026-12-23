@@ -1225,6 +1225,42 @@ impl Target {
         &self,
         operation: impl FnOnce(&PersonalUiaCatalog, &PersonalUiaRecord) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
+        self.with_catalog(
+            |current| {
+                if *current == self.record {
+                    Ok(())
+                } else {
+                    Err(HostError::Busy(INVALID_CONFIRMATION.into()))
+                }
+            },
+            operation,
+        )
+    }
+
+    /// Like [`Self::with_current_catalog`], but the owner may have changed the
+    /// configuration since this target was opened. The operation gets the live
+    /// record. Only for work that was already admitted, never for a new effect.
+    pub(crate) fn with_continued_catalog<T>(
+        &self,
+        operation: impl FnOnce(&PersonalUiaCatalog, &PersonalUiaRecord) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.with_catalog(
+            |current| {
+                if continues(&self.record, current) {
+                    Ok(())
+                } else {
+                    Err(HostError::Revoked)
+                }
+            },
+            operation,
+        )
+    }
+
+    fn with_catalog<T>(
+        &self,
+        accepts: impl Fn(&PersonalUiaRecord) -> Result<(), HostError>,
+        operation: impl FnOnce(&PersonalUiaCatalog, &PersonalUiaRecord) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
         let _policy =
             lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
         let catalog = self.verify_layout()?;
@@ -1234,9 +1270,7 @@ impl Target {
             let current = catalog
                 .read(&self.record.instance)?
                 .ok_or(HostError::Revoked)?;
-            if current != self.record {
-                return Err(HostError::Busy(INVALID_CONFIRMATION.into()));
-            }
+            accepts(&current)?;
             let operation = operation.take().ok_or(HostError::Revoked)?;
             result = Some(operation(&catalog, &current)?);
             Ok(())
@@ -1249,6 +1283,18 @@ impl Target {
         operation: impl FnOnce(&File, &PersonalUiaRecord) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
         self.with_current_catalog(|catalog, record| {
+            catalog.with_exact_records(&[record], || operation(&self.instance_state, record))
+        })
+    }
+
+    /// Like [`Self::with_current_work_directory`] on the live record of
+    /// [`Self::with_continued_catalog`]. Only for work that was already
+    /// admitted, never for a new effect.
+    pub(crate) fn with_continued_work_directory<T>(
+        &self,
+        operation: impl FnOnce(&File, &PersonalUiaRecord) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.with_continued_catalog(|catalog, record| {
             catalog.with_exact_records(&[record], || operation(&self.instance_state, record))
         })
     }
@@ -1353,6 +1399,16 @@ impl Target {
             .ok_or(HostError::Revoked)?;
         self.require_permanent_access(grant.revision, grant.expires_at)?;
         Ok(grant)
+    }
+
+    /// Refuse a device whose grant was withdrawn. Work of the local terminal
+    /// needs no grant, so a missing one says nothing. The caller holds the same
+    /// policy as for [`Self::current_send_grant`].
+    pub(crate) fn require_no_withdrawn_grant(&self) -> Result<(), HostError> {
+        match self.store.administrative_state(&self.member.device)? {
+            Some(grant) if grant.revoked => Err(HostError::Revoked),
+            _ => Ok(()),
+        }
     }
 
     /// Sample the exact grant inside an ordered Target callback, before the
@@ -2215,6 +2271,20 @@ pub(crate) fn open_child(parent: &File, name: &str) -> io::Result<File> {
     Ok(child)
 }
 
+/// Whether `current` is the assistant of `opened` on the same or a later
+/// configuration. A handover or a restore moves the custody and ends this.
+fn continues(opened: &PersonalUiaRecord, current: &PersonalUiaRecord) -> bool {
+    current.is_active()
+        && current.instance == opened.instance
+        && current.coordinator_node == opened.coordinator_node
+        && current.coordinator_key == opened.coordinator_key
+        && current.canonical_session == opened.canonical_session
+        && current.definition == opened.definition
+        && current.lifecycle.host == opened.lifecycle.host
+        && current.lifecycle.minimum_epoch == opened.lifecycle.minimum_epoch
+        && (current == opened || current.config_revision > opened.config_revision)
+}
+
 fn directory_identity(directory: &File) -> io::Result<(u64, u64)> {
     let metadata = directory.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
@@ -2611,7 +2681,7 @@ mod tests {
     use jiff::SignedDuration;
 
     use super::*;
-    use crate::test_support::{TestResult, ctx};
+    use crate::test_support::{TestResult, ctx, some_or};
 
     #[test]
     fn text_preview_lists_activity_for_read_only_and_combined_grants() {
@@ -2704,6 +2774,56 @@ mod tests {
                 model: ModelId::try_from_str("fixture-model").map_err(ctx("fixture model"))?,
             }),
         })
+    }
+
+    #[test]
+    fn admitted_work_continues_only_on_a_later_configuration_of_the_same_assistant() -> TestResult {
+        use harw_session_host::uia_catalog::{PersonalUiaModelRoute, PersonalUiaState};
+        use harw_types::ModelId;
+
+        let revision = |number| some_or(NonZeroU64::new(number), "revision");
+        let mut opened = review_catalog()?;
+        opened.config_revision = revision(2)?;
+        let mut later = opened.clone();
+        later.config_revision = revision(3)?;
+        later.model_route = Some(PersonalUiaModelRoute {
+            model: ModelId::try_from_str("another-model").map_err(ctx("other model"))?,
+            ..some_or(opened.model_route.clone(), "fixture route")?
+        });
+        assert!(continues(&opened, &opened));
+        assert!(continues(&opened, &later));
+
+        let changed = |change: &dyn Fn(&mut PersonalUiaRecord)| {
+            let mut record = later.clone();
+            change(&mut record);
+            continues(&opened, &record)
+        };
+        assert!(changed(&|_| {}));
+        assert!(!changed(
+            &|record| record.lifecycle.state = PersonalUiaState::Paused
+        ));
+        assert!(!changed(
+            &|record| record.lifecycle.state = PersonalUiaState::Retired
+        ));
+        assert!(!changed(&|record| {
+            record.definition.digest = ContentDigest::of(b"another definition");
+        }));
+        assert!(!changed(
+            &|record| record.canonical_session = SessionId::new()
+        ));
+        assert!(!changed(&|record| record.coordinator_key = [2; 32]));
+        assert!(!changed(&|record| {
+            record.lifecycle.host = Some(ContentDigest::of(b"another host"));
+        }));
+        assert!(!changed(&|record| {
+            record.lifecycle.minimum_epoch = Some(NonZeroU64::MIN);
+        }));
+        // The same revision never stands for two routes, and none comes back.
+        assert!(!changed(
+            &|record| record.config_revision = opened.config_revision
+        ));
+        assert!(!changed(&|record| record.config_revision = NonZeroU64::MIN));
+        Ok(())
     }
 
     struct AnyMember;

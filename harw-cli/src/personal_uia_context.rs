@@ -17,7 +17,8 @@ use harw_protocol::uia::{
     DefinitionRef,
 };
 use harw_runtime::{
-    personal_data::PersonalDataSection, personal_recall::processor_route_for_config,
+    personal_data::PersonalDataSection,
+    personal_recall::{processor_route_for_config, processor_route_unchanged},
 };
 use harw_session_host::{
     AssistantAdmission, AssistantNotebookDeliveryGuard, AssistantTurnTarget, HostConnection,
@@ -191,6 +192,49 @@ impl StandingContext {
         !self.off && self.binds(catalog, member, processor_route)
     }
 
+    /// Like `binds`, also for an approval from before a pause and resume of
+    /// the assistant. `processor_route` is the current route of this installed
+    /// configuration. Another model or destination still needs a new approval.
+    pub(crate) fn binds_installed(
+        &self,
+        catalog: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+        config: &harw_config::ResolvedConfig,
+        processor_route: &str,
+    ) -> bool {
+        self.route_unchanged(catalog, config, processor_route)
+            && self.binds(catalog, member, &self.processor_route)
+    }
+
+    pub(crate) fn permits_installed(
+        &self,
+        catalog: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+        config: &harw_config::ResolvedConfig,
+        processor_route: &str,
+    ) -> bool {
+        self.route_unchanged(catalog, config, processor_route)
+            && self.permits(catalog, member, &self.processor_route)
+    }
+
+    fn route_unchanged(
+        &self,
+        catalog: &PersonalUiaRecord,
+        config: &harw_config::ResolvedConfig,
+        processor_route: &str,
+    ) -> bool {
+        catalog.model_route.as_ref().is_some_and(|route| {
+            processor_route_unchanged(
+                config,
+                &route.provider,
+                &route.model,
+                catalog.config_revision,
+                processor_route,
+                &self.processor_route,
+            )
+        })
+    }
+
     /// Whether a new definition of this assistant ends the approval.
     pub(crate) fn names(&self, uia: &PersonalUiaRecord) -> bool {
         !self.revoked && self.instance == uia.instance && self.definition == uia.definition
@@ -296,7 +340,9 @@ impl ContextRead {
     }
 
     fn permits(&self, approval: &StandingContext) -> bool {
-        approval.permits(&self.record, self.admission.member(), &self.route)
+        self.processor.load().is_ok_and(|config| {
+            approval.permits_installed(&self.record, self.admission.member(), &config, &self.route)
+        })
     }
 
     fn with_current_sender<T>(
@@ -1073,6 +1119,70 @@ mod tests {
             assert!(!ended.binds(&uia, &member, ROUTE));
         }
         assert!(granted(&uia, &member, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_approval_outlasts_a_pause_of_the_assistant_but_no_other_destination() -> TestResult {
+        let (mut uia, member) = StandingContext::test_authority()?;
+        let mut config = StandingContext::test_config()?;
+        let route =
+            |config: &harw_config::ResolvedConfig, uia: &PersonalUiaRecord| -> TestResult<String> {
+                let model = uia.model_route.as_ref().ok_or("model route")?;
+                Ok(processor_route_for_config(
+                    config,
+                    &model.provider,
+                    &model.model,
+                    uia.config_revision,
+                )?)
+            };
+        let row = StandingContext::grant(
+            &uia,
+            &member,
+            route(&config, &uia)?,
+            BTreeSet::from([ContextField::Work]),
+            NonZeroU64::MIN,
+        )?;
+
+        // A pause and a resume are two revisions.
+        uia.config_revision = uia.config_revision.checked_add(2).ok_or("revision")?;
+        let current = route(&config, &uia)?;
+        assert!(!row.binds(&uia, &member, &current));
+        assert!(row.binds_installed(&uia, &member, &config, &current));
+        assert!(row.permits_installed(&uia, &member, &config, &current));
+        let stored: StandingContext = serde_json::from_value(serde_json::to_value(&row)?)?;
+        assert!(stored == row);
+        assert!(stored.permits_installed(&uia, &member, &config, &current));
+
+        let next = row.revision.checked_add(1).ok_or("revision")?;
+        let off = row.switched(next, true);
+        assert!(off.binds_installed(&uia, &member, &config, &current));
+        assert!(!off.permits_installed(&uia, &member, &config, &current));
+        assert!(!row.binds_installed(&uia, &member, &config, &row.processor_route));
+        let refused = |row: &StandingContext,
+                       uia: &PersonalUiaRecord,
+                       member: &VerifiedUserMembership,
+                       config: &harw_config::ResolvedConfig,
+                       route: &str| {
+            !row.binds_installed(uia, member, config, route)
+                && !row.permits_installed(uia, member, config, route)
+        };
+        assert!(refused(&row.revoke(next), &uia, &member, &config, &current));
+        let mut other = member.clone();
+        other.key_fingerprint = [9; 32];
+        assert!(refused(&row, &uia, &other, &config, &current));
+
+        let mut changed = uia.clone();
+        changed.model_route.as_mut().ok_or("model route")?.model = ModelId::from("other-model");
+        let moved = route(&config, &changed)?;
+        assert!(refused(&row, &changed, &member, &config, &moved));
+        config
+            .providers
+            .get_mut("fixture-provider")
+            .ok_or("provider")?
+            .base_url = "https://elsewhere.invalid/v1".to_owned();
+        let moved = route(&config, &uia)?;
+        assert!(refused(&row, &uia, &member, &config, &moved));
         Ok(())
     }
 

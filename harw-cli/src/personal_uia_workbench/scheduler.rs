@@ -57,6 +57,7 @@ use super::{
         pipeline::{self, Call, Next, Reach},
         records_stand,
     },
+    scheduling,
     store::due_devices,
     unavailable, wake, with_owner,
 };
@@ -508,9 +509,7 @@ fn begin(owner: &Owner<'_>, session: &mut Session<'_>, id: &WorkId) -> Result<Ad
     let row = authorized(owner, session, &binding, id)?;
     let now = Timestamp::now();
     let expiry = row.plan.expires_at;
-    let revoked = session.state.scheduling.iter().any(|grant| {
-        grant.reminders.contains(id) && grant.config_revision != owner.record.config_revision
-    });
+    let revoked = scheduling::withdrawn(&session.state, id, owner.record.config_revision);
     let topic = topic_state(row, &session.state.notes);
     let closed = topic == Some(Some(TopicState::Closed));
     if revoked
@@ -1763,10 +1762,7 @@ fn recorded(
         let Some(run) = tellable(row, now) else {
             continue;
         };
-        let revoked = state.scheduling.iter().any(|grant| {
-            grant.reminders.contains(&row.plan.id)
-                && grant.config_revision != owner.record.config_revision
-        });
+        let revoked = scheduling::withdrawn(state, &row.plan.id, owner.record.config_revision);
         if revoked
             || authorized(owner, session, binding, &row.plan.id).is_err()
             || !row.source_live(&state.notes)

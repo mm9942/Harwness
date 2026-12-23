@@ -24,10 +24,7 @@ use harw_types::{ContentDigest, IngressSurface, SessionId, WorkId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    DetachedOrigin, approved_endpoint, local_principal, owner_fingerprint, route_is_current,
-    runtime_spec,
-};
+use super::{DetachedOrigin, approved_endpoint, local_principal, owner_fingerprint, runtime_spec};
 use crate::{
     personal_uia_grant::Target,
     personal_uia_tasks::{RequestContent, WorkRequest},
@@ -52,6 +49,14 @@ pub(super) struct WorkOrigin {
     config_revision: std::num::NonZeroU64,
     route: PersonalUiaModelRoute,
     workspace: ContentDigest,
+    /// The host epoch floor when the work was recorded. A handover or a restore
+    /// moves it, and older work does not run again after that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    minimum_epoch: Option<std::num::NonZeroU64>,
+    /// Admitted for a message, so it also ends with the grant of its device.
+    /// Older records and work of the local terminal do not have it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    granted: bool,
 }
 
 impl WorkOrigin {
@@ -78,7 +83,18 @@ impl WorkOrigin {
                 .clone()
                 .ok_or("Personal UIA work route is unavailable.")?,
             workspace: workspace_fingerprint(home, workspace)?,
+            minimum_epoch: record.lifecycle.minimum_epoch,
+            granted: false,
         })
+    }
+
+    /// The model this work was started with. It never changes.
+    pub(super) fn route(&self) -> &PersonalUiaModelRoute {
+        &self.route
+    }
+
+    pub(super) fn granted(&self) -> bool {
+        self.granted
     }
 
     pub(super) fn instance_id(&self) -> &str {
@@ -90,12 +106,26 @@ impl WorkOrigin {
             && workspace_fingerprint(home, workspace).is_ok_and(|actual| self.workspace == actual)
     }
 
-    fn exact_record(&self, record: &PersonalUiaRecord) -> bool {
+    /// Whether the record is still the one of the admission. New work needs it.
+    pub(super) fn exact_record(&self, record: &PersonalUiaRecord) -> bool {
         self.version == 2
             && self.same_instance(record)
             && self.definition == record.definition
             && self.config_revision == record.config_revision
             && record.model_route.as_ref() == Some(&self.route)
+    }
+
+    /// Admitted work keeps its own route while the owner changes the model or
+    /// pauses and resumes the assistant. It never moves to another model.
+    fn stands_under(&self, record: &PersonalUiaRecord) -> bool {
+        self.version == 2
+            && self.same_instance(record)
+            && self.definition == record.definition
+            && record.is_active()
+            && record.model_route.is_some()
+            && (self.exact_record(record)
+                || (self.config_revision < record.config_revision
+                    && self.minimum_epoch == record.lifecycle.minimum_epoch))
     }
 
     fn same_instance(&self, record: &PersonalUiaRecord) -> bool {
@@ -182,18 +212,34 @@ pub(super) fn latest(
     Ok(Some(work))
 }
 
+/// Whether already admitted work may continue on the live record. The record
+/// may be a later configuration, so this proves nothing for new work. Use
+/// [`require_exact`] for that.
 pub(super) fn require_current(
     directory: &File,
     record: &PersonalUiaRecord,
     work: &WorkOrigin,
 ) -> Result<(), HostError> {
     let store = open_store(directory, DIRECTORY, false)?.ok_or(HostError::Revoked)?;
-    if !work.exact_record(record)
+    if !work.stands_under(record)
         || read::<WorkOrigin>(&store, &work.file_name())?.as_ref() != Some(work)
     {
         return Err(HostError::Revoked);
     }
     Ok(())
+}
+
+/// The check for binding a further job, which needs the exact record of the
+/// work session.
+pub(super) fn require_exact(
+    directory: &File,
+    record: &PersonalUiaRecord,
+    work: &WorkOrigin,
+) -> Result<(), HostError> {
+    if !work.exact_record(record) {
+        return Err(HostError::Revoked);
+    }
+    require_current(directory, record, work)
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -250,7 +296,8 @@ pub(super) struct Linked {
 
 /// List at most `limit` links in name order. Work of an older configuration
 /// still belongs to this instance, so this is no proof for a new effect. Use
-/// [`require_current`] and [`require_job`] for that.
+/// [`require_exact`] for new work, and [`require_current`] with
+/// [`require_job`] for a job that was already admitted.
 pub(super) fn linked_jobs(
     directory: &File,
     record: &PersonalUiaRecord,
@@ -326,10 +373,12 @@ impl DetachedOrigin {
             .model_route
             .as_ref()
             .ok_or("Personal UIA work route is unavailable.")?;
+        let mut work = WorkOrigin::new(record, session, home, workspace)?;
+        work.granted = true;
         Ok(Self {
             device: target.member().device.clone(),
             owner: Self::owner_of(target)?,
-            work: WorkOrigin::new(record, session, home, workspace)?,
+            work,
             endpoint: approved_endpoint(home, target, &config, route)?,
         })
     }
@@ -362,11 +411,6 @@ impl DetachedOrigin {
         job: &WorkId,
     ) -> bool {
         self.current_link(spec, target, job)
-            && target
-                .record()
-                .model_route
-                .as_ref()
-                .is_some_and(|route| route_is_current(spec, target, route, self.endpoint))
     }
 }
 
@@ -581,6 +625,7 @@ fn invalid(error: serde_json::Error) -> io::Error {
 mod tests {
     use super::*;
     use harw_protocol::uia::{AssistantInstanceId, AssistantScope};
+    use harw_session_host::uia_catalog::LifecycleChange;
     use harw_types::{ModelId, NodeId, ProviderId, TenantId};
     use std::num::NonZeroU64;
 
@@ -657,7 +702,11 @@ mod tests {
         assert!(!work.require_workspace(&home, workspace));
         let mut changed = record.clone();
         changed.config_revision = NonZeroU64::MIN.checked_add(1).ok_or("revision")?;
-        assert!(require_current(&directory, &changed, &work).is_err());
+        // Admitted work continues, but nothing new is bound to it.
+        require_current(&directory, &changed, &work)?;
+        assert!(require_exact(&directory, &changed, &work).is_err());
+        assert!(publish(&directory, &changed, &work).is_err());
+        require_exact(&directory, &record, &work)?;
         assert!(latest(&directory, &changed)?.as_ref() == Some(&work));
         Ok(())
     }
@@ -693,13 +742,14 @@ mod tests {
         let bounded = linked_jobs(&directory, &own, 2)?;
         assert!(bounded.truncated && bounded.jobs.len() <= 2);
 
-        // Past work of an older configuration stays visible, but it proves
-        // nothing for a new effect.
+        // Work of an older configuration stays visible and may continue, but
+        // it proves nothing for new work.
         let mut changed = own.clone();
         changed.config_revision = NonZeroU64::MIN.checked_add(1).ok_or("revision")?;
         let past = linked_jobs(&directory, &changed, 8)?;
         assert_eq!(listed(&past), expected);
-        assert!(require_current(&directory, &changed, &past.jobs[0].work).is_err());
+        require_current(&directory, &changed, &past.jobs[0].work)?;
+        assert!(require_exact(&directory, &changed, &past.jobs[0].work).is_err());
 
         let store = temp.path().join(DIRECTORY);
         std::fs::rename(
@@ -709,6 +759,83 @@ mod tests {
         let moved = linked_jobs(&directory, &own, 8)?;
         assert_eq!(listed(&moved), expected[1..]);
         assert!(moved.damaged);
+        Ok(())
+    }
+
+    #[test]
+    fn admitted_work_outlives_a_model_change_and_a_pause_but_nothing_else() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let directory = File::open(temp.path())?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let home = temp.path().join("home");
+        harw_home::trust::trust_project(&home, &workspace)?;
+        let revision = |number| NonZeroU64::new(number).ok_or("revision");
+        let mut admitted = record("own")?;
+        admitted.config_revision = revision(2)?;
+        let first = admitted.model_route.clone().ok_or("route")?;
+        let other = PersonalUiaModelRoute {
+            model: ModelId::try_from_str("another-model")?,
+            ..first.clone()
+        };
+        let work = WorkOrigin::new(&admitted, SessionId::new(), &home, &workspace)?;
+        publish(&directory, &admitted, &work)?;
+        let allowed = |record: &PersonalUiaRecord| require_current(&directory, record, &work);
+        allowed(&admitted)?;
+
+        let mut switched = admitted.clone();
+        switched.config_revision = revision(3)?;
+        switched.model_route = Some(other.clone());
+        allowed(&switched)?;
+        assert!(work.route() == &first);
+
+        let epoch = NonZeroU64::MIN;
+        let paused = admitted.lifecycle_successor(LifecycleChange::Pause, epoch, None)?;
+        assert!(allowed(&paused).is_err());
+        let resumed = paused.lifecycle_successor(LifecycleChange::Resume, epoch, None)?;
+        allowed(&resumed)?;
+        let retired = paused.lifecycle_successor(LifecycleChange::Retire, epoch, None)?;
+        assert!(allowed(&retired).is_err());
+
+        let mut lower = admitted.clone();
+        lower.config_revision = NonZeroU64::MIN;
+        let mut rerouted = admitted.clone();
+        rerouted.model_route = Some(other);
+        let mut redefined = switched.clone();
+        redefined.definition.digest = ContentDigest::of(b"another definition");
+        let mut unrouted = switched.clone();
+        unrouted.model_route = None;
+        let mut restored = switched.clone();
+        restored.lifecycle.host = Some(ContentDigest::of(b"host"));
+        restored.lifecycle.minimum_epoch = Some(epoch);
+        let mut foreign = record("other")?;
+        foreign.canonical_session = switched.canonical_session.clone();
+        foreign.config_revision = switched.config_revision;
+        for refused in [lower, rerouted, redefined, unrouted, restored, foreign] {
+            assert!(allowed(&refused).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn older_work_records_stay_readable_and_new_fields_survive() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        harw_home::trust::trust_project(&home, &workspace)?;
+        let own = record("own")?;
+        let mut work = WorkOrigin::new(&own, SessionId::new(), &home, &workspace)?;
+        let older = serde_json::to_value(&work)?;
+        assert!(older.get("granted").is_none() && older.get("minimum_epoch").is_none());
+        let read: WorkOrigin = serde_json::from_value(older)?;
+        assert!(read == work && !read.granted());
+
+        work.granted = true;
+        work.minimum_epoch = Some(NonZeroU64::MIN);
+        let read: WorkOrigin = serde_json::from_slice(&serde_json::to_vec(&work)?)?;
+        assert!(read == work && read.granted());
+        assert_eq!(read.minimum_epoch, Some(NonZeroU64::MIN));
         Ok(())
     }
 

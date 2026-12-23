@@ -28,6 +28,9 @@ use crate::{RuntimeError, RuntimeResult};
 
 pub const PERSONAL_RECALL_SECTION: &str = TurnControl::PERSONAL_RECALL_SECTION;
 const MAX_FACT_BYTES: usize = TurnControl::MAX_PERSONAL_RECALL_BYTES;
+/// Newest configuration revisions in which an earlier approval is looked up.
+/// An older one needs a new review.
+const MAX_ROUTE_REVISIONS: u64 = 4096;
 
 pub type PersonalRecallSendCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -184,41 +187,97 @@ pub fn processor_route_for_config(
     model: &ModelId,
     config_revision: NonZeroU64,
 ) -> RuntimeResult<String> {
-    let configured = crate::model::installed_personal_uia_provider(config, provider, model)?;
-    let endpoint = harw_provider_http::ExactRequestAdmission::effective_endpoint(configured)
-        .map_err(|_| denied())?;
-    let endpoint_id = processor_route_id(
-        provider,
-        model,
-        config_revision.get(),
-        &configured.api,
-        &endpoint,
-    );
-    let mut identity = b"harw.personal-uia.recall-processor-policy.v2\0".to_vec();
-    append_field(&mut identity, endpoint_id.as_bytes());
-    // Hash only configured routing values and references. No credentials are resolved here.
-    let auth = configured
-        .auth
-        .as_ref()
-        .map(harw_config::SecretRef::as_ref_string);
-    append_field(
-        &mut identity,
-        auth.as_deref().unwrap_or_default().as_bytes(),
-    );
-    append_field(
-        &mut identity,
-        configured
-            .auth_header
-            .as_deref()
-            .unwrap_or_default()
-            .as_bytes(),
-    );
-    let headers: std::collections::BTreeMap<_, _> = configured.headers.iter().collect();
-    for (name, value) in headers {
-        append_field(&mut identity, name.as_bytes());
-        append_field(&mut identity, value.as_bytes());
+    Ok(InstalledRoute::read(config, provider, model)?.at(config_revision))
+}
+
+/// Whether an approval of `approved` still names the destination of `current`.
+/// Both must follow from this configuration, `current` at `config_revision`
+/// and `approved` there or at an earlier one. Another provider, model,
+/// endpoint, credential reference or routing header never matches.
+#[must_use]
+pub fn processor_route_unchanged(
+    config: &harw_config::ResolvedConfig,
+    provider: &ProviderId,
+    model: &ModelId,
+    config_revision: NonZeroU64,
+    current: &str,
+    approved: &str,
+) -> bool {
+    let Ok(route) = InstalledRoute::read(config, provider, model) else {
+        return false;
+    };
+    if route.at(config_revision) != current {
+        return false;
     }
-    Ok(ContentDigest::of(&identity).to_string())
+    let newest = config_revision.get();
+    let oldest = newest.saturating_sub(MAX_ROUTE_REVISIONS - 1).max(1);
+    (oldest..=newest)
+        .rev()
+        .filter_map(NonZeroU64::new)
+        .any(|revision| route.at(revision) == approved)
+}
+
+/// The configured destination of one model without a revision.
+struct InstalledRoute<'a> {
+    provider: &'a ProviderId,
+    model: &'a ModelId,
+    api: &'a str,
+    endpoint: String,
+    /// Credential reference and routing headers, already in their hashed form.
+    policy: Vec<u8>,
+}
+
+impl<'a> InstalledRoute<'a> {
+    fn read(
+        config: &'a harw_config::ResolvedConfig,
+        provider: &'a ProviderId,
+        model: &'a ModelId,
+    ) -> RuntimeResult<Self> {
+        let configured = crate::model::installed_personal_uia_provider(config, provider, model)?;
+        let endpoint = harw_provider_http::ExactRequestAdmission::effective_endpoint(configured)
+            .map_err(|_| denied())?;
+        // Hash only configured routing values and references. No credentials are resolved here.
+        let mut policy = Vec::new();
+        let auth = configured
+            .auth
+            .as_ref()
+            .map(harw_config::SecretRef::as_ref_string);
+        append_field(&mut policy, auth.as_deref().unwrap_or_default().as_bytes());
+        append_field(
+            &mut policy,
+            configured
+                .auth_header
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let headers: std::collections::BTreeMap<_, _> = configured.headers.iter().collect();
+        for (name, value) in headers {
+            append_field(&mut policy, name.as_bytes());
+            append_field(&mut policy, value.as_bytes());
+        }
+        Ok(Self {
+            provider,
+            model,
+            api: &configured.api,
+            endpoint,
+            policy,
+        })
+    }
+
+    fn at(&self, config_revision: NonZeroU64) -> String {
+        let endpoint_id = processor_route_id(
+            self.provider,
+            self.model,
+            config_revision.get(),
+            self.api,
+            &self.endpoint,
+        );
+        let mut identity = b"harw.personal-uia.recall-processor-policy.v2\0".to_vec();
+        append_field(&mut identity, endpoint_id.as_bytes());
+        identity.extend_from_slice(&self.policy);
+        ContentDigest::of(&identity).to_string()
+    }
 }
 
 /// Hash the explicit processor route without incorporating a credential.
@@ -644,11 +703,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn processor_policy_binds_routing_headers_and_credential_reference_without_order_dependence()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let provider = ProviderId::from("fixture");
-        let model = ModelId::from("private-model");
+    fn installed_route(
+        provider: &ProviderId,
+        model: &ModelId,
+    ) -> Result<harw_config::ResolvedConfig, Box<dyn std::error::Error>> {
         let mut config = harw_config::ResolvedConfig::default();
         config.models.insert(
             model.as_str().to_owned(),
@@ -670,6 +728,15 @@ mod tests {
             }))
             .map_err(|_| "invalid synthetic provider fixture")?,
         );
+        Ok(config)
+    }
+
+    #[test]
+    fn processor_policy_binds_routing_headers_and_credential_reference_without_order_dependence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = ProviderId::from("fixture");
+        let model = ModelId::from("private-model");
+        let config = installed_route(&provider, &model)?;
 
         let route = |config: &harw_config::ResolvedConfig| {
             processor_route_for_config(config, &provider, &model, NonZeroU64::MIN)
@@ -720,6 +787,114 @@ mod tests {
             .ok_or("provider fixture missing")?;
         entry.enabled = false;
         assert!(route(&changed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_approved_route_outlasts_revisions_of_the_same_destination()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = ProviderId::from("fixture");
+        let model = ModelId::from("private-model");
+        let config = installed_route(&provider, &model)?;
+        let route = |config: &harw_config::ResolvedConfig, revision: NonZeroU64| {
+            processor_route_for_config(config, &provider, &model, revision)
+        };
+        let now = NonZeroU64::new(3).ok_or("revision")?;
+        let approved = route(&config, NonZeroU64::MIN)?;
+        let current = route(&config, now)?;
+        assert!(approved != current);
+
+        // Other records store this value, so its form must not change.
+        let v1 = processor_route_id(
+            &provider,
+            &model,
+            1,
+            "openai-chat",
+            &harw_provider_http::ExactRequestAdmission::effective_endpoint(
+                config
+                    .providers
+                    .get(provider.as_str())
+                    .ok_or("provider fixture missing")?,
+            )
+            .map_err(|_| "synthetic endpoint")?,
+        );
+        let mut identity = b"harw.personal-uia.recall-processor-policy.v2\0".to_vec();
+        for field in [
+            v1.as_str(),
+            "env:SYNTHETIC_OLD_REFERENCE",
+            "bearer",
+            "x-routing-cell",
+            "one",
+            "x-routing-partition",
+            "private",
+        ] {
+            identity.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            identity.extend_from_slice(field.as_bytes());
+        }
+        assert!(approved == ContentDigest::of(&identity).to_string());
+
+        let unchanged = |config: &harw_config::ResolvedConfig, current: &str, approved: &str| {
+            processor_route_unchanged(config, &provider, &model, now, current, approved)
+        };
+        assert!(unchanged(&config, &current, &approved));
+        assert!(unchanged(&config, &current, &current));
+        assert!(!unchanged(&config, &approved, &approved));
+        assert!(!unchanged(&config, &current, &v1));
+        let later = route(&config, NonZeroU64::new(4).ok_or("revision")?)?;
+        assert!(!unchanged(&config, &current, &later));
+
+        // The search ends, also without a match.
+        let last = route(&config, NonZeroU64::MAX)?;
+        assert!(!processor_route_unchanged(
+            &config,
+            &provider,
+            &model,
+            NonZeroU64::MAX,
+            &last,
+            "unknown-route",
+        ));
+
+        let other = ModelId::from("other-model");
+        let mut both = config.clone();
+        let added = installed_route(&provider, &other)?;
+        both.models.extend(added.models);
+        let moved = processor_route_for_config(&both, &provider, &other, now)?;
+        assert!(!processor_route_unchanged(
+            &both, &provider, &other, now, &moved, &approved,
+        ));
+
+        let changes: [fn(&mut harw_config::ProviderToml); 3] = [
+            |entry| entry.base_url = "https://elsewhere.invalid/v1".to_owned(),
+            |entry| {
+                entry.auth = Some(harw_config::SecretRef::Env(
+                    "SYNTHETIC_NEW_REFERENCE".to_owned(),
+                ));
+            },
+            |entry| {
+                entry
+                    .headers
+                    .insert("x-routing-cell".to_owned(), "two".to_owned());
+            },
+        ];
+        for change in changes {
+            let mut changed = config.clone();
+            change(
+                changed
+                    .providers
+                    .get_mut(provider.as_str())
+                    .ok_or("provider fixture missing")?,
+            );
+            let moved = route(&changed, now)?;
+            assert!(!unchanged(&changed, &moved, &approved));
+            assert!(!unchanged(&changed, &current, &approved));
+        }
+        let mut disabled = config.clone();
+        disabled
+            .providers
+            .get_mut(provider.as_str())
+            .ok_or("provider fixture missing")?
+            .enabled = false;
+        assert!(!unchanged(&disabled, &current, &approved));
         Ok(())
     }
 

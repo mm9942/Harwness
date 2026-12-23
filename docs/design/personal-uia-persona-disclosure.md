@@ -41,6 +41,7 @@ The preview lists the purposes, the field categories and the fields for each pur
 | Purpose | It applies only to the listed purposes. A message for another purpose receives no Persona under this approval. |
 | Edits | It covers later revisions of the approved field categories, including changed values. |
 | New approval needed | A new field category, a changed definition, a changed membership or a changed model route. Until then, messages continue without the Persona. |
+| Pause and resume | Pausing and resuming the assistant needs no new approval while the model and its destination stay the same. An approval also applies again after the owner returns to the approved model and destination. |
 | Display name | The approved name goes to the configured model with every personal turn that uses the Persona. |
 | `/persona` | It uses a matching approval for its single purpose first and otherwise the standing approval. |
 | `/recall` | A plain `/recall` or `/recall-spaces` turn carries no Persona. |

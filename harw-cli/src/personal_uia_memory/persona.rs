@@ -873,9 +873,11 @@ fn show_context(home: &Path, target: &Target) -> Result<Value, String> {
             let row = StandingContext::load(directory, &member.device)?;
             // Without a readable processor the approval is not used either.
             let current = |row: &StandingContext| {
-                installed_base(home, target, catalog)
-                    .and_then(|(_, config)| installed_processor(&config, catalog))
-                    .is_ok_and(|processor| row.binds(catalog, member, &processor))
+                installed_base(home, target, catalog).is_ok_and(|(_, config)| {
+                    installed_processor(&config, catalog).is_ok_and(|processor| {
+                        row.binds_installed(catalog, member, &config, &processor)
+                    })
+                })
             };
             let state = match &row {
                 None => "none",

@@ -24,13 +24,16 @@ use harw_runtime::{
 use harw_session_host::{
     HostError,
     membership::VerifiedUserMembership,
-    uia_catalog::{PersonalUiaModelRoute, PolicyScope},
+    uia_catalog::{
+        PersonalUiaModelRoute, PersonalUiaProfilePolicy, PersonalUiaRecord, PolicyScope,
+    },
 };
+use harw_tools::ToolSpec;
 use harw_tui::{
     FixedAgentUiRestrictions, TuiClientSources, TuiRunOptions, TuiSessionWiring,
     WorkDriverLaunchPhase,
 };
-use harw_types::{ContentDigest, DeviceId, IngressSurface, SessionId, WorkId};
+use harw_types::{ContentDigest, DeviceId, IngressSurface, NodeId, SessionId, WorkId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -158,30 +161,23 @@ pub(crate) fn list(
     } else {
         Vec::new()
     };
-    let check = if mounted.is_none() && conversation {
-        crate::personal_uia_workbench::Investigator::local(&target)
-            .and_then(|checks| checks.offer())
-    } else {
-        None
-    };
-    let (mut capabilities, missing) = match &mounted {
-        Some(mount) => inventory(mount)?,
-        None => (
-            offers
-                .iter()
-                .map(crate::personal_uia_chat_tools::spec)
-                .chain(
-                    check
-                        .as_ref()
-                        .map(crate::personal_uia_chat_tools::investigation_spec),
-                )
-                .filter_map(|spec| personal_tool(&spec))
-                .collect(),
-            conversation_reason(target.record().model_route.as_ref()),
-        ),
-    };
     let node = &target.record().coordinator_node;
-    let parity = compare_with_baseline(&mut capabilities, missing, Some(node));
+    let (capabilities, parity) = match &mounted {
+        Some(mount) => {
+            let (mut capabilities, missing) = inventory(mount)?;
+            let parity = compare_with_baseline(&mut capabilities, missing, Some(node));
+            (capabilities, parity)
+        }
+        None => {
+            let offered = if conversation {
+                crate::personal_uia_chat_tools::offered_locally(&target)
+            } else {
+                Vec::new()
+            };
+            let missing = conversation_reason(target.record().model_route.as_ref());
+            offered_inventory(missing, node, &offered)
+        }
+    };
     let last_work = target
         .with_current_work_directory(origin::latest)
         .map_err(|error| error.to_string())?;
@@ -249,12 +245,25 @@ pub(crate) fn list(
     Printer::new(global.output()).value(&text.join("\n"), json)
 }
 
-/// Why the personal conversation itself can use no tool.
+/// Why a built-in tool is missing from the personal conversation. The tools
+/// that a turn would get now are listed beside it.
 fn conversation_reason(route: Option<&PersonalUiaModelRoute>) -> UnavailableReason {
     match route {
         Some(_) => UnavailableReason::TurnDoesNotAllowTools,
         None => UnavailableReason::NotConfigured,
     }
+}
+
+/// The offered tools, and the whole baseline with one reason, because none of
+/// its tools is mounted here.
+fn offered_inventory(
+    reason: UnavailableReason,
+    node: &NodeId,
+    offered: &[ToolSpec],
+) -> (Vec<Capability>, AssistantToolParity) {
+    let mut capabilities = offered.iter().filter_map(personal_tool).collect();
+    let parity = compare_with_baseline(&mut capabilities, reason, Some(node));
+    (capabilities, parity)
 }
 
 /// One line per reason with the names of all tools it concerns.
@@ -283,7 +292,7 @@ fn reason_text(reason: UnavailableReason) -> &'static str {
     match reason {
         UnavailableReason::WorkSessionUnavailable => "no work session is open",
         UnavailableReason::ExecutionScopeUnavailable => "the session has no execution scope",
-        UnavailableReason::TurnDoesNotAllowTools => "this conversation does not use tools",
+        UnavailableReason::TurnDoesNotAllowTools => "not offered in this conversation",
         UnavailableReason::ToolNotAdmitted => "not admitted in this work session",
         UnavailableReason::OperatorCommandNotAdmitted => "the command is not admitted",
         UnavailableReason::NodeUnreachable => "the node is not reachable",
@@ -336,18 +345,17 @@ pub(crate) fn work(
     let activity_spec = spec.clone();
     let mut sources =
         TuiClientSources::default().with_work_driver_activity_filter(Arc::new(move |jobs, id| {
-            let Some(endpoint) = endpoint else {
+            if endpoint.is_none() {
                 return false;
-            };
+            }
             let Some(route) =
                 crate::chat_work_driver::personal_activity_route(jobs, &activity_spec.cwd, id)
             else {
                 return false;
             };
-            serde_json::from_slice::<DetachedOrigin>(&route).is_ok_and(|candidate| {
-                candidate.endpoint == endpoint
-                    && candidate.current_link(&activity_spec, &activity_target, id)
-            })
+            // Older work keeps its own endpoint after a model change.
+            serde_json::from_slice::<DetachedOrigin>(&route)
+                .is_ok_and(|candidate| candidate.current_link(&activity_spec, &activity_target, id))
         }));
     // Requests for device access, when this machine hosts the gateway.
     if let Some(access) = crate::chat::access_source::for_profile(&home, target.profile_name()) {
@@ -369,15 +377,20 @@ pub(crate) fn work(
             work,
             endpoint,
         };
-        recover_catalog_work(&home, &mounted.assembly, target.clone(), &detached);
+        recover_catalog_work(&home, &mounted.assembly, target.clone());
         sources = sources.with_work_driver(Arc::new(move |job, phase| {
-            if !detached.work.require_workspace(&detached_home, &workspace)
-                || !target
-                    .record()
-                    .model_route
-                    .as_ref()
-                    .is_some_and(|route| route_is_current(&spec, &target, route, detached.endpoint))
-            {
+            // A further job needs the selected route, a bound one only its own.
+            let route_stands = || match phase {
+                WorkDriverLaunchPhase::Prepare => {
+                    target.record().model_route.as_ref().is_some_and(|route| {
+                        route_is_current(&spec, &target, route, detached.endpoint)
+                    })
+                }
+                WorkDriverLaunchPhase::Launch => {
+                    kept_route_current(&spec, &target, &detached.work, detached.endpoint)
+                }
+            };
+            if !detached.work.require_workspace(&detached_home, &workspace) || !route_stands() {
                 return Err("Personal UIA WorkDriver workspace or provider route changed.".into());
             }
             record_launch(&target, &workspace, &detached.work, job, phase)
@@ -424,7 +437,8 @@ pub(crate) fn work(
 }
 
 /// Bind or recheck one job of this exact work session. Binding a further job
-/// is new work. A job bound before a pause may still start.
+/// is new work and needs the exact record of the session. A job bound before a
+/// pause or a model change may still start.
 fn record_launch(
     target: &Target,
     workspace: &Path,
@@ -432,10 +446,10 @@ fn record_launch(
     job: &WorkId,
     phase: WorkDriverLaunchPhase,
 ) -> Result<(), HostError> {
-    target.with_current_work_directory(|directory, record| {
-        origin::require_current(directory, record, work)?;
-        match phase {
-            WorkDriverLaunchPhase::Prepare => {
+    match phase {
+        WorkDriverLaunchPhase::Prepare => {
+            target.with_current_work_directory(|directory, record| {
+                origin::require_exact(directory, record, work)?;
                 target.require_new_work()?;
                 let project = personal_uia_policy::project_id(&workspace.canonicalize()?);
                 personal_uia_policy::require_work(
@@ -446,10 +460,15 @@ fn record_launch(
                     },
                 )?;
                 origin::link_job(directory, work, job)
-            }
-            WorkDriverLaunchPhase::Launch => origin::require_job(directory, work, job),
+            })
         }
-    })
+        WorkDriverLaunchPhase::Launch => {
+            target.with_continued_work_directory(|directory, record| {
+                origin::require_current(directory, record, work)?;
+                origin::require_job(directory, work, job)
+            })
+        }
+    }
 }
 
 /// The launch check of a freshly published work session, without a terminal.
@@ -522,26 +541,30 @@ impl DetachedOrigin {
     /// recovery of a previously prepared launch.
     fn current_link(&self, spec: &RuntimeSpec, target: &Target, job: &WorkId) -> bool {
         self.work.require_workspace(&spec.home, &spec.cwd)
-            && self.check(target, job).is_ok_and(|route| {
-                target.record().profile_policy.is_none()
-                    || route_is_current(spec, target, &route, self.endpoint)
-            })
+            && self.check(target, job).is_ok()
+            && kept_route_current(spec, target, &self.work, self.endpoint)
     }
 
-    fn check(&self, target: &Target, job: &WorkId) -> Result<PersonalUiaModelRoute, String> {
+    /// Whether this admitted job may go on for its device. A message needs the
+    /// standing grant of that device. Work of the local terminal needs none,
+    /// but it does not outlive a configuration together with a withdrawn one.
+    fn check(&self, target: &Target, job: &WorkId) -> Result<(), String> {
         if self.device != target.member().device
             || self.owner != owner_fingerprint(target.member())?
         {
             return Err("WorkDriver personal approval belongs to another enrolled device.".into());
         }
         target
-            .with_current_work_directory(|directory, record| {
+            .with_continued_work_directory(|directory, record| {
                 origin::require_current(directory, record, &self.work)?;
                 origin::require_job(directory, &self.work, job)?;
-                record
-                    .model_route
-                    .clone()
-                    .ok_or(harw_session_host::HostError::Revoked)
+                if self.work.granted() {
+                    target.current_send_grant().map(drop)
+                } else if self.work.exact_record(record) {
+                    Ok(())
+                } else {
+                    target.require_no_withdrawn_grant()
+                }
             })
             .map_err(|error| error.to_string())
     }
@@ -612,13 +635,7 @@ fn endpoint_fingerprint(
     Ok(ContentDigest::of(&bytes))
 }
 
-fn recover_catalog_work(
-    home: &Path,
-    assembly: &RuntimeAssembly,
-    target: Arc<Target>,
-    detached: &DetachedOrigin,
-) {
-    let endpoint = detached.endpoint;
+fn recover_catalog_work(home: &Path, assembly: &RuntimeAssembly, target: Arc<Target>) {
     let home = home.to_path_buf();
     let workspace = assembly
         .sandbox()
@@ -640,9 +657,8 @@ fn recover_catalog_work(
                 &profile,
                 &workspace,
                 |id, bytes| {
-                    serde_json::from_slice::<DetachedOrigin>(bytes).is_ok_and(|candidate| {
-                        candidate.endpoint == endpoint && candidate.current_link(&spec, &target, id)
-                    })
+                    serde_json::from_slice::<DetachedOrigin>(bytes)
+                        .is_ok_and(|candidate| candidate.current_link(&spec, &target, id))
                 },
             );
             if let Err(error) = result {
@@ -675,8 +691,10 @@ pub(crate) fn build_detached_provider(
         &binding.device,
         Some(binding.work.instance_id()),
     ))?;
-    let route = binding.check(&target, job)?;
-    if approved_endpoint(home, &target, config, &route)? != binding.endpoint {
+    binding.check(&target, job)?;
+    // Always the route of the work itself, never the one selected now.
+    let route = binding.work.route().clone();
+    if kept_endpoint(home, &target, target.record(), config, &route)? != binding.endpoint {
         return Err("WorkDriver personal endpoint changed after approval.".into());
     }
     let resolver =
@@ -690,11 +708,10 @@ pub(crate) fn build_detached_provider(
     let root = workspace.to_path_buf();
     let trusted_home = home.to_path_buf();
     let job = job.clone();
-    let approved_route = route.clone();
     let admission = Arc::new(move || {
         binding.work.require_workspace(&trusted_home, &root)
             && binding.check(&target, &job).is_ok()
-            && route_is_current(&spec, &target, &approved_route, binding.endpoint)
+            && kept_route_current(&spec, &target, &binding.work, binding.endpoint)
     });
     harw_runtime::model::build_personal_work_model(
         home,
@@ -707,6 +724,16 @@ pub(crate) fn build_detached_provider(
         admission,
     )
     .map_err(|error| error.to_string())
+}
+
+/// The owner's configuration without any project, while the profile of the
+/// target is still the active one.
+fn gateway_config(home: &Path, target: &Target) -> Option<harw_config::ResolvedConfig> {
+    if harw_home::active_profile_name(home) != target.profile_name() {
+        return None;
+    }
+    let profile = harw_home::profile_dir(home, target.profile_name()).ok()?;
+    harw_config::discover_config(&[home.to_path_buf(), profile]).ok()
 }
 
 /// Bind the effective workspace endpoint to the owner's gateway policy.
@@ -725,12 +752,7 @@ fn approved_endpoint(
         return Ok(endpoint);
     };
     let unavailable = || "Personal UIA WorkDriver profile authorization changed.".to_owned();
-    if harw_home::active_profile_name(home) != target.profile_name() {
-        return Err(unavailable());
-    }
-    let profile = harw_home::profile_dir(home, target.profile_name()).map_err(|_| unavailable())?;
-    let gateway =
-        harw_config::discover_config(&[home.to_path_buf(), profile]).map_err(|_| unavailable())?;
+    let gateway = gateway_config(home, target).ok_or_else(unavailable)?;
     let selected = followed_selection(&gateway, policy).map_err(|_| unavailable())?;
     let provider = route.provider.as_str();
     if &selected.route != route
@@ -769,6 +791,92 @@ fn route_is_current(
     };
     loaded.is_ok_and(|(config, _)| {
         approved_endpoint(&spec.home, target, &config, route).is_ok_and(|actual| actual == expected)
+    })
+}
+
+/// Whether the owner's policy still permits exactly this route. The current
+/// selection does not matter, only the menu and the confirmed destination.
+fn policy_keeps(
+    policy: &PersonalUiaProfilePolicy,
+    gateway: &harw_config::ResolvedConfig,
+    effective: &harw_config::ResolvedConfig,
+    route: &PersonalUiaModelRoute,
+) -> bool {
+    use crate::{
+        personal_uia_cycle::execution::destination,
+        personal_uia_model::{approved_choice, profile_destination},
+    };
+
+    let provider = route.provider.as_str();
+    let Some(confirmed) = policy.destinations.get(provider) else {
+        return false;
+    };
+    let stands = |config: &harw_config::ResolvedConfig| {
+        profile_destination(config, provider).is_ok_and(|actual| actual == *confirmed)
+    };
+    stands(gateway)
+        && stands(effective)
+        && destination(gateway, route).is_ok_and(|approved| {
+            destination(effective, route).is_ok_and(|actual| actual == approved)
+        })
+        && (policy.device_choices.is_none() || approved_choice(gateway, policy, route).is_ok())
+}
+
+/// The endpoint of already admitted work under the live `record`. In contrast
+/// to [`approved_endpoint`] its route need not be the selected one.
+fn kept_endpoint(
+    home: &Path,
+    target: &Target,
+    record: &PersonalUiaRecord,
+    effective: &harw_config::ResolvedConfig,
+    route: &PersonalUiaModelRoute,
+) -> Result<ContentDigest, String> {
+    use crate::personal_uia_model::authorizes_follow;
+
+    let endpoint = endpoint_fingerprint(effective, route)?;
+    let Some(policy) = &record.profile_policy else {
+        return Ok(endpoint);
+    };
+    let unavailable = || "Personal UIA WorkDriver profile authorization changed.".to_owned();
+    let gateway = gateway_config(home, target).ok_or_else(unavailable)?;
+    if !policy_keeps(policy, &gateway, effective, route) {
+        return Err(unavailable());
+    }
+
+    // The same recheck as for new work, but only the selection may differ.
+    target
+        .with_continued_catalog(|_, current| {
+            if !current.same_route_authority(record)
+                || harw_home::active_profile_name(home) != target.profile_name()
+                || !authorizes_follow(target.remote_dir(), current)
+            {
+                return Err(HostError::Revoked);
+            }
+            Ok(endpoint)
+        })
+        .map_err(|_| unavailable())
+}
+
+/// Whether admitted work may still use its own route at the bound endpoint.
+/// The policy comes from the live record, because the target can be older. This
+/// loads configuration and takes target locks itself.
+fn kept_route_current(
+    spec: &RuntimeSpec,
+    target: &Target,
+    work: &origin::WorkOrigin,
+    expected: ContentDigest,
+) -> bool {
+    let Ok(record) = target.with_continued_catalog(|_, record| Ok(record.clone())) else {
+        return false;
+    };
+    let loaded = if record.profile_policy.is_some() {
+        harw_runtime::load_config_for_profile(spec, target.profile_name())
+    } else {
+        harw_runtime::load_config(spec)
+    };
+    loaded.is_ok_and(|(config, _)| {
+        kept_endpoint(&spec.home, target, &record, &config, work.route())
+            .is_ok_and(|actual| actual == expected)
     })
 }
 
@@ -963,8 +1071,8 @@ fn inventory(mount: &MountedWork) -> Result<(Vec<Capability>, UnavailableReason)
 }
 
 /// The remote view of the same comparison. This server opens no work session,
-/// so it names the missing tools and why. Only a request to another assistant,
-/// which the conversation itself can make, is ever reported as usable.
+/// so it names the missing built-in tools and why. Only the tools that a turn of
+/// the conversation would get now are ever reported as usable.
 mod remote {
     use std::{
         collections::HashMap, fs::File, num::NonZeroU64, path::Path, sync::Arc, time::Instant,
@@ -980,9 +1088,7 @@ mod remote {
             AssistantToolRow,
         },
     };
-    use harw_runtime::uia_capabilities::{
-        UnavailableReason, compare_with_baseline, personal_tool, wire_rows,
-    };
+    use harw_runtime::uia_capabilities::{UnavailableReason, wire_rows};
     use harw_session_host::{
         AssistantAdmission, AssistantCapabilitiesProvider, AssistantNotebookWitness, HostError,
         SessionHost, uia_catalog::PersonalUiaRecord,
@@ -991,7 +1097,7 @@ mod remote {
     use harw_types::{ContentDigest, NodeId};
     use jiff::{SignedDuration, Timestamp};
 
-    use super::conversation_reason;
+    use super::{conversation_reason, offered_inventory};
     use crate::personal_uia_workbench::setup::{Source, identity};
 
     /// Install the read-only tool inventory for the mounted instances.
@@ -1137,15 +1243,13 @@ mod remote {
         }
     }
 
-    /// The offered tools, and the whole baseline with one reason, because none
-    /// of its tools is mounted here.
+    /// The inventory of the local command in its form for the wire.
     fn missing_tools(
         reason: UnavailableReason,
         node: &NodeId,
         offered: &[ToolSpec],
     ) -> (Vec<AssistantToolRow>, AssistantToolParity) {
-        let mut capabilities = offered.iter().filter_map(personal_tool).collect();
-        let parity = compare_with_baseline(&mut capabilities, reason, Some(node));
+        let (capabilities, parity) = offered_inventory(reason, node, offered);
         (wire_rows(&capabilities), parity)
     }
 
@@ -1364,6 +1468,113 @@ mod tests {
             ]
         );
         assert!(missing_summary(&[]).is_empty());
+    }
+
+    #[test]
+    fn an_offered_chat_tool_is_direct_and_leaves_the_coverage_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let node = NodeId::try_from_str("coordinator")?;
+        let reason = UnavailableReason::TurnDoesNotAllowTools;
+        let offered = [ToolSpec::Function(harw_tools::FunctionToolSpec {
+            name: harw_tools::ToolName::new("fixture_chat_tool"),
+            description: "Fixture".to_owned(),
+            parameters: harw_tools::JsonSchema::default(),
+            strict: true,
+        })];
+        let (plain, expected) = offered_inventory(reason, &node, &[]);
+        let (capabilities, parity) = offered_inventory(reason, &node, &offered);
+        assert_eq!(
+            (parity.baseline, parity.available),
+            (expected.baseline, expected.available)
+        );
+        assert_eq!(capabilities.len(), plain.len() + 1);
+        let mut direct = 0;
+        for capability in &capabilities {
+            match capability {
+                Capability::Direct { tool } => {
+                    assert_eq!(tool.name.as_str(), "fixture_chat_tool");
+                    direct += 1;
+                }
+                Capability::Unavailable { reason: given, .. } => assert_eq!(*given, reason),
+                _ => return Err("unexpected capability".into()),
+            }
+        }
+        assert_eq!(direct, 1);
+        let [missing] = &missing_summary(&capabilities)[..] else {
+            return Err("expected one reason".into());
+        };
+        assert!(missing.starts_with("Not available, not offered in this conversation: "));
+        assert!(!missing.contains("fixture_chat_tool"));
+        Ok(())
+    }
+
+    /// One provider with two models, as a configuration of its own.
+    fn endpoint_config(
+        port: u16,
+    ) -> Result<harw_config::ResolvedConfig, Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let (providers, models) = (home.path().join("providers"), home.path().join("models"));
+        std::fs::create_dir(&providers)?;
+        std::fs::create_dir(&models)?;
+        std::fs::write(
+            providers.join("kept-provider.toml"),
+            format!(
+                "name = \"kept-provider\"\napi = \"openai-chat\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nauth_header = \"none\"\nenabled = true\n"
+            ),
+        )?;
+        for model in ["kept-model", "other-model"] {
+            std::fs::write(
+                models.join(format!("{model}.toml")),
+                format!("id = {model:?}\nprovider = \"kept-provider\"\ncontext_window = 32768\n"),
+            )?;
+        }
+        Ok(harw_config::discover_config(&[home.path().to_path_buf()])?)
+    }
+
+    #[test]
+    fn admitted_work_keeps_only_a_route_that_the_owner_still_permits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use harw_protocol::uia::AssistantModelChoice;
+        use harw_session_host::uia_catalog::PersonalUiaDeviceChoices;
+
+        let (config, moved) = (endpoint_config(39_113)?, endpoint_config(39_114)?);
+        let route = crate::personal_uia_model::model_route("kept-provider", "kept-model")?;
+        let confirmed = crate::personal_uia_model::profile_destination(&config, "kept-provider")?;
+        let policy = |models: &[&str], selected| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(PersonalUiaProfilePolicy {
+                device_choices: (!models.is_empty()).then(|| PersonalUiaDeviceChoices {
+                    approved_revision: std::num::NonZeroU64::MIN,
+                    approved: models
+                        .iter()
+                        .map(|model| AssistantModelChoice {
+                            provider: "kept-provider".to_owned(),
+                            model: (*model).to_owned(),
+                            effort: None,
+                        })
+                        .collect(),
+                    selected,
+                }),
+                owner_device: DeviceId::try_from_str("phone")?,
+                membership_revision: 1,
+                destinations: BTreeMap::from([("kept-provider".to_owned(), confirmed)]),
+            })
+        };
+        // Another entry of the menu is selected now.
+        let menu = policy(&["kept-model", "other-model"], 1)?;
+        assert!(policy_keeps(&menu, &config, &config, &route));
+        let following = policy(&[], 0)?;
+        assert!(policy_keeps(&following, &config, &config, &route));
+
+        let narrowed = policy(&["other-model"], 0)?;
+        assert!(!policy_keeps(&narrowed, &config, &config, &route));
+        for mut policy in [menu, following] {
+            assert!(!policy_keeps(&policy, &moved, &config, &route));
+            assert!(!policy_keeps(&policy, &config, &moved, &route));
+            assert!(!policy_keeps(&policy, &moved, &moved, &route));
+            policy.destinations.clear();
+            assert!(!policy_keeps(&policy, &config, &config, &route));
+        }
+        Ok(())
     }
 
     #[test]

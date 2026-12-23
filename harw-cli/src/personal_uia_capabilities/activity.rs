@@ -489,6 +489,10 @@ pub(crate) fn fact_body(
     epoch: NonZeroU64,
 ) -> Result<String, HostError> {
     let (jobs, approved) = owner_admission(home, cwd, target, directory, record, work)?;
+    // Sharing a result is a new effect, so it needs the exact record of the work.
+    if !approved.origin.work.exact_record(record) {
+        return Err(unavailable());
+    }
     approved.success_report(&jobs, epoch)
 }
 
@@ -857,6 +861,9 @@ mod tests {
         );
         let mut changed = record.clone();
         changed.config_revision = changed.config_revision.checked_add(1).ok_or("revision")?;
+        // Admitted work outlives a later configuration, but not a pause.
+        ApprovedWorkDriver::read(&state, &changed, &jobs, &work_id, original)?;
+        changed.lifecycle.state = harw_session_host::uia_catalog::PersonalUiaState::Paused;
         assert!(ApprovedWorkDriver::read(&state, &changed, &jobs, &work_id, original).is_err());
         approved.require_local_workspace(&jobs, &home, &workspace)?;
         assert!(

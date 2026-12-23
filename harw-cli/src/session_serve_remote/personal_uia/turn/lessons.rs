@@ -134,9 +134,11 @@ impl Turn {
     }
 
     fn require_permission(&self, row: &StandingPersona) -> Result<(), HostError> {
-        if row.permits(
+        let config = self.processor.load()?;
+        if row.permits_installed(
             &self.record,
             self.admission.member(),
+            &config,
             &self.route,
             self.purpose.into(),
             &approved_fields(),

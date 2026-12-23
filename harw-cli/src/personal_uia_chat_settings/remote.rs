@@ -543,17 +543,17 @@ impl Desk<'_> {
     /// Whether the approval still names this assistant, device and processor.
     fn binds(&self, row: &StandingContext) -> bool {
         let route = row.model();
-        self.config
-            .and_then(|config| {
-                processor_route_for_config(
-                    config,
-                    &route.provider,
-                    &route.model,
-                    self.record.config_revision,
-                )
-                .ok()
+        self.config.is_some_and(|config| {
+            processor_route_for_config(
+                config,
+                &route.provider,
+                &route.model,
+                self.record.config_revision,
+            )
+            .is_ok_and(|processor| {
+                row.binds_installed(self.record, self.member, config, &processor)
             })
-            .is_some_and(|processor| row.binds(self.record, self.member, &processor))
+        })
     }
 
     /// An outdated approval is not used, so it is no switch either.
@@ -631,14 +631,25 @@ impl Desk<'_> {
         reference: ContentDigest,
     ) -> AssistantChatDisclosure {
         let route = row.model();
-        let processor = self.config.and_then(|config| {
+        let current = self.config.is_some_and(|config| {
             processor_route_for_config(
                 config,
                 &route.provider,
                 &route.model,
                 self.record.config_revision,
             )
-            .ok()
+            .is_ok_and(|processor| {
+                row.purposes.iter().any(|purpose| {
+                    row.permits_installed(
+                        self.record,
+                        self.member,
+                        config,
+                        &processor,
+                        *purpose,
+                        &row.fields,
+                    )
+                })
+            })
         });
         AssistantChatDisclosure {
             kind: AssistantChatDisclosureKind::Persona,
@@ -651,11 +662,7 @@ impl Desk<'_> {
             }),
             granted_at: None,
             expires_at: None,
-            current: processor.is_some_and(|processor| {
-                row.purposes.iter().any(|purpose| {
-                    row.permits(self.record, self.member, &processor, *purpose, &row.fields)
-                })
-            }),
+            current,
         }
     }
 

@@ -11,10 +11,11 @@ use std::{
 };
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
-use harw_protocol::uia::AssistantChatToolClass;
+use harw_protocol::uia::{AssistantChatToolClass, AssistantInstanceRef, CoordinatorRef};
 use harw_session_host::{
     AssistantAdmission, HostError,
     membership::VerifiedUserMembership,
+    record::RecordStore,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
     uia_grants::PersonalUiaGrantStore,
 };
@@ -22,7 +23,7 @@ use jiff::Timestamp;
 
 use crate::{
     admin::membership::Registry,
-    personal_uia_grant::require_delegate_owner,
+    personal_uia_grant::{Target, require_delegate_owner},
     personal_uia_provision::{STORE, open_private},
     personal_uia_workbench::setup::{Source, identity},
     session_serve::STATE_DIR_NAME,
@@ -59,6 +60,8 @@ pub(super) struct Context {
     /// Never ask it while a reply is stored, see `When::Storing`. Everywhere
     /// else ask through [`settled`].
     pub(super) grants: PersonalUiaGrantStore,
+    /// Only lists the tools, in a process without the session host.
+    pub(super) listing: bool,
 }
 
 impl Context {
@@ -67,7 +70,56 @@ impl Context {
         admission: &AssistantAdmission,
         record: &PersonalUiaRecord,
     ) -> Result<Self, HostError> {
-        let instance = admission.instance().clone();
+        Self::of(
+            home,
+            admission.instance().clone(),
+            record,
+            admission.member().clone(),
+            (admission.grant_revision(), admission.expires_at()),
+            false,
+        )
+    }
+
+    /// The same view for the local command that lists the tools of a turn. It
+    /// is no admission, so nothing may be called with it. Takes target locks
+    /// itself.
+    pub(super) fn listing(target: &Target) -> Result<Self, HostError> {
+        let record = target.record();
+        let grant = target.with_current_catalog(|_, _| target.current_send_grant())?;
+        let epoch = RecordStore::new(&target.remote_dir().join("host")).durable_epoch()?;
+        let instance = AssistantInstanceRef {
+            key: record.instance.clone(),
+            coordinator: CoordinatorRef {
+                node: record.coordinator_node.clone(),
+                key_fingerprint: record.coordinator_key,
+                epoch,
+            },
+        };
+        let context = Self::of(
+            target.home(),
+            instance,
+            record,
+            target.member().clone(),
+            (grant.revision, grant.expires_at),
+            true,
+        )?;
+        if context.source.profile != target.profile_name()
+            || context.source.remote != target.remote_dir()
+            || context.source.identity != target.directory_identity()?
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(context)
+    }
+
+    fn of(
+        home: &Path,
+        instance: AssistantInstanceRef,
+        record: &PersonalUiaRecord,
+        member: VerifiedUserMembership,
+        (revision, expires_at): (NonZeroU64, Timestamp),
+        listing: bool,
+    ) -> Result<Self, HostError> {
         if instance.key != record.instance {
             return Err(HostError::Revoked);
         }
@@ -103,10 +155,11 @@ impl Context {
                 directory: Arc::new(root),
             },
             record: record.clone(),
-            member: admission.member().clone(),
-            revision: admission.grant_revision(),
-            expires_at: admission.expires_at(),
+            member,
+            revision,
+            expires_at,
             grants,
+            listing,
         })
     }
 
