@@ -1771,6 +1771,7 @@ impl PersonalUiaSubmitPort for FleetSubmissions {
         }
         let slot = self.get(horizon.instance());
         let conversation = self.conversation(horizon.instance());
+        let remote_dir = self.remote_dir.clone();
         Box::pin(async move {
             let (Some(submission), Some(conversation)) = (slot, conversation) else {
                 return Ok(AssistantSubmitOutcome::RefreshRequired);
@@ -1780,6 +1781,16 @@ impl PersonalUiaSubmitPort for FleetSubmissions {
                 .await?;
             if admission.instance() != horizon.instance() {
                 return Err(PortError::Revoked);
+            }
+            let key = horizon.instance().key.clone();
+            let session = submission.record.canonical_session.clone();
+            let ordinary =
+                tokio::task::spawn_blocking(move || live::is_ordinary(&remote_dir, &key, &session))
+                    .await;
+            if !matches!(ordinary, Ok(Ok(true))) {
+                return Err(PortError::Denied(
+                    harw_session_host::index::DENIED_PROJECT_MEMORY.into(),
+                ));
             }
             let purpose = crate::personal_uia_persona::checked_purpose(&request.text)
                 .ok_or_else(|| PortError::Protocol("invalid personal UIA purpose".into()))?;

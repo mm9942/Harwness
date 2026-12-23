@@ -11,6 +11,7 @@ mod lessons;
 mod memory;
 mod metrics;
 mod notes;
+mod project;
 mod remember;
 mod setup;
 mod topic_recall;
@@ -24,7 +25,8 @@ use harw_runtime::{PersonalUiaComposer, personal_data::PersonalDataSection};
 use harw_session_host::{AssistantAdmission, HostConnection};
 use harw_types::ItemId;
 
-use super::submission::Submission;
+use super::submission::{ConversationKind, Submission};
+use crate::personal_uia_project::ProjectTurn;
 
 /// Blocking work that yields one data section. `Ok(None)` leaves the section
 /// out, an error refuses the turn before anything is sent or stored.
@@ -77,18 +79,32 @@ const AFTER: [Listen; 4] = [
 ];
 
 /// Bind each data section to this turn. This stays synchronous, because the
-/// composer is not `Sync` and no borrow of it may cross an await.
+/// composer is not `Sync` and no borrow of it may cross an await. A project with
+/// its own memory gets none of the sections above, only its own list.
 pub(super) fn prepare(
     submission: &Submission,
     composer: &PersonalUiaComposer,
     connection: &Arc<HostConnection>,
     admission: &AssistantAdmission,
     message: &PersonalForegroundMessage,
+    project: Option<&Arc<ProjectTurn>>,
 ) -> Vec<Preparation> {
-    BEFORE
-        .into_iter()
-        .filter_map(|prepare| prepare(submission, composer, connection, admission, message))
-        .collect()
+    match (&submission.kind, project) {
+        (ConversationKind::Canonical | ConversationKind::Thread, None) => BEFORE
+            .into_iter()
+            .filter_map(|prepare| prepare(submission, composer, connection, admission, message))
+            .collect(),
+        (ConversationKind::Project(_), Some(turn)) => {
+            project::prepare(submission, composer, connection, admission, message, turn)
+        }
+        (ConversationKind::Canonical | ConversationKind::Thread, Some(_))
+        | (ConversationKind::Project(_), None) => vec![refused()],
+    }
+}
+
+/// Ends the turn before anything is sent or stored.
+fn refused() -> Preparation {
+    Box::new(|| Err(PortError::Revoked))
 }
 
 /// Read the prepared sections in order. Without any there is no blocking work.
@@ -130,7 +146,6 @@ mod tests {
     #[tokio::test]
     async fn an_absent_section_is_left_out_and_a_failed_one_refuses_the_turn() {
         let absent = || -> Preparation { Box::new(|| Ok(None)) };
-        let failed: Preparation = Box::new(|| Err(PortError::Revoked));
         for preparations in [Vec::new(), vec![absent(), absent()]] {
             assert!(
                 open(preparations)
@@ -139,7 +154,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            open(vec![absent(), failed]).await,
+            open(vec![absent(), refused()]).await,
             Err(PortError::Revoked)
         ));
     }

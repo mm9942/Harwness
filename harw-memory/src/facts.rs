@@ -1702,13 +1702,8 @@ impl FactStore {
                 Ok(Some((_, terms))) if terms.expired(now) => {}
                 Ok(Some((fact, _))) => out.push(fact),
                 Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "facts: überspringe defekten Fakt"
-                    );
-                }
+                // The path would name the part of an isolated project.
+                Err(_) => tracing::warn!("facts: überspringe defekten Fakt"),
             }
         }
         out.sort_by_key(|fact| std::cmp::Reverse(fact.updated));

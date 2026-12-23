@@ -1762,5 +1762,29 @@
     "ko": "프로젝트와 그 기억",
     "vi": "Dự án và bộ nhớ của chúng",
     "hi": "प्रोजेक्ट और उनकी स्मृति"
+  },
+  "project_memory.assistant_not_here": {
+    "en": "This is not available in a project with its own memory yet. Use the general conversation.",
+    "de": "Das ist in einem Projekt mit eigenem Gedächtnis noch nicht verfügbar. Nutze die allgemeine Unterhaltung.",
+    "es": "Esto aún no está disponible en un proyecto con memoria propia. Usa la conversación general.",
+    "fr": "Ce n'est pas encore disponible dans un projet avec sa propre mémoire. Utilise la conversation générale.",
+    "pt": "Isto ainda não está disponível num projeto com memória própria. Usa a conversa geral.",
+    "ja": "独自の記憶を持つプロジェクトでは、まだ利用できません。通常の会話を使ってください。",
+    "zh-CN": "在拥有独立记忆的项目中暂不可用。请使用常规对话。",
+    "ko": "자체 기억이 있는 프로젝트에서는 아직 사용할 수 없습니다. 일반 대화를 사용하세요.",
+    "vi": "Tính năng này chưa có trong dự án có bộ nhớ riêng. Hãy dùng cuộc trò chuyện chung.",
+    "hi": "अपनी स्मृति वाले प्रोजेक्ट में यह अभी उपलब्ध नहीं है। सामान्य बातचीत का उपयोग करें।"
+  },
+  "project_memory.assistant_not_now": {
+    "en": "The memory of this project cannot be used right now. Nothing was sent.",
+    "de": "Das Gedächtnis dieses Projekts ist gerade nicht nutzbar. Es wurde nichts gesendet.",
+    "es": "La memoria de este proyecto no se puede usar ahora. No se envió nada.",
+    "fr": "La mémoire de ce projet n'est pas utilisable pour le moment. Rien n'a été envoyé.",
+    "pt": "A memória deste projeto não pode ser usada agora. Nada foi enviado.",
+    "ja": "このプロジェクトの記憶は現在使用できません。何も送信されていません。",
+    "zh-CN": "目前无法使用此项目的记忆。未发送任何内容。",
+    "ko": "지금은 이 프로젝트의 기억을 사용할 수 없습니다. 아무것도 전송되지 않았습니다.",
+    "vi": "Hiện không thể dùng bộ nhớ của dự án này. Chưa có gì được gửi.",
+    "hi": "इस प्रोजेक्ट की स्मृति अभी उपयोग नहीं की जा सकती। कुछ भी भेजा नहीं गया।"
   }
 }

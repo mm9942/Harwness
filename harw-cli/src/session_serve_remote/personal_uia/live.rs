@@ -5,6 +5,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     num::{NonZeroU16, NonZeroU64},
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     task::Poll,
     time::Duration,
@@ -23,8 +24,8 @@ use harw_protocol::{
         AssistantLiveEnd, AssistantLiveEvent, AssistantLiveFrame, AssistantLiveReply,
         AssistantLiveRequest, AssistantLiveResult, AssistantLiveStreamId, AssistantProviderError,
         AssistantQueueChoice, AssistantQueuedMessage, AssistantStopOutcome, AssistantSubmitOutcome,
-        AssistantSubmitV2Outcome, AssistantSubmitV2Request, AssistantTurnPurpose,
-        AssistantTurnRestriction, AssistantUsedTool, AssistantUsedToolKind,
+        AssistantSubmitV2Outcome, AssistantSubmitV2Request, AssistantThreadId,
+        AssistantTurnPurpose, AssistantTurnRestriction, AssistantUsedTool, AssistantUsedToolKind,
         AssistantUsedToolOutcome, AssistantWithdrawOutcome, MAX_ASSISTANT_LIVE_BATCH_EVENTS,
         MAX_ASSISTANT_LIVE_BATCH_TEXT_BYTES, MAX_ASSISTANT_LIVE_BUFFER_BYTES,
         MAX_ASSISTANT_LIVE_DELTA_BYTES, MAX_ASSISTANT_LIVE_QUEUE,
@@ -36,7 +37,10 @@ use harw_session_host::{
     AssistantHistoryV2Query, AssistantHistoryV2Read, AssistantSubmitHorizon,
     AssistantSubmitV2Provider, AssistantTurnLiveProvider, HostConnection, HostError,
     canonical_persistent_uia_user_message_id,
+    index::DENIED_PROJECT_MEMORY,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
+use harw_session_store::session_part;
 use harw_types::{ContentDigest, ItemId, SessionId, ThreadId};
 use tokio::{sync::watch, time::Instant};
 
@@ -45,7 +49,12 @@ use super::{
     submission::{Message, Submission},
 };
 use crate::{
-    personal_uia_chat_settings::TurnDefaults, personal_uia_chat_tools::used, personal_uia_threads,
+    personal_uia_chat_settings::TurnDefaults,
+    personal_uia_chat_tools::used,
+    personal_uia_project::{ProjectAccess, ProjectConversation, SharedProjects},
+    personal_uia_provision::{STORE, open_private},
+    personal_uia_threads,
+    profile_index::HOSTED_TRANSCRIPTS,
 };
 
 /// Ended turns a reader can still catch up on.
@@ -1000,9 +1009,14 @@ fn first_word(text: &str) -> &str {
 }
 
 fn names_purpose(text: &str) -> bool {
+    first_word(text) == "/persona" || names_recall(text)
+}
+
+/// Whether a message opens with a directive that names general memories.
+pub(super) fn names_recall(text: &str) -> bool {
     matches!(
         first_word(text),
-        "/persona" | "/recall" | "/recall+persona" | "/recall-spaces" | "/recall-spaces+persona"
+        "/recall" | "/recall+persona" | "/recall-spaces" | "/recall-spaces+persona"
     )
 }
 
@@ -1068,17 +1082,21 @@ async fn advance(
 }
 
 /// Serves the second conversation version for all mounted instances. A named
-/// thread has its own transcript, live view and queue. An unknown thread is not
-/// found and never answered from the canonical conversation.
+/// thread has its own transcript, live view and queue, and so has the
+/// conversation in a project with its own memory. An unknown thread is not found
+/// and never answered from the canonical conversation.
 pub(super) struct Provider {
     pub(super) routes: Arc<FleetSubmissions>,
 }
 
-/// A thread which the instance lists, with its reserved session.
+/// A thread which the instance lists or a project conversation, with its
+/// reserved session.
 struct Thread {
     runtime: Arc<ThreadRuntime>,
     session: SessionId,
     archived: bool,
+    /// As it was resolved for this request. `None` for a named thread.
+    project: Option<Arc<ProjectConversation>>,
 }
 
 impl Thread {
@@ -1089,17 +1107,22 @@ impl Thread {
         parent: Arc<Submission>,
         instance: &AssistantInstanceRef,
     ) -> Option<Arc<Submission>> {
-        if let Some(cached) = self.runtime.cached(&parent) {
+        if let Some(cached) = self.runtime.cached(&parent)
+            && cached.serves(self.project.as_deref())
+        {
             return Some(cached);
         }
         let (source, instance, session) =
             (Arc::clone(&parent), instance.clone(), self.session.clone());
-        let submission =
-            tokio::task::spawn_blocking(move || source.for_thread(&instance, &session))
-                .await
-                .ok()?
-                .ok()
-                .map(Arc::new)?;
+        let project = self.project.clone();
+        let submission = tokio::task::spawn_blocking(move || match project {
+            Some(project) => source.for_project(&instance, project),
+            None => source.for_thread(&instance, &session),
+        })
+        .await
+        .ok()?
+        .ok()
+        .map(Arc::new)?;
         self.runtime.keep(&parent, &submission);
         Some(submission)
     }
@@ -1121,6 +1144,61 @@ async fn reserve(
         }
     }
     Err(HostError::Busy("personal UIA thread busy".into()))
+}
+
+/// The conversation of a project for this member, as it is now. A deleted memory
+/// has none for a turn. Blocking.
+fn resolve_project(
+    routes: &FleetSubmissions,
+    admission: &AssistantAdmission,
+    thread: &AssistantThreadId,
+    access: ProjectAccess,
+) -> Result<ProjectConversation, HostError> {
+    let instance = admission.instance();
+    let record = match routes.get(instance) {
+        Some(submission) => submission.record.clone(),
+        // The history stays readable without a mounted model route.
+        None => recorded(routes, instance)?,
+    };
+    SharedProjects::current(&routes.home, &routes.remote_dir)?
+        .ok_or(HostError::NotFound)?
+        .visit(&record, admission.member())
+        .resolve(thread, access)
+}
+
+fn recorded(
+    routes: &FleetSubmissions,
+    instance: &AssistantInstanceRef,
+) -> Result<PersonalUiaRecord, HostError> {
+    let catalog = PersonalUiaCatalog::open(&routes.remote_dir.join(STORE).join("catalog"))?;
+    let home = routes.home.clone();
+    catalog.install_custody_guard(move |record| {
+        crate::personal_uia_lifecycle::hosted_here(&home, record)
+    })?;
+    catalog
+        .read_for_coordinator(instance)?
+        .ok_or(HostError::NotFound)
+}
+
+/// Whether `session` certainly has no project with its own memory. Only then is
+/// it the canonical conversation or a named thread. Blocking.
+pub(super) fn is_ordinary(
+    remote_dir: &Path,
+    key: &AssistantInstanceKey,
+    session: &SessionId,
+) -> Result<bool, HostError> {
+    let remote = open_private(remote_dir)?;
+    let instance = super::load_profile(&remote)?
+        .slot(key)
+        .ok_or(HostError::NotFound)?
+        .relative_root(key)?;
+    let transcripts = remote_dir
+        .join(STORE)
+        .join(instance)
+        .join(HOSTED_TRANSCRIPTS);
+    let part = session_part(&transcripts, session)
+        .map_err(|_| HostError::Storage("conversation cannot be verified".into()))?;
+    Ok(part.is_none())
 }
 
 /// None for a source that an older client cannot read.
@@ -1196,20 +1274,72 @@ impl Provider {
             .ok_or_else(|| PortError::Transport("personal UIA threads are unavailable".into()))
     }
 
-    /// Only a thread in the sealed list of this admitted instance gets a
-    /// session and a runtime.
+    /// The conversation behind the thread ID of a project. `None` is the ID of
+    /// a named thread. A project is never looked up in their list.
+    async fn project(
+        &self,
+        admission: &AssistantAdmission,
+        id: &ThreadId,
+        access: ProjectAccess,
+    ) -> Result<Option<Arc<ProjectConversation>>, PortError> {
+        let thread = AssistantThreadId::parse(id.as_str()).ok();
+        let Some(thread) = thread.filter(|thread| thread.project_part().is_some()) else {
+            return Ok(None);
+        };
+        let (routes, admission) = (Arc::clone(&self.routes), admission.clone());
+        let resolved = tokio::task::spawn_blocking(move || {
+            resolve_project(&routes, &admission, &thread, access)
+        })
+        .await
+        .map_err(|_| PortError::Denied(DENIED_PROJECT_MEMORY.into()))?;
+        Ok(Some(Arc::new(resolved?)))
+    }
+
+    /// Refuse to continue a conversation of a project as an ordinary one, also
+    /// if that cannot be verified.
+    async fn require_ordinary(
+        &self,
+        instance: &AssistantInstanceRef,
+        session: &SessionId,
+    ) -> Result<(), PortError> {
+        let (routes, key) = (Arc::clone(&self.routes), instance.key.clone());
+        let session = session.clone();
+        let checked =
+            tokio::task::spawn_blocking(move || is_ordinary(&routes.remote_dir, &key, &session))
+                .await;
+        matches!(checked, Ok(Ok(true)))
+            .then_some(())
+            .ok_or_else(|| PortError::Denied(DENIED_PROJECT_MEMORY.into()))
+    }
+
+    /// Only a thread in the sealed list of this admitted instance, or its
+    /// opened conversation in a project, gets a session and a runtime.
     async fn thread(
         &self,
         connection: &HostConnection,
         admission: &AssistantAdmission,
         id: &ThreadId,
+        access: ProjectAccess,
     ) -> Result<Thread, PortError> {
         let instance = admission.instance();
-        let archived = self
-            .archived(instance, id)
-            .await?
-            .ok_or(PortError::NotFound)?;
+        let project = self.project(admission, id, access).await?;
+        let archived = match &project {
+            Some(_) => false,
+            None => self
+                .archived(instance, id)
+                .await?
+                .ok_or(PortError::NotFound)?,
+        };
         let session = reserve(connection, admission, id).await?;
+        match &project {
+            Some(project)
+                if project.session != session || project.thread.as_str() != id.as_str() =>
+            {
+                return Err(PortError::Revoked);
+            }
+            Some(_) => {}
+            None => self.require_ordinary(instance, &session).await?,
+        }
         let runtime = self
             .routes
             .conversation(instance)
@@ -1219,6 +1349,7 @@ impl Provider {
             runtime,
             session,
             archived,
+            project,
         })
     }
 }
@@ -1234,7 +1365,12 @@ impl AssistantTurnLiveProvider for Provider {
             let conversation = match &request.thread_id {
                 Some(id) => {
                     let thread = self
-                        .thread(visit.connection(), visit.admission(), id)
+                        .thread(
+                            visit.connection(),
+                            visit.admission(),
+                            id,
+                            ProjectAccess::Read,
+                        )
                         .await?;
                     Arc::clone(&thread.runtime.live)
                 }
@@ -1328,7 +1464,8 @@ impl AssistantHistoryV2Provider for Provider {
                         AssistantCapability::ReadConversation,
                     )
                     .await?;
-                self.thread(&connection, &admission, thread).await?;
+                self.thread(&connection, &admission, thread, ProjectAccess::Read)
+                    .await?;
             }
             let page = connection
                 .read_persistent_uia_thread_history(
@@ -1417,9 +1554,19 @@ impl AssistantSubmitV2Provider for Provider {
             }
             let purpose = selected_purpose(&request.text, &request.purposes, None)
                 .ok_or_else(|| PortError::Protocol("invalid personal UIA purpose".into()))?;
-            let thread = match &request.thread_id {
-                Some(id) => Some(self.thread(&connection, &admission, id).await?),
-                None => None,
+            let mut thread = match &request.thread_id {
+                Some(id) => Some(
+                    self.thread(&connection, &admission, id, ProjectAccess::Turn)
+                        .await?,
+                ),
+                None => {
+                    // Without a route the message is refused below.
+                    if let Some(canonical) = self.routes.get(&instance) {
+                        self.require_ordinary(&instance, &canonical.record.canonical_session)
+                            .await?;
+                    }
+                    None
+                }
             };
             let conversation = match &thread {
                 // An archived thread stays readable and takes no message.
@@ -1450,11 +1597,23 @@ impl AssistantSubmitV2Provider for Provider {
                         return Ok(AssistantSubmitV2Outcome::Withdrawn);
                     };
                     // The thread may have been archived while the message
-                    // waited. Nothing was sent yet, so that is certain.
-                    if let Some(id) = &request.thread_id
-                        && !matches!(self.archived(&instance, id).await, Ok(Some(false)))
-                    {
-                        return Ok(AssistantSubmitV2Outcome::RefreshRequired);
+                    // waited, or the memory of the project changed. Nothing was
+                    // sent yet, so that is certain.
+                    if let (Some(id), Some(thread)) = (&request.thread_id, &mut thread) {
+                        let current = match &thread.project {
+                            None => matches!(self.archived(&instance, id).await, Ok(Some(false))),
+                            Some(_) => {
+                                let fresh = self.project(&admission, id, ProjectAccess::Turn).await;
+                                thread.project = fresh.ok().flatten();
+                                thread
+                                    .project
+                                    .as_ref()
+                                    .is_some_and(|fresh| fresh.session == thread.session)
+                            }
+                        };
+                        if !current {
+                            return Ok(AssistantSubmitV2Outcome::RefreshRequired);
+                        }
                     }
                     let horizon = advance(&connection, &horizon).await?;
                     (turn, horizon)
@@ -1509,11 +1668,11 @@ impl AssistantSubmitV2Provider for Provider {
                 purpose,
                 context,
             };
-            let end =
-                Box::pin(submission.compose_with_files(
-                    connection, admission, horizon, turn, message, files, cancel,
-                ))
-                .await?;
+            let project = thread.and_then(|thread| thread.project);
+            let end = Box::pin(submission.compose_with_files(
+                connection, admission, horizon, turn, message, files, project, cancel,
+            ))
+            .await?;
             Ok(match end {
                 TurnEnd::Committed {
                     user_message,
@@ -2239,5 +2398,22 @@ mod tests {
             turn("/recall-spaces one:x hi", &[], research, None),
             (vec![Wire::Converse], None)
         );
+    }
+
+    #[test]
+    fn a_directive_for_general_memories_is_known_by_its_first_word() {
+        for text in [
+            "/recall",
+            "/recall tea which one?",
+            "/recall+persona\ntea",
+            "/recall-spaces one:x which?",
+            "/recall-spaces+persona one:x which?",
+        ] {
+            assert!(names_recall(text) && names_purpose(text), "{text}");
+        }
+        assert!(names_purpose("/persona which tea?") && !names_recall("/persona which tea?"));
+        for text in ["", "recall tea", "/recalling tea", "please /recall tea"] {
+            assert!(!names_recall(text) && !names_purpose(text), "{text}");
+        }
     }
 }

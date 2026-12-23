@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     num::NonZeroU64,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
@@ -18,7 +19,7 @@ use harw_local_host::{
     },
 };
 use harw_protocol::{
-    PortError,
+    Cursor, PortError,
     uia::{
         AssistantAttachmentRef, AssistantAttachmentRefusal, AssistantInstanceKey,
         AssistantInstanceRef, AssistantProviderError,
@@ -30,7 +31,7 @@ use harw_runtime::{
 };
 use harw_session_host::{
     AssistantAdmission, AssistantAttachmentRefused, AssistantAttachmentStore,
-    AssistantSubmitHorizon, AssistantTurnFiles, HostConnection,
+    AssistantSubmitHorizon, AssistantTurnFiles, HostConnection, HostError,
     canonical_persistent_uia_user_message_id,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
@@ -44,6 +45,7 @@ use crate::{
     },
     personal_uia_chat_tools::{ChatTools, used},
     personal_uia_memory::RecallDirectory,
+    personal_uia_project::{ProjectConversation, ProjectTools, ProjectTurn},
     personal_uia_recall::ProcessorRoutePolicy,
 };
 
@@ -69,6 +71,15 @@ impl super::MountedServices {
     }
 }
 
+/// Which conversation of the assistant a submission is for.
+pub(super) enum ConversationKind {
+    Canonical,
+    Thread,
+    /// In a project with its own memory. It has only the facts of that project
+    /// and what the owner released for it.
+    Project(Arc<ProjectConversation>),
+}
+
 pub(super) struct Submission {
     #[cfg(test)]
     dispatch: Option<DispatchSlot>,
@@ -87,7 +98,10 @@ pub(super) struct Submission {
     image_input: Option<bool>,
     /// The confirmed destination of the composer, which a thread must share.
     processor_route: Option<String>,
-    /// A named thread gets no tools, teaches nothing and starts no follow-up.
+    pub(super) kind: ConversationKind,
+    /// Not the canonical conversation. It teaches the assistant nothing, starts
+    /// no follow-up and gets none of its tools. A project conversation has
+    /// tools for its own memory only.
     pub(super) in_thread: bool,
 }
 
@@ -97,6 +111,29 @@ impl Submission {
         &self,
         instance: &AssistantInstanceRef,
         session: &SessionId,
+    ) -> Result<Self, String> {
+        self.derived(instance, session, ConversationKind::Thread)
+    }
+
+    /// The same assistant for its conversation in a project with its own memory.
+    /// Without a usable memory or a confirmed destination there is none.
+    pub(super) fn for_project(
+        &self,
+        instance: &AssistantInstanceRef,
+        project: Arc<ProjectConversation>,
+    ) -> Result<Self, String> {
+        if project.context.is_none() || self.processor_route.is_none() {
+            return Err("Personal UIA project conversation is unavailable".into());
+        }
+        let session = project.session.clone();
+        self.derived(instance, &session, ConversationKind::Project(project))
+    }
+
+    fn derived(
+        &self,
+        instance: &AssistantInstanceRef,
+        session: &SessionId,
+        kind: ConversationKind,
     ) -> Result<Self, String> {
         const UNAVAILABLE: &str = "Personal UIA thread is unavailable";
         if session == &self.record.canonical_session || !self.record.may_name_session(session) {
@@ -126,6 +163,11 @@ impl Submission {
         {
             return Err(UNAVAILABLE.into());
         }
+        let composer = match &kind {
+            // Every turn then has to say which part of the history it may see.
+            ConversationKind::Project(_) => composer.for_project(),
+            ConversationKind::Canonical | ConversationKind::Thread => composer,
+        };
         let image_input = composer.image_input();
         Ok(Self {
             #[cfg(test)]
@@ -141,8 +183,20 @@ impl Submission {
             files: None,
             image_input,
             processor_route: self.processor_route.clone(),
-            in_thread: true,
+            in_thread: !matches!(kind, ConversationKind::Canonical),
+            kind,
         })
+    }
+
+    /// Whether this submission was made for exactly this conversation with the
+    /// same rights. A project of which anything changed needs a new one, because
+    /// the composer keeps a summary of what it has seen.
+    pub(super) fn serves(&self, project: Option<&ProjectConversation>) -> bool {
+        match (&self.kind, project) {
+            (ConversationKind::Canonical | ConversationKind::Thread, None) => true,
+            (ConversationKind::Project(own), Some(project)) => same_rights(own, project),
+            _ => false,
+        }
     }
 
     pub(super) fn ready(&self, revision: NonZeroU64) -> bool {
@@ -269,6 +323,7 @@ impl Submission {
             files: None,
             image_input,
             processor_route,
+            kind: ConversationKind::Canonical,
             in_thread: false,
         }))
     }
@@ -333,6 +388,26 @@ impl Submission {
     }
 }
 
+/// The same part with the same decisions of the owner about it.
+fn same_rights(one: &ProjectConversation, other: &ProjectConversation) -> bool {
+    fn sources(project: &ProjectConversation) -> Option<(Option<u64>, BTreeSet<Release<'_>>)> {
+        let memory = &project.context.as_ref()?.memory;
+        let sources = memory.reads().sources.iter();
+        Some((
+            memory.policy_revision(),
+            sources
+                .map(|source| (source.project.as_str(), source.part.as_str(), source.epoch))
+                .collect(),
+        ))
+    }
+    one.part_id == other.part_id
+        && one.session == other.session
+        && sources(one).is_some_and(|own| sources(other) == Some(own))
+}
+
+/// Project, part and number of one release.
+type Release<'a> = (&'a str, &'a str, u64);
+
 const NO_FILES: AssistantAttachmentRefused = AssistantAttachmentRefused {
     attachment: None,
     reason: AssistantAttachmentRefusal::Unavailable,
@@ -385,13 +460,15 @@ impl Submission {
             .open_files(&connection, &admission, &message.request_id, &[])
             .await?
             .map_err(|_| PortError::Denied("personal files unavailable".into()))?;
-        Box::pin(
-            self.compose_with_files(connection, admission, horizon, turn, message, files, cancel),
-        )
+        Box::pin(self.compose_with_files(
+            connection, admission, horizon, turn, message, files, None, cancel,
+        ))
         .await
     }
 
     /// Like [`Self::compose`], with the opened files of this same message.
+    /// `project` is the conversation of a project as it was resolved for this
+    /// message, and never the one from the time this submission was made.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn compose_with_files(
         &self,
@@ -401,8 +478,12 @@ impl Submission {
         turn: live::Turn,
         message: Message,
         files: Option<Arc<AssistantTurnFiles>>,
+        project: Option<Arc<ProjectConversation>>,
         cancel: CancelToken,
     ) -> Result<TurnEnd, PortError> {
+        if !self.serves(project.as_deref()) {
+            return Err(PortError::Revoked);
+        }
         // `turn` stays a parameter: an early return releases the composer
         // before the next message can start.
         let Message {
@@ -412,7 +493,14 @@ impl Submission {
             purpose,
             context,
         } = message;
-        let learn = context.restriction().is_none() && !self.in_thread;
+        let unrestricted = context.restriction().is_none();
+        let learn = unrestricted && !self.in_thread;
+        // These read the general memory by name, which a project may not see.
+        if project.is_some() && live::names_recall(&text) {
+            let end = self.refused_in_project(NOT_HERE).await;
+            turn.finish(end.clone());
+            return Ok(end);
+        }
         if self.follow.is_some() && !self.ready(config_revision) {
             let end = if cancel.is_cancelled() {
                 TurnEnd::Stopped { user_message: None }
@@ -427,6 +515,10 @@ impl Submission {
         } else {
             horizon
         };
+        let horizon = match project.clone() {
+            Some(conversation) => horizon.restrict(move || conversation.recheck().is_ok()),
+            None => horizon,
+        };
         let expected_head = connection
             .resolve_persistent_uia_submit_horizon(&horizon)
             .await?;
@@ -438,6 +530,22 @@ impl Submission {
         if binding.instance != *admission.instance() || binding.config_revision != config_revision {
             return Err(PortError::Revoked);
         }
+        let project = match project {
+            Some(conversation) => {
+                let opened = self.open_project(conversation, expected_head, unrestricted);
+                let Some(opened) = opened.await else {
+                    let end = self.refused_in_project(NOT_NOW).await;
+                    drop(composer);
+                    turn.finish(end.clone());
+                    return Ok(end);
+                };
+                // Also with nothing to hide: the composer refuses a turn of a
+                // project that does not say so.
+                composer.withhold_next_turn(opened.withheld().to_vec());
+                Some(opened)
+            }
+            None => None,
+        };
         let message = PersonalForegroundMessage {
             expected_head,
             purpose,
@@ -502,7 +610,14 @@ impl Submission {
             &admission,
             &message,
         );
-        let sections = super::turn::prepare(self, &composer, &connection, &admission, &message);
+        let sections = super::turn::prepare(
+            self,
+            &composer,
+            &connection,
+            &admission,
+            &message,
+            project.as_ref(),
+        );
         let follow_ups = if learn {
             super::turn::listen(self, &message)
         } else {
@@ -559,10 +674,23 @@ impl Submission {
         } else {
             None
         };
+        // Apart from `tools`, whose use is recorded for the canonical
+        // conversation.
+        let project_tools = project
+            .filter(|_| unrestricted && composer.recall_processor_route().is_some())
+            .map(|project| {
+                Arc::new(ProjectTools::new(
+                    project,
+                    self.processor.spec().home.clone(),
+                    Arc::clone(&self.catalog),
+                    self.record.clone(),
+                )) as Arc<dyn PersonalToolAuthority>
+            });
         composer.tools_next_turn(
             tools
                 .clone()
-                .map(|tools| tools as Arc<dyn PersonalToolAuthority>),
+                .map(|tools| tools as Arc<dyn PersonalToolAuthority>)
+                .or(project_tools),
         );
         composer.files_next_turn(files.as_ref().map(|files| {
             Arc::new(TurnFiles(Arc::downgrade(files))) as Arc<dyn PersonalFileAuthority>
@@ -753,6 +881,82 @@ impl Submission {
     }
 }
 
+/// Key and English text for a turn of a project that sent nothing.
+type Refusal = (&'static str, &'static str);
+
+const NOT_HERE: Refusal = (
+    "project_memory.assistant_not_here",
+    "This is not available in a project with its own memory yet. Use the general conversation.",
+);
+const NOT_NOW: Refusal = (
+    "project_memory.assistant_not_now",
+    "The memory of this project cannot be used right now. Nothing was sent.",
+);
+
+impl Submission {
+    /// Decide what this turn sees of its project. `None` means that the turn
+    /// must not run.
+    async fn open_project(
+        &self,
+        conversation: Arc<ProjectConversation>,
+        head: Cursor,
+        unrestricted: bool,
+    ) -> Option<Arc<ProjectTurn>> {
+        let (catalog, record) = (Arc::clone(&self.catalog), self.record.clone());
+        let home = self.processor.spec().home.clone();
+        let opened = tokio::task::spawn_blocking(move || -> Result<_, HostError> {
+            let policy = crate::personal_uia_policy::current(&catalog, &record);
+            // Unreadable is no limit here: nothing is deleted then, and nothing
+            // is learned.
+            let memory_days = policy
+                .stored
+                .as_ref()
+                .and_then(|policy| policy.settings.retention.memory_days);
+            let may_learn = unrestricted && policy.captures_memory();
+            let turn = ProjectTurn::open(conversation, head, may_learn, memory_days)?;
+            crate::personal_uia_checkpoint::drop_outdated(&home, &record, &turn);
+            Ok(turn)
+        })
+        .await;
+        let turn = opened.ok().and_then(Result::ok);
+        if turn.is_none() {
+            tracing::warn!("personal_uia.project_turn_unavailable");
+        }
+        turn
+    }
+
+    /// The certain end of a turn that sent and stored nothing.
+    async fn refused_in_project(&self, (key, english): Refusal) -> TurnEnd {
+        let home = self.processor.spec().home.clone();
+        let text = harw_tui::i18n::tr_for(language(home).await, key, english);
+        project_refusal(text)
+    }
+}
+
+fn project_refusal(text: &str) -> TurnEnd {
+    let provider = "harw".to_owned();
+    TurnEnd::Failed {
+        user_message: None,
+        error: AssistantProviderError::new(provider.clone(), None, None, Some(text)).unwrap_or(
+            AssistantProviderError {
+                provider,
+                status: None,
+                retry_after_secs: None,
+                message: None,
+            },
+        ),
+    }
+}
+
+/// The language of the texts that this host itself answers with.
+async fn language(home: PathBuf) -> harw_config::UiLanguage {
+    tokio::task::spawn_blocking(move || crate::onboarding::setup_language(&home))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(harw_config::UiLanguage::English)
+}
+
 /// Ask the daily limits before anything is sent. `Err` is the certain end of
 /// a turn which never started.
 async fn admit(
@@ -776,13 +980,7 @@ async fn admit(
     match asked {
         Ok(budget) => Ok(budget),
         Err(refusal) => {
-            let home = home.to_owned();
-            let language =
-                tokio::task::spawn_blocking(move || crate::onboarding::setup_language(&home))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(harw_config::UiLanguage::English);
+            let language = language(home.to_owned()).await;
             Err(TurnEnd::Failed {
                 user_message: None,
                 error: refusal.error(language),
@@ -1121,5 +1319,65 @@ mod tests {
             unanswered(None, None, Ok(TurnOutcome::Truncated), false),
             TurnEnd::RefreshRequired
         ));
+    }
+
+    #[test]
+    fn a_refused_project_turn_tells_its_reason_in_every_language() {
+        for (key, english) in [NOT_HERE, NOT_NOW] {
+            for language in [
+                harw_config::UiLanguage::English,
+                harw_config::UiLanguage::German,
+                harw_config::UiLanguage::Spanish,
+                harw_config::UiLanguage::French,
+            ] {
+                let text = harw_tui::i18n::tr_for(language, key, english);
+                assert!(matches!(
+                    project_refusal(text),
+                    TurnEnd::Failed { user_message: None, error }
+                        if error.message.as_deref() == Some(text)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_submission_is_used_again_only_with_the_same_rights() -> TestResult {
+        use crate::personal_uia_project::{
+            SharedProjects, assistant_principal,
+            tests::{Case, member, share},
+        };
+        use harw_home::project_registry::{PolicyChange, update_policy};
+
+        let case = Case::new()?;
+        share(&case.world.home)?;
+        let first = &case.hosted.first;
+        let project = case.project_id()?;
+        let one = case.hosted.conversation(first, &project)?;
+        let again = case.hosted.conversation(first, &project)?;
+        assert!(same_rights(&one, &again));
+        let other = case.hosted.conversation(&case.hosted.second, &project)?;
+        assert!(!same_rights(&one, &other));
+
+        let shared = SharedProjects::current(&case.world.home, &case.hosted.remote)?
+            .ok_or("sharing is on")?;
+        let member = member(first);
+        let listed = shared.visit(first, &member).list()?;
+        update_policy(
+            &case.world.home,
+            &harw_home::ProjectId::try_from(project.as_str().to_owned())?,
+            &assistant_principal(&first.instance)?,
+            listed[0].revision,
+            PolicyChange {
+                read_general: Some(true),
+                ..PolicyChange::default()
+            },
+        )?;
+        let changed = case.hosted.conversation(first, &project)?;
+        assert!(!same_rights(&one, &changed));
+        // Without a memory there is nothing that could be equal.
+        let mut unread = changed;
+        unread.context = None;
+        assert!(!same_rights(&unread, &unread));
+        Ok(())
     }
 }

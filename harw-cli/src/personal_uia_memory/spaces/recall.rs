@@ -5,15 +5,19 @@
 //!
 //! The host also chooses records by itself, if the canonical conversation is
 //! pinned with automatic recall. Such a choice needs every right of a named
-//! one and stands only as long as this exact pin.
+//! one and stands only as long as this exact pin. In a project with its own
+//! memory it also needs the switches of that project.
 
 use std::{
     collections::BTreeSet,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use harw_home::{ProjectMemoryState, ResolvedHomeContext};
 use harw_memory::{
+    FactScope, FactStore, Origin,
     learning_gate::looks_like_instruction,
     routing::{
         MemoryProcessingMode, MemorySpaceRef, MemoryStorageScope, ProcessorDestination,
@@ -47,6 +51,55 @@ pub(crate) struct SpaceSelection {
 struct Automatic {
     pin: u64,
     partial: bool,
+    /// Checked again at every release. None outside such a project.
+    filter: Option<OriginFilter>,
+}
+
+/// What a conversation of a project with its own memory may see of this store.
+/// It only leaves records out and never adds a right.
+struct OriginFilter {
+    project: Arc<ResolvedHomeContext>,
+    /// The most records that one message may take.
+    hits: usize,
+}
+
+impl OriginFilter {
+    /// Whether the project reads anything here now. This reads files only and
+    /// takes no lock, so it may run under the gates of the writer.
+    fn open(&self) -> bool {
+        let memory = &self.project.memory;
+        memory.state() == ProjectMemoryState::Isolated
+            && (memory.reads().general || memory.reads().project_entries)
+            && harw_runtime::recheck(&self.project).is_ok()
+    }
+
+    fn allows(&self, origin: &Origin) -> bool {
+        harw_runtime::allows_fact_origin(&self.project.memory, origin)
+    }
+
+    /// General and project knowledge have no order between them, so every
+    /// source of a derived record must be allowed.
+    fn admits(&self, state: &State, context: &Context<'_>, selector: &RecordSelector) -> bool {
+        let Ok((_, value)) = state.live_record(selector) else {
+            return false;
+        };
+        if value.origins.is_empty() {
+            return self.allows(&state.knowledge_origin(context, selector));
+        }
+        value.origins.iter().all(|source| {
+            let origin = match state.live_record(&source.selector) {
+                Ok((record, value))
+                    if record.revision == source.revision
+                        && value.digest == source.digest
+                        && value.origins.is_empty() =>
+                {
+                    state.knowledge_origin(context, &source.selector)
+                }
+                _ => Origin::Unknown,
+            };
+            self.allows(&origin)
+        })
+    }
 }
 
 pub(super) struct Destination<'a> {
@@ -123,7 +176,8 @@ impl SpaceSelection {
 
     /// Records that match this message, if its conversation recalls without
     /// being asked. The caller holds the sender gate. None also covers every
-    /// failure, because nobody asked for these records.
+    /// failure, because nobody asked for these records. `project` is the
+    /// project with its own memory that asks, and the most records it may take.
     pub(crate) fn automatic(
         location: (&Path, &RecallDirectory),
         catalog: &PersonalUiaRecord,
@@ -131,13 +185,25 @@ impl SpaceSelection {
         processor: &str,
         message: &str,
         max_bytes: usize,
+        project: Option<(&Arc<ResolvedHomeContext>, usize)>,
     ) -> Option<Self> {
+        let filter = project.map(|(project, hits)| OriginFilter {
+            project: Arc::clone(project),
+            hits,
+        });
+        // Without anything to read not even the store is opened.
+        if filter
+            .as_ref()
+            .is_some_and(|filter| filter.hits == 0 || !filter.open())
+        {
+            return None;
+        }
         let (_, context, destination) = admitted(location, catalog, admission, processor).ok()?;
         let namespace = Namespace::new(catalog, admission.member(), Mode::Hosted).ok()?;
         let mut store = store::Store::open(context.instance, &namespace, false).ok()?;
         let state = store.read().ok()?;
         let selected = state
-            .automatic(&context, &destination, message, max_bytes)
+            .automatic(&context, &destination, message, max_bytes, filter)
             .ok()??;
         store.current().ok()?;
         location.1.require_current().ok()?;
@@ -158,6 +224,13 @@ impl SpaceSelection {
     ) -> Result<T, HostError> {
         let (remote, context, destination) = admitted(location, catalog, admission, processor)?;
         let (directory, member) = (location.1, admission.member());
+        let filter = self
+            .automatic
+            .as_ref()
+            .and_then(|chosen| chosen.filter.as_ref());
+        if filter.is_some_and(|filter| !filter.open()) {
+            return Err(unavailable());
+        }
         let namespace = Namespace::new(catalog, member, Mode::Hosted)?;
         let mut store = store::Store::open(context.instance, &namespace, false)?;
         let state = store.read()?;
@@ -212,6 +285,14 @@ impl SpaceSelection {
         if expected.is_some_and(|p| p != proof) {
             return Err(unavailable());
         }
+        if let Some(filter) = filter
+            && !self
+                .records
+                .iter()
+                .all(|selector| filter.admits(&state, &context, selector))
+        {
+            return Err(unavailable());
+        }
         let mount = PersonalFactNamespace::from_instance(&catalog.instance);
         let mut hits = Vec::with_capacity(self.records.len());
         for selector in &self.records {
@@ -264,6 +345,50 @@ impl State {
         })
     }
 
+    /// Where a record that was not derived was learned. Whatever cannot be
+    /// proved is unknown and never general.
+    fn knowledge_origin(&self, context: &Context<'_>, selector: &RecordSelector) -> Origin {
+        let (Ok(space), Ok((_, value))) =
+            (self.online(&selector.space), self.live_record(selector))
+        else {
+            return Origin::Unknown;
+        };
+        match &space.external {
+            // A copy keeps the kind of place it came from, but not its label.
+            None => match &value.transferred {
+                None => Origin::General,
+                Some(from) if from.residence == model::Residence::Project => Origin::Project(None),
+                Some(_) => Origin::Unknown,
+            },
+            // Only a verified ordinary project can be mounted.
+            Some(root) if root.scope() == FactScope::Project => Origin::Project(None),
+            Some(_) => self
+                .profile_label(context, selector)
+                .unwrap_or(Origin::Unknown),
+        }
+    }
+
+    /// The label of a mounted profile fact. The approved version covers digest,
+    /// inode and change time of the file. It holds before and after the label
+    /// is read, so the label belongs to exactly this text.
+    fn profile_label(&self, context: &Context<'_>, selector: &RecordSelector) -> Option<Origin> {
+        let (_, value) = self.live_record(selector).ok()?;
+        self.open_body(context, selector).ok()?;
+        let profile = harw_home::active_profile_name(context.home);
+        let memories = harw_home::profile_dir(context.home, &profile)
+            .ok()?
+            .join("memories");
+        let store = FactStore::open_existing(memories, FactScope::Global).ok()?;
+        let fact = store.read(&selector.fact).ok()??;
+        let origin = store.origin_of(&fact, |_| false);
+        let body = Zeroizing::new(fact.body);
+        if ContentDigest::of(body.as_bytes()) != value.digest {
+            return None;
+        }
+        self.open_body(context, selector).ok()?;
+        Some(origin)
+    }
+
     /// The caller has authorized the record for its destination.
     fn evidence(
         &self,
@@ -301,13 +426,15 @@ impl State {
     }
 
     /// Best matches for one message within `max_bytes` of the marked
-    /// projection. None without a hit, also if something was not searched.
+    /// projection. None without a hit, also if something was not searched. A
+    /// record that `filter` leaves out has no trace in the result.
     fn automatic(
         &self,
         context: &Context<'_>,
         destination: &Destination<'_>,
         message: &str,
         max_bytes: usize,
+        filter: Option<OriginFilter>,
     ) -> Result<Option<SpaceSelection>, HostError> {
         let context = &context.installed()?;
         let profile = self.recalling(context)?;
@@ -325,17 +452,24 @@ impl State {
                 if !self.automatic_allowed(selector) {
                     return None;
                 }
-                self.authorize_all(context, destination, std::slice::from_ref(selector))
-                    .ok()
-                    .map(|(_, until)| until)
+                let (_, until) = self
+                    .authorize_all(context, destination, std::slice::from_ref(selector))
+                    .ok()?;
+                filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.admits(self, context, selector))
+                    .then_some(until)
             },
             |selector, body| matching(&terms, selector, body),
         );
         let mount = PersonalFactNamespace::from_instance(&context.catalog.instance);
         let node = context.catalog.coordinator_node.as_str();
+        let limit = filter.as_ref().map_or(federation::MAX_SELECTION, |filter| {
+            filter.hits.min(federation::MAX_SELECTION)
+        });
         let mut chosen = Vec::new();
         for hit in hits {
-            if chosen.len() >= federation::MAX_SELECTION {
+            if chosen.len() >= limit {
                 partial = true;
                 break;
             }
@@ -362,6 +496,7 @@ impl State {
             automatic: Some(Automatic {
                 pin: profile.revision,
                 partial,
+                filter,
             }),
         }))
     }
@@ -667,9 +802,21 @@ pub(crate) fn outreach_fact_stands(
 mod tests {
     use std::{error::Error, fs, os::unix::fs::PermissionsExt as _};
 
+    use clap::Parser as _;
+    use harw_home::{
+        UiaPrincipal,
+        project_registry::{PolicyChange, update_policy},
+    };
+    use harw_memory::{Fact, FactType, OriginLabel};
+
     use super::{
         super::tests::{Fixture, write},
         *,
+    };
+    use crate::{
+        cli::{Cli, Command, UiaAction},
+        personal_uia_memory::MemoryAction,
+        runtime_entry::{memory_fixture::World, profile_memory_context},
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -716,12 +863,33 @@ mod tests {
     }
 
     /// The chosen spaces and whether something is missing.
-    fn find(
+    type Found = Option<(Vec<String>, bool)>;
+
+    fn find(f: &Fixture, message: &str, processor: &str, max_bytes: usize) -> TestResult<Found> {
+        find_with(f, message, processor, max_bytes, None)
+    }
+
+    /// The same search for the conversation of a project with its own memory.
+    fn find_within(
+        f: &Fixture,
+        message: &str,
+        project: &Arc<ResolvedHomeContext>,
+        hits: usize,
+    ) -> TestResult<Found> {
+        let filter = OriginFilter {
+            project: Arc::clone(project),
+            hits,
+        };
+        find_with(f, message, ROUTE, ROOM, Some(filter))
+    }
+
+    fn find_with(
         f: &Fixture,
         message: &str,
         processor: &str,
         max_bytes: usize,
-    ) -> TestResult<Option<(Vec<String>, bool)>> {
+        filter: Option<OriginFilter>,
+    ) -> TestResult<Found> {
         let context = f.context(true);
         let send = context.send.ok_or("no send grant")?;
         let destination = Destination {
@@ -732,7 +900,7 @@ mod tests {
         };
         let found = f
             .state()?
-            .automatic(&context, &destination, message, max_bytes)?;
+            .automatic(&context, &destination, message, max_bytes, filter)?;
         Ok(found.map(|selection| {
             let partial = selection.partial();
             let spaces = selection.records.into_iter().map(|row| row.space);
@@ -740,7 +908,7 @@ mod tests {
         }))
     }
 
-    fn only(space: &str, partial: bool) -> Option<(Vec<String>, bool)> {
+    fn only(space: &str, partial: bool) -> Found {
         Some((vec![space.to_owned()], partial))
     }
 
@@ -842,6 +1010,302 @@ mod tests {
             fs::set_permissions(&choice, fs::Permissions::from_mode(0o600))?;
             assert_eq!(find(&f, QUESTION, ROUTE, ROOM).is_ok(), allowed);
         }
+        Ok(())
+    }
+
+    /// A project with its own memory, with all switches off at first.
+    struct Garden {
+        world: World,
+        folder: PathBuf,
+    }
+
+    impl Garden {
+        fn new() -> TestResult<Self> {
+            let world = World::new()?;
+            let folder = world.isolated("garden")?;
+            Ok(Self { world, folder })
+        }
+
+        fn resolve(&self) -> TestResult<Arc<ResolvedHomeContext>> {
+            let context = profile_memory_context(&self.world.home, &self.folder)?;
+            Ok(Arc::new(context))
+        }
+
+        fn switched(
+            &self,
+            general: bool,
+            unknown: bool,
+            projects: bool,
+        ) -> TestResult<Arc<ResolvedHomeContext>> {
+            let now = self.resolve()?;
+            update_policy(
+                &self.world.home,
+                now.memory.project().ok_or("no project")?,
+                &UiaPrincipal::profile_root("default")?,
+                now.memory.policy_revision().ok_or("no revision")?,
+                PolicyChange {
+                    read_general: Some(general),
+                    include_unknown_origin: Some(unknown),
+                    read_projects: Some(projects),
+                    released: None,
+                },
+            )?;
+            self.resolve()
+        }
+    }
+
+    fn fact(scope: FactScope, body: &str) -> Fact {
+        let now = time::OffsetDateTime::now_utc();
+        Fact {
+            name: "label".into(),
+            description: "garden fixture".into(),
+            fact_type: FactType::Fact,
+            scope,
+            created: now,
+            updated: now,
+            confidence: 1.0,
+            sources: Vec::new(),
+            tags: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    fn mount(f: &Fixture, space: &str, source: &[&str]) -> TestResult {
+        let base = ["harw", "uia", "memory", "--device", "device-a", "spaces"];
+        let record = ["--space", space, "--fact", "label"];
+        let cli = Cli::try_parse_from(
+            [
+                base.as_slice(),
+                &["mount", "--expected-revision", "0"],
+                &record,
+                source,
+            ]
+            .concat(),
+        )?;
+        let Some(Command::Uia {
+            action: UiaAction::Memory(args),
+        }) = cli.command
+        else {
+            return Err("wrong command".into());
+        };
+        let MemoryAction::Spaces(spaces) = args.action else {
+            return Err("wrong memory action".into());
+        };
+        f.change(&format!("mount-{space}"), spaces.action, None)?;
+        Ok(())
+    }
+
+    /// The own space `garden`, a fact of an ordinary project as `repo` and one
+    /// of the profile with this label as `profile`. All are approved, and
+    /// `garden` matches the question best.
+    fn mounted(label: Option<OriginLabel>) -> TestResult<Fixture> {
+        let f = seeded(&[("garden", "Tomatoes want water twice a week.\n", true)])?;
+        let home = f.context(false).home.to_path_buf();
+        let repo = home.join("fixture-repository");
+        let wall = fact(FactScope::Project, "Tomatoes grow beside the south wall.");
+        FactStore::open(repo.join(".harw/memories"), FactScope::Project)?.write(&wall)?;
+        harw_home::trust_project(&home, &repo)?;
+        let mut store = FactStore::open(home.join("profiles/default/memories"), FactScope::Global)?;
+        if let Some(label) = label {
+            store = store.with_origin(label);
+        }
+        store.write(&fact(FactScope::Global, "Tomatoes like a sunny place."))?;
+
+        let project = harw_home::project_key(&repo);
+        mount(&f, "repo", &["--project-key", &project])?;
+        mount(&f, "profile", &["--profile-source"])?;
+        f.select(&["garden", "repo", "profile"], "garden", 1)?;
+        for space in ["repo", "profile"] {
+            f.allow(&format!("read-{space}"), Right::Read, space)?;
+            f.allow(&format!("model-{space}"), Right::Inference, space)?;
+        }
+        pin(&f, 0, &[], true)?;
+        Ok(f)
+    }
+
+    #[test]
+    fn the_switches_of_a_project_select_by_origin() -> TestResult {
+        const GENERAL: (bool, bool, bool) = (true, false, false);
+        const UNKNOWN: (bool, bool, bool) = (true, true, false);
+        const PROJECTS: (bool, bool, bool) = (false, false, true);
+        const BOTH: (bool, bool, bool) = (true, false, true);
+        let project = Garden::new()?;
+        let known = project.resolve()?;
+        let known = known.memory.project().ok_or("no project")?;
+        let known = harw_memory::ProjectId::parse(known.as_str())?;
+        let rows: [(_, &[(_, &[&str])]); 3] = [
+            (
+                Some(OriginLabel::General),
+                &[
+                    (GENERAL, &["garden", "profile"]),
+                    (PROJECTS, &["repo"]),
+                    (BOTH, &["garden", "profile", "repo"]),
+                ],
+            ),
+            (
+                Some(OriginLabel::Project(known)),
+                &[
+                    (GENERAL, &["garden"]),
+                    (UNKNOWN, &["garden"]),
+                    (PROJECTS, &["profile", "repo"]),
+                    (BOTH, &["garden", "profile", "repo"]),
+                ],
+            ),
+            (
+                None,
+                &[
+                    (GENERAL, &["garden"]),
+                    (UNKNOWN, &["garden", "profile"]),
+                    (PROJECTS, &["repo"]),
+                    (BOTH, &["garden", "repo"]),
+                ],
+            ),
+        ];
+        for (label, cases) in rows {
+            let f = mounted(label.clone())?;
+            for (switches, expected) in cases {
+                let (general, unknown, projects) = *switches;
+                let context = project.switched(general, unknown, projects)?;
+                let (mut spaces, partial) =
+                    find_within(&f, QUESTION, &context, 8)?.ok_or("nothing found")?;
+                spaces.sort();
+                assert_eq!(spaces, *expected, "{label:?} {switches:?}");
+                assert!(!partial, "{label:?} {switches:?}");
+            }
+            let closed = project.switched(false, false, false)?;
+            assert_eq!(find_within(&f, QUESTION, &closed, 8)?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_hidden_record_takes_no_place_and_a_reached_limit_is_reported() -> TestResult {
+        let project = Garden::new()?;
+        let f = mounted(None)?;
+        // The better match of the own space is hidden here.
+        let projects = project.switched(false, false, true)?;
+        assert_eq!(
+            find_within(&f, QUESTION, &projects, 1)?,
+            only("repo", false)
+        );
+        let general = project.switched(true, false, false)?;
+        assert_eq!(
+            find_within(&f, QUESTION, &general, 1)?,
+            only("garden", false)
+        );
+        let both = project.switched(true, false, true)?;
+        assert_eq!(find_within(&f, QUESTION, &both, 1)?, only("garden", true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_derived_record_has_the_origins_of_its_sources() -> TestResult {
+        let f = Fixture::new(Mode::Hosted)?;
+        for space in ["a", "shared", "c"] {
+            f.create(space)?;
+            f.allow(&format!("write-{space}"), Right::Write, space)?;
+        }
+        for (revision, space) in (0_u64..).zip(["a", "shared"]) {
+            f.select(&["a", "shared"], space, revision)?;
+            let body = Some("Tomatoes want water.\n");
+            f.change(&format!("seed-{space}"), write(space, 0, None), body)?;
+            f.allow(&format!("read-{space}"), Right::Read, space)?;
+            f.allow(&format!("model-{space}"), Right::Inference, space)?;
+            f.allow(&format!("move-{space}"), Right::Derive, space)?;
+        }
+        f.select(&["a", "shared"], "c", 2)?;
+        f.change(
+            "derive-c",
+            write("c", 0, Some("a:label,shared:label")),
+            Some("Basil likes warm soil.\n"),
+        )?;
+        f.allow("read-c", Right::Read, "c")?;
+        f.select(&["a", "shared", "c"], "c", 3)?;
+        f.allow("model-c", Right::Inference, "c")?;
+        pin(&f, 0, &[], true)?;
+
+        let project = Garden::new()?;
+        let question = "Which soil does basil like?";
+        let general = project.switched(true, false, false)?;
+        assert_eq!(find_within(&f, question, &general, 8)?, only("c", false));
+        let projects = project.switched(false, false, true)?;
+        assert_eq!(find_within(&f, question, &projects, 8)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_from_another_place_is_not_general() -> TestResult {
+        use model::{Residence, TransferOrigin};
+        let f = seeded(&[("garden", "Tomatoes want water twice a week.\n", true)])?;
+        let selector = RecordSelector {
+            space: "garden".to_owned(),
+            fact: "label".to_owned(),
+        };
+        let context = f.context(false);
+        let mut state = f.state()?;
+        assert_eq!(state.knowledge_origin(&context, &selector), Origin::General);
+        for (residence, expected) in [
+            (Residence::Project, Origin::Project(None)),
+            (Residence::Profile, Origin::Unknown),
+            (Residence::Local, Origin::Unknown),
+            (Residence::Hosted, Origin::Unknown),
+        ] {
+            let value = state
+                .spaces
+                .get_mut("garden")
+                .and_then(|space| space.records.get_mut("label"))
+                .and_then(|record| record.value.as_mut())
+                .ok_or("no record")?;
+            value.transferred = Some(TransferOrigin {
+                residence,
+                revision: NonZeroU64::MIN,
+                digest: value.digest,
+                at: Timestamp::now(),
+                sensitive: false,
+            });
+            assert_eq!(state.knowledge_origin(&context, &selector), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_switches_of_a_project_add_no_right() -> TestResult {
+        let f = seeded(&[
+            ("garden", "Tomatoes want water twice a week.\n", true),
+            ("kitchen", "Tomatoes are in the lower drawer.\n", false),
+        ])?;
+        let project = Garden::new()?.switched(true, true, true)?;
+        assert!(find_within(&f, QUESTION, &project, 8).is_err());
+        pin(&f, 0, &[], false)?;
+        assert!(find_within(&f, QUESTION, &project, 8).is_err());
+        pin(&f, 1, &[], true)?;
+        let found = find_within(&f, QUESTION, &project, 8)?;
+        assert_eq!(found, only("garden", false));
+        assert_eq!(find_within(&f, "Which drawer?", &project, 8)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_current_switch_of_an_isolated_project_opens_the_store() -> TestResult {
+        let project = Garden::new()?;
+        let filter = |project: &Arc<ResolvedHomeContext>| OriginFilter {
+            project: Arc::clone(project),
+            hits: 8,
+        };
+        assert!(!filter(&project.resolve()?).open());
+        let general = filter(&project.switched(true, false, false)?);
+        assert!(general.open());
+        let projects = filter(&project.switched(false, false, true)?);
+        assert!(projects.open());
+        // The switch of the older context is off now.
+        assert!(!general.open());
+        project.switched(false, false, false)?;
+        assert!(!projects.open());
+
+        let folder = project.world.folder("open")?;
+        let ordinary = Arc::new(profile_memory_context(&project.world.home, &folder)?);
+        assert_eq!(ordinary.memory.state(), ProjectMemoryState::Ordinary);
+        assert!(!filter(&ordinary).open());
         Ok(())
     }
 }

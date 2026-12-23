@@ -3,12 +3,14 @@
 //! is private conversation content: it is stored sealed and never logged. A
 //! conversation that its owner excluded from memory has no stored summary. The
 //! summaries of the named threads are in a file of their own, so neither kind
-//! can replace the other.
+//! can replace the other. The summary of a conversation in a project with its
+//! own memory is in the part of that project and is deleted with it.
 
 use std::{
     ffi::OsStr,
     fs::{File, TryLockError},
     io::Read as _,
+    ops::Range,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::Arc,
@@ -17,7 +19,8 @@ use std::{
 
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, ensure_private_regular,
-    entry_type_at, open_beneath, same_file_at, unlink_at, write_atomic_at_checked,
+    entry_type_at, open_beneath, open_dir_at, read_dir_names, same_file_at, unlink_at,
+    write_atomic_at_checked,
 };
 use harw_protocol::uia::AssistantInstanceKey;
 use harw_runtime::PersonalUiaComposer;
@@ -34,6 +37,7 @@ use crate::{
     personal_uia_grant::open_child,
     personal_uia_memory::custody,
     personal_uia_persona::learning::may_remember,
+    personal_uia_project::ProjectTurn,
     personal_uia_provision::{STORE, open_private},
     session_serve_remote::{personal_uia::load_profile, remote_state_dir_for_profile},
 };
@@ -48,6 +52,10 @@ const THREADS_FILE: &str = "thread-checkpoints-v1.sealed";
 const THREADS_LOCK: &str = ".thread-checkpoints.lock";
 /// As many as an assistant can have named threads.
 const MAX_THREADS: usize = 64;
+/// In the part of a project, with a lock of its own.
+const PROJECT_FILE: &str = "summary-v1.sealed";
+const PROJECT_LOCK: &str = ".summary.lock";
+const PROJECT_VERSION: u8 = 1;
 const MAX_PLAINTEXT: usize = 2 * 1024 * 1024;
 const MAX_CIPHERTEXT: u64 = 8 * 1024 * 1024;
 /// Together about 100 ms. The holder writes one file.
@@ -122,20 +130,9 @@ impl ThreadCheckpoints {
 
     /// This takes no lock. A missing file is an empty list.
     fn read(instance: &File, key: &AssistantInstanceKey) -> Result<Self, HostError> {
-        let path = Path::new(THREADS_FILE);
-        match entry_type_at(instance.as_fd(), path)? {
-            None => return Ok(Self::default()),
-            Some(EntryType::File) => {}
-            Some(_) => return Err(HostError::Revoked),
-        }
-        let file = open_beneath(instance.as_fd(), path, OpenMode::read_only())?;
-        ensure_private_regular(&file)?;
-        let meta = file.metadata()?;
-        if meta.nlink() != 1 || meta.len() > MAX_CIPHERTEXT {
-            return Err(HostError::Revoked);
-        }
-        let mut sealed = Vec::new();
-        (&file).take(MAX_CIPHERTEXT + 1).read_to_end(&mut sealed)?;
+        let Some(sealed) = read_sealed(instance, THREADS_FILE)? else {
+            return Ok(Self::default());
+        };
         let clear = custody::open(instance, THREADS_PURPOSE, &threads_scope(key)?, &sealed)?;
         if clear.len() > MAX_PLAINTEXT {
             return Err(HostError::Revoked);
@@ -190,27 +187,56 @@ impl ThreadCheckpoints {
             return Err(HostError::Revoked);
         }
         let sealed = custody::seal(instance, THREADS_PURPOSE, &threads_scope(key)?, &clear)?;
-        if sealed.len() as u64 > MAX_CIPHERTEXT {
-            return Err(HostError::Revoked);
-        }
-        match write_atomic_at_checked(
-            instance.as_fd(),
-            OsStr::new(THREADS_FILE),
-            &sealed,
-            AtomicWriteOptions::private(),
-            || {
-                if same_file_at(instance.as_fd(), Path::new(THREADS_LOCK), &lock)? {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-                }
-            },
-        )? {
-            AtomicWriteOutcome::Committed => Ok(()),
-            AtomicWriteOutcome::DurabilityUncertain(_) => Err(HostError::Storage(
-                "conversation summary state is uncertain".into(),
-            )),
-        }
+        write_sealed(instance, THREADS_FILE, (THREADS_LOCK, &lock), &sealed)
+    }
+}
+
+/// The sealed bytes of one summary file, `None` without one.
+fn read_sealed(directory: &File, name: &str) -> Result<Option<Vec<u8>>, HostError> {
+    let path = Path::new(name);
+    match entry_type_at(directory.as_fd(), path)? {
+        None => return Ok(None),
+        Some(EntryType::File) => {}
+        Some(_) => return Err(HostError::Revoked),
+    }
+    let file = open_beneath(directory.as_fd(), path, OpenMode::read_only())?;
+    ensure_private_regular(&file)?;
+    let meta = file.metadata()?;
+    if meta.nlink() != 1 || meta.len() > MAX_CIPHERTEXT {
+        return Err(HostError::Revoked);
+    }
+    let mut sealed = Vec::new();
+    (&file).take(MAX_CIPHERTEXT + 1).read_to_end(&mut sealed)?;
+    Ok(Some(sealed))
+}
+
+/// Replace one summary file while exactly this lock is still held.
+fn write_sealed(
+    directory: &File,
+    name: &str,
+    (lock_name, lock): (&str, &File),
+    sealed: &[u8],
+) -> Result<(), HostError> {
+    if sealed.len() as u64 > MAX_CIPHERTEXT {
+        return Err(HostError::Revoked);
+    }
+    match write_atomic_at_checked(
+        directory.as_fd(),
+        OsStr::new(name),
+        sealed,
+        AtomicWriteOptions::private(),
+        || {
+            if same_file_at(directory.as_fd(), Path::new(lock_name), lock)? {
+                Ok(())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }
+        },
+    )? {
+        AtomicWriteOutcome::Committed => Ok(()),
+        AtomicWriteOutcome::DurabilityUncertain(_) => Err(HostError::Storage(
+            "conversation summary state is uncertain".into(),
+        )),
     }
 }
 
@@ -227,16 +253,52 @@ pub(crate) fn present(instance: &File) -> Result<bool, HostError> {
             return Ok(true);
         }
     }
+    for part in project_parts(instance)? {
+        if entry_type_at(part.as_fd(), Path::new(PROJECT_FILE))?.is_some() {
+            return Ok(true);
+        }
+    }
     Ok(false)
+}
+
+/// The parts of this assistant in projects with their own memory. A name that
+/// is no part is not ours. Without the directory there is none.
+fn project_parts(instance: &File) -> Result<Vec<File>, HostError> {
+    let parts = harw_home::project_parts_dir(Path::new(""));
+    match entry_type_at(instance.as_fd(), &parts)? {
+        None => return Ok(Vec::new()),
+        Some(EntryType::Dir) => {}
+        Some(_) => return Err(HostError::Revoked),
+    }
+    let parts = open_dir_at(instance.as_fd(), &parts)?;
+    let mut found = Vec::new();
+    for name in read_dir_names(parts.as_fd())? {
+        if !name
+            .to_str()
+            .is_some_and(|name| harw_memory::PartId::parse(name).is_ok())
+        {
+            continue;
+        }
+        match entry_type_at(parts.as_fd(), Path::new(&name))? {
+            None => {}
+            Some(EntryType::Dir) => found.push(open_dir_at(parts.as_fd(), Path::new(&name))?),
+            Some(_) => return Err(HostError::Revoked),
+        }
+    }
+    Ok(found)
 }
 
 /// Remove the stored summaries of all conversations without opening their
 /// content. This waits for no running save: a busy lock is an error and its
-/// file stays. The other file is removed all the same.
+/// file stays. The other files are removed all the same.
 pub(crate) fn erase(instance: &File) -> Result<(), HostError> {
     let canonical = remove(instance, FILE, LOCK);
     let threads = remove(instance, THREADS_FILE, THREADS_LOCK);
-    canonical.and(threads)
+    let parts = project_parts(instance)?;
+    parts
+        .iter()
+        .map(|part| remove(part, PROJECT_FILE, PROJECT_LOCK))
+        .fold(canonical.and(threads), |all, one| all.and(one))
 }
 
 fn remove(instance: &File, file: &str, lock: &str) -> Result<(), HostError> {
@@ -258,8 +320,9 @@ fn remove(instance: &File, file: &str, lock: &str) -> Result<(), HostError> {
     Ok(instance.sync_all()?)
 }
 
-/// The exclusive right to change one of the files.
-fn locked(instance: &File, name: &str, tries: u32) -> Result<File, HostError> {
+/// The exclusive right to change one of the files. The ledger of a project
+/// conversation uses it too.
+pub(crate) fn locked(instance: &File, name: &str, tries: u32) -> Result<File, HostError> {
     let (directory, path) = (instance.as_fd(), Path::new(name));
     if entry_type_at(directory, path)?.is_some_and(|kind| kind != EntryType::File) {
         return Err(HostError::Revoked);
@@ -302,6 +365,184 @@ pub(crate) fn mount(composer: &PersonalUiaComposer, home: &Path, record: &Person
         // The composer reports a failure without any detail.
         Arc::new(move |body| target.save(body).is_ok()),
     );
+}
+
+/// Like [`mount`] for a conversation in a project with its own memory. The
+/// composer keeps only the first registration, so nothing of this turn may
+/// decide later: what is withheld is read again at each call.
+pub(crate) fn mount_project(
+    composer: &PersonalUiaComposer,
+    home: &Path,
+    record: &PersonalUiaRecord,
+    turn: &Arc<ProjectTurn>,
+) {
+    let place = Arc::new(ProjectPlace::of(home, record, turn));
+    let target = Arc::clone(&place);
+    composer.keep_checkpoints(
+        Arc::new(move || place.load().ok().flatten()),
+        // The composer reports a failure without any detail.
+        Arc::new(move |body| target.save(body).is_ok()),
+    );
+}
+
+/// Delete the summary of a project conversation if it covers items that are
+/// withheld now. [`mount_project`] checks the same before each use, so a
+/// failure here only leaves the sealed file until then.
+pub(crate) fn drop_outdated(home: &Path, record: &PersonalUiaRecord, turn: &Arc<ProjectTurn>) {
+    let _ = ProjectPlace::of(home, record, turn).load();
+}
+
+/// The summary of the one conversation in a project part.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectSummary {
+    version: u8,
+    revision: u64,
+    session: SessionId,
+    /// The items that were withheld when it was made, as start and end.
+    withheld: Vec<(u64, u64)>,
+    body: Value,
+}
+
+struct ProjectPlace {
+    home: PathBuf,
+    instance: AssistantInstanceKey,
+    canonical: SessionId,
+    session: SessionId,
+    /// ID and directory of the part.
+    part: (String, PathBuf),
+    /// What is withheld now. `None` if the memory cannot be verified.
+    withheld: Arc<dyn Fn() -> Option<Vec<Range<u64>>> + Send + Sync>,
+}
+
+impl ProjectPlace {
+    fn of(home: &Path, record: &PersonalUiaRecord, turn: &Arc<ProjectTurn>) -> Self {
+        let now = Arc::clone(turn);
+        Self {
+            home: home.to_path_buf(),
+            instance: record.instance.clone(),
+            canonical: record.canonical_session.clone(),
+            session: turn.session().clone(),
+            part: (turn.part().to_owned(), turn.part_root().to_path_buf()),
+            withheld: Arc::new(move || now.withheld_now()),
+        }
+    }
+
+    fn ranges(&self) -> Option<Vec<(u64, u64)>> {
+        let ranges = (self.withheld)()?;
+        Some(
+            ranges
+                .iter()
+                .map(|range| (range.start, range.end))
+                .collect(),
+        )
+    }
+
+    fn scope(&self) -> Result<Vec<u8>, HostError> {
+        serde_json::to_vec(&(
+            "harw.personal-uia.project-checkpoint/v1",
+            &self.part.0,
+            &self.instance,
+        ))
+        .map_err(|_| HostError::Revoked)
+    }
+
+    fn read(&self, instance: &File, part: &File) -> Result<Option<ProjectSummary>, HostError> {
+        let Some(sealed) = read_sealed(part, PROJECT_FILE)? else {
+            return Ok(None);
+        };
+        let clear = custody::open(instance, THREADS_PURPOSE, &self.scope()?, &sealed)?;
+        if clear.len() > MAX_PLAINTEXT {
+            return Err(HostError::Revoked);
+        }
+        let stored: ProjectSummary =
+            serde_json::from_slice(&clear).map_err(|_| HostError::Revoked)?;
+        let valid = stored.version == PROJECT_VERSION
+            && stored.revision > 0
+            && stored.session == self.session
+            && stored.body.is_object();
+        valid.then_some(Some(stored)).ok_or(HostError::Revoked)
+    }
+
+    /// Whether the owner lets this conversation keep a summary. Otherwise the
+    /// stored one is removed.
+    fn kept(&self, instance: &File, part: &File) -> Result<bool, HostError> {
+        if !may_remember(instance, &self.canonical) {
+            erase(instance)?;
+            return Ok(false);
+        }
+        if !may_remember(instance, &self.session) {
+            remove(part, PROJECT_FILE, PROJECT_LOCK)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// The stored summary, if it was made with exactly the items that this
+    /// conversation may see now. Any other one is deleted.
+    fn load(&self) -> Result<Option<Value>, HostError> {
+        let directory = directory(&self.home, &self.instance)?;
+        let part = open_private(&self.part.1)?;
+        if !self.kept(&directory, &part)? {
+            return Ok(None);
+        }
+        let ranges = self.ranges().ok_or(HostError::Revoked)?;
+        match self.read(&directory, &part) {
+            Ok(None) => Ok(None),
+            Ok(Some(stored)) if stored.withheld == ranges => Ok(Some(stored.body)),
+            Ok(Some(_)) | Err(_) => {
+                remove(&part, PROJECT_FILE, PROJECT_LOCK)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// An excluded conversation stores nothing. That is no failed save.
+    fn save(&self, body: Value) -> Result<(), HostError> {
+        let directory = directory(&self.home, &self.instance)?;
+        let part = open_private(&self.part.1)?;
+        if !self.kept(&directory, &part)? {
+            return Ok(());
+        }
+        let ranges = self.ranges().ok_or(HostError::Revoked)?;
+        self.replace(&directory, &part, &ranges, body)?;
+        // The owner may have excluded the conversation during the save, or
+        // ended a release.
+        if self.kept(&directory, &part)? && self.ranges().as_ref() != Some(&ranges) {
+            remove(&part, PROJECT_FILE, PROJECT_LOCK)?;
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    }
+
+    fn replace(
+        &self,
+        instance: &File,
+        part: &File,
+        withheld: &[(u64, u64)],
+        body: Value,
+    ) -> Result<(), HostError> {
+        if !body.is_object() {
+            return Err(HostError::Revoked);
+        }
+        let lock = locked(part, PROJECT_LOCK, LOCK_TRIES)?;
+        // Derived data, so a damaged older file is replaced.
+        let previous = self.read(instance, part).ok().flatten();
+        let revision = previous.map_or(0, |stored| stored.revision);
+        let stored = ProjectSummary {
+            version: PROJECT_VERSION,
+            revision: revision.checked_add(1).ok_or(HostError::Revoked)?,
+            session: self.session.clone(),
+            withheld: withheld.to_vec(),
+            body,
+        };
+        let clear = Zeroizing::new(serde_json::to_vec(&stored).map_err(|_| HostError::Revoked)?);
+        if clear.len() > MAX_PLAINTEXT {
+            return Err(HostError::Revoked);
+        }
+        let sealed = custody::seal(instance, THREADS_PURPOSE, &self.scope()?, &clear)?;
+        write_sealed(part, PROJECT_FILE, (PROJECT_LOCK, &lock), &sealed)
+    }
 }
 
 struct Place {
@@ -661,6 +902,140 @@ mod tests {
         erase(&directory)?;
         erase(&directory)?;
         assert!(!present(&directory)?);
+        Ok(())
+    }
+
+    /// A part of the mounted assistant with its conversation. `withheld` is
+    /// what its ledger says, `None` a memory that cannot be verified.
+    fn project_of(
+        place: &Place,
+        store: &Path,
+        digit: char,
+        withheld: &Arc<std::sync::Mutex<Option<Vec<Range<u64>>>>>,
+    ) -> Result<ProjectPlace, Box<dyn std::error::Error>> {
+        let id: String = std::iter::repeat_n(digit, 64).collect();
+        let parts = harw_home::project_parts_dir(store);
+        let root = parts.join(&id);
+        fs::create_dir_all(&root)?;
+        for directory in [&parts, &root] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+        }
+        let withheld = Arc::clone(withheld);
+        Ok(ProjectPlace {
+            home: place.home.clone(),
+            instance: place.instance.clone(),
+            canonical: place.canonical.clone(),
+            session: SessionId::try_from_str(format!("uia-thread-{id}"))?,
+            part: (id, root),
+            withheld: Arc::new(move || withheld.lock().ok()?.clone()),
+        })
+    }
+
+    #[test]
+    fn a_project_summary_stays_in_its_part_and_fits_only_its_selection() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let (place, store) = mounted(home.path())?;
+        let withheld = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        let set = |ranges: Option<Vec<Range<u64>>>| {
+            *withheld
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ranges;
+        };
+        let hidden = || Some(std::iter::once(0..4).collect::<Vec<Range<u64>>>());
+        let one = project_of(&place, &store, 'a', &withheld)?;
+        let two = project_of(&place, &store, 'b', &withheld)?;
+        let body = |text: &str| json!({ "items": [format!("private text {text}")] });
+        thread_of(&place, 'c')?.save(body("thread"))?;
+        let threads = fs::read(store.join(THREADS_FILE))?;
+
+        one.save(body("one"))?;
+        two.save(body("two"))?;
+        assert_eq!(one.load()?, Some(body("one")));
+        assert_eq!(two.load()?, Some(body("two")));
+        let file = one.part.1.join(PROJECT_FILE);
+        let sealed = fs::read(&file)?;
+        assert!(!String::from_utf8_lossy(&sealed).contains("private text"));
+        assert_eq!(fs::read(store.join(THREADS_FILE))?, threads);
+        assert!(!store.join(FILE).exists());
+
+        // The file of another part is not accepted.
+        private(&two.part.1.join(PROJECT_FILE), &sealed)?;
+        assert_eq!(two.load()?, None);
+        assert!(!two.part.1.join(PROJECT_FILE).exists());
+
+        // Without a verified memory nothing is used, and nothing is lost.
+        set(None);
+        assert!(one.load().is_err() && one.save(body("one")).is_err());
+        assert!(file.exists());
+        // It may cover what is withheld now.
+        set(hidden());
+        assert_eq!(one.load()?, None);
+        assert!(!file.exists());
+        one.save(body("shorter"))?;
+        assert_eq!(one.load()?, Some(body("shorter")));
+
+        private(&file, b"damaged")?;
+        assert_eq!(one.load()?, None);
+        assert!(!file.exists());
+        assert_eq!(fs::read(store.join(THREADS_FILE))?, threads);
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_during_the_save_leaves_no_project_summary() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let (place, store) = mounted(home.path())?;
+        let withheld = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        let mut project = project_of(&place, &store, 'a', &withheld)?;
+        let calls = std::sync::atomic::AtomicU64::new(0);
+        project.withheld = Arc::new(move || {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(std::iter::once(0..call).collect())
+        });
+        assert!(project.save(json!({ "items": [] })).is_err());
+        assert!(!project.part.1.join(PROJECT_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_removal_and_an_exclusion_cover_the_projects() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let (place, store) = mounted(home.path())?;
+        let withheld = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        let project = project_of(&place, &store, 'a', &withheld)?;
+        let other = project_of(&place, &store, 'b', &withheld)?;
+        let directory = place.directory()?;
+        let body = json!({ "items": ["a private summary"] });
+        let (file, second) = (
+            project.part.1.join(PROJECT_FILE),
+            other.part.1.join(PROJECT_FILE),
+        );
+        // Not the name of a part, so it is left alone.
+        fs::create_dir(harw_home::project_parts_dir(&store).join("notes"))?;
+        assert!(!present(&directory)?);
+        project.save(body.clone())?;
+        other.save(body.clone())?;
+        assert!(present(&directory)?);
+        let lock = fs::File::open(project.part.1.join(PROJECT_LOCK))?;
+        lock.lock()?;
+        assert!(matches!(erase(&directory), Err(HostError::Busy(_))));
+        assert!(file.exists() && !second.exists());
+        drop(lock);
+        erase(&directory)?;
+        assert!(!present(&directory)?);
+
+        let switch = store.join(".personal-conversation-memory.json");
+        for excluded in [&project.session, &project.canonical] {
+            project.save(body.clone())?;
+            assert!(file.exists());
+            let excluded = json!({ "version": 1, "excluded": [excluded.as_str()] });
+            private(&switch, &serde_json::to_vec(&excluded)?)?;
+            assert_eq!(project.load()?, None);
+            assert!(!file.exists());
+            project.save(body.clone())?;
+            assert!(!file.exists());
+            fs::remove_file(&switch)?;
+        }
         Ok(())
     }
 }

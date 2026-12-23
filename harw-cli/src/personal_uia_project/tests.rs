@@ -1,6 +1,8 @@
 //! Tests for the project conversations, and the fixture with two hosted
 //! assistants of one owner that the project management tests share.
 
+mod memory;
+
 use std::{fs, os::unix::fs::PermissionsExt as _};
 
 use harw_home::project_registry::{
@@ -203,7 +205,7 @@ impl Hosted {
 }
 
 /// The local owner: a member without an enrolled device.
-fn member(record: &PersonalUiaRecord) -> VerifiedUserMembership {
+pub(crate) fn member(record: &PersonalUiaRecord) -> VerifiedUserMembership {
     let scope = &record.instance.scope;
     VerifiedUserMembership {
         user_id: scope.user_id.clone(),
@@ -256,17 +258,31 @@ fn refused<T>(outcome: Result<ProjectOutcome<T>, HostError>) -> Option<ProjectRe
     }
 }
 
+/// Lets the host share its projects with the tenant of [`Hosted`].
+pub(crate) fn share(home: &Path) -> TestResult {
+    let config = home.join("config.toml");
+    let existing = fs::read_to_string(&config).map_err(ctx("read config"))?;
+    fs::write(
+        &config,
+        format!(
+            "{existing}\n[session_listener]\nnode_id = \"host\"\n\
+             share_profile_sessions = \"continue\"\nshare_tenant = \"tenant\"\n"
+        ),
+    )
+    .map_err(ctx("share projects"))
+}
+
 /// A home with the isolated project "Garden" and both assistants.
-struct Case {
-    world: World,
-    hosted: Hosted,
+pub(crate) struct Case {
+    pub(crate) world: World,
+    pub(crate) hosted: Hosted,
     assistants: HostedAssistants,
-    catalog: PersonalUiaCatalog,
+    pub(crate) catalog: PersonalUiaCatalog,
     folder: PathBuf,
 }
 
 impl Case {
-    fn new() -> TestResult<Self> {
+    pub(crate) fn new() -> TestResult<Self> {
         Self::with_devices(&[("phone", Some(OWNER))])
     }
 
@@ -299,7 +315,7 @@ impl Case {
         some_or(records.into_iter().next(), "project")
     }
 
-    fn project_id(&self) -> TestResult<ProjectId> {
+    pub(crate) fn project_id(&self) -> TestResult<ProjectId> {
         some_or(wire_project(&self.project()?.id), "project id")
     }
 
@@ -389,6 +405,35 @@ fn the_principal_is_fixed_and_covers_the_complete_key() -> TestResult {
     }
     others[0].scope.issuer_key_fingerprint = [0; 32];
     assert!(assistant_principal(&others[0]).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_a_readable_setting_shares_projects() -> TestResult {
+    let case = Case::new()?;
+    let (home, remote) = (&case.world.home, &case.hosted.remote);
+    let first = &case.hosted.first;
+    // The listener has no node ID yet, so nothing is known about its sharing.
+    assert!(SharedProjects::current(home, remote).is_err());
+    share(home)?;
+    let shared = SharedProjects::current(home, remote).map_err(ctx("shared projects"))?;
+    let shared = some_or(shared, "shared projects")?;
+    let member = member(first);
+    let listed = shared.visit(first, &member).list().map_err(ctx("list"))?;
+    assert_eq!(listed.len(), 1);
+    // The state of another profile is never answered for.
+    assert!(SharedProjects::current(home, &home.join("other")).is_err());
+
+    let config = home.join("config.toml");
+    let text = fs::read_to_string(&config).map_err(ctx("read config"))?;
+    fs::write(&config, text.replace("\"continue\"", "\"read\"")).map_err(ctx("read only"))?;
+    let shared = SharedProjects::current(home, remote).map_err(ctx("read only sharing"))?;
+    assert!(shared.is_none());
+    fs::write(&config, "[session_listener").map_err(ctx("damage config"))?;
+    assert!(matches!(
+        SharedProjects::current(home, remote),
+        Err(HostError::Storage(_))
+    ));
     Ok(())
 }
 

@@ -4,11 +4,14 @@
 //! owner, instance, share roots, registry and part are read again on each call.
 //! What does not fit is refused and never replaced by another conversation.
 
-#![allow(dead_code)] // PC-C mounts the conversations.
-
+mod facts;
 mod instances;
+mod ledger;
+mod sources;
 #[cfg(test)]
 pub(crate) mod tests;
+mod tools;
+mod turn;
 
 use std::{
     path::{Path, PathBuf},
@@ -25,7 +28,7 @@ use harw_protocol::{
 };
 use harw_session_host::{
     HostError,
-    index::DENIED_PROJECT_MEMORY,
+    index::{DENIED_PROJECT_MEMORY, ShareMode},
     membership::VerifiedUserMembership,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord, ThreadKey},
 };
@@ -33,13 +36,17 @@ use harw_session_store::{TranscriptStore, session_part};
 use harw_types::{ContentDigest, SessionId, ThreadId};
 
 pub(crate) use instances::HostedAssistants;
+pub(crate) use tools::ProjectTools;
+pub(crate) use turn::ProjectTurn;
 
+use self::{ledger::LedgerFile, turn::Counted};
 use crate::{
     personal_uia_provision::{open_private, private_child},
     profile_index::{
         HOSTED_TRANSCRIPTS, ProjectScope, canonical_share_roots, wire_label, wire_project,
         within_roots,
     },
+    session_serve_remote::remote_state_dir_for_profile,
 };
 
 const PRINCIPAL_DOMAIN: &[u8] = b"harw.personal-uia.project-principal/v1\0";
@@ -66,6 +73,55 @@ pub(crate) fn assistant_principal(key: &AssistantInstanceKey) -> Result<UiaPrinc
         bytes.extend(field);
     }
     UiaPrincipal::hosted(ContentDigest::of(&bytes).to_string()).map_err(|_| invalid())
+}
+
+/// What the host shares now, and which assistants it has. Read again on each
+/// call, so a changed setting needs no restart.
+pub(crate) struct SharedProjects {
+    assistants: HostedAssistants,
+    roots: Vec<PathBuf>,
+}
+
+impl SharedProjects {
+    /// `None` while the sharing of the host is not `continue`: then there is no
+    /// project.
+    ///
+    /// # Errors
+    /// `Storage` if the configuration cannot be read. That is never a missing
+    /// restriction.
+    pub(crate) fn current(home: &Path, remote_dir: &Path) -> Result<Option<Self>, HostError> {
+        let unreadable = || HostError::Storage("sharing configuration unreadable".into());
+        let profile = harw_home::active_profile_name(home);
+        if remote_state_dir_for_profile(home, &profile).map_err(|_| unreadable())? != remote_dir {
+            return Err(unreadable());
+        }
+        let profile_dir = harw_home::profile_dir(home, &profile).map_err(|_| unreadable())?;
+        let config = harw_config::discover_config(&[home.to_path_buf(), profile_dir])
+            .map_err(|_| unreadable())?;
+        let share = crate::session_listener::plan(&config.harness.session_listener)
+            .map_err(|_| unreadable())?
+            .share;
+        Ok(match (share.mode, share.tenant) {
+            (ShareMode::Continue, Some(tenant)) => Some(Self {
+                assistants: HostedAssistants::new(home, remote_dir.to_path_buf(), tenant),
+                roots: share.roots,
+            }),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn visit<'a>(
+        &'a self,
+        record: &'a PersonalUiaRecord,
+        member: &'a VerifiedUserMembership,
+    ) -> ProjectVisit<'a> {
+        ProjectVisit {
+            assistants: &self.assistants,
+            share_roots: &self.roots,
+            record,
+            member,
+        }
+    }
 }
 
 /// What the caller wants to do with a conversation.
@@ -295,6 +351,13 @@ impl ProjectVisit<'_> {
         if reserved != session {
             return Err(not_opened());
         }
+        // Without this the first turn would take the conversation for an old
+        // one. Only a conversation without a message gets it here.
+        LedgerFile::of(&context, &session)
+            .and_then(|ledger| {
+                ledger.create_empty(|| Ok(Counted::of(&transcripts, &session)?.items == 0))
+            })
+            .map_err(|_| not_opened())?;
         Ok(ProjectOutcome::Ready(ProjectConversation {
             project_id: entry.project_id,
             part_id: entry.part_id,

@@ -5,6 +5,7 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl};
+use harw_home::ResolvedHomeContext;
 use harw_local_host::personal_uia::{
     PersonalForegroundDisclosure, PersonalForegroundMessage, PersonalForegroundRecall,
 };
@@ -301,6 +302,15 @@ pub(crate) fn for_standing(
 pub(crate) struct AutomaticRecall {
     request: Request,
     message: String,
+    /// Set only in the conversation of a project with its own memory.
+    project: Option<ProjectReads>,
+}
+
+/// What such a project may read here, and how much of it in this turn.
+struct ProjectReads {
+    context: Arc<ResolvedHomeContext>,
+    hits: usize,
+    bytes: usize,
 }
 
 /// Bind an ordinary message to the search of the host. `None` leaves the turn
@@ -327,10 +337,28 @@ pub(crate) fn for_automatic(
     Some(AutomaticRecall {
         request,
         message: text,
+        project: None,
     })
 }
 
 impl AutomaticRecall {
+    /// Only what a project with its own memory may read of the assistant's
+    /// memory. `hits` and `bytes` are what this turn may still take from outside
+    /// the project. Rights, pin and expiry stay as they are.
+    pub(crate) fn within_project(
+        mut self,
+        context: Arc<ResolvedHomeContext>,
+        hits: usize,
+        bytes: usize,
+    ) -> Self {
+        self.project = Some(ProjectReads {
+            context,
+            hits,
+            bytes,
+        });
+        self
+    }
+
     /// Matching records with the checks that hold them until the reply is
     /// stored. Until then every failure means an ordinary turn. Afterwards a
     /// changed right, source, pin or processor refuses it. Blocking.
@@ -338,7 +366,20 @@ impl AutomaticRecall {
         self,
         processor: Arc<ProcessorRoutePolicy>,
     ) -> Option<PersonalDataSection> {
-        let Self { request, message } = self;
+        let Self {
+            request,
+            message,
+            project,
+        } = self;
+        if project
+            .as_ref()
+            .is_some_and(|reads| reads.hits == 0 || reads.bytes == 0)
+        {
+            return None;
+        }
+        let room = project
+            .as_ref()
+            .map_or(RECORD_BYTES, |reads| reads.bytes.min(RECORD_BYTES));
         let selected = request
             .with_current_sender(|| {
                 if !processor.matches(&request) {
@@ -350,7 +391,8 @@ impl AutomaticRecall {
                     &request.admission,
                     &request.route,
                     &message,
-                    RECORD_BYTES,
+                    room,
+                    project.as_ref().map(|reads| (&reads.context, reads.hits)),
                 ))
             })
             .ok()??;
@@ -365,7 +407,7 @@ impl AutomaticRecall {
             &PersonalFactNamespace::from_instance(&instance.key).space,
             instance.coordinator.node.as_str(),
             &found.evidence,
-            RECORD_BYTES,
+            room,
             found.partial,
         )?;
         Some(PersonalDataSection {

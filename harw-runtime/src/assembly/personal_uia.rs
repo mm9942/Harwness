@@ -212,6 +212,12 @@ pub struct PersonalUiaComposer {
     next_context: Option<PersonalTurnContext>,
     /// Consumed like the name, so no file reaches a later turn.
     next_files: Option<Arc<dyn PersonalFileAuthority>>,
+    /// Consumed like the name. Behind a lock, because the caller has only a
+    /// shared borrow while it prepares a turn.
+    next_withheld: std::sync::Mutex<Option<Vec<std::ops::Range<u64>>>>,
+    /// The conversation belongs to a project with its own memory. Such a turn
+    /// never runs without a decision about its history.
+    project: bool,
     image_input: Option<bool>,
     view: PersonalView,
     meter: std::sync::Mutex<PersonalTurnMeter>,
@@ -269,6 +275,37 @@ impl PersonalCheckpoint {
         (covered_digest(covered)? == self.digest).then(|| {
             ConversationHistory::from_items(self.items.iter().chain(later).cloned().collect())
         })
+    }
+}
+
+/// Transcript items that the model does not see in one turn, by position.
+struct Withheld(Vec<std::ops::Range<usize>>);
+
+impl Withheld {
+    /// Nothing at or after `len` is ever hidden, so the new message stays.
+    fn of(ranges: Vec<std::ops::Range<u64>>, len: usize) -> Self {
+        let within = |position: u64| usize::try_from(position).map_or(len, |p| p.min(len));
+        Self(
+            ranges
+                .into_iter()
+                .map(|range| within(range.start)..within(range.end))
+                .filter(|range| !range.is_empty())
+                .collect(),
+        )
+    }
+
+    fn apply(&self, full: ConversationHistory) -> ConversationHistory {
+        if self.0.is_empty() {
+            return full;
+        }
+        let kept = full
+            .items()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.0.iter().any(|range| range.contains(index)))
+            .map(|(_, item)| item.clone())
+            .collect();
+        ConversationHistory::from_items(kept)
     }
 }
 
@@ -451,6 +488,8 @@ impl RuntimeAssembly {
             next_tools: None,
             next_context: None,
             next_files: None,
+            next_withheld: std::sync::Mutex::default(),
+            project: false,
             image_input,
             view: PersonalView {
                 policy,
@@ -583,6 +622,32 @@ impl PersonalUiaComposer {
     /// holds them. Every call replaces the previous value, also with `None`.
     pub fn files_next_turn(&mut self, files: Option<Arc<dyn PersonalFileAuthority>>) {
         self.next_files = files;
+    }
+
+    /// Mark the conversation of a project with its own memory. This cannot be
+    /// undone. Every turn then needs [`Self::withhold_next_turn`], also with an
+    /// empty list, and is refused without it.
+    #[must_use]
+    pub fn for_project(mut self) -> Self {
+        self.project = true;
+        self
+    }
+
+    /// Hide transcript items from the model in the next composed turn only.
+    ///
+    /// Positions count the items of the complete transcript from 0, the end is
+    /// exclusive. They are not the sequence number of the transcript head, which
+    /// also counts receipts. An end past the transcript means up to its present
+    /// end, so the new message is never hidden. A range that ends before its
+    /// start refuses the turn.
+    ///
+    /// The stored transcript and the check for a repeated message ID stay
+    /// complete. Every call replaces the previous value.
+    pub fn withhold_next_turn(&self, ranges: Vec<std::ops::Range<u64>>) {
+        *self
+            .next_withheld
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ranges);
     }
 
     /// Whether the selected model takes images. `None` is unknown, and only
@@ -833,12 +898,25 @@ impl PersonalUiaComposer {
         let live = self.next_reply.take();
         let context = self.next_context.take();
         let files = self.next_files.take();
+        let withheld = self
+            .next_withheld
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         // A restricted turn never gets tools, whoever offered them.
         let tools = self.next_tools.take().filter(|_| {
             context
                 .as_ref()
                 .is_none_or(|context| context.restriction().is_none())
         });
+        let unusable = withheld.as_ref().map_or(self.project, |ranges| {
+            ranges.iter().any(|range| range.start > range.end)
+        });
+        if unusable {
+            return Err(CoreError::TurnRejected(
+                "personal turn has no usable history selection".to_owned(),
+            ));
+        }
         if expected_head.live != 0 || message.text.trim().is_empty() {
             return Err(CoreError::TurnRejected(
                 "personal compose requires a foreground message and durable transcript head"
@@ -939,6 +1017,12 @@ impl PersonalUiaComposer {
                 "personal message ID already exists in this transcript".to_owned(),
             ));
         }
+        // From here on the turn knows only the visible items, summaries too.
+        let withheld = withheld.map(|ranges| Withheld::of(ranges, full.items().len()));
+        let full = match &withheld {
+            Some(withheld) => withheld.apply(full),
+            None => full,
+        };
         if let Some(reason) = self
             .view
             .prepare(&mut self.session, &model, &full, &message.text, &cancel)
@@ -955,6 +1039,7 @@ impl PersonalUiaComposer {
             lease: lease.as_ref(),
             disclosure_commit_gate,
             tools,
+            withheld: withheld.as_ref(),
             view: self.view.checkpoint.as_ref(),
         };
         run_turn(
@@ -1189,6 +1274,8 @@ struct AdmittedState<'a> {
     disclosure_commit_gate: Option<DisclosureCommit>,
     /// Asked for its guard when the reply is stored, after all calls.
     tools: Option<Arc<dyn PersonalToolAuthority>>,
+    /// Hidden from the model, applied before `view`.
+    withheld: Option<&'a Withheld>,
     /// Replaces the covered start of the loaded history, never the stored one.
     view: Option<&'a PersonalCheckpoint>,
 }
@@ -1234,6 +1321,10 @@ impl StateStore for AdmittedState<'_> {
         Box::pin(async move {
             self.check_session(sid)?;
             let full = self.lease.load_history().await?;
+            let full = match self.withheld {
+                Some(withheld) => withheld.apply(full),
+                None => full,
+            };
             match self.view {
                 Some(view) => view
                     .view(full.items())
@@ -1911,6 +2002,7 @@ mod tests {
             lease: &fixture.transcript,
             disclosure_commit_gate: Some((gate, expires_at)),
             tools: Some(used.clone()),
+            withheld: None,
             view: None,
         };
         let mut history = ConversationHistory::new();
@@ -2529,6 +2621,7 @@ mod tests {
             lease: &fixture.transcript,
             disclosure_commit_gate: None,
             tools: None,
+            withheld: None,
             view: fixture.composer.view.checkpoint.as_ref(),
         };
         let before = fixture.transcript.stored()?;
@@ -2805,6 +2898,197 @@ mod tests {
         let view = checkpoint.view(&full).ok_or("missing view")?;
         assert_eq!(view.items().len(), 1 + full.len() - 6);
         assert!(PersonalCheckpoint::of(full[..4].to_vec(), &full, 4).is_none());
+        Ok(())
+    }
+
+    /// The selection of one range, also of an open or a reversed one.
+    fn hidden(start: u64, end: u64) -> Vec<std::ops::Range<u64>> {
+        std::iter::once(start..end).collect()
+    }
+
+    fn refused_with(outcome: &CoreResult<TurnOutcome>, expected: &str) -> bool {
+        matches!(outcome, Err(CoreError::TurnRejected(text)) if text == expected)
+    }
+
+    const NO_SELECTION: &str = "personal turn has no usable history selection";
+
+    #[tokio::test]
+    async fn withheld_items_leave_only_the_next_request() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        fixture.transcript = Transcript::with_turns(20);
+        let before = fixture.transcript.stored()?;
+        // Each turn has two items.
+        fixture.composer.withhold_next_turn(hidden(4, 8));
+        assert!(matches!(
+            fixture.send("First new message").await?,
+            TurnOutcome::Completed
+        ));
+        let stored = fixture.transcript.stored()?;
+        assert_eq!(stored.len(), before.len() + 2);
+        assert_eq!(stored[..before.len()], before[..]);
+
+        fixture.send("Second new message").await?;
+        assert_eq!(fixture.model.compactions(), [false, false]);
+        let calls = lock(&fixture.model.calls);
+        for text in ["Question number 2 ", "Answer number 3 "] {
+            assert!(!calls[0].history.contains(text), "{text}");
+            assert!(calls[1].history.contains(text), "{text}");
+        }
+        for text in ["Answer number 1 ", "Question number 4 ", "First new"] {
+            assert!(calls[0].history.contains(text), "{text}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_open_range_never_hides_the_new_message() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        fixture.transcript = Transcript::with_turns(20);
+        let before = fixture.transcript.stored()?.len();
+        fixture.composer.withhold_next_turn(hidden(6, u64::MAX));
+        assert!(matches!(
+            fixture.send("First new message").await?,
+            TurnOutcome::Completed
+        ));
+        assert_eq!(fixture.transcript.stored()?.len(), before + 2);
+        let calls = lock(&fixture.model.calls);
+        assert!(calls[0].history.contains("Answer number 2 "));
+        assert!((3..20).all(|n| !calls[0].history.contains(&format!(" number {n} "))));
+        assert!(calls[0].history.contains("First new message"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_project_turn_without_a_selection_is_refused() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        fixture.transcript = Transcript::with_turns(20);
+        fixture.composer = fixture.composer.for_project();
+        for sent in [0, 1] {
+            let before = fixture.transcript.stored()?;
+            let refused = fixture.send("Undecided message").await;
+            assert!(refused_with(&refused, NO_SELECTION));
+            assert_eq!(fixture.model.compactions().len(), sent);
+            assert_eq!(fixture.transcript.stored()?, before);
+            if sent == 0 {
+                fixture.composer.withhold_next_turn(Vec::new());
+                assert!(matches!(
+                    fixture.send("First new message").await?,
+                    TurnOutcome::Completed
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reversed_range_is_refused_once() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        fixture.transcript = Transcript::with_turns(20);
+        let before = fixture.transcript.stored()?;
+        fixture.composer.withhold_next_turn(hidden(8, 4));
+        let refused = fixture.send("First new message").await;
+        assert!(refused_with(&refused, NO_SELECTION));
+        assert!(fixture.model.compactions().is_empty());
+        assert_eq!(fixture.transcript.stored()?, before);
+        assert!(matches!(
+            fixture.send("First new message").await?,
+            TurnOutcome::Completed
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_id_from_the_withheld_part_is_refused() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        fixture.transcript = Transcript::with_turns(20);
+        let before = fixture.transcript.stored()?;
+        let known = lock(&fixture.transcript.rows)[10].id().clone();
+        fixture.composer.withhold_next_turn(hidden(10, 12));
+        let refused = fixture.send_as(known, "Again", CancelToken::new()).await;
+        assert!(refused_with(
+            &refused,
+            "personal message ID already exists in this transcript"
+        ));
+        assert!(fixture.model.compactions().is_empty());
+        assert_eq!(fixture.transcript.stored()?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_summary_with_withheld_items_is_not_used() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        let kept = Kept::default();
+        kept.mount(&fixture.composer);
+        fixture.send("First new message").await?;
+        assert_eq!(fixture.model.compactions(), [true, false]);
+        let old = kept.stored()?;
+        let transcript = fixture.transcript.clone();
+        let rows = Arc::new(Mutex::new(lock(&transcript.rows).clone()));
+
+        fixture.composer.withhold_next_turn(hidden(0, 4));
+        fixture.send("Second new message").await?;
+        assert_eq!(fixture.model.compactions(), [true, false, true, false]);
+        assert!(kept.stored()? != old);
+        // The new summary fits the same selection.
+        fixture.composer.withhold_next_turn(hidden(0, 4));
+        fixture.send("Third new message").await?;
+        assert_eq!(
+            fixture.model.compactions(),
+            [true, false, true, false, false]
+        );
+        {
+            let calls = lock(&fixture.model.calls);
+            assert!(calls[0].history.contains("Question number 0 "));
+            assert!(!calls[2].history.contains(SUMMARY));
+            assert!(calls[2].history.contains("Question number 2 "));
+            assert!(calls[4].history.contains(SUMMARY));
+            for call in &calls[2..] {
+                for text in ["Question number 0 ", "Question number 1 "] {
+                    assert!(!call.history.contains(text), "{text}");
+                }
+            }
+        }
+
+        // The next process does not use the kept one either.
+        let mut after = Fixture::new(OnSummary::Answer)?;
+        after.transcript = Transcript { rows, ..transcript };
+        let kept = Kept::holding(old);
+        kept.mount(&after.composer);
+        after.composer.withhold_next_turn(hidden(0, 4));
+        after.send("Second new message").await?;
+        assert_eq!(kept.loads.load(Ordering::SeqCst), 1);
+        assert_eq!(after.model.compactions(), [true, false]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_empty_selection_changes_no_request() -> Result {
+        let rows = lock(&Transcript::with_turns(20).rows).clone();
+        let id = ItemId::new();
+        let mut requests = Vec::new();
+        for project in [false, true] {
+            let mut fixture = Fixture::new(OnSummary::Answer)?;
+            fixture.transcript = Transcript {
+                rows: Arc::new(Mutex::new(rows.clone())),
+                live: Arc::new(AtomicBool::new(true)),
+            };
+            if project {
+                fixture.composer = fixture.composer.for_project();
+                fixture.composer.withhold_next_turn(Vec::new());
+            }
+            fixture
+                .send_as(id.clone(), "First new message", CancelToken::new())
+                .await?;
+            let calls = lock(&fixture.model.calls);
+            requests.push(
+                calls
+                    .iter()
+                    .map(|call| call.history.clone())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(requests[0].len(), 1);
+        assert_eq!(requests[0], requests[1]);
         Ok(())
     }
 }
