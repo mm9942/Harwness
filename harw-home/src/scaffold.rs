@@ -210,16 +210,16 @@ fn harden_dir(_path: &Path) -> HomeResult<()> {
 
 /// Legt ein Verzeichnis (rekursiv) an; No-op, wenn es bereits existiert.
 ///
-/// Neue Verzeichnisse bekommen höchstens `0755`: `write_atomic` lehnt ein für
-/// alle beschreibbares Verzeichnis ab, und mit `umask 0` entstünde sonst genau
-/// so eines. Vorhandene Verzeichnisse bleiben unverändert.
+/// Neue Verzeichnisse bekommen höchstens `0750`: das Home ist privat, und
+/// `write_atomic` lehnt ein für alle beschreibbares Verzeichnis ab, wie es mit
+/// `umask 0` sonst entstünde. Vorhandene Verzeichnisse bleiben unverändert.
 pub(crate) fn create_dir(path: &Path) -> HomeResult<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o755);
+        builder.mode(0o750);
     }
     builder
         .create(path)
