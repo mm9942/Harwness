@@ -50,6 +50,13 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         FollowUpStore(File(context.noBackupFilesDir, "follow-ups-v1"), ::followUpKey, ::syncDirectory)
     }
 
+    /** Opt-in copies of the newest assistant messages. A change of profile erases only these. */
+    val personalUiaCopies by lazy {
+        FollowUpStore(
+            File(context.noBackupFilesDir, "personal-uia-copies-v1"), ::followUpKey, ::syncDirectory, MaxPersonalUiaCopyBytes,
+        )
+    }
+
     fun loadOrGenerateIdentity(generate: () -> ByteArray): ByteArray {
         val keyStore = KeyStore.getInstance(KeyStoreName).apply { load(null) }
         val existing = keyStore.getKey(KeyAlias, null) as? SecretKey
@@ -97,6 +104,8 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     fun saveSessionProfiles(expected: SessionProfileCatalog, next: SessionProfileCatalog) {
         check(readSessionProfiles() == expected) { "The selected session profile changed. Review it again." }
         if (expected.active != next.active) clearDodWake()
+        // An offline copy never outlives the selection of its profile.
+        if (expected.active != next.active) expected.activeId?.let(personalUiaCopies::eraseProfile)
         if (expected.rows.any { it !in next.rows }) {
             // Erase before committing removal. A disposable notice cache must
             // never keep a forgotten profile alive if the key becomes unusable.
@@ -108,6 +117,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             // Unsent messages must not outlive their profile. A changed document keeps its row id.
             val kept = next.rows.map { it.id }.toSet()
             expected.rows.map { it.id }.filterNot { it in kept }.forEach(followUps::eraseProfile)
+            expected.rows.filterNot { it in next.rows }.map { it.id }.forEach(personalUiaCopies::eraseProfile)
             // Dismissed warnings name their profile, so they leave with it as well.
             synchronized(DodCheckpointStorageLock) {
                 try {
@@ -478,6 +488,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             runCatching { filePins.deleteChecked() }.exceptionOrNull(),
             runCatching { gatewaySiwcFile.deleteChecked() }.exceptionOrNull(),
             runCatching { followUps.eraseAll() }.exceptionOrNull(),
+            runCatching { personalUiaCopies.eraseAll() }.exceptionOrNull(),
             runCatching { AndroidPlatformKeystore(context).delete(FollowUpKeySlot) }.exceptionOrNull(),
             runCatching { AndroidPlatformKeystore(context).delete(CloudTransferKeySlot) }.exceptionOrNull(),
             runCatching { CloudDraftStore.eraseAll(context) }.exceptionOrNull(),

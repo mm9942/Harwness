@@ -42,6 +42,7 @@ use zeroize::Zeroizing;
 use super::{PinnedSource, discovery, in_process::personal as own};
 use crate::{cli::GlobalArgs, output::Printer, personal_uia_local_access as local_access};
 use info::LifecycleScope;
+pub(crate) use slots::transcript_vault;
 use store::Store;
 pub(crate) use store::{VerifiedDefinition, VerifiedSelection, verified_selections};
 
@@ -136,6 +137,8 @@ enum Operation {
     Work(slots::WorkArguments),
     /// Zeigt Vorschläge aus dem Hauptgespräch und entscheidet nach Vorschau darüber.
     Proposals(slots::ProposalsArguments),
+    /// Zeigt die Offline-Kopie des Gesprächs, schaltet sie ein oder löscht sie.
+    OfflineCopy(slots::TranscriptArguments),
     /// Zeigt andere Chats, gibt ihnen nach Vorschau eine Anweisung oder stoppt sie.
     Sessions(slots::SessionsArguments),
     /// Lädt eine Seite. --before lädt ältere sichtbare Einträge vor dieser ID.
@@ -289,7 +292,11 @@ pub(crate) fn run(global: &GlobalArgs, args: ChatArgs) -> Result<(), String> {
         if matches!(operation, Operation::History { follow: true, .. }) {
             return chat.follow_history(&printer).await;
         }
-        let mut report = chat.cli(operation).await?;
+        let asked = slots::asked_once(&operation);
+        let mut report = match chat.cli(operation).await {
+            Ok(report) => report,
+            Err(error) => chat.offline_report(asked, error)?,
+        };
         report.view.rows.append(&mut report.cli_notes);
         chat.verify().await?;
         if report.view.expired() {
@@ -627,6 +634,7 @@ struct Chat {
     policy: slots::PolicyState,
     work_control: slots::WorkControlState,
     proposals: slots::ProposalsState,
+    copy: slots::TranscriptState,
     sessions: slots::SessionsState,
     memory_profile: slots::MemoryProfileState,
     attachments: slots::AttachmentsState,
@@ -689,6 +697,13 @@ impl Chat {
             return Err(CHANGED.into());
         }
         let store = Store::open(&source.enrollment.profile_dir, binding)?;
+        slots::sweep_elsewhere(
+            home,
+            profile,
+            &source.enrollment.profile_dir,
+            store.binding(),
+        )
+        .await;
         let client = discovery::client(&source).await?;
         Ok(Self {
             home: home.to_owned(),
@@ -713,6 +728,7 @@ impl Chat {
             policy: slots::PolicyState::default(),
             work_control: slots::WorkControlState::default(),
             proposals: slots::ProposalsState::default(),
+            copy: slots::TranscriptState::default(),
             sessions: slots::SessionsState::default(),
             memory_profile: slots::MemoryProfileState::default(),
             attachments: slots::AttachmentsState::default(),
@@ -827,14 +843,15 @@ impl Chat {
     }
 
     async fn directory(&self) -> Result<Vec<Snapshot>, String> {
+        self.copy_request_started();
         self.verify().await?;
         discovery::snapshots(
             async || self.verify().await,
             async |request: harwness_sdk::DiscoveryRequest| {
-                self.client
-                    .discover(&request)
-                    .await
-                    .map_err(|_| UNAVAILABLE.to_owned())
+                self.client.discover(&request).await.map_err(|error| {
+                    self.copy_refused(&error, None);
+                    UNAVAILABLE.to_owned()
+                })
             },
         )
         .await
@@ -843,6 +860,7 @@ impl Chat {
     async fn refresh(&mut self, choice: Option<(&str, &str)>) -> Result<Vec<Snapshot>, String> {
         let rows = self.directory().await?;
         self.store.edit(|state| state.reconcile(&rows))?;
+        self.sweep_copies(&rows)?;
         let initial = self.initial.take();
         let picked =
             if let Some((id, review)) = choice.or_else(|| initial.as_deref().map(|id| (id, ""))) {
@@ -860,6 +878,7 @@ impl Chat {
             };
         let Some(picked) = picked else {
             self.retire();
+            self.settle_copy(&rows)?;
             return Ok(rows);
         };
         self.verify().await?;
@@ -867,7 +886,10 @@ impl Chat {
             .client
             .presentation(&picked.instance)
             .await
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|error| {
+                self.copy_refused(&error, Some(picked));
+                UNAVAILABLE
+            })?;
         self.verify().await?;
         if next.instance != picked.instance
             || next.definition != picked.definition
@@ -879,7 +901,16 @@ impl Chat {
         let mut authority = PersonalUiaSelection::default();
         authority.select(next.clone()).map_err(|_| CHANGED)?;
         let request_start = Instant::now();
-        let permissions = optional(self.client.permissions(&authority).await)?;
+        let reply = self.client.permissions(&authority).await;
+        if let Err(
+            error @ harwness_sdk::SdkError::RemoteCall(
+                harwness_sdk::RemoteCallErrorKind::AuthorityRevoked,
+            ),
+        ) = &reply
+        {
+            self.copy_refused(error, Some(picked));
+        }
+        let permissions = optional(reply)?;
         let valid_until = permissions
             .as_ref()
             .map(|p| projection_deadline(request_start, p.checked_at, p.expires_at))
@@ -921,6 +952,7 @@ impl Chat {
         self.permission_start = permissions.as_ref().map(|_| request_start);
         self.permissions = permissions;
         self.valid_until = valid_until;
+        self.settle_copy(&rows)?;
         Ok(rows)
     }
 
@@ -1151,6 +1183,9 @@ impl Chat {
                 self.domain(Domain::WorkControl(arguments.action()?)).await
             }
             Operation::Proposals(arguments) => self.proposals_cli(arguments).await,
+            Operation::OfflineCopy(arguments) => {
+                self.domain(Domain::Transcript(arguments.action())).await
+            }
             Operation::Sessions(arguments) => {
                 // Without the probe no function is known yet.
                 self.probe_sessions().await?;
@@ -1202,6 +1237,7 @@ impl Chat {
 
     fn forget(&mut self) -> Result<Report, String> {
         self.selected()?;
+        self.erase_copy()?;
         self.store.edit(|state| {
             state.forget();
             Ok(())
@@ -1261,6 +1297,7 @@ impl Chat {
             if self.servers && matches!(command, Command::Servers | Command::Server { .. }) {
                 return Some(command);
             }
+            let asked = slots::asked(&command);
             let result = match command {
                 Command::Submit { text, review } => {
                     let choice = TurnChoice::default();
@@ -1297,10 +1334,13 @@ impl Chat {
                 }
                 command => self.execute(command).await,
             };
-            let mut result = result.map_err(|error| self.issue(&error).to_owned());
-            if result.is_err() {
-                self.retire();
-            }
+            let mut result = match result {
+                Ok(view) => Ok(view),
+                Err(error) => {
+                    self.retire();
+                    self.offline_view(asked, error)
+                }
+            };
             let activity = result
                 .as_mut()
                 .ok()
@@ -1326,6 +1366,7 @@ impl Chat {
             self.retire();
             let rows = self.directory().await?;
             self.store.edit(|state| state.reconcile(&rows))?;
+            self.sweep_copies(&rows)?;
             self.verify().await?;
             return Ok(self.chooser(&rows)?.view);
         }

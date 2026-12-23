@@ -37,6 +37,11 @@ pub(super) use proposals::{Arguments as ProposalsArguments, State as ProposalsSt
 pub(super) use result_decision::Arguments as ResultArguments;
 pub(super) use sessions::{Arguments as SessionsArguments, State as SessionsState};
 pub(super) use topics::{Arguments as TopicsArguments, State as TopicsState};
+pub(crate) use transcript::vault as transcript_vault;
+pub(super) use transcript::{
+    Arguments as TranscriptArguments, State as TranscriptState, asked, asked_once, copied,
+    sweep_elsewhere,
+};
 pub(super) use watches::{Arguments as WatchesArguments, State as WatchesState};
 pub(super) use work_control::{Arguments as WorkArguments, State as WorkControlState};
 

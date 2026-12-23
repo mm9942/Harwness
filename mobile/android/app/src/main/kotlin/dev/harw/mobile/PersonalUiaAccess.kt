@@ -182,6 +182,15 @@ internal class PersonalUiaAccess(
         return null
     }
 
+    /**
+     * What to do with the saved copy of this conversation. Null means that this visit cannot tell.
+     * A definite refusal is not checked against the selection again, so it is never lost.
+     */
+    suspend fun updateTranscript(
+        previous: ByteArray?, thread: String?, name: String?,
+    ): uniffi.harw_mobile_ffi.MobilePersonalUiaTranscriptStep? =
+        if (current()) visit.updateTranscript(previous, thread, name) else null
+
     val proposalsState = PersonalUiaProposalsState()
 
     suspend fun proposals(entry: PersonalUiaEntry): uniffi.harw_mobile_ffi.MobileProposalsPage? {

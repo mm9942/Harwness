@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_transcript_title">Read without a connection</string>
+    <string name="uia_transcript_explain">Keeps the newest messages encrypted on this phone. They can be read for at most 7 days.</string>
+    <string name="uia_transcript_failed">The setting could not be saved.</string>
+    <string name="uia_transcript_stale">Saved copy, not current</string>
+    <string name="uia_transcript_confirmed">Last confirmed: %1$s</string>
+    <string name="uia_transcript_note">There is no connection to the assistant. You can only read here. Files and tool details are not saved.</string>
+    <string name="uia_transcript_delete">Switch off and delete the copy</string>
+</resources>

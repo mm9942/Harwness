@@ -22,6 +22,7 @@ import { isDomain, SlotHeaders, SlotMessages, SlotSections, slotTabs, type Domai
 import { AttachmentBar, attachmentNotice, RecordedFiles, useAttachments } from "./slots/Attachments";
 import { LiveReply } from "./slots/Live";
 import { useConversationState } from "./slots/Threads";
+import { OfflineCopyView } from "./slots/Transcript";
 import { useAssistant, type Notice, type Run, type State } from "./useAssistant";
 import "./assistant.css";
 
@@ -446,6 +447,7 @@ export function AssistantWorkspace(): JSX.Element {
         <button disabled={!!busy} onClick={() => void run({ action: "receipt", restart: true })}>Offenen Empfang nach Neustart prüfen</button>
       </>}
       {authenticated && !session && <button disabled={!!busy} onClick={() => void run({ action: "resume" })}>Zugriff erneut prüfen</button>}
+      {authenticated && !session && state.offline && <OfflineCopyView copy={state.offline} />}
       {session?.context_only && <ContextPanel context={state.context} busy={!!busy}
         onRead={() => void run({ action: "session_context" })} />}
       {session && diagnostics && <DiagnosticPanel host={session.host} data={diagnostics} busy={!!busy} run={run} />}

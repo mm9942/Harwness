@@ -275,7 +275,8 @@ impl Bridge {
             return Err(Failure::Login);
         }
         if matches!(request.command, Command::Logout {}) {
-            let cleared = session.binding.logout(&self.home).is_ok();
+            let erased = session.erase_offline_copies(&self.home).is_ok();
+            let cleared = session.binding.logout(&self.home).is_ok() && erased;
             *guard = None;
             let _ = access.clear();
             return Ok(json!({"state":if cleared { "signed_out" } else { "cleanup_failed" }}));
@@ -335,6 +336,16 @@ impl Bridge {
         // multiple authenticated visits or stream a conversation.
         // A device has two connections. The live view gives way to a command.
         let _room = self.live.make_room().await;
+        // Only a read may be answered from the saved copy, never a send.
+        let reads = matches!(
+            request.command,
+            Command::History { .. }
+                | Command::HistoryPart { .. }
+                | Command::Refresh {}
+                | Command::Resume {}
+                | Command::Reconnect {}
+                | Command::Domain { .. }
+        );
         let operation: std::pin::Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> =
             Box::pin(session.run(&self.home, access, request.command));
         let result = operation.await;
@@ -355,21 +366,29 @@ impl Bridge {
         match result {
             Ok(data) => Ok(session.envelope(data)),
             Err(Failure::Denied) => {
+                let _ = session.erase_offline_copies(&self.home);
                 let _ = session.binding.logout(&self.home);
                 *guard = None;
                 let _ = access.clear();
                 Err(Failure::Denied)
             }
             Err(err) => {
+                let copy = (reads && matches!(err, Failure::Offline))
+                    .then(|| session.offline_copy(&self.home))
+                    .flatten();
                 if matches!(err, Failure::Changed) {
+                    session.withdraw_offline_copy(&self.home);
                     session.clear();
                 }
                 // Omit all presentation, history and receipt contents on
-                // errors. A live cookie can explicitly retry a read.
-                Ok(
-                    json!({"state":err.state(), "csrf":session.csrf, "selection":session.selected,
-                    "pending":session.chat.pending()}),
-                )
+                // errors. Only the opt-in offline copy is added, marked as
+                // such. A live cookie can explicitly retry a read.
+                let mut reply = json!({"state":err.state(), "csrf":session.csrf,
+                    "selection":session.selected, "pending":session.chat.pending()});
+                if let Some(copy) = copy {
+                    reply["offline_copy"] = copy;
+                }
+                Ok(reply)
             }
         }
     }
@@ -407,6 +426,7 @@ impl Session {
 
     async fn verify(&self, home: &Path) -> Result<()> {
         if discovery::verify(&self.source).await.is_err() {
+            let _ = self.erase_offline_copies(home);
             let _ = self.binding.logout(home);
             return Err(Failure::Expired);
         }
@@ -446,6 +466,7 @@ impl Session {
         if let Some(delivery) = Delivery::selected(home, self).map_err(|_| Failure::Recovery)? {
             self.chat.restore(delivery)?;
         }
+        self.settle_offline_copy(home)?;
         Ok(())
     }
 
@@ -734,9 +755,15 @@ impl Session {
                 self.verify(home).await?;
                 match command {
                     Command::History { before } => {
-                        self.chat
+                        let newest = before.is_none();
+                        let page = self
+                            .chat
                             .history(&self.client, &self.selection, before)
-                            .await
+                            .await?;
+                        if newest {
+                            self.keep_offline_copy(home, &page);
+                        }
+                        Ok(page)
                     }
                     Command::MarkRead { head } => {
                         let latest = self.chat.latest(&head)?;
@@ -865,6 +892,7 @@ impl Session {
             .iter()
             .map(|(choice, view)| json!({"choice":choice, "view":presentation(view)}))
             .collect();
+        self.sweep_offline_copies(home, &rows);
         self.directory = rows;
         Ok(json!({"items":items}))
     }

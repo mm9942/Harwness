@@ -14,6 +14,7 @@ import { readDiagnostics, type Diagnostics } from "@/lib/diagnostics";
 import { readSessionContext, type SessionContext } from "@/lib/sessionContext";
 import { callAssistant } from "@/lib/webClient";
 import { readDelivery, type Delivery } from "./slots/Attachments";
+import { readOfflineCopy, type OfflineCopy } from "./slots/Transcript";
 
 export type Notice = Failure | "idle" | "completed" | "user_committed" | "applied" | "admitted"
   | "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed" | "choice_unsupported"
@@ -24,6 +25,8 @@ const deliveries: readonly Notice[] = ["completed", "user_committed", "stopped",
   "thread_unsupported"];
 export type State = {
   session?: Session;
+  /** The marked copy of the last login read, shown only while the host does not answer. */
+  offline?: OfflineCopy;
   notice?: Notice;
   entries?: Entry[];
   notebook?: Notebook;
@@ -87,6 +90,7 @@ const domainReads: Record<string, readonly string[]> = {
   sessions: ["check", "follow", "history", "list", "notices", "open", "preview", "rights"],
   threads: ["open", "preview", "switch"],
   topics: ["checks", "evidence", "open", "page", "preview", "runs"],
+  transcript: ["open"],
   watches: ["page", "preview"],
   work_list: ["detail", "page"],
 };
@@ -222,7 +226,10 @@ export function useAssistant() {
             update({ ...next, notice: reply.state });
           } else {
             // A fresh read must precede showing previously private data.
-            update({ notice: reply.state });
+            update({
+              notice: reply.state,
+              offline: reply.state === "offline" ? readOfflineCopy(reply.offline_copy) : undefined,
+            });
           }
           return;
         }

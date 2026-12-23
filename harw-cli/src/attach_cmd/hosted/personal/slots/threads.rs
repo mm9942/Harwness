@@ -883,7 +883,12 @@ impl Chat {
                 self.threads.offered = Some(false);
                 Outcome::NotOffered
             }
-            Walked::Unknown => Outcome::Refused(AssistantThreadRefusal::Unknown),
+            Walked::Unknown => {
+                if let Some(thread) = self.thread() {
+                    self.drop_copy(&thread)?;
+                }
+                Outcome::Refused(AssistantThreadRefusal::Unknown)
+            }
             Walked::Page(_) => return Err(CHANGED.into()),
         };
         if notice != Outcome::Moved {
@@ -1056,6 +1061,10 @@ impl Chat {
             parts: vec![1; messages.len()],
             messages,
         });
+        if latest {
+            let newest = super::transcript::copied_thread(&shown.messages, &shown.more);
+            self.keep_copy(&mut report, newest);
+        }
         Ok(report)
     }
 

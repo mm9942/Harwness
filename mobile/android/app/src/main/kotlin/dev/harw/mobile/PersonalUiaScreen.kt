@@ -414,6 +414,7 @@ internal fun PersonalUiaScreen(
     PersonalUiaSendEffect(connection, source, lifecycle, state, selected)
     PersonalUiaReceiptEffect(connection, source, lifecycle, state)
     PersonalUiaFollowUpEffect(connection, source, lifecycle, state, selected, onProtectHistory)
+    PersonalUiaOfflineCopyEffect(connection, selected, conversation.history, conversation.older, threads.current)
 
     val presentation = selected?.presentation()
     val slots = if (source != null && selected != null && presentation != null && workOwner != null) {
@@ -506,6 +507,8 @@ internal fun PersonalUiaScreen(
                 }) { Text(stringResource(R.string.assistant_settings_open_cloud)) }
             }
             if (presentation == null) VisitControls()
+            // Without a connection only the saved copy can be read.
+            if (source == null) PersonalUiaOfflineCopyPanel(connection, workUnlocked, onProtectHistory)
             selection.settingsNotice?.let { Text(stringResource(it)) }
             if (source != null && selected != null && presentation != null && workOwner != null) {
                 PersonalUiaInbox(

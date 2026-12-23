@@ -264,6 +264,14 @@ impl Chat {
         }
         let inbox = if latest { self.unread().await? } else { None };
         let mut report = self.display(visit, latest, writable, None)?;
+        if latest && let Some(visit) = &self.history {
+            let newest = super::slots::copied(
+                &visit.page.messages,
+                &visit.page.continuations,
+                &visit.recorded,
+            );
+            self.keep_copy(&mut report, newest);
+        }
         if let Some(inbox) = inbox {
             self.badge(&mut report, &inbox)?;
             self.inbox_snapshot = Some(inbox);

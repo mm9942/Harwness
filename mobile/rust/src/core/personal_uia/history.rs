@@ -461,6 +461,10 @@ pub(super) struct VisibleNotes {
     pub(super) page: harw_protocol::uia::AssistantHistoryPage,
     /// The named conversation of the page. None is the main conversation.
     pub(super) thread: Option<ThreadId>,
+    /// When this page was asked for. Only a newest page has this.
+    pub(super) newest: Option<jiff::Timestamp>,
+    /// Commit times of all rows. None if one is unknown.
+    pub(super) recorded_at: Option<Vec<jiff::Timestamp>>,
     selectors: Vec<Option<SessionId>>,
 }
 
@@ -544,6 +548,7 @@ impl MobilePersonalUiaVisit {
         let first_version = Arc::clone(&self.first_version);
         self.invalidate_inbox_page();
         self.invalidate_note_page();
+        let asked = (!older).then(jiff::Timestamp::now);
         let ((history, lane, through, notes), _slot) = self
             .reader
             .run_exclusive(
@@ -675,6 +680,7 @@ impl MobilePersonalUiaVisit {
                         next: None,
                         submit_proof: None,
                     };
+                    let recorded_at = page.recorded_at.clone();
                     let (mut messages, parts) = PageParts::observed(
                         interactive,
                         page.messages,
@@ -703,6 +709,8 @@ impl MobilePersonalUiaVisit {
                     let notes = VisibleNotes {
                         page: visible,
                         thread: thread.clone(),
+                        newest: asked,
+                        recorded_at,
                         selectors,
                     };
                     let history = MobilePersonalUiaHistoryPage {

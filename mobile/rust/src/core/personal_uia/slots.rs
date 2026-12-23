@@ -149,6 +149,10 @@ pub use topics::{
     MobileTopicTarget, MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult,
     MobileTopicsReview,
 };
+pub use transcript::{
+    MobilePersonalUiaTranscript, MobilePersonalUiaTranscriptConversation,
+    MobilePersonalUiaTranscriptMessage, MobilePersonalUiaTranscriptStep,
+};
 pub use watches::{
     MobileWatchChange, MobileWatchEvent, MobileWatchField, MobileWatchFreshness, MobileWatchGap,
     MobileWatchGapReason, MobileWatchPredicate, MobileWatchRow, MobileWatchSource,

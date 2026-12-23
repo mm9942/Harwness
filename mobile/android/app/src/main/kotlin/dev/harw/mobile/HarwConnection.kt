@@ -2836,6 +2836,19 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     suspend fun personalUiaRecoveryAvailable(): Boolean = personalUiaRecovery.available()
 
+    /** Local check of a saved copy. Opens no visit and loads no core. Null means delete it. */
+    suspend fun openPersonalUiaTranscript(
+        expected: PersonalUiaReceiptScope, instanceId: String, document: ByteArray,
+    ): uniffi.harw_mobile_ffi.MobilePersonalUiaTranscript? {
+        val native = checkNotNull(core)
+        fun current() = !localBackend && core === native && state.value.personalUiaReceiptScope() == expected
+        check(current())
+        val selections = personalUiaSelections.value.entries.map { it.reference }
+        return withContext(Dispatchers.IO) {
+            native.openPersonalUiaTranscript(expected.profile, instanceId, selections, document)
+        }.also { check(current()) }
+    }
+
     suspend fun canSelectPersonalUia(expected: PersonalUiaSource): Boolean {
         val native = core ?: return false
         val ticket = personalUiaRecovery.current()
@@ -3258,6 +3271,10 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (choices == null) return null
         var delivered = false
         try {
+            // The complete list of the server. A copy of an assistant that is missing goes.
+            if (personalUiaSourceCurrent(expected)) {
+                PersonalUiaOfflineCopies.of(context, state.value)?.retain(choices.map { it.instanceId }.toSet())
+            }
             var stored = withContext(Dispatchers.IO) { assistantSettings.cloudChoice(server) }
             if (stored == null) {
                 val earlier = migratedCloudUia(expected, choices)
@@ -5233,7 +5250,10 @@ internal class HarwConnection(private val context: Context, private val localBac
             endpointAccess.stopAll()
             endpointAccess.captures.clear()
         }
-        if (!localBackend && before.invalidatesPersonalUiaRecovery(next)) clearPersonalUiaRecovery()
+        if (!localBackend && before.invalidatesPersonalUiaRecovery(next)) {
+            clearPersonalUiaRecovery()
+            PersonalUiaOfflineCopies.eraseProfile(context, scope, before)
+        }
         val nextScope = next.personalUiaReceiptScope()
         personalUiaAlerts.enabled.value?.let { watch ->
             if (!watch.matches(personalUiaSource(next), selected.selectedSlot) ||

@@ -141,7 +141,7 @@ export type Summary = { name: string | null; unread: number | null; valid_ms: nu
 // Only the navigation reads `summary`.
 export type Reply =
   | (Session & { state: "ok"; data: unknown })
-  | { state: Failure; csrf?: string; selection?: string | null; pending?: boolean; summary?: Summary };
+  | { state: Failure; csrf?: string; selection?: string | null; pending?: boolean; summary?: Summary; offline_copy?: unknown };
 
 export function isToken(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
