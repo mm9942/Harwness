@@ -46,7 +46,9 @@ use crate::owner_process_proof::{OwnerProcessTrustSet, ProcessChallenge, Process
 #[cfg(feature = "hub-owner-placement-listener")]
 use crate::owner_proof_exchange::{self, OwnerPresignPolicy, PresignRequest};
 use crate::owner_report;
-use crate::route_admission::{AttachKind, CallerGrant, OwnerFence, RouteRefusal};
+#[cfg(feature = "hub-owner-placement-listener")]
+use crate::route_admission::OwnerFence;
+use crate::route_admission::{AttachKind, CallerGrant, RouteRefusal};
 
 pub use crate::owner_report::OWNER_REPORT_PATH;
 

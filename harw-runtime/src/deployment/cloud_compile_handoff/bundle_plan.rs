@@ -59,6 +59,7 @@ pub struct CompilePlannedFile {
     path: String,
     mode: CompileFileMode,
     range: Range<usize>,
+    #[cfg(any(test, all(target_os = "linux", feature = "cloud-compile-owner")))]
     digest: ContentDigest,
 }
 
@@ -81,6 +82,7 @@ impl CompilePlannedFile {
         self.range.clone()
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "cloud-compile-owner")))]
     pub(super) const fn digest(&self) -> ContentDigest {
         self.digest
     }
@@ -201,6 +203,7 @@ impl CompileBundlePlan {
                 path: file.path,
                 mode: file.mode,
                 range: cursor..end,
+                #[cfg(any(test, all(target_os = "linux", feature = "cloud-compile-owner")))]
                 digest: file.digest,
             });
             cursor = end;

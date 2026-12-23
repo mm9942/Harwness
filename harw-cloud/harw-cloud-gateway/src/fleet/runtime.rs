@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use harw_node_transport::{NodeBody, NodeIdentity, OwnerProcessChannelBinding, node_key_fingerprint};
+use harw_node_transport::{
+    NodeBody, NodeIdentity, OwnerProcessChannelBinding, node_key_fingerprint,
+};
 use harw_onion::AcceptedOnionIngress;
 // Fleet has its own probe path, which is a different route.
 use harw_protocol::onion_rollover::{
@@ -22,7 +24,7 @@ use tokio::sync::Semaphore;
 
 use super::onion::{refusal, reply};
 use super::store::MAX_BYTES;
-use super::transport::{canonical_locator, decode, encode, hash};
+use super::transport::{canonical_locator, decode, hash};
 use super::wire::*;
 use super::*;
 

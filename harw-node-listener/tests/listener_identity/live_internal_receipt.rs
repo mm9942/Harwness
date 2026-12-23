@@ -29,7 +29,6 @@ use harw_protocol::{
     },
 };
 use harw_types::ContentDigest;
-use http_body_util::BodyExt as _;
 use tokio::sync::Notify;
 
 struct Reader {

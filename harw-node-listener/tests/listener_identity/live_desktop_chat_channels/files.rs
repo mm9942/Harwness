@@ -4,7 +4,7 @@ use super::*;
 use harw_protocol::cloud_files::{
     ChunkRequest, FileEntry, FilesCommand, FilesError, FilesReply, MAX_CHUNK_BYTES,
 };
-use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf, process::Command};
 
 pub(super) struct Folder(tempfile::TempDir);
 

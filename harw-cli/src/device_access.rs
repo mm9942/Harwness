@@ -13,10 +13,6 @@
 //!
 //! IDs, names, keys, digests and people never reach a log or the audit entry.
 
-// The gateway and the admin page use the list. `LocalOwner::set_default` and the
-// terminal parts still wait for plan 26, OA-6 and OA-7.
-#![allow(dead_code)]
-
 mod assistant;
 mod ledger;
 mod terms;
@@ -1647,6 +1643,7 @@ fn role_applied(stored: &mut Stored, more: bool) {
 ///
 /// # Errors
 /// Reports an unreadable list.
+#[cfg(test)]
 pub(crate) fn enrollment(
     remote_dir: &Path,
     id: &RequestId,

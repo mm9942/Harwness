@@ -107,6 +107,8 @@ impl HostConnection {
         })
     }
 
+    /// Fixture entry without a durable operation. The product uses `fork_inclusive_wire`.
+    #[cfg(test)]
     pub(super) async fn import_archive_ticket(
         &self,
         ticket: &IssuedArchiveTicket,
@@ -226,6 +228,8 @@ impl HostConnection {
         Ok(())
     }
 
+    /// Fixture entry without a durable operation. The product uses `fork_inclusive_wire`.
+    #[cfg(test)]
     fn commit_archive_destination(
         &self,
         ticket: &IssuedArchiveTicket,
