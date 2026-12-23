@@ -480,10 +480,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_profile_action_is_gated_like_a_shared_one() -> TestResult {
-        let mut profile = shared();
-        profile["action"] = json!({
+        gated(json!({
             "kind": "profile", "action": json!(AssistantMemoryProfileAction::Inspect),
-        });
+        }))
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_list_of_waiting_texts_is_gated_like_a_shared_action() -> TestResult {
+        gated(json!({
+            "kind": "candidates", "action": json!({ "kind": "list", "offset": 0 }),
+        }))
+        .await
+    }
+
+    async fn gated(action: Value) -> TestResult {
+        let mut request = shared();
+        request["action"] = action;
         for (minor, admitted) in [
             (SESSION_WIRE_MINOR, false),
             (ASSISTANT_MEMORY_SPACES_MINOR, true),
@@ -493,7 +506,7 @@ mod tests {
                 .await?
                 .ok_or("refused")?;
             let caps = ASSISTANT_SUBMIT_CAPS;
-            let answer = call(&ports, caps, METHOD_ASSISTANT_MEMORY, profile.clone()).await;
+            let answer = call(&ports, caps, METHOD_ASSISTANT_MEMORY, request.clone()).await;
             let Dispatched::Response(response) = answer else {
                 return Err("unexpected outcome".into());
             };

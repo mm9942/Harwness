@@ -1095,6 +1095,7 @@ pub(super) mod tests {
             "memory-spaces-1/state.v1",
             "assistant-policy-access-v1.sealed",
             "personal-reflection-v1.sealed",
+            "wake-decisions-v1.sealed",
             "chat-attachments-v1/x",
             "catalog/x",
             "outreach-v1.sealed/x",

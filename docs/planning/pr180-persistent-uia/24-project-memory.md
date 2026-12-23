@@ -153,7 +153,7 @@ Memory for this project
 The three switches appear only after the second choice. If isolation is refused, the dialog names the reason and the existing project. Ordinary projects offer only the list of released projects. Every chat header shows the project and, if applicable, "Isolated memory", "Reads: …", "Learned here belongs to: …" or "Locked".
 
 - CLI: `harw project new`; `harw project memory show|set|select|release|relink|delete`.
-- TUI, local and hosted: creation and settings dialog, `/project memory`, header badge.
+- TUI, local and hosted: creation and settings dialog, `/project memory`, header badge. In a chat started locally, `/project` works on the projects of this computer. The first chat of a new project is started with the command that the dialog shows, the running chat is not switched. New projects are created in `[session_listener] share_new_project_root`, or next to the current project if that is not set.
 - Web: project list, creation, settings and project conversations.
 - Android: new-project dialog, project page and chat header, in all four languages; phone-local projects use the same registry format.
 
