@@ -3319,6 +3319,7 @@ impl RuntimeAssemblyBuilder {
                 // PL-97 E3: `[jobs] cgroup_root`/`trampoline` erreichen den Befehls-Port.
                 let port_options = crate::job_wiring::host_port_options(&config.harness.jobs);
                 match crate::job_wiring::SessionJobs::open_with_port(
+                    &home_context.home,
                     &home_project.state_dir(),
                     config.harness.jobs.effective_max_running(),
                     &port_options,

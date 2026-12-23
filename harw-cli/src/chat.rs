@@ -209,13 +209,10 @@ pub(crate) struct ChatOptions {
 /// PL-97 E3: `[jobs] cgroup_root` and `[jobs] trampoline` (trusted layers
 /// only) reach the host port here.
 fn install_command_port(home: &std::path::Path, jobs: &harw_config::harness_config::JobsToml) {
-    // First installer wins; `SessionJobs::open` installs the same default.
+    // First installer wins; `SessionJobs::open_with_port` uses the same place.
     harw_command::install_host(
-        &harw_home::paths::cache_dir(home).join("command-jobs"),
-        &harw_command::HostPortOptions {
-            cgroup_root: jobs.cgroup_root.clone(),
-            trampoline: jobs.trampoline.clone(),
-        },
+        &harw_runtime::job_wiring::command_jobs_dir(home),
+        &harw_runtime::job_wiring::host_port_options(jobs),
     );
 }
 

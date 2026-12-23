@@ -37,7 +37,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use harw_core::{AgentEventHub, ChildComms};
@@ -298,15 +298,19 @@ impl SessionJobs {
     ///
     /// `max_running` ist `[jobs] max_running` (siehe
     /// `harw_config::harness_config::JobsToml::effective_max_running`) und
-    /// wird zu `JobManagerConfig::max_running_jobs`.
+    /// wird zu `JobManagerConfig::max_running_jobs`. `home` ist das
+    /// harw-Home; darunter liegen die Belege des Befehls-Ports
+    /// ([`command_jobs_dir`]), nicht unter `state_dir`.
     ///
     /// # Errors
     /// Wenn das Job-Verzeichnis nicht angelegt werden kann.
     pub fn open(
+        home: &Path,
         state_dir: &Path,
         max_running: u32,
     ) -> io::Result<(Self, mpsc::UnboundedReceiver<JobNotification>)> {
         Self::open_with_port(
+            home,
             state_dir,
             max_running,
             &harw_command::HostPortOptions::default(),
@@ -315,11 +319,14 @@ impl SessionJobs {
 
     /// Wie [`SessionJobs::open`], installiert den Befehls-Port aber mit
     /// `port` (PL-97 E3: `[jobs] cgroup_root` und `[jobs] trampoline` aus
-    /// vertrauenswürdigen Schichten, siehe [`host_port_options`]).
+    /// vertrauenswürdigen Schichten, siehe [`host_port_options`]). Der Port
+    /// führt seine Belege unter [`command_jobs_dir`] von `home`; ein schon
+    /// installierter Port bleibt.
     ///
     /// # Errors
     /// Wie [`SessionJobs::open`].
     pub fn open_with_port(
+        home: &Path,
         state_dir: &Path,
         max_running: u32,
         port: &harw_command::HostPortOptions,
@@ -330,7 +337,7 @@ impl SessionJobs {
         config.max_running_jobs = usize::try_from(max_running.clamp(1, 256)).unwrap_or(16);
         let manager = JobManager::new(config, Arc::new(notifier))?;
         // Jobs start only through the job runtime (PL-93).
-        harw_command::install_host(&state_dir.join("runtime-jobs"), port);
+        harw_command::install_host(&command_jobs_dir(home), port);
         Ok((
             Self {
                 manager,
@@ -345,6 +352,14 @@ impl SessionJobs {
     pub fn wiring(&self) -> harw_registry_defaults::JobWiring {
         harw_registry_defaults::JobWiring::new(Arc::clone(&self.manager), self.router.lineage())
     }
+}
+
+/// Der eine Ort der Job-Belege des Befehls-Ports: für jeden Einstieg, der
+/// ihn installiert, und für den Eindämmungsbeleg, der sie liest. Er hängt am
+/// Home und nicht am Projekt, weil der Leser nur das Home kennt.
+#[must_use]
+pub fn command_jobs_dir(home: &Path) -> PathBuf {
+    harw_home::paths::cache_dir(home).join("command-jobs")
 }
 
 /// Die vertrauenswürdigen Eingaben des Befehls-Ports aus `[jobs]` (PL-97
@@ -599,9 +614,18 @@ mod tests {
     #[test]
     fn session_jobs_open_applies_configured_max_running() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let (jobs, _rx) = SessionJobs::open(dir.path(), 3)?;
+        let (jobs, _rx) = SessionJobs::open(dir.path(), dir.path(), 3)?;
         assert_eq!(jobs.manager.config().max_running_jobs, 3);
         Ok(())
+    }
+
+    /// Der Ort bleibt fest: laufende Jobs haben dort schon Belege.
+    #[test]
+    fn command_jobs_live_below_the_home_cache() {
+        assert_eq!(
+            command_jobs_dir(Path::new("/h")),
+            Path::new("/h/cache/command-jobs")
+        );
     }
 
     /// PL-97 E3: `[jobs] cgroup_root` und `[jobs] trampoline` erreichen den
@@ -627,11 +651,11 @@ mod tests {
     #[test]
     fn session_jobs_open_clamps_out_of_range_max_running() -> TestResult {
         let dir_low = tempfile::tempdir()?;
-        let (jobs_low, _rx_low) = SessionJobs::open(dir_low.path(), 0)?;
+        let (jobs_low, _rx_low) = SessionJobs::open(dir_low.path(), dir_low.path(), 0)?;
         assert_eq!(jobs_low.manager.config().max_running_jobs, 1);
 
         let dir_high = tempfile::tempdir()?;
-        let (jobs_high, _rx_high) = SessionJobs::open(dir_high.path(), 1000)?;
+        let (jobs_high, _rx_high) = SessionJobs::open(dir_high.path(), dir_high.path(), 1000)?;
         assert_eq!(jobs_high.manager.config().max_running_jobs, 256);
         Ok(())
     }

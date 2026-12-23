@@ -501,8 +501,7 @@ fn workspace_in_tmp() -> TestResult<(tempfile::TempDir, PathBuf)> {
     Ok((dir, canonical))
 }
 
-/// A workspace next to the test binary (normally outside `/tmp`, so a
-/// read-only workspace is not beneath the policy's read-write `/tmp`).
+/// A workspace next to the test binary (normally outside `/tmp`).
 fn trampoline_workspace() -> TestResult<(tempfile::TempDir, PathBuf)> {
     let exe = std::env::current_exe().map_err(ctx("current exe"))?;
     let dir = exe
@@ -514,14 +513,6 @@ fn trampoline_workspace() -> TestResult<(tempfile::TempDir, PathBuf)> {
         .map_err(ctx("tempdir next to the test binary"))?;
     let canonical = dir.path().canonicalize().map_err(ctx("canonicalize"))?;
     Ok((dir, canonical))
-}
-
-/// Whether `profile` cannot be planned with the trampoline at `root`: a
-/// read-only workspace beneath `/tmp` (see
-/// `trampoline_plan_refuses_shadowed_read_only_binds`), e.g. when the
-/// target directory itself lives in `/tmp`.
-fn shadowed_in_tmp(profile: SandboxProfileName, root: &Path) -> bool {
-    profile == SandboxProfileName::ReadOnlyAnalysis && root.starts_with("/tmp")
 }
 
 fn trampoline_plan(
@@ -694,13 +685,6 @@ fn trampoline_path_map_covers_every_bind_of_the_plan() -> TestResult {
     let (_dir, root) = trampoline_workspace()?;
     let executor = executor().with_proxy_relay(relay());
     for profile in ALL_PROFILES {
-        if shadowed_in_tmp(profile, &root) {
-            eprintln!(
-                "skipping {profile:?}: workspace {} is beneath /tmp",
-                root.display()
-            );
-            continue;
-        }
         let plan = trampoline_plan(&executor, profile, &root)?;
         let map = plan.path_map();
         let args = strings(plan.bwrap());
@@ -791,13 +775,6 @@ fn trampoline_inner_network_leaves_the_namespace_in_charge() -> TestResult {
             NetworkPolicy::ConnectTcpPorts(vec![1080]),
         ),
     ] {
-        if shadowed_in_tmp(profile, &root) {
-            eprintln!(
-                "skipping {profile:?}: workspace {} is beneath /tmp",
-                root.display()
-            );
-            continue;
-        }
         let plan = trampoline_plan(&executor, profile, &root)?;
         assert_eq!(plan.inner_policy().network, expected, "{profile:?}");
     }
@@ -806,10 +783,22 @@ fn trampoline_inner_network_leaves_the_namespace_in_charge() -> TestResult {
 
 #[test]
 fn trampoline_plan_refuses_shadowed_read_only_binds() -> TestResult {
-    // A read-only workspace beneath /tmp: the policy keeps /tmp read-write,
-    // so Landlock would not keep the workspace bind read-only.
+    // The profile withholds /tmp from a read-only workspace beneath it, so no
+    // writable ancestor is left and the plan is accepted.
     let (_dir, root) = workspace_in_tmp()?;
-    let policy = SandboxPolicy::from_profile(SandboxProfileName::ReadOnlyAnalysis, &root);
+    let planned = trampoline_plan(&executor(), SandboxProfileName::ReadOnlyAnalysis, &root)?;
+    assert!(
+        !planned
+            .inner_policy()
+            .filesystem
+            .read_write
+            .iter()
+            .any(|path| root.starts_with(path))
+    );
+    // A caller that adds /tmp back read-write is refused: Landlock would not
+    // keep the workspace bind read-only.
+    let policy = SandboxPolicy::from_profile(SandboxProfileName::ReadOnlyAnalysis, &root)
+        .with_read_write("/tmp");
     let reason = match executor().plan_with_trampoline(&job("true", &[])?, &policy, &root, &mount())
     {
         Err(BwrapExecutorError::Unsupported {
@@ -930,9 +919,6 @@ fn trampoline_report_is_not_writable_in_the_jobs_landlock_view() -> TestResult {
             .map(|profile| (executor().with_proxy_relay(relay()), profile)),
     );
     for (executor, profile) in cases {
-        if shadowed_in_tmp(profile, &root) {
-            continue;
-        }
         let plan = trampoline_plan(&executor, profile, &root)?;
         // The mount itself is read-write (the inner trampoline creates the
         // report there before it restricts itself) ...

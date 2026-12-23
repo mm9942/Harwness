@@ -51,6 +51,10 @@ const FREEZE_FILE: &str = "cgroup.freeze";
 /// the id of a cgroup is the inode number of its directory.
 const CGROUP_ID: &str = "cgroup id (directory inode)";
 
+/// Bound for the kernel to report `frozen 1` in the fallback kill. Short,
+/// because [`CgroupBackend::kill`] blocks its caller, async ones included.
+const FREEZE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// What to create for one job attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CgroupSpec {
@@ -229,7 +233,8 @@ pub trait CgroupBackend: Send + Sync {
     /// freeze + kill + thaw fallback before Linux 5.14).
     ///
     /// # Errors
-    /// [`CgroupError::Unsupported`] if neither mechanism exists.
+    /// [`CgroupError::Unsupported`] if neither mechanism exists. The fallback
+    /// also fails, without a signal, if the cgroup does not freeze in time.
     fn kill(&self, group: &CgroupHandle) -> Result<(), CgroupError>;
 
     /// Reads accounting counters.
@@ -646,6 +651,24 @@ impl CgroupV2Fs {
         }
     }
 
+    /// Polls until the kernel reports the cgroup as frozen or `timeout`
+    /// elapses; returns whether it froze.
+    ///
+    /// # Errors
+    /// As [`CgroupBackend::is_frozen`].
+    fn wait_frozen(&self, group: &CgroupHandle, timeout: Duration) -> Result<bool, CgroupError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.is_frozen(group)? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn member_pids(&self, group: &CgroupHandle) -> Result<Vec<u32>, CgroupError> {
         let dir = self.child(group.name())?;
         let content = dir
@@ -663,26 +686,48 @@ impl CgroupV2Fs {
     /// Signals are sent by PID here. That is acceptable only because the
     /// cgroup is frozen: frozen members cannot exit, fork or be reaped on
     /// their own, so a listed PID cannot be recycled before it is signalled.
+    /// Freezing is asynchronous, so PIDs are read and signalled only after the
+    /// kernel reported `frozen 1`; otherwise nothing is signalled and an error
+    /// is returned. The cgroup is thawed in every case.
     fn kill_by_freezing(&self, group: &CgroupHandle) -> Result<(), CgroupError> {
         for _ in 0..16 {
             self.freeze(group)?;
-            let pids = self.member_pids(group)?;
-            for pid in &pids {
-                if let Ok(rustix_pid) = crate::process::to_pid(*pid) {
-                    // ESRCH: already gone. Other errors surface below as a
-                    // cgroup that does not empty.
-                    let _ =
-                        rustix::process::kill_process(rustix_pid, rustix::process::Signal::KILL);
-                }
+            let killed = self.kill_frozen_members(group);
+            let thawed = self.thaw(group);
+            if let Err(error) = &thawed {
+                tracing::warn!(cgroup = group.name(), %error, "cannot thaw job cgroup after kill");
             }
-            self.thaw(group)?;
-            if pids.is_empty() || self.wait_empty(group, Duration::from_millis(200))? {
+            let any = killed?;
+            thawed?;
+            if !any || self.wait_empty(group, Duration::from_millis(200))? {
                 return Ok(());
             }
         }
         Err(CgroupError::Busy {
             path: group.name().to_owned(),
         })
+    }
+
+    /// One round of [`CgroupV2Fs::kill_by_freezing`] between freeze and thaw:
+    /// waits for the freeze, then SIGKILLs every listed member. Returns
+    /// whether any member was listed.
+    fn kill_frozen_members(&self, group: &CgroupHandle) -> Result<bool, CgroupError> {
+        if !self.wait_frozen(group, FREEZE_TIMEOUT)? {
+            return Err(CgroupError::from_io(
+                "freeze",
+                group.name(),
+                io::Error::from(io::ErrorKind::TimedOut),
+            ));
+        }
+        let pids = self.member_pids(group)?;
+        for pid in &pids {
+            if let Ok(rustix_pid) = crate::process::to_pid(*pid) {
+                // ESRCH: already gone. Other errors surface in the caller as a
+                // cgroup that does not empty.
+                let _ = rustix::process::kill_process(rustix_pid, rustix::process::Signal::KILL);
+            }
+        }
+        Ok(!pids.is_empty())
     }
 }
 
@@ -984,6 +1029,17 @@ mod tests {
         Ok(())
     }
 
+    /// The backend over a plain directory instead of cgroupfs.
+    fn plain_backend(root: &Path) -> TestResult<CgroupV2Fs> {
+        Ok(CgroupV2Fs {
+            root: Dir::open_ambient_dir(root, cap_std::ambient_authority())
+                .map_err(ctx("open root"))?,
+            root_proc_path: "/harw.slice".to_owned(),
+            enabled: BTreeSet::new(),
+            root_display: root.to_path_buf(),
+        })
+    }
+
     /// `CgroupV2Fs::kernel_id` is the inode of the child directory beneath
     /// the root, and it validates the name before touching the tree (no
     /// path outside the delegated root is ever stat'ed). The backend is
@@ -992,13 +1048,7 @@ mod tests {
     fn test_kernel_id_is_the_child_directory_inode() -> TestResult {
         let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
         std::fs::create_dir(temp.path().join("harw-job-a")).map_err(ctx("mkdir"))?;
-        let backend = CgroupV2Fs {
-            root: Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority())
-                .map_err(ctx("open root"))?,
-            root_proc_path: "/harw.slice".to_owned(),
-            enabled: BTreeSet::new(),
-            root_display: temp.path().to_path_buf(),
-        };
+        let backend = plain_backend(temp.path())?;
         let group = CgroupHandle::new(
             "harw-job-a".to_owned(),
             "/harw.slice/harw-job-a".to_owned(),
@@ -1025,6 +1075,139 @@ mod tests {
                 other => return Err(TestError::Unexpected(format!("{bad:?}: {other:?}"))),
             }
         }
+        Ok(())
+    }
+
+    /// A job cgroup in a plain directory as on a kernel before 5.14: without
+    /// `cgroup.kill`, so that `kill` takes the freeze fallback. Its member is
+    /// a real child, ended with the fixture.
+    struct OldKernelJob {
+        temp: tempfile::TempDir,
+        backend: CgroupV2Fs,
+        group: CgroupHandle,
+        member: std::process::Child,
+    }
+
+    impl Drop for OldKernelJob {
+        fn drop(&mut self) {
+            let _ = self.member.kill();
+            let _ = self.member.wait();
+        }
+    }
+
+    impl OldKernelJob {
+        fn new(events: &str) -> TestResult<Self> {
+            let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            std::fs::create_dir(temp.path().join("harw-job-a")).map_err(ctx("mkdir"))?;
+            let backend = plain_backend(temp.path())?;
+            let member = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .map_err(ctx("spawn member"))?;
+            let job = Self {
+                temp,
+                backend,
+                group: CgroupHandle::new(
+                    "harw-job-a".to_owned(),
+                    "/harw.slice/harw-job-a".to_owned(),
+                    None,
+                ),
+                member,
+            };
+            let procs = format!("{}\n", job.member.id());
+            for (file, content) in [
+                (FREEZE_FILE, "0"),
+                ("cgroup.events", events),
+                ("cgroup.procs", procs.as_str()),
+            ] {
+                std::fs::write(job.file(file), content).map_err(ctx("write cgroup file"))?;
+            }
+            Ok(job)
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.temp.path().join("harw-job-a").join(name)
+        }
+
+        fn kill(&self) -> Result<(), CgroupError> {
+            self.backend.kill(&self.group)
+        }
+
+        fn freeze_file(&self) -> TestResult<String> {
+            std::fs::read_to_string(self.file(FREEZE_FILE)).map_err(ctx("read cgroup.freeze"))
+        }
+
+        /// Ends the member with SIGTERM and returns the signal that ended it:
+        /// 9 if `kill` had signalled it before, else 15.
+        fn ended_by(&mut self) -> TestResult<Option<i32>> {
+            let pid = crate::process::to_pid(self.member.id()).map_err(ctx("member pid"))?;
+            rustix::process::kill_process(pid, rustix::process::Signal::TERM)
+                .map_err(ctx("terminate member"))?;
+            let status = self.member.wait().map_err(ctx("wait for member"))?;
+            Ok(std::os::unix::process::ExitStatusExt::signal(&status))
+        }
+    }
+
+    #[test]
+    fn test_fallback_kill_signals_nobody_before_the_group_is_frozen() -> TestResult {
+        let mut job = OldKernelJob::new("populated 1\nfrozen 0\n")?;
+        match job.kill() {
+            Err(CgroupError::Io {
+                operation: "freeze",
+                source,
+                ..
+            }) => assert_eq!(source.kind(), io::ErrorKind::TimedOut),
+            other => return Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+        assert_eq!(job.freeze_file()?, "0");
+        assert_eq!(job.ended_by()?, Some(15));
+        Ok(())
+    }
+
+    #[test]
+    fn test_fallback_kill_needs_the_frozen_key() -> TestResult {
+        let mut job = OldKernelJob::new("populated 1\n")?;
+        match job.kill() {
+            Err(CgroupError::Unsupported { feature }) => assert_eq!(feature, FROZEN_EVENT),
+            other => return Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+        assert_eq!(job.freeze_file()?, "0");
+        assert_eq!(job.ended_by()?, Some(15));
+        Ok(())
+    }
+
+    #[test]
+    fn test_fallback_kill_waits_for_the_freeze() -> TestResult {
+        let mut job = OldKernelJob::new("populated 1\nfrozen 0\n")?;
+        let events = job.file("cgroup.events");
+        let kernel = std::thread::spawn(move || -> io::Result<()> {
+            std::thread::sleep(Duration::from_millis(50));
+            // Renamed into place: a rewrite could be read half empty.
+            let next = events.with_extension("next");
+            std::fs::write(&next, "populated 0\nfrozen 1\n")?;
+            std::fs::rename(&next, &events)
+        });
+        let killed = job.kill();
+        kernel
+            .join()
+            .map_err(|_| TestError::Missing("freezing thread"))?
+            .map_err(ctx("freeze"))?;
+        killed.map_err(ctx("kill"))?;
+        assert_eq!(job.freeze_file()?, "0");
+        assert_eq!(job.ended_by()?, Some(9));
+        Ok(())
+    }
+
+    #[test]
+    fn test_fallback_kill_thaws_when_the_members_are_unreadable() -> TestResult {
+        let mut job = OldKernelJob::new("populated 1\nfrozen 1\n")?;
+        std::fs::remove_file(job.file("cgroup.procs")).map_err(ctx("remove cgroup.procs"))?;
+        match job.kill() {
+            Err(CgroupError::NotFound { .. }) => {}
+            other => return Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+        assert_eq!(job.freeze_file()?, "0");
+        assert_eq!(job.ended_by()?, Some(15));
         Ok(())
     }
 

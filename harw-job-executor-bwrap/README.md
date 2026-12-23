@@ -111,7 +111,7 @@ inner policy `policy.mapped(&path_map).hard_requirement()` (network left to the 
 the policy paths without a rule inside (`unmapped_paths`, usually the
 withheld ones). It refuses a plan whose read-only binds would keep write or
 execute through an ancestor's Landlock rule (e.g. a read-only workspace
-beneath `/tmp`), a workspace that contains the trampoline binary or the
+beneath a `/tmp` the caller added as read-write), a workspace that contains the trampoline binary or the
 attempt directory, and an inner policy that would keep write access at,
 beneath or above `/run/harw-job`. The attempt directory is a read-write
 mount only for the inner trampoline's report; inside the namespace only

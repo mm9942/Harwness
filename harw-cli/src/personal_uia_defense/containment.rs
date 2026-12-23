@@ -3,7 +3,10 @@
 //! that still runs in exactly this cgroup. No configuration, name or receipt
 //! proves anything. Nothing here approves, starts or changes something.
 
-use std::{num::NonZeroU64, path::Path};
+use std::{
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+};
 
 use harw_job_runtime::{
     EnforcementState, Executor, LinuxExecutor, StoredJob,
@@ -95,19 +98,35 @@ pub(super) fn read(
     project(incident, &second, launch.as_ref(), live.as_ref(), at)
 }
 
-/// The report of the attempt which runs in this cgroup now. Opens an existing
-/// store only. Any failure leaves the limits on files unknown.
-fn running_launch(home: &Path, target: &ObservedTarget) -> Option<RunningLaunch> {
-    let cgroup = format!("/{}", target.path.as_str());
-    let attempt = attempt_of_cgroup(&cgroup)?;
-    let root = harw_home::paths::cache_dir(home).join("command-jobs");
-    let bytes = RecordStore::<StoredJob>::open_existing_ambient(&root)
+/// Every store below `home` whose jobs get their own cgroup: the command port,
+/// and the verify runner of the workers (`verify_sandbox`).
+fn job_stores(home: &Path) -> [PathBuf; 2] {
+    [
+        harw_runtime::job_wiring::command_jobs_dir(home),
+        home.join("jobs").join("verify").join("records"),
+    ]
+}
+
+/// The record of `attempt` below `root`. Opens an existing store only.
+fn attempt_record(root: &Path, attempt: &str) -> Option<AttemptRecord<Identity>> {
+    let bytes = RecordStore::<StoredJob>::open_existing_ambient(root)
         .ok()??
         .read_sidecar(ATTEMPTS_SIDECAR, attempt)
         .ok()??;
-    AttemptRecord::<Identity>::from_bytes(attempt, &bytes)
-        .ok()?
-        .running_launch(&cgroup)
+    AttemptRecord::from_bytes(attempt, &bytes).ok()
+}
+
+/// The report of the attempt which runs in this cgroup now. An absent or
+/// damaged store hides no launch proven by the other one; two proven launches
+/// are ambiguous. Any failure leaves the limits on files unknown.
+fn running_launch(home: &Path, target: &ObservedTarget) -> Option<RunningLaunch> {
+    let cgroup = format!("/{}", target.path.as_str());
+    let attempt = attempt_of_cgroup(&cgroup)?;
+    let mut running = job_stores(home)
+        .into_iter()
+        .filter_map(|root| attempt_record(&root, attempt)?.running_launch(&cgroup));
+    let launch = running.next()?;
+    running.next().is_none().then_some(launch)
 }
 
 fn live(
@@ -608,6 +627,44 @@ pub(super) mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn records_are_found_in_every_store_and_a_claim_proves_no_launch() -> TestResult {
+        const ATTEMPT: &str = "job-1-e3";
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let job = WorkId::from_str("job-1");
+        let record = AttemptRecord::<Identity>::claimed(
+            job.clone(),
+            harw_job_runtime::coordinator::attempt_id_for(&job, 3)?,
+            harw_job_runtime::RunnerId::new("runner-a")?,
+            3,
+            jiff::Timestamp::UNIX_EPOCH,
+        )?;
+        let roots = job_stores(home);
+        assert_eq!(roots[0], harw_runtime::job_wiring::command_jobs_dir(home));
+        for root in &roots {
+            // Reading creates no store.
+            assert_eq!(attempt_record(root, ATTEMPT), None);
+            assert!(!root.exists());
+            RecordStore::<StoredJob>::create_ambient(root)?.write_sidecar(
+                ATTEMPTS_SIDECAR,
+                ATTEMPT,
+                &record.to_bytes()?,
+            )?;
+            assert_eq!(attempt_record(root, ATTEMPT).as_ref(), Some(&record));
+        }
+        assert_eq!(running_launch(home, &fixture()?.target), None);
+
+        RecordStore::<StoredJob>::create_ambient(&roots[0])?.write_sidecar(
+            ATTEMPTS_SIDECAR,
+            ATTEMPT,
+            b"{",
+        )?;
+        assert_eq!(attempt_record(&roots[0], ATTEMPT), None);
+        assert_eq!(attempt_record(&roots[1], ATTEMPT), Some(record));
         Ok(())
     }
 

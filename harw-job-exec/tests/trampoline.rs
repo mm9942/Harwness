@@ -48,13 +48,23 @@ fn fail<T>(message: String) -> TestResult<T> {
     Err(Box::new(TestError(message)))
 }
 
-/// A private scratch directory **outside** `/tmp` (every sandbox profile
-/// may write `/tmp`, so a workspace there would not show a denial).
+/// A private scratch directory below the test target directory. That is
+/// usually outside `/tmp`, but not when the build directory itself lies
+/// there: tests must hold in both places.
 fn scratch() -> TestResult<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix("harw-job-exec-")
         .tempdir_in(runner::paths()?.scratch)
         .map_err(ctx("scratch dir"))
+}
+
+/// A private directory that is certainly below `/tmp`, which most sandbox
+/// profiles may write.
+fn scratch_in_tmp() -> TestResult<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("harw-job-exec-")
+        .tempdir_in("/tmp")
+        .map_err(ctx("scratch dir in /tmp"))
 }
 
 struct Run {
@@ -206,15 +216,33 @@ fn test_required_process_count_is_refused_for_an_exempt_identity() -> TestResult
     Ok(())
 }
 
+/// A read-only workspace is read-only wherever it lies: in the build
+/// directory, below `/tmp` (scratch space other jobs may write), and behind
+/// a symlink that leads below `/tmp`. Each place gets a fresh directory:
+/// without Landlock the write goes through and leaves its file behind.
 #[test]
 fn test_read_only_analysis_denies_workspace_writes_when_landlock_enforces() -> TestResult {
-    let workspace = scratch()?;
-    let forbidden = workspace.path().join("forbidden");
-    let policy =
-        SandboxPolicy::from_profile(SandboxProfileName::ReadOnlyAnalysis, workspace.path());
+    let built = scratch()?;
+    assert_read_only_workspace(built.path())?;
+
+    let in_tmp = scratch_in_tmp()?;
+    assert_read_only_workspace(in_tmp.path())?;
+
+    let holder = scratch()?;
+    let target = scratch_in_tmp()?;
+    let link = holder.path().join("workspace");
+    std::os::unix::fs::symlink(target.path(), &link).map_err(ctx("link workspace"))?;
+    assert_read_only_workspace(&link)
+}
+
+/// Runs a `ReadOnlyAnalysis` job that writes into `workspace` and checks
+/// that the report matches what happened.
+fn assert_read_only_workspace(workspace: &Path) -> TestResult {
+    let forbidden = workspace.join("forbidden");
+    let policy = SandboxPolicy::from_profile(SandboxProfileName::ReadOnlyAnalysis, workspace);
     let plan =
         sh(r#"echo x > "$WORKDIR/forbidden""#).with_sandbox(policy, SandboxRequirement::BestEffort);
-    let run = run(&plan, &[("WORKDIR", workspace.path())])?;
+    let run = run(&plan, &[("WORKDIR", workspace)])?;
     let Some(report) = run.report else {
         return fail(format!("no report; stderr: {}", run.stderr()));
     };
@@ -230,8 +258,9 @@ fn test_read_only_analysis_denies_workspace_writes_when_landlock_enforces() -> T
         EnforcementState::Enforced | EnforcementState::Partial => {
             assert!(
                 !wrote,
-                "Landlock reported {} but the write succeeded",
-                report.filesystem
+                "Landlock reported {} but the write succeeded in {}",
+                report.filesystem,
+                workspace.display()
             );
             assert!(!succeeded, "shell exit must reflect the denied redirect");
             assert_ne!(
@@ -298,6 +327,12 @@ fn test_hard_filesystem_policy_protects_report_for_best_effort_job() -> TestResu
                 .hard_requirement();
         // Namespace networking is handled by bwrap in the composition.
         policy.network = harw_job_linux::NetworkPolicy::Allow;
+        // So is `/tmp`: there it is the namespace's own tmpfs, never the
+        // host directory that may hold the report here.
+        policy
+            .filesystem
+            .read_write
+            .retain(|path| path != Path::new("/tmp"));
         let plan = sh(r#"printf ran > "$MARKER"; printf forged > "$REPORT""#)
             .with_sandbox(policy, requirement);
         let mut launch = TrampolineCommand::new(&runner::paths()?.program, &plan, plans.path())

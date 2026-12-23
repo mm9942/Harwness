@@ -337,8 +337,8 @@ which is the distinction the mounts cannot make. Policy paths without an
 entry (`/sys`, `/run`, workspace ancestors — the withheld paths) get no
 rule. A plan in which a read-only bind lies beneath a path that keeps write
 or execute (`PathMap::shadowed_read_only_binds`) is refused. One example is
-a read-only workspace beneath `/tmp`, because every profile keeps `/tmp`
-read-write.
+a read-only workspace beneath a `/tmp` that a caller added as read-write.
+`read_only_analysis` itself withholds `/tmp` for a workspace at or below it.
 
 The network dimension stays with the namespace: an own empty network
 namespace (`Deny`) or proxy-only egress (`Allow`) leave nothing to
@@ -448,8 +448,8 @@ unchanged.
 - Profiles: `read_only_analysis` grants no workspace write and takes no
   scope. A read-write rule that contains the workspace would keep the
   whole workspace writable, because Landlock rights are inherited. The
-  common case is `/tmp`, which is writable in every profile, for a
-  workspace below it. Such a scoped job is refused.
+  common case is `/tmp`, which is writable in every profile that takes a
+  scope, for a workspace below it. Such a scoped job is refused.
 - `LandlockTrampoline`: the scoped policy (host paths) is the trampoline's
   policy.
 - `BwrapTrampoline`: bwrap binds the workspace as the profile says, as a
