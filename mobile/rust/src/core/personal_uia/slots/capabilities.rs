@@ -318,7 +318,7 @@ fn group(name: &str) -> MobileAssistantToolGroup {
         | "investigate_session" => Group::Sessions,
         "work_status" | "start_work" => Group::Work,
         "propose_change" | "show_persona" => Group::Proposals,
-        "read_web_page" => Group::Web,
+        "read_web_page" | "search_web" => Group::Web,
         _ if name.starts_with("peer_") => Group::Assistants,
         _ => match name.split_once('.').map(|(family, _)| family) {
             Some("fs" | "fsread" | "explore" | "doc") => Group::Files,
@@ -628,6 +628,7 @@ mod tests {
             ("obsidian.read", Group::Notes),
             ("web.fetch", Group::Web),
             ("read_web_page", Group::Web),
+            ("search_web", Group::Web),
             ("hosts.write", Group::Hosts),
             ("list_sessions", Group::Sessions),
             ("work_status", Group::Work),

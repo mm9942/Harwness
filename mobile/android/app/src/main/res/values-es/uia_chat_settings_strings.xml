@@ -72,7 +72,7 @@
     <string name="uia_chat_settings_refused_value">El servidor aún no admite este valor.</string>
     <string name="uia_chat_settings_tool_status">Herramienta: ver su propio trabajo</string>
     <string name="uia_chat_settings_tool_sessions">Herramienta: ver tus sesiones</string>
-    <string name="uia_chat_settings_tool_web">Herramienta: leer páginas web</string>
+    <string name="uia_chat_settings_tool_web">Herramienta: buscar en la web y leer páginas</string>
     <string name="uia_chat_settings_tool_work">Herramienta: iniciar trabajo en segundo plano</string>
     <string name="uia_chat_settings_tool_proposals">Herramienta: hacer propuestas</string>
     <string name="uia_chat_settings_tool_host_files">Herramienta: trabajar con archivos en tus equipos</string>

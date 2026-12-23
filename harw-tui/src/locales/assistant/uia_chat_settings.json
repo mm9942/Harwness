@@ -900,16 +900,16 @@
     "hi": "टूल: आपके सत्र देखना"
   },
   "uia_chat_settings.tool_web": {
-    "en": "Tool: read web pages",
-    "de": "Werkzeug: Webseiten lesen",
-    "es": "Herramienta: leer páginas web",
-    "fr": "Outil : lire des pages web",
-    "pt": "Ferramenta: ler páginas web",
-    "ja": "ツール: ウェブページを読む",
-    "zh-CN": "工具：阅读网页",
-    "ko": "도구: 웹페이지 읽기",
-    "vi": "Công cụ: đọc trang web",
-    "hi": "टूल: वेब पेज पढ़ना"
+    "en": "Tool: search the web and read web pages",
+    "de": "Werkzeug: im Web suchen und Webseiten lesen",
+    "es": "Herramienta: buscar en la web y leer páginas",
+    "fr": "Outil : chercher sur le web et lire des pages",
+    "pt": "Ferramenta: pesquisar na web e ler páginas",
+    "ja": "ツール: ウェブを検索してページを読む",
+    "zh-CN": "工具：搜索网络并阅读网页",
+    "ko": "도구: 웹을 검색하고 웹페이지 읽기",
+    "vi": "Công cụ: tìm kiếm trên web và đọc trang web",
+    "hi": "टूल: वेब पर खोजना और वेब पेज पढ़ना"
   },
   "uia_chat_settings.tool_work": {
     "en": "Tool: start background work",

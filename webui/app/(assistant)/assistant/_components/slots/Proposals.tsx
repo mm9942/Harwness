@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from "react";
 
-import { isToken, type History, type Message as Shown } from "@/lib/assistant";
+import { isProjectThread, isToken, type History, type Message as Shown } from "@/lib/assistant";
 import type { MessageProps, Slot, SlotProps } from "./slot";
 
 // Suggestions that the host read from the user's own messages. All words in
 // them are foreign text and only ever rendered as text. A suggestion has no
 // effect before its exact preview and one deliberate confirmation. Nothing is
 // previewed or confirmed by opening or sending. A decision without an answer
-// is never sent again, and only its state is read.
+// is never sent again, and only its state is read. Every conversation has its
+// own suggestions, and an answer about another one is never shown.
 
 const decisions = ["confirm", "dismiss", "retract"] as const;
 type Decision = (typeof decisions)[number];
@@ -23,7 +24,14 @@ type Wish =
 type Body =
   | { kind: "note"; text: string }
   | { kind: "checklist"; title: string | null; items: string[] }
-  | { kind: "remind"; text: string; due_at: string | null; time_zone: string; repeat: Repeat | null }
+  | {
+    kind: "remind" | "reflect" | "briefing"; text: string; due_at: string | null; time_zone: string;
+    repeat: Repeat | null;
+  }
+  | {
+    kind: "survey"; target: Target | null; text: string; due_at: string | null; time_zone: string;
+    repeat: Repeat | null;
+  }
   | {
     kind: "research"; topic: string; url: string | null; due_at: string | null; time_zone: string;
     repeat: Repeat | null;
@@ -48,6 +56,8 @@ type Row = {
 type Outcome = { kind: string; id: string | null; reason: string | null };
 type Review = { review: string; id: string; decision: Decision; valid_ms: number };
 type Answer = {
+  /** Null is the main conversation. */
+  thread: string | null;
   writable: boolean; partial: boolean; rows: Row[]; outcome: Outcome | null; review: Review | null;
 };
 
@@ -63,6 +73,7 @@ const kindNames: Record<Body["kind"], string> = {
   note: "Notiz", checklist: "Checkliste", remind: "Erinnerung", research: "Recherche", watch: "Beobachtung",
   plan: "Plan", execute: "Auftrag", correct: "Korrektur im Gedächtnis", cancel: "Eintrag beenden",
   persona_patch: "Änderung der Persönlichkeit", learning_wish: "Lernwunsch",
+  reflect: "Später noch einmal überlegen", briefing: "Regelmäßiger Überblick", survey: "Themenrecherche",
 };
 const stateNames: Record<string, string> = {
   pending: "Wartet auf deine Entscheidung", needs_answer: "Braucht noch eine Antwort",
@@ -86,6 +97,7 @@ const blocks: Record<string, string> = {
 const targetNames: Record<string, string> = {
   schedule: "Termin", work: "Auftrag", session: "Sitzung", goal: "Ziel", project: "Projekt",
   memory: "Gedächtniseintrag", note: "Notiz", persona: "Persönlichkeit", conversation: "Gespräch",
+  watch: "Beobachtung", topic: "Recherchethema",
 };
 const conditions: Record<string, string> = {
   needs_input: "Eine Frage oder Freigabe wartet", completed: "Abschluss", failed: "Fehlschlag",
@@ -286,7 +298,12 @@ function readBody(value: unknown): Body {
     case "checklist": return {
       kind: "checklist", title: maybe(body.title, filled), items: list(body.items, 32, filled),
     };
-    case "remind": return { kind: "remind", text: filled(body.text), ...timed() };
+    case "remind": case "reflect": case "briefing": return {
+      kind: body.kind, text: filled(body.text), ...timed(),
+    };
+    case "survey": return {
+      kind: "survey", target: maybe(body.target, knownTarget), text: filled(body.text), ...timed(),
+    };
     case "research": return {
       kind: "research", topic: filled(body.topic), url: maybe(body.url, filled), ...timed(),
     };
@@ -341,7 +358,7 @@ export function readProposals(data: unknown): Answer | undefined {
     const rows = list(answer.rows, 256, readRow);
     check(new Set(rows.map(row => row.id)).size === rows.length);
     return {
-      writable: flag(answer.writable), partial: flag(answer.partial), rows,
+      thread: maybe(answer.thread, filled), writable: flag(answer.writable), partial: flag(answer.partial), rows,
       outcome: maybe(answer.outcome, value => {
         const outcome = fields(value);
         return {
@@ -375,6 +392,9 @@ export function anchorOf(
 function useAnswer(state: SlotProps["state"]): { data: unknown; answer: Answer | undefined } {
   const data = state.domains?.proposals;
   const answer = useMemo(() => readProposals(data), [data]);
+  // The last answer stays after a change of the conversation. It then counts
+  // as missing, so that the list is read again.
+  if (answer && answer.thread !== (state.history?.thread ?? null)) return { data: undefined, answer: undefined };
   return { data, answer };
 }
 
@@ -436,11 +456,15 @@ function TargetText({ target }: { target: Target }) {
   return <>{word(targetNames, target.kind)}: <bdi>{target.label}</bdi></>;
 }
 
-function When({ body }: { body: { due_at: string | null; time_zone: string; repeat: Repeat | null } }) {
+/** Without a repetition something happens once. Where it always `repeats`, that part is still open. */
+function When({ body, repeats }: {
+  body: { due_at: string | null; time_zone: string; repeat: Repeat | null }; repeats?: boolean;
+}) {
   return <>
     <Fact name="Zeit">{body.due_at === null ? stillOpen
       : <time dateTime={body.due_at}><bdi>{zoned(body.due_at, body.time_zone)}</bdi></time>}</Fact>
-    {body.repeat !== null && <Fact name="Wiederholung"><bdi>{repeated(body.repeat, body.time_zone)}</bdi></Fact>}
+    {body.repeat !== null ? <Fact name="Wiederholung"><bdi>{repeated(body.repeat, body.time_zone)}</bdi></Fact>
+      : repeats && <Fact name="Wiederholung">{stillOpen}</Fact>}
   </>;
 }
 
@@ -452,9 +476,16 @@ function Effect({ body }: { body: Body }): JSX.Element {
       {body.title !== null && <p><strong><bdi>{body.title}</bdi></strong></p>}
       <ul>{body.items.map((item, index) => <li key={index}><bdi>{item}</bdi></li>)}</ul>
     </>;
-    case "remind": return <>
+    case "remind": case "reflect": case "briefing": return <>
       <Text>{body.text}</Text>
-      <dl className="assistant-facts"><When body={body} /></dl>
+      <dl className="assistant-facts"><When body={body} repeats={body.kind === "briefing"} /></dl>
+    </>;
+    case "survey": return <>
+      <Text>{body.text}</Text>
+      <dl className="assistant-facts">
+        <Fact name="Thema">{body.target === null ? stillOpen : <TargetText target={body.target} />}</Fact>
+        <When body={body} />
+      </dl>
     </>;
     case "research": return <>
       <Text>{body.topic}</Text>
@@ -501,15 +532,16 @@ function Effect({ body }: { body: Body }): JSX.Element {
   }
 }
 
-/** Kinds whose entries also have a view of their own. */
-function hasEditor(body: Body): boolean {
+/** Kinds whose entries also have a view of their own. The one for learning
+ * changes only the main conversation. */
+function hasEditor(body: Body, named: boolean): boolean {
   return ["persona_patch", "watch", "cancel", "execute"].includes(body.kind)
-    || (body.kind === "learning_wish" && body.wish.kind === "skip_conversation");
+    || (!named && body.kind === "learning_wish" && body.wish.kind === "skip_conversation");
 }
 
-function Change({ body }: { body: Body }) {
+function Change({ body, named }: { body: Body; named: boolean }) {
   return <p>Schreibe es im Chat so, wie du es möchtest, und verwirf dann diesen Vorschlag.
-    {hasEditor(body) && " Du kannst den Eintrag auch in seinem eigenen Bereich der Verwaltung ändern."}</p>;
+    {hasEditor(body, named) && " Du kannst den Eintrag auch in seinem eigenen Bereich der Verwaltung ändern."}</p>;
 }
 
 function outcomeText({ kind, reason }: Outcome): string | undefined {
@@ -574,14 +606,14 @@ function Card({ row, answer, data, busy, run }: {
           {waits && body !== null && <button disabled={busy} aria-expanded={changing}
             onClick={() => setChanging(open => !open)}>Ändern</button>}
         </div>
-        {waits && body !== null && changing && <Change body={body} />}
+        {waits && body !== null && changing && <Change body={body} named={answer.thread !== null} />}
       </>}
   </article>;
 }
 
-/** A named conversation has no suggestions. */
-function mainHistory({ history }: SlotProps["state"]): History | undefined {
-  return history?.thread == null ? history : undefined;
+/** The conversation of a project has no suggestions. */
+function shownHistory({ history }: SlotProps["state"]): History | undefined {
+  return isProjectThread(history?.thread) ? undefined : history;
 }
 
 /** The views that every read closes, here and in the bridge. */
@@ -635,26 +667,30 @@ function useFollow(wanted: boolean, answer: Answer | undefined, run: SlotProps["
   }, [wanted, answer, run]);
 }
 
-// Always mounted. It reads the list and shows only what has no message on
-// display. Every step in the bridge ends an open review, so it waits for one.
+// Always mounted. It reads the list and shows what does not stand below a
+// message. Every step in the bridge ends an open review, so it waits for one.
 function Header({ session, state, busy, run }: SlotProps): JSX.Element | null {
   const { data, answer } = useAnswer(state);
-  const history = mainHistory(state);
+  const history = shownHistory(state);
   // An answer that says "unsupported" or is unreadable ends the reading.
   const refused = data !== undefined && !answer;
   const wanted = !!history && !refused && !busy && !session.pending && !answer?.review && !isElsewhere(state);
   useList(wanted, history?.messages.at(-1)?.id, data, run);
   useFollow(wanted, answer, run);
   if (!answer || !history) return null;
-  const rest = answer.rows.filter(row => anchorOf(history.messages, row.message) === undefined);
+  // The page puts no functions below the messages of a named conversation, so
+  // all of its suggestions stand here.
+  const named = answer.thread !== null;
+  const rest = named ? answer.rows
+    : answer.rows.filter(row => anchorOf(history.messages, row.message) === undefined);
   const { outcome } = answer;
   const orphan = outcome !== null && answer.rows.length > 0 && !answer.rows.some(row => row.id === outcome.id)
     ? outcomeText(outcome) : undefined;
   if (rest.length === 0 && !answer.partial && orphan === undefined) return null;
   return <>
     {orphan !== undefined && <p role="status">{orphan}</p>}
-    {(rest.length > 0 || answer.partial) && <details className="assistant-document">
-      <summary>Vorschläge zu früheren Nachrichten ({rest.length})</summary>
+    {(rest.length > 0 || answer.partial) && <details className="assistant-document" open={named}>
+      <summary>{named ? "Vorschläge aus diesem Gespräch" : "Vorschläge zu früheren Nachrichten"} ({rest.length})</summary>
       {rest.map(row => <Card key={row.id} row={row} answer={answer} data={data} busy={busy} run={run} />)}
       {answer.partial && <p>Es gibt weitere Vorschläge, die hier nicht gezeigt werden.</p>}
     </details>}
@@ -663,8 +699,9 @@ function Header({ session, state, busy, run }: SlotProps): JSX.Element | null {
 
 function Message({ message, state, busy, run }: MessageProps): JSX.Element | null {
   const { data, answer } = useAnswer(state);
-  const history = mainHistory(state);
-  if (!answer || !history) return null;
+  const history = shownHistory(state);
+  // The header shows those of a named conversation.
+  if (!answer || !history || answer.thread !== null) return null;
   const rows = answer.rows.filter(row => anchorOf(history.messages, row.message) === message.id);
   if (rows.length === 0) return null;
   return <>{rows.map(row => <Card key={row.id} row={row} answer={answer} data={data} busy={busy} run={run} />)}</>;

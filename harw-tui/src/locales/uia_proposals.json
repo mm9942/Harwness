@@ -143,6 +143,42 @@
     "vi": "Mong muốn về việc học",
     "hi": "सीखने की इच्छा"
   },
+  "uia_proposals.kind_reflect": {
+    "en": "Think again later",
+    "de": "Später noch einmal überlegen",
+    "es": "Pensarlo de nuevo más tarde",
+    "fr": "Y repenser plus tard",
+    "pt": "Pensar nisso de novo mais tarde",
+    "ja": "後でもう一度考える",
+    "zh-CN": "稍后再想一想",
+    "ko": "나중에 다시 생각하기",
+    "vi": "Suy nghĩ lại sau",
+    "hi": "बाद में फिर से सोचना"
+  },
+  "uia_proposals.kind_briefing": {
+    "en": "Regular overview",
+    "de": "Regelmäßiger Überblick",
+    "es": "Resumen periódico",
+    "fr": "Aperçu régulier",
+    "pt": "Resumo regular",
+    "ja": "定期的なまとめ",
+    "zh-CN": "定期概览",
+    "ko": "정기 요약",
+    "vi": "Tổng quan định kỳ",
+    "hi": "नियमित सारांश"
+  },
+  "uia_proposals.kind_survey": {
+    "en": "Topic research",
+    "de": "Themenrecherche",
+    "es": "Investigación de un tema",
+    "fr": "Recherche sur un sujet",
+    "pt": "Pesquisa sobre um tema",
+    "ja": "トピックの調査",
+    "zh-CN": "主题调研",
+    "ko": "주제 조사",
+    "vi": "Nghiên cứu chủ đề",
+    "hi": "विषय पर शोध"
+  },
   "uia_proposals.state_pending": {
     "en": "Waits for your decision",
     "de": "Wartet auf deine Entscheidung",
@@ -647,6 +683,30 @@
     "vi": "Cuộc trò chuyện",
     "hi": "बातचीत"
   },
+  "uia_proposals.target_watch": {
+    "en": "Watch",
+    "de": "Beobachtung",
+    "es": "Seguimiento",
+    "fr": "Surveillance",
+    "pt": "Acompanhamento",
+    "ja": "見守り",
+    "zh-CN": "关注",
+    "ko": "지켜보기",
+    "vi": "Theo dõi",
+    "hi": "निगरानी"
+  },
+  "uia_proposals.target_topic": {
+    "en": "Research topic",
+    "de": "Recherchethema",
+    "es": "Tema de investigación",
+    "fr": "Sujet de recherche",
+    "pt": "Tema de pesquisa",
+    "ja": "調査トピック",
+    "zh-CN": "调研主题",
+    "ko": "조사 주제",
+    "vi": "Chủ đề nghiên cứu",
+    "hi": "शोध विषय"
+  },
   "uia_proposals.day_monday": {
     "en": "Monday",
     "de": "Montag",
@@ -862,6 +922,18 @@
     "ko": "반복: {value}",
     "vi": "Lặp lại: {value}",
     "hi": "दोहराव: {value}"
+  },
+  "uia_proposals.repeat_open": {
+    "en": "Repeats: still open",
+    "de": "Wiederholung: noch offen",
+    "es": "Se repite: aún por definir",
+    "fr": "Répétition : encore à préciser",
+    "pt": "Repete: ainda em aberto",
+    "ja": "繰り返し：未定",
+    "zh-CN": "重复：尚未确定",
+    "ko": "반복: 아직 정해지지 않음",
+    "vi": "Lặp lại: chưa xác định",
+    "hi": "दोहराव: अभी तय नहीं"
   },
   "uia_proposals.line_topic": {
     "en": "Topic: {value}",
@@ -1176,16 +1248,16 @@
     "hi": "यह सर्वर सुझाव नहीं देता।"
   },
   "uia_proposals.main_only": {
-    "en": "Suggestions belong to the main conversation.",
-    "de": "Vorschläge gehören zum Hauptgespräch.",
-    "es": "Las sugerencias pertenecen a la conversación principal.",
-    "fr": "Les suggestions appartiennent à la conversation principale.",
-    "pt": "As sugestões pertencem à conversa principal.",
-    "ja": "提案はメインの会話に属します。",
-    "zh-CN": "建议属于主对话。",
-    "ko": "제안은 기본 대화에 속합니다.",
-    "vi": "Đề xuất thuộc về cuộc trò chuyện chính.",
-    "hi": "सुझाव मुख्य बातचीत से जुड़े हैं।"
+    "en": "Conversations of a project have no suggestions.",
+    "de": "In Gesprächen eines Projekts gibt es keine Vorschläge.",
+    "es": "Las conversaciones de un proyecto no tienen sugerencias.",
+    "fr": "Les conversations d’un projet n’ont pas de suggestions.",
+    "pt": "As conversas de um projeto não têm sugestões.",
+    "ja": "プロジェクトの会話には提案がありません。",
+    "zh-CN": "项目对话中没有建议。",
+    "ko": "프로젝트 대화에는 제안이 없습니다.",
+    "vi": "Cuộc trò chuyện của dự án không có đề xuất.",
+    "hi": "परियोजना की बातचीत में सुझाव नहीं होते।"
   },
   "uia_proposals.gone": {
     "en": "This suggestion is no longer open.",

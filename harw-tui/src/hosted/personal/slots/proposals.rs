@@ -79,6 +79,9 @@ pub fn kind(language: UiLanguage, body: &Body) -> &'static str {
         Body::Cancel { .. } => ("uia_proposals.kind_cancel", "End an entry"),
         Body::PersonaPatch { .. } => ("uia_proposals.kind_persona", "Personality change"),
         Body::LearningWish { .. } => ("uia_proposals.kind_learning", "Learning wish"),
+        Body::Reflect { .. } => ("uia_proposals.kind_reflect", "Think again later"),
+        Body::Briefing { .. } => ("uia_proposals.kind_briefing", "Regular overview"),
+        Body::Survey { .. } => ("uia_proposals.kind_survey", "Topic research"),
     };
     tr_for(language, key, english)
 }
@@ -218,6 +221,8 @@ fn target_kind(language: UiLanguage, kind: TargetKind) -> &'static str {
         TargetKind::Note => ("uia_proposals.target_note", "Note"),
         TargetKind::Persona => ("uia_proposals.target_persona", "Personality"),
         TargetKind::Conversation => ("uia_proposals.target_conversation", "Conversation"),
+        TargetKind::Watch => ("uia_proposals.target_watch", "Watch"),
+        TargetKind::Topic => ("uia_proposals.target_topic", "Research topic"),
     };
     tr_for(language, key, english)
 }
@@ -431,8 +436,49 @@ pub fn effect(language: UiLanguage, body: &Body) -> Vec<String> {
             due_at,
             time_zone,
             repeat,
+        }
+        | Body::Reflect {
+            text: note,
+            due_at,
+            time_zone,
+            repeat,
         } => {
             let mut lines = vec![text(note), time_line(language, *due_at, time_zone)];
+            lines.extend(
+                repeat
+                    .as_ref()
+                    .map(|rule| repeat_line(language, rule, time_zone)),
+            );
+            lines
+        }
+        // An overview always repeats, so a missing rule is an open question.
+        Body::Briefing {
+            text: note,
+            due_at,
+            time_zone,
+            repeat,
+        } => vec![
+            text(note),
+            time_line(language, *due_at, time_zone),
+            match repeat {
+                Some(rule) => repeat_line(language, rule, time_zone),
+                None => {
+                    tr_for(language, "uia_proposals.repeat_open", "Repeats: still open").to_owned()
+                }
+            },
+        ],
+        Body::Survey {
+            target,
+            text: note,
+            due_at,
+            time_zone,
+            repeat,
+        } => {
+            let mut lines = vec![
+                target_line(language, target.as_ref()),
+                text(note),
+                time_line(language, *due_at, time_zone),
+            ];
             lines.extend(
                 repeat
                     .as_ref()
@@ -550,9 +596,12 @@ pub fn effect(language: UiLanguage, body: &Body) -> Vec<String> {
 /// The words of a suggestion, without its time or target.
 fn subject(language: UiLanguage, body: &Body) -> Option<String> {
     Some(match body {
-        Body::Note { text } | Body::Remind { text, .. } | Body::Correct { text, .. } => {
-            text.clone()
-        }
+        Body::Note { text }
+        | Body::Remind { text, .. }
+        | Body::Correct { text, .. }
+        | Body::Reflect { text, .. }
+        | Body::Briefing { text, .. }
+        | Body::Survey { text, .. } => text.clone(),
         Body::Checklist { title, items } => title.clone().unwrap_or_else(|| items.join(", ")),
         Body::Research { topic, .. } => topic.clone(),
         Body::Watch {
@@ -583,6 +632,15 @@ fn place(language: UiLanguage, body: &Body) -> Option<String> {
             due_at, time_zone, ..
         }
         | Body::Research {
+            due_at, time_zone, ..
+        }
+        | Body::Reflect {
+            due_at, time_zone, ..
+        }
+        | Body::Briefing {
+            due_at, time_zone, ..
+        }
+        | Body::Survey {
             due_at, time_zone, ..
         } => Some(match due_at {
             Some(at) => when(*at, time_zone),
@@ -649,6 +707,8 @@ mod tests {
     fn bodies() -> Vec<Value> {
         let garden = json!({"kind":"work", "id":"private-id", "label":"Garden"});
         let memory = json!({"kind":"memory", "id":"private-id", "label":"Garden"});
+        let watch = json!({"kind":"watch", "id":"private-id", "label":"Garden"});
+        let topic = json!({"kind":"topic", "id":"private-id", "label":"Garden"});
         vec![
             json!({"kind":"note", "text":"x"}),
             json!({"kind":"checklist", "title":"x", "items":["x"]}),
@@ -659,9 +719,13 @@ mod tests {
             json!({"kind":"execute", "objective":"x"}),
             json!({"kind":"correct", "target":memory, "text":"x"}),
             json!({"kind":"cancel", "target":garden}),
+            json!({"kind":"cancel", "target":watch}),
             json!({"kind":"persona_patch", "fields":[
                 {"field":"humor", "edit":{"kind":"inherit"}}]}),
             json!({"kind":"learning_wish", "wish":{"kind":"skip_conversation"}}),
+            json!({"kind":"reflect", "text":"x", "time_zone":"UTC"}),
+            json!({"kind":"briefing", "text":"x", "time_zone":"UTC"}),
+            json!({"kind":"survey", "target":topic, "text":"x", "time_zone":"UTC"}),
         ]
     }
 
@@ -730,6 +794,8 @@ mod tests {
             TargetKind::Note,
             TargetKind::Persona,
             TargetKind::Conversation,
+            TargetKind::Watch,
+            TargetKind::Topic,
         ] {
             both(&|language| target_kind(language, value));
         }
@@ -781,6 +847,13 @@ mod tests {
         let watch = text(json!({"kind":"watch", "condition":"failed"}))?;
         assert!(watch.contains("Target: still open") && watch.contains("until removed"));
         assert!(text(json!({"kind":"execute", "objective":"x"}))?.contains("not named"));
+        let briefing = text(json!({"kind":"briefing", "text":"x", "time_zone":"UTC"}))?;
+        assert!(briefing.contains("Time: still open") && briefing.contains("Repeats: still open"));
+        let survey = text(json!({"kind":"survey", "text":"x", "time_zone":"UTC"}))?;
+        assert!(survey.contains("Target: still open") && survey.contains("Time: still open"));
+        // Elsewhere a missing repetition only means once.
+        let reflect = text(json!({"kind":"reflect", "text":"x", "time_zone":"UTC"}))?;
+        assert!(reflect.contains("Time: still open") && !reflect.contains("Repeats"));
         Ok(())
     }
 

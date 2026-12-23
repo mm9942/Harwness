@@ -213,10 +213,12 @@ internal class PersonalUiaAccess(
 
     val proposalsState = PersonalUiaProposalsState()
 
+    /** The proposals of the shown conversation. A switch during the read gives none. */
     suspend fun proposals(entry: PersonalUiaEntry): uniffi.harw_mobile_ffi.MobileProposalsPage? {
         if (!matchesSelection(entry)) return null
-        val reply = visit.proposals()
-        if (matchesSelection(entry)) return reply
+        val named = thread
+        val reply = if (named == null) visit.proposals() else visit.threadProposals(named)
+        if (matchesSelection(entry) && thread == named) return reply
         reply.list?.close()
         return null
     }

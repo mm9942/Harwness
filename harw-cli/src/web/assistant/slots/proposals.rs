@@ -1,7 +1,7 @@
 //! Suggestions for the owner to decide on. They are read, previewed and
 //! decided once. Revisions, target IDs, request IDs and the review token of
 //! the host stay in this bridge. A decision without an answer is never sent
-//! again, and only its state is read.
+//! again, and only its state is read. Every list belongs to one conversation.
 
 use std::{
     num::NonZeroU64,
@@ -15,8 +15,9 @@ use harwness_sdk::{
     ASSISTANT_REVIEW_SECS, AssistantIntentBlock as Block, AssistantIntentBody as Body,
     AssistantIntentDecision as Decision, AssistantIntentRow as Row, AssistantIntentState as Phase,
     AssistantIntentTarget as Target, AssistantIntentsAction as Call,
-    AssistantIntentsReply as Reply, AssistantIntentsResult as Outcome, RemoteConnectErrorKind,
-    RemoteConnectStage, RolloverFailure, SdkError,
+    AssistantIntentsReply as Reply, AssistantIntentsResult as Outcome, AssistantThreadId,
+    RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
+    ThreadId,
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -50,6 +51,10 @@ pub(in super::super) struct State {
     writable: bool,
     /// The host has more open suggestions than were read.
     partial: bool,
+    /// This host refused the list with every kind.
+    older: bool,
+    /// The conversation of this view. None is the main one.
+    thread: Option<AssistantThreadId>,
     rows: Vec<Row>,
     /// Results that the list of open suggestions no longer has, newest first.
     done: Vec<Row>,
@@ -73,6 +78,7 @@ struct Review {
 /// A decision without a final answer.
 struct Sent {
     instance: AssistantInstanceKey,
+    thread: Option<AssistantThreadId>,
     id: String,
     request_id: String,
     /// The host accepts this decision no longer. Before that an unknown
@@ -89,16 +95,32 @@ impl State {
         };
     }
 
+    /// Nothing of one conversation is shown or decided in another one.
+    fn enter(&mut self, thread: Option<AssistantThreadId>) {
+        if self.thread != thread {
+            self.thread = thread;
+            self.rows.clear();
+            self.done.clear();
+            self.partial = false;
+            self.review = None;
+        }
+    }
+
     /// The host has no such function.
     fn withdraw(&mut self) {
         self.retire();
         self.offered = Some(false);
     }
 
-    fn find_sent(&self, instance: &AssistantInstanceKey, id: &str) -> Option<&Sent> {
+    /// Sent decisions of the conversation on display.
+    fn sent_here(&self, instance: &AssistantInstanceKey) -> impl Iterator<Item = &Sent> {
         self.sent
             .iter()
-            .find(|sent| sent.id == id && sent.instance == *instance)
+            .filter(move |sent| sent.instance == *instance && sent.thread == self.thread)
+    }
+
+    fn find_sent(&self, instance: &AssistantInstanceKey, id: &str) -> Option<&Sent> {
+        self.sent_here(instance).find(|sent| sent.id == id)
     }
 
     /// Takes over a complete list. A suggestion whose decision has no answer
@@ -154,8 +176,9 @@ impl State {
     }
 
     fn forget(&mut self, instance: &AssistantInstanceKey, id: &str) {
+        let thread = &self.thread;
         self.sent
-            .retain(|sent| sent.id != id || sent.instance != *instance);
+            .retain(|sent| sent.id != id || sent.instance != *instance || sent.thread != *thread);
     }
 }
 
@@ -178,7 +201,8 @@ enum Operation {
 }
 
 fn available(session: &Session) -> bool {
-    offered(&session.proposals, session.chat.thread().is_some())
+    let possible = conversation(session.chat.thread()).is_ok();
+    offered(&session.proposals, possible)
         && session.permissions.as_ref().is_some_and(|grant| {
             [Capability::Discover, Capability::ReadConversation]
                 .iter()
@@ -186,9 +210,23 @@ fn available(session: &Session) -> bool {
         })
 }
 
-/// Unknown is worth a question. A named conversation has no suggestions.
-fn offered(state: &State, named: bool) -> bool {
-    !named && state.offered != Some(false)
+/// Unknown is worth a question. `possible` tells whether this conversation
+/// can have suggestions.
+fn offered(state: &State, possible: bool) -> bool {
+    possible && state.offered != Some(false)
+}
+
+/// The conversation whose suggestions belong on display. None is the main one.
+/// A project has none, and an unreadable ID never means the main one.
+fn conversation(thread: Option<&ThreadId>) -> Result<Option<AssistantThreadId>> {
+    let Some(thread) = thread else {
+        return Ok(None);
+    };
+    AssistantThreadId::parse(thread.as_str())
+        .ok()
+        .filter(|thread| thread.project_part().is_none())
+        .map(Some)
+        .ok_or(Failure::Unsupported)
 }
 
 fn run<'a>(
@@ -201,6 +239,9 @@ fn run<'a>(
 }
 
 async fn handle(session: &mut Session, home: &Path, operation: Value) -> Result<Value> {
+    // This comes first: a preview of another conversation is never sent here.
+    let thread = conversation(session.chat.thread())?;
+    session.proposals.enter(thread);
     // Any further step ends an earlier preview, even an unreadable one.
     let review = session.proposals.review.take();
     let operation: Operation = serde_json::from_value(operation).map_err(|_| Failure::Invalid)?;
@@ -286,8 +327,34 @@ enum Answer {
     Reply(Box<Reply>, Instant),
     /// The host has no such function.
     Missing,
+    /// An older host refuses the list with every kind.
+    Refused,
     /// No usable answer. The chat stays as it is.
     Failed(&'static str),
+}
+
+/// One page of the open suggestions. Only the first form names every kind.
+fn listing(
+    all: bool,
+    thread: Option<AssistantThreadId>,
+    offset: u16,
+    expected: Option<u64>,
+) -> Call {
+    if all {
+        Call::ListAll {
+            thread,
+            include_closed: false,
+            offset,
+            expected,
+        }
+    } else {
+        Call::List {
+            thread,
+            include_closed: false,
+            offset,
+            expected,
+        }
+    }
 }
 
 /// One exchange. It is never repeated here. After a sent decision every
@@ -306,6 +373,7 @@ async fn exchange(
     }
     let until = limit.map_or(lease, |limit| limit.min(lease));
     let writing = action.writes();
+    let first = matches!(action, Call::ListAll { offset: 0, .. });
     let result = session
         .client
         .intents_if_current(&session.selection, grant, action, || {
@@ -317,6 +385,9 @@ async fn exchange(
         // This device refused the request itself, so nothing was sent.
         Err(SdkError::InvalidInput { .. }) if writing => return Ok(Answer::Failed("expired")),
         Err(_) if writing => return Ok(Answer::Failed("uncertain")),
+        Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol)) if first => {
+            return Ok(Answer::Refused);
+        }
         Err(error) if missing(&error) => return Ok(Answer::Missing),
         Err(error) => {
             return match Failure::from(error) {
@@ -351,16 +422,19 @@ enum Read {
 async fn read(session: &mut Session, home: &Path) -> Result<Read> {
     let mut rows: Vec<Row> = Vec::new();
     let (mut offset, mut expected, mut pages, mut again) = (0, None, 0, true);
+    let thread = session.proposals.thread.clone();
+    let mut all = !session.proposals.older;
     let (writable, partial) = loop {
-        let call = Call::List {
-            thread: None,
-            include_closed: false,
-            offset,
-            expected,
-        };
+        let call = listing(all, thread.clone(), offset, expected);
         let reply = match exchange(session, home, call, None).await? {
             Answer::Reply(reply, _) => *reply,
             Answer::Missing => return Ok(Read::Missing),
+            // Nothing is read yet, and the shorter form is asked for once.
+            Answer::Refused if all => {
+                all = false;
+                continue;
+            }
+            Answer::Refused => return Ok(Read::Failed("unavailable")),
             Answer::Failed(reason) => return Ok(Read::Failed(reason)),
         };
         match reply.result {
@@ -392,14 +466,14 @@ async fn read(session: &mut Session, home: &Path) -> Result<Read> {
             _ => return Ok(Read::Failed("unavailable")),
         }
     };
+    session.proposals.older = !all;
     let instance = instance(session)?;
     // A decided suggestion leaves the list, and its result is known only by
     // the request.
     let ended: Vec<String> = session
         .proposals
-        .sent
-        .iter()
-        .filter(|sent| sent.instance == instance && !rows.iter().any(|row| row.id == sent.id))
+        .sent_here(&instance)
+        .filter(|sent| !rows.iter().any(|row| row.id == sent.id))
         .map(|sent| sent.id.clone())
         .take(LOOKUPS)
         .collect();
@@ -466,6 +540,7 @@ async fn preview(
     let (reply, start) = match exchange(session, home, call, None).await? {
         Answer::Reply(reply, start) => (*reply, start),
         Answer::Missing => return Ok(withdraw(session)),
+        Answer::Refused => return show(session, Some(Note::on("unavailable", &id))),
         Answer::Failed(reason) => return show(session, Some(Note::on(reason, &id))),
     };
     let (review, review_until, mut shown) = match reply.result {
@@ -529,6 +604,7 @@ async fn apply(session: &mut Session, home: &Path, review: Review) -> Result<Val
     // Recorded before the call, so that no failure can lose it.
     session.proposals.sent.push(Sent {
         instance: instance.clone(),
+        thread: session.proposals.thread.clone(),
         id: id.clone(),
         request_id: review.request_id.clone(),
         final_after: Instant::now() + LEASE,
@@ -547,7 +623,7 @@ async fn apply(session: &mut Session, home: &Path, review: Review) -> Result<Val
             session.proposals.forget(&instance, &id);
             return show(session, Some(Note::on("expired", &id)));
         }
-        Ok(Answer::Failed(_) | Answer::Missing) => {
+        Ok(Answer::Failed(_) | Answer::Refused | Answer::Missing) => {
             return show(session, Some(Note::on("uncertain", &id)));
         }
         Err(failure) => {
@@ -592,6 +668,7 @@ async fn look(session: &mut Session, home: &Path, id: &str) -> Result<Look> {
     let reply = match exchange(session, home, call, None).await? {
         Answer::Reply(reply, _) => *reply,
         Answer::Missing => return Ok(Look::Missing),
+        Answer::Refused => return Ok(Look::Note("unavailable")),
         Answer::Failed(reason) => return Ok(Look::Note(reason)),
     };
     match reply.result {
@@ -656,7 +733,8 @@ fn view(
         })
         .collect();
     json!({
-        "status":"proposals", "writable":state.writable, "partial":state.partial, "rows":rows,
+        "status":"proposals", "thread":state.thread,
+        "writable":state.writable, "partial":state.partial, "rows":rows,
         "outcome":note.map(|note| json!({"kind":note.kind, "id":note.id, "reason":note.reason})),
         "review":state.review.as_ref().map(|review| json!({
             "review":review.handle, "id":review.id, "decision":review.decision,
@@ -689,7 +767,9 @@ fn show_target(target: &Target) -> Value {
 
 fn show_body(body: &Body) -> Value {
     let target = match body {
-        Body::Watch { target, .. } | Body::Cancel { target } => target.as_ref(),
+        Body::Watch { target, .. } | Body::Survey { target, .. } | Body::Cancel { target } => {
+            target.as_ref()
+        }
         Body::Correct { target, .. } => Some(target),
         _ => None,
     };
@@ -744,10 +824,15 @@ mod tests {
     fn sent(instance: AssistantInstanceKey, id: &str) -> Sent {
         Sent {
             instance,
+            thread: None,
             id: id.into(),
             request_id: "private-request".into(),
             final_after: Instant::now() + LEASE,
         }
+    }
+
+    fn house() -> std::result::Result<AssistantThreadId, harwness_sdk::UiaProtocolError> {
+        AssistantThreadId::parse("house")
     }
 
     fn review() -> Review {
@@ -828,9 +913,34 @@ mod tests {
             shown["rows"][0]["body"]["target"],
             json!({"kind":"work","label":"Garden"})
         );
+        assert_eq!(shown["thread"], Value::Null);
         // A missing part stays missing.
         assert!(shown["rows"][1]["body"].get("target").is_none());
         assert_eq!(shown["rows"][2]["receipt"]["label"], json!("Garden"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_topic_is_shown_without_its_id() -> TestResult {
+        let mut survey = row("a", "pending")?;
+        survey.body = serde_json::from_value(json!({
+            "kind":"survey", "text":"New varieties", "time_zone":"UTC",
+            "due_at":"2026-01-04T09:00:00Z",
+            "target":{"kind":"topic", "id":"private-topic", "revision":3, "label":"Garden"},
+        }))?;
+        let state = State {
+            thread: Some(house()?),
+            rows: vec![survey],
+            ..State::default()
+        };
+        let shown = view(&state, &key("one")?, None, now()?);
+        assert_eq!(shown["thread"], json!("house"));
+        assert_eq!(
+            shown["rows"][0]["body"]["target"],
+            json!({"kind":"topic","label":"Garden"})
+        );
+        let text = shown.to_string();
+        assert!(!text.contains("private") && !text.contains("revision"));
         Ok(())
     }
 
@@ -840,6 +950,8 @@ mod tests {
             offered: Some(true),
             writable: true,
             partial: true,
+            older: true,
+            thread: Some(house()?),
             rows: vec![row("a", "pending")?],
             done: vec![row("c", "applied")?],
             review: Some(review()),
@@ -847,20 +959,77 @@ mod tests {
         };
         state.retire();
         assert!(state.offered.is_none() && !state.writable && !state.partial);
+        assert!(!state.older && state.thread.is_none());
         assert!(state.rows.is_empty() && state.done.is_empty() && state.review.is_none());
         assert_eq!(state.sent.len(), 1);
         Ok(())
     }
 
     #[test]
-    fn a_missing_function_and_a_named_conversation_offer_nothing() -> TestResult {
+    fn a_missing_function_and_a_project_offer_nothing() -> TestResult {
         let mut state = State::default();
-        assert!(offered(&state, false));
-        assert!(!offered(&state, true));
+        assert!(matches!(conversation(None), Ok(None)));
+        let named = Some(house()?);
+        let thread = ThreadId::try_from_str("house")?;
+        assert!(matches!(conversation(Some(&thread)), Ok(found) if found == named));
+        // Neither of them ever means the main conversation.
+        for id in ["two words", &format!("project-{}", "a".repeat(64))] {
+            let thread = ThreadId::try_from_str(id)?;
+            assert!(conversation(Some(&thread)).is_err(), "{id}");
+        }
+        assert!(offered(&state, true) && !offered(&state, false));
         state.sent.push(sent(key("one")?, "a"));
         state.withdraw();
-        assert!(!offered(&state, false));
+        assert!(!offered(&state, true));
         assert_eq!(state.sent.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn another_conversation_keeps_only_the_sent_decisions() -> TestResult {
+        let one = key("one")?;
+        let mut state = State {
+            offered: Some(true),
+            writable: true,
+            partial: true,
+            older: true,
+            thread: None,
+            rows: vec![row("a", "pending")?],
+            done: vec![row("c", "applied")?],
+            review: Some(review()),
+            sent: vec![sent(one.clone(), "a")],
+        };
+        state.enter(None);
+        assert!(state.rows.len() == 1 && state.done.len() == 1 && state.review.is_some());
+        assert!(state.partial && state.find_sent(&one, "a").is_some());
+        state.enter(Some(house()?));
+        assert!(state.rows.is_empty() && state.done.is_empty() && state.review.is_none());
+        assert!(!state.partial && state.older && state.writable);
+        assert_eq!(state.offered, Some(true));
+        // Only its own conversation finds or ends a decision.
+        assert!(state.find_sent(&one, "a").is_none());
+        state.forget(&one, "a");
+        assert_eq!(state.sent.len(), 1);
+        state.enter(None);
+        assert!(state.find_sent(&one, "a").is_some());
+        state.forget(&one, "a");
+        assert!(state.sent.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn both_forms_of_the_list_ask_for_the_same_page() -> TestResult {
+        let named = Some(house()?);
+        assert!(matches!(
+            listing(true, named.clone(), 16, Some(7)),
+            Call::ListAll { thread, include_closed: false, offset: 16, expected: Some(7) }
+                if thread == named
+        ));
+        assert!(matches!(
+            listing(false, named.clone(), 16, Some(7)),
+            Call::List { thread, include_closed: false, offset: 16, expected: Some(7) }
+                if thread == named
+        ));
         Ok(())
     }
 

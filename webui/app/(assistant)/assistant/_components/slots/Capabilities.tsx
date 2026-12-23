@@ -55,6 +55,7 @@ const names: Record<string, Group> = {
   list_sessions: "sessions", read_session: "sessions", session_state: "sessions", session_approvals: "sessions",
   prepare_session_instruction: "sessions", prepare_session_stop: "sessions", investigate_session: "sessions",
   work_status: "work", start_work: "work", propose_change: "proposals", show_persona: "proposals", read_web_page: "web",
+  search_web: "web",
 };
 const families: Record<string, Group> = {
   fs: "files", fsread: "files", explore: "files", doc: "files",

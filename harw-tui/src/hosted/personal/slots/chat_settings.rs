@@ -182,7 +182,10 @@ pub fn tool_line(language: UiLanguage, class: AssistantChatToolClass, enabled: b
             "uia_chat_settings.tool_sessions",
             "Tool: look at your sessions",
         ),
-        T::Web => ("uia_chat_settings.tool_web", "Tool: read web pages"),
+        T::Web => (
+            "uia_chat_settings.tool_web",
+            "Tool: search the web and read web pages",
+        ),
         T::Work => ("uia_chat_settings.tool_work", "Tool: start background work"),
         T::Proposals => ("uia_chat_settings.tool_proposals", "Tool: make proposals"),
         T::HostFiles => (

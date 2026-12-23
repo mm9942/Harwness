@@ -91,6 +91,10 @@ internal class PersonalUiaProposalPage(
     rows: List<MobileProposal>,
     /** Before the read. */
     val started: Long,
+    /** The named conversation of the rows. Null is the main one. */
+    val thread: String?,
+    /** False if an older server cannot name every kind. */
+    val allKinds: Boolean,
 ) {
     var rows by mutableStateOf(rows)
         private set
@@ -139,13 +143,17 @@ internal class PersonalUiaProposalWindow(val id: String, val decision: ProposalD
     }
 }
 
-/** What one visit knows about the proposals of its main conversation. Nothing
- * is saved, so every new visit loads them from the server again. */
+/** What one visit knows about the proposals of the shown conversation. Nothing
+ * is saved, so every new visit and every switch loads them from the server again. */
 internal class PersonalUiaProposalsState {
     var page by mutableStateOf<PersonalUiaProposalPage?>(null)
         private set
     /** An older coordinator is noticed only on the first read. */
     var unsupported by mutableStateOf(false)
+        private set
+    private var answered = false
+    /** The server has named every kind once on this visit. */
+    var allKinds = false
         private set
     /** The last read brought no list. The shown cards are older. */
     var failed by mutableStateOf(false)
@@ -157,22 +165,28 @@ internal class PersonalUiaProposalsState {
     /** Proposals that have a card below a visible message. */
     private val below = mutableStateMapOf<String, Int>()
 
+    /** Never the page of another conversation. */
+    fun pageOf(thread: String?) = page?.takeIf { it.thread == thread }
+
     fun show(next: PersonalUiaProposalPage) {
         val last = page
         page = next
+        answered = true
+        if (next.allKinds) allKinds = true
         failed = false
         last?.list?.close()
     }
 
     /** A server that has answered once has the function. */
     fun refuse() {
-        if (page == null) unsupported = true else failed = true
+        if (answered) failed = true else unsupported = true
     }
 
     fun clear() {
         val last = page
         page = null
         loading = false
+        failed = false
         last?.list?.close()
     }
 
@@ -187,7 +201,14 @@ internal class PersonalUiaProposalsState {
 }
 
 /** One decision and its request. It is never sent again, only looked up. */
-private class SentProposal(val id: String, val request: MobileProposalRequest) {
+private class SentProposal(
+    val id: String,
+    /** The named conversation of the proposal. Null is the main one. */
+    val thread: String?,
+    /** Whether the server named every kind then. */
+    val allKinds: Boolean,
+    val request: MobileProposalRequest,
+) {
     /** The answer to the decision is still expected. */
     var sending by mutableStateOf(true)
     var checking by mutableStateOf(false)
@@ -252,12 +273,13 @@ private val openStates = setOf(
     ProposalState.STARTED, ProposalState.UNCERTAIN,
 )
 
-/** What a new list settles. A proposal that merely looks undecided settles nothing. */
+/** What a new list settles. A proposal that merely looks undecided settles
+ * nothing, and neither does a list in which the proposal cannot appear. */
 private fun settleSent(access: PersonalUiaAccess, page: PersonalUiaProposalPage) {
     for (sent in sentProposalsOf(access)) {
-        if (sent.sending) continue
+        if (sent.sending || sent.thread != page.thread) continue
         val row = page.rows.firstOrNull { it.id == sent.id }
-        val known = row != null || page.complete
+        val known = row != null || (page.complete && (page.allKinds || !sent.allKinds))
         val ended = known && (row == null || row.state in finalStates)
         val looked = sent.noRecord?.let { page.started > it } == true
         if (ended || (known && looked)) forget(sent)
@@ -274,6 +296,7 @@ private suspend fun loadProposals(
     val state = access.proposalsState
     snapshotFlow { state.window == null }.first { it }
     if (!current()) return false
+    val thread = access.thread
     val started = SystemClock.elapsedRealtime()
     var list: MobileProposalList? = null
     try {
@@ -286,7 +309,11 @@ private suspend fun loadProposals(
         val status = reply?.status ?: Status.UNAVAILABLE
         val next = list
         if (reply != null && next != null && status == Status.READY) {
-            val page = PersonalUiaProposalPage(next, reply.writable, reply.complete, reply.rows, started)
+            // After a lost answer a newer server can look like an older one.
+            if (reply.thread != thread || (state.allKinds && !reply.allKinds)) return false
+            val page = PersonalUiaProposalPage(
+                next, reply.writable, reply.complete, reply.rows, started, reply.thread, reply.allKinds,
+            )
             list = null
             state.show(page)
             settleSent(access, page)
@@ -309,6 +336,7 @@ private suspend fun loadProposals(
 private class ProposalSession(
     private val access: PersonalUiaAccess,
     private val entry: PersonalUiaEntry,
+    private val thread: String?,
     private val jobs: CoroutineScope,
     private val latest: () -> PersonalUiaSlotProps,
 ) {
@@ -320,7 +348,8 @@ private class ProposalSession(
         window.clear()
     }
 
-    private fun showing(window: PersonalUiaProposalWindow) = state.window === window && latest().current()
+    private fun showing(window: PersonalUiaProposalWindow) =
+        state.window === window && latest().current() && latest().access.thread == thread
 
     private fun ready(window: PersonalUiaProposalWindow) =
         window.running == null && showing(window) && latest().idle()
@@ -349,7 +378,7 @@ private class ProposalSession(
     fun preview(window: PersonalUiaProposalWindow) {
         val decision = window.decision ?: return
         if (!ready(window) || !window.again) return
-        val list = state.page?.list
+        val list = state.pageOf(thread)?.list
         if (list == null) {
             window.notice = R.string.uia_proposals_changed
             return
@@ -418,7 +447,7 @@ private class ProposalSession(
     fun decide(window: PersonalUiaProposalWindow, preview: PersonalUiaProposalPreview) {
         if (!ready(window) || window.preview !== preview || !preview.live()) return
         if (sentProposalsOf(access).any { it.id == window.id }) return
-        val sent = SentProposal(window.id, preview.request)
+        val sent = SentProposal(window.id, thread, state.allKinds, preview.request)
         window.preview = null
         window.writing = true
         sentProposals += sent
@@ -456,11 +485,14 @@ private class ProposalSession(
 private fun ProposalHost(props: PersonalUiaSlotProps) {
     val access = props.access
     val entry = props.entry
+    val thread = access.thread
     val state = access.proposalsState
     val latest by rememberUpdatedState(props)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val jobs = rememberCoroutineScope()
-    val session = remember(access, entry.slot, entry.reference) { ProposalSession(access, entry, jobs) { latest } }
+    val session = remember(access, entry.slot, entry.reference, thread) {
+        ProposalSession(access, entry, thread, jobs) { latest }
+    }
     DisposableEffect(session, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
@@ -476,8 +508,9 @@ private fun ProposalHost(props: PersonalUiaSlotProps) {
             state.clear()
         }
     }
-    LaunchedEffect(access, entry.slot, entry.reference, lifecycle, state.wanted) {
-        if (state.wanted == 0 || state.unsupported) return@LaunchedEffect
+    LaunchedEffect(access, entry.slot, entry.reference, thread, lifecycle, state.wanted) {
+        // The conversation of a project has no proposals.
+        if (state.wanted == 0 || state.unsupported || isPersonalUiaProjectThread(thread)) return@LaunchedEffect
         var done = false
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             if (done) return@repeatOnLifecycle
@@ -489,7 +522,7 @@ private fun ProposalHost(props: PersonalUiaSlotProps) {
                 withTimeoutOrNull(15_000L) { snapshotFlow { latest.entry.inbox != null }.first { it } }
                 for (wait in proposalLoads) {
                     delay(wait)
-                    done = loadProposals(access, entry) { latest.current() }
+                    done = loadProposals(access, entry) { latest.current() && latest.access.thread == thread }
                     if (done) break
                 }
                 if (!done) state.failed = true
@@ -524,15 +557,18 @@ private fun openProposal(props: PersonalUiaSlotProps, id: String, decision: Prop
     state.window = PersonalUiaProposalWindow(id, decision)
 }
 
-/** A message of a named conversation and an incomplete one have no selector. */
+/** A message of a named conversation has no selector. Its commit time names it. */
 @Composable
 private fun ProposalsBelow(props: PersonalUiaSlotProps, row: PersonalUiaHistoryRow) {
-    val selector = row.noteSelector() ?: return
     val access = props.access
+    val thread = access.thread
+    if (isPersonalUiaProjectThread(thread)) return
+    val message = if (thread == null) row.noteSelector() ?: return else row.recordedAt
     val state = access.proposalsState
+    // Also without a time, because the list is shown above the messages too.
     LaunchedEffect(row) { state.wanted++ }
-    val page = state.page ?: return
-    val ids = remember(page, row) { access.proposalsBelow(page.list, selector) }
+    val page = state.pageOf(thread) ?: return
+    val ids = remember(page, row) { message?.let { access.proposalsBelow(page.list, it) }.orEmpty() }
     DisposableEffect(state, ids) {
         state.place(ids)
         onDispose { state.lift(ids) }
@@ -549,10 +585,11 @@ private fun ProposalsBelow(props: PersonalUiaSlotProps, row: PersonalUiaHistoryR
 private fun ProposalsElsewhere(props: PersonalUiaSlotProps) {
     val access = props.access
     val entry = props.entry
+    val thread = access.thread
     val state = access.proposalsState
-    if (state.unsupported || access.thread != null) return
-    var expanded by remember(access, entry.slot, entry.reference) { mutableStateOf(false) }
-    val page = state.page
+    if (state.unsupported || isPersonalUiaProjectThread(thread)) return
+    var expanded by remember(access, entry.slot, entry.reference, thread) { mutableStateOf(false) }
+    val page = state.pageOf(thread)
     val rows = page?.rows.orEmpty().filter { it.state in openStates && !state.placed(it.id) }
     if (page != null && rows.isNotEmpty()) {
         OutlinedButton(onClick = { expanded = !expanded }) {
@@ -720,7 +757,8 @@ private fun ProposalChange(
     val latest by rememberUpdatedState(props)
     Text(stringResource(R.string.uia_proposals_change_hint))
     val source = remember(window) {
-        props.access.proposalsState.page?.let { props.access.proposalSource(it.list, window.id) }
+        val access = props.access
+        access.proposalsState.pageOf(access.thread)?.let { access.proposalSource(it.list, window.id) }
     } ?: return
     if (props.onDraft == null) return
     Text(source)
@@ -742,7 +780,7 @@ private fun ProposalFacts(row: MobileProposal, effect: Boolean) {
     ProposalContent(row.body)
     if (effect) Text(stringResource(row.body.effectLabel()))
     Text(stringResource(row.state.stateLabel()), style = MaterialTheme.typography.labelLarge)
-    if (row.state == ProposalState.FAILED && (row.body is ProposalBody.Remind || row.body is ProposalBody.Research)) {
+    if (row.state == ProposalState.FAILED && row.body.storesNoteFirst()) {
         Text(stringResource(R.string.uia_proposals_failed_note))
     }
     row.receipt?.let { receipt ->
@@ -762,6 +800,10 @@ private fun ProposalFacts(row: MobileProposal, effect: Boolean) {
         )
     }
 }
+
+/** The server stores the note before the entry in the calendar. */
+private fun ProposalBody.storesNoteFirst() = this is ProposalBody.Remind || this is ProposalBody.Research ||
+    this is ProposalBody.Reflect || this is ProposalBody.Briefing || this is ProposalBody.Survey
 
 /** The owner runs this on the server. The app shows it and never runs it. */
 private const val ProposalRightsCommand = "harw uia capabilities"
@@ -827,6 +869,19 @@ private fun ProposalContent(body: ProposalBody) {
             Text(body.text)
             body.scope?.let { Text(stringResource(R.string.uia_proposals_scope, stringResource(scopeLabel(it)))) }
             body.context?.let { Text(stringResource(R.string.uia_proposals_context, it)) }
+        }
+        is ProposalBody.Reflect -> {
+            Text(body.text)
+            ProposalTiming(body.dueAt, body.timeZone, body.repeat)
+        }
+        is ProposalBody.Briefing -> {
+            Text(body.text)
+            ProposalTiming(body.dueAt, body.timeZone, body.repeat)
+        }
+        is ProposalBody.Survey -> {
+            ProposalAim(body.target)
+            Text(body.text)
+            ProposalTiming(body.dueAt, body.timeZone, body.repeat)
         }
         // The kind and the effect say everything.
         ProposalBody.SkipConversation, ProposalBody.DoNotGeneralize -> Unit
@@ -918,6 +973,9 @@ private fun ProposalBody.kindLabel(): Int = when (this) {
     is ProposalBody.Remember -> R.string.uia_proposals_kind_remember
     ProposalBody.SkipConversation -> R.string.uia_proposals_kind_skip
     ProposalBody.DoNotGeneralize -> R.string.uia_proposals_kind_exception
+    is ProposalBody.Reflect -> R.string.uia_proposals_kind_reflect
+    is ProposalBody.Briefing -> R.string.uia_proposals_kind_briefing
+    is ProposalBody.Survey -> R.string.uia_proposals_kind_survey
 }
 
 @StringRes
@@ -933,12 +991,16 @@ private fun ProposalBody.effectLabel(): Int = when (this) {
     is ProposalBody.Cancel -> when (target?.kind) {
         ProposalTargetKind.SCHEDULE -> R.string.uia_proposals_effect_cancel_schedule
         ProposalTargetKind.WORK -> R.string.uia_proposals_effect_cancel_work
+        ProposalTargetKind.WATCH -> R.string.uia_proposals_effect_cancel_watch
         else -> R.string.uia_proposals_effect_cancel
     }
     is ProposalBody.Persona -> R.string.uia_proposals_effect_persona
     is ProposalBody.Remember -> R.string.uia_proposals_effect_remember
     ProposalBody.SkipConversation -> R.string.uia_proposals_effect_skip
     ProposalBody.DoNotGeneralize -> R.string.uia_proposals_effect_exception
+    is ProposalBody.Reflect -> R.string.uia_proposals_effect_reflect
+    is ProposalBody.Briefing -> R.string.uia_proposals_effect_briefing
+    is ProposalBody.Survey -> R.string.uia_proposals_effect_survey
 }
 
 @StringRes
@@ -983,4 +1045,6 @@ private fun ProposalTargetKind.targetLabel(): Int = when (this) {
     ProposalTargetKind.NOTE -> R.string.uia_proposals_target_note
     ProposalTargetKind.PERSONA -> R.string.uia_proposals_target_persona
     ProposalTargetKind.CONVERSATION -> R.string.uia_proposals_target_conversation
+    ProposalTargetKind.WATCH -> R.string.uia_proposals_target_watch
+    ProposalTargetKind.TOPIC -> R.string.uia_proposals_target_topic
 }

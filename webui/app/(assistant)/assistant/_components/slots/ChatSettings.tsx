@@ -66,7 +66,7 @@ const kinds: Record<string, string> = {
   persona: "Persönlichkeit in jeder Nachricht", working_context: "Arbeitskontext", memory: "Erinnerungen",
 };
 const toolNames: Record<string, string> = {
-  status: "Eigene Arbeit ansehen", sessions: "Deine Sitzungen ansehen", web: "Webseiten lesen",
+  status: "Eigene Arbeit ansehen", sessions: "Deine Sitzungen ansehen", web: "Im Web suchen und Webseiten lesen",
   work: "Hintergrundarbeit starten", proposals: "Vorschläge machen",
   host_files: "Mit Dateien auf deinen Rechnern arbeiten",
   host_commands: "Feste Befehle auf deinen Rechnern ausführen",

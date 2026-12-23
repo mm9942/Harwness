@@ -1,8 +1,8 @@
 //! Changes read from the messages of the owner. The owner previews a proposal
 //! and confirms exactly that preview. A decision is sent once, and afterwards
 //! only its status is read. The app names a proposal by its opaque ID and a
-//! message by the selector of the visible page. It never supplies a revision, a
-//! digest or a review token.
+//! message by the selector of the visible page, or in a named conversation by
+//! its commit time. It never supplies a revision, a digest or a review token.
 
 use super::super::{MobileLearningScope, MobilePersonalUiaSettingsStatus as Status, MobileWeekday};
 use super::{MobilePersonaEdit, MobilePersonalUiaVisit};
@@ -22,9 +22,10 @@ use {
         AssistantIntentState, AssistantIntentTarget, AssistantIntentTargetKind,
         AssistantIntentWeekday, AssistantIntentWish, AssistantIntentsAction, AssistantIntentsReply,
         AssistantIntentsRequest, AssistantIntentsResult, AssistantPermissionsRequest,
-        AssistantPersonaEdit, AssistantPersonaFieldEdit, is_personal_interaction_item_id,
+        AssistantPersonaEdit, AssistantPersonaFieldEdit, AssistantThreadId,
+        is_personal_interaction_item_id,
     },
-    harw_types::{ItemId, SessionId},
+    harw_types::{ItemId, SessionId, ThreadId},
     jiff::Timestamp,
     std::{
         num::NonZeroU64,
@@ -115,6 +116,10 @@ pub enum MobileProposalTargetKind {
     Persona,
     /// The label is no name. Show only the kind.
     Conversation,
+    /// A watch that this device created.
+    Watch,
+    /// A research topic of the notebook.
+    Topic,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -217,6 +222,30 @@ pub enum MobileProposalBody {
     },
     SkipConversation,
     DoNotGeneralize,
+    /// Think about a question of the owner again later.
+    Reflect {
+        text: String,
+        due_at: Option<String>,
+        time_zone: String,
+        repeat: Option<MobileProposalRepeat>,
+    },
+    /// A regular short overview of new results.
+    Briefing {
+        text: String,
+        due_at: Option<String>,
+        time_zone: String,
+        /// None is still a question, because an overview always repeats.
+        repeat: Option<MobileProposalRepeat>,
+    },
+    /// Research on one existing topic over several sources.
+    Survey {
+        /// None means that the message named no single topic.
+        target: Option<MobileProposalTarget>,
+        text: String,
+        due_at: Option<String>,
+        time_zone: String,
+        repeat: Option<MobileProposalRepeat>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -276,6 +305,9 @@ pub struct MobileProposalList {
     grant: NonZeroU64,
     #[cfg(feature = "onion")]
     until: Instant,
+    /// None is the main conversation.
+    #[cfg(feature = "onion")]
+    thread: Option<AssistantThreadId>,
     /// Newest first.
     #[cfg(feature = "onion")]
     rows: Vec<Listed>,
@@ -311,6 +343,13 @@ pub struct MobileProposalsPage {
     pub rows: Vec<MobileProposal>,
     /// Present exactly with the status `Ready`.
     pub list: Option<Arc<MobileProposalList>>,
+    /// False if the host answered only the list for older apps, so a newer kind
+    /// can be missing.
+    #[uniffi(default = false)]
+    pub all_kinds: bool,
+    /// The named conversation of these rows. None is the main one.
+    #[uniffi(default = None)]
+    pub thread: Option<String>,
 }
 
 impl MobileProposalsPage {
@@ -321,6 +360,8 @@ impl MobileProposalsPage {
             complete: false,
             rows: Vec::new(),
             list: None,
+            all_kinds: false,
+            thread: None,
         }
     }
 }
@@ -357,7 +398,7 @@ impl MobilePersonalUiaVisit {
     pub async fn proposals(&self) -> MobileProposalsPage {
         #[cfg(feature = "onion")]
         {
-            self.list_proposals()
+            self.list_proposals(None)
                 .await
                 .unwrap_or_else(MobileProposalsPage::missing)
         }
@@ -365,8 +406,30 @@ impl MobilePersonalUiaVisit {
         MobileProposalsPage::missing(Status::Unsupported)
     }
 
+    /// The proposals of a named conversation. An invalid ID and the
+    /// conversation of a project give no list, never the one of the main
+    /// conversation.
+    pub async fn thread_proposals(&self, thread: String) -> MobileProposalsPage {
+        #[cfg(feature = "onion")]
+        {
+            match named_thread(&thread) {
+                Some(thread) => self
+                    .list_proposals(Some(thread))
+                    .await
+                    .unwrap_or_else(MobileProposalsPage::missing),
+                None => MobileProposalsPage::missing(Status::Denied),
+            }
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = thread;
+            MobileProposalsPage::missing(Status::Unsupported)
+        }
+    }
+
     /// The IDs that belong below this message of the visible page, oldest
-    /// first. This reads local state only.
+    /// first. The message is named by its selector, and in a named conversation
+    /// by its commit time. This reads local state only.
     pub fn proposals_below(&self, list: Arc<MobileProposalList>, message: String) -> Vec<String> {
         #[cfg(feature = "onion")]
         {
@@ -523,6 +586,66 @@ fn refused(status: Status, writing: bool, first: bool) -> Status {
     }
 }
 
+/// Only an older host refuses the form that names every kind, and it answers
+/// like a lost connection. After one answer in that form the host is no older
+/// one.
+#[cfg(feature = "onion")]
+fn only_older(status: Status, all: bool, known: bool) -> bool {
+    all && !known && status == Status::Unavailable
+}
+
+/// `all` also asks for the kinds that an older app cannot read.
+#[cfg(feature = "onion")]
+fn list_action(
+    all: bool,
+    thread: Option<AssistantThreadId>,
+    offset: u16,
+    expected: Option<u64>,
+) -> AssistantIntentsAction {
+    let include_closed = true;
+    if all {
+        AssistantIntentsAction::ListAll {
+            thread,
+            include_closed,
+            offset,
+            expected,
+        }
+    } else {
+        AssistantIntentsAction::List {
+            thread,
+            include_closed,
+            offset,
+            expected,
+        }
+    }
+}
+
+/// None for an invalid ID and for the conversation of a project, which has no
+/// proposals.
+#[cfg(feature = "onion")]
+fn named_thread(thread: &str) -> Option<AssistantThreadId> {
+    AssistantThreadId::parse(thread)
+        .ok()
+        .filter(|thread| thread.project_part().is_none())
+}
+
+/// The only message with exactly this commit time, in the text form of the
+/// visible page.
+#[cfg(feature = "onion")]
+fn at_time<'a>(
+    messages: &'a [AssistantHistoryMessage],
+    times: Option<&[Timestamp]>,
+    message: &str,
+) -> Option<&'a str> {
+    let times = times.filter(|times| times.len() == messages.len())?;
+    let mut matching = messages
+        .iter()
+        .zip(times)
+        .filter(|(_, time)| time.to_string() == message);
+    let (row, _) = matching.next()?;
+    matching.next().is_none().then(|| row.id.as_str())
+}
+
 /// The message below which the proposals of `source` belong: its reply, or
 /// itself while no complete reply is on the page.
 #[cfg(feature = "onion")]
@@ -578,7 +701,11 @@ impl MobilePersonalUiaVisit {
         lane: PersonalUiaLane,
     ) -> Result<AssistantIntentsReply, Status> {
         let writing = action.writes();
-        let first = matches!(action, AssistantIntentsAction::List { offset: 0, .. });
+        let first = matches!(
+            action,
+            AssistantIntentsAction::List { offset: 0, .. }
+                | AssistantIntentsAction::ListAll { offset: 0, .. }
+        );
         let request = AssistantIntentsRequest {
             instance: self.reader.expected.clone(),
             definition: self.definition.clone(),
@@ -600,7 +727,7 @@ impl MobilePersonalUiaVisit {
         })
     }
 
-    /// The visible page of the main conversation, for a list of this visit.
+    /// The visible page of the conversation of a list, for a list of this visit.
     fn proposal_page(&self, list: &MobileProposalList) -> Option<Arc<VisibleNotes>> {
         if !list.reader.ptr_eq(&Arc::downgrade(&self.reader)) || !self.reader.current() {
             return None;
@@ -609,13 +736,21 @@ impl MobilePersonalUiaVisit {
             .lock()
             .ok()
             .and_then(|page| page.clone())
-            // A named conversation has no proposals.
-            .filter(|page| page.thread.is_none())
+            // A list never belongs to a page of another conversation.
+            .filter(|page| {
+                page.thread.as_ref().map(ThreadId::as_str)
+                    == list.thread.as_ref().map(AssistantThreadId::as_str)
+            })
     }
 
     fn placed_proposals(&self, list: &MobileProposalList, message: &str) -> Option<Vec<String>> {
         let page = self.proposal_page(list)?;
-        let item = page.item(message)?;
+        let item = if page.thread.is_none() {
+            page.item(message)
+        } else {
+            // A message of a named conversation has no selector.
+            at_time(&page.page.messages, page.recorded_at.as_deref(), message)
+        }?;
         Some(
             list.rows
                 .iter()
@@ -628,7 +763,10 @@ impl MobilePersonalUiaVisit {
         )
     }
 
-    async fn list_proposals(&self) -> Result<MobileProposalsPage, Status> {
+    async fn list_proposals(
+        &self,
+        thread: Option<AssistantThreadId>,
+    ) -> Result<MobileProposalsPage, Status> {
         if !self.reader.current() {
             return Err(Status::RefreshRequired);
         }
@@ -640,23 +778,26 @@ impl MobilePersonalUiaVisit {
         let mut writable = false;
         let mut complete = false;
         let mut restarted = false;
+        let mut all = true;
+        let mut known = false;
         let (mut offset, mut expected) = (0, None);
         for _ in 0..MAX_READS {
-            let action = AssistantIntentsAction::List {
-                thread: None,
-                include_closed: true,
-                offset,
-                expected,
-            };
+            let action = list_action(all, thread.clone(), offset, expected);
             let reply = match self
                 .send_intents(grant, action, (false, Some(until)).into(), lane)
                 .await
             {
                 Ok(reply) => reply,
+                // Asked again once. Neither read changes anything there.
+                Err(status) if only_older(status, all, known) => {
+                    all = false;
+                    continue;
+                }
                 Err(status) if offset == 0 => return Err(status),
                 // What was read stays, but it is not the whole list.
                 Err(_) => break,
             };
+            known = true;
             match reply.result {
                 AssistantIntentsResult::Proposals { rows, next_offset } => {
                     writable = reply.writable;
@@ -687,6 +828,7 @@ impl MobilePersonalUiaVisit {
             reader: Arc::downgrade(&self.reader),
             grant,
             until,
+            thread,
             rows: found
                 .iter()
                 .map(|(row, _)| Listed {
@@ -704,6 +846,11 @@ impl MobilePersonalUiaVisit {
                 .into_iter()
                 .map(|(row, checked_at)| shown(row, writable, checked_at))
                 .collect(),
+            all_kinds: all,
+            thread: list
+                .thread
+                .as_ref()
+                .map(|thread| thread.as_str().to_owned()),
             list: Some(Arc::new(list)),
         })
     }
@@ -1012,6 +1159,41 @@ impl From<AssistantIntentBody> for MobileProposalBody {
                 AssistantIntentWish::SkipConversation {} => Self::SkipConversation,
                 AssistantIntentWish::DoNotGeneralize {} => Self::DoNotGeneralize,
             },
+            AssistantIntentBody::Reflect {
+                text,
+                due_at,
+                time_zone,
+                repeat,
+            } => Self::Reflect {
+                text,
+                due_at: time(due_at),
+                time_zone,
+                repeat: repeat.map(Into::into),
+            },
+            AssistantIntentBody::Briefing {
+                text,
+                due_at,
+                time_zone,
+                repeat,
+            } => Self::Briefing {
+                text,
+                due_at: time(due_at),
+                time_zone,
+                repeat: repeat.map(Into::into),
+            },
+            AssistantIntentBody::Survey {
+                target,
+                text,
+                due_at,
+                time_zone,
+                repeat,
+            } => Self::Survey {
+                target: target.map(Into::into),
+                text,
+                due_at: time(due_at),
+                time_zone,
+                repeat: repeat.map(Into::into),
+            },
         }
     }
 }
@@ -1114,7 +1296,9 @@ projection!(
     Memory,
     Note,
     Persona,
-    Conversation
+    Conversation,
+    Watch,
+    Topic
 );
 #[cfg(feature = "onion")]
 projection!(
@@ -1300,6 +1484,113 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_kind_keeps_what_is_still_missing() -> TestResult {
+        let due = "2026-01-03T08:00:00Z";
+        assert!(matches!(
+            body(json!({"kind":"reflect","text":"x","time_zone":"UTC"}))?,
+            MobileProposalBody::Reflect { text, due_at: None, time_zone, repeat: None }
+                if text == "x" && time_zone == "UTC"
+        ));
+        assert!(matches!(
+            body(json!({"kind":"briefing","text":"x","due_at":due,"time_zone":"UTC",
+                        "repeat":{"rule":{"kind":"daily"},"end":{"kind":"count","runs":4}}}))?,
+            MobileProposalBody::Briefing { due_at: Some(at), repeat: Some(repeat), .. }
+                if at == due && matches!(repeat.rule, MobileProposalRule::Daily)
+                    && repeat.end == Some(MobileProposalEnd::Count { runs: 4 })
+        ));
+        assert!(matches!(
+            body(json!({"kind":"briefing","text":"x","due_at":due,"time_zone":"UTC"}))?,
+            MobileProposalBody::Briefing { repeat: None, .. }
+        ));
+        assert!(matches!(
+            body(json!({"kind":"survey","text":"x","due_at":due,"time_zone":"UTC"}))?,
+            MobileProposalBody::Survey { target: None, .. }
+        ));
+        let target = |kind: &str| json!({"kind":kind,"id":"target-1","label":"Garden"});
+        assert!(matches!(
+            body(json!({"kind":"survey","target":target("topic"),"text":"x","time_zone":"UTC"}))?,
+            MobileProposalBody::Survey { target: Some(target), due_at: None, .. }
+                if target.kind == MobileProposalTargetKind::Topic
+                    && target.label == "Garden" && target.revision.is_none()
+        ));
+        assert!(matches!(
+            body(json!({"kind":"cancel","target":target("watch")}))?,
+            MobileProposalBody::Cancel { target: Some(target) }
+                if target.kind == MobileProposalTargetKind::Watch
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_list_request_names_its_form_and_its_conversation() -> TestResult {
+        assert_eq!(
+            serde_json::to_value(list_action(true, None, 0, None))?,
+            json!({"kind":"list_all","include_closed":true,"offset":0})
+        );
+        let thread = named_thread("thread-1").ok_or("thread")?;
+        for (all, kind) in [(true, "list_all"), (false, "list")] {
+            assert_eq!(
+                serde_json::to_value(list_action(all, Some(thread.clone()), 16, Some(9)))?,
+                json!({"kind":kind,"thread":"thread-1","include_closed":true,
+                       "offset":16,"expected":9})
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(list_action(false, None, 0, None))?,
+            json!({"kind":"list","include_closed":true,"offset":0})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_older_host_is_asked_for_the_older_list() {
+        assert!(only_older(Status::Unavailable, true, false));
+        assert!(!only_older(Status::Unavailable, true, true));
+        assert!(!only_older(Status::Unavailable, false, false));
+        for status in [
+            Status::Denied,
+            Status::Unsupported,
+            Status::Busy,
+            Status::RefreshRequired,
+        ] {
+            assert!(!only_older(status, true, false), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_project_and_an_invalid_id_name_no_conversation() {
+        assert_eq!(
+            named_thread("thread-1")
+                .as_ref()
+                .map(AssistantThreadId::as_str),
+            Some("thread-1")
+        );
+        assert!(named_thread(&format!("project-{}", "ab".repeat(32))).is_none());
+        assert!(named_thread("").is_none());
+    }
+
+    #[test]
+    fn a_commit_time_names_at_most_one_message() -> TestResult {
+        use AssistantHistoryRole::{Assistant, User};
+        let rows = [
+            message("item-1", User, false),
+            message("reply-1", Assistant, false),
+        ];
+        let first: Timestamp = "2026-01-02T09:00:00Z".parse()?;
+        let second: Timestamp = "2026-01-02T09:00:00.5Z".parse()?;
+        let name = second.to_string();
+        assert_eq!(
+            at_time(&rows, Some(&[first, second]), &name),
+            Some("reply-1")
+        );
+        assert_eq!(at_time(&rows, Some(&[second, second]), &name), None);
+        assert_eq!(at_time(&rows, Some(&[first, first]), &name), None);
+        assert_eq!(at_time(&rows, Some(&[second]), &name), None);
+        assert_eq!(at_time(&rows, None, &name), None);
+        Ok(())
+    }
+
+    #[test]
     fn every_target_kind_of_the_host_is_known() -> TestResult {
         for (name, kind) in [
             ("schedule", MobileProposalTargetKind::Schedule),
@@ -1307,6 +1598,8 @@ mod tests {
             ("note", MobileProposalTargetKind::Note),
             ("persona", MobileProposalTargetKind::Persona),
             ("conversation", MobileProposalTargetKind::Conversation),
+            ("watch", MobileProposalTargetKind::Watch),
+            ("topic", MobileProposalTargetKind::Topic),
         ] {
             let mut row = wire("applied");
             row["receipt"] = json!({
@@ -1415,6 +1708,9 @@ async fn proposals_need_a_verified_visit() {
     let page = visit.proposals().await;
     assert_eq!(page.status, Status::Unsupported);
     assert!(page.rows.is_empty() && page.list.is_none() && !page.complete);
+    let named = visit.thread_proposals("thread-1".into()).await;
+    assert_eq!(named.status, Status::Unsupported);
+    assert!(named.rows.is_empty() && named.list.is_none() && named.thread.is_none());
     let list = Arc::new(MobileProposalList {});
     assert!(
         visit

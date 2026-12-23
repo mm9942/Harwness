@@ -11,7 +11,7 @@ use harw_protocol::uia::{
     AssistantIntentDecision as Decision, AssistantIntentRow as Row, AssistantIntentState as Phase,
     AssistantIntentTargetKind as TargetKind, AssistantIntentWish as Wish,
     AssistantIntentsAction as Wire, AssistantIntentsReply as Reply,
-    AssistantIntentsRequest as Request, AssistantIntentsResult as Outcome,
+    AssistantIntentsRequest as Request, AssistantIntentsResult as Outcome, AssistantThreadId,
     is_personal_interaction_item_id,
 };
 use harw_tui::{
@@ -22,7 +22,7 @@ use harw_tui::{
     },
     i18n::{tr_args_for, tr_for},
 };
-use harw_types::ItemId;
+use harw_types::{ItemId, ThreadId};
 use harwness_sdk::{
     AssistantHistoryMessage, RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage,
     RolloverFailure, SdkError,
@@ -34,7 +34,7 @@ use super::super::{
     CHANGED, Capability, Chat, Command, OptionRow, Report, UNAVAILABLE, digest, optional,
     projection_deadline, selection_review,
 };
-use super::{Domain, Handled, Slot};
+use super::{Domain, Handled, Slot, place};
 
 /// The optional read beside a view must not hold it up for long.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -53,11 +53,12 @@ const PAGES: usize = 8;
 /// Decisions without an answer. With more of them nothing is sent.
 const OPEN: usize = 32;
 
-/// Shown only after the host has answered for the main conversation.
+/// Shown only after the host has answered, and never in the conversation of a
+/// project.
 pub(super) const SLOT: Slot<Action> = Slot {
     available: |chat| {
         chat.require(Capability::ReadConversation).is_ok()
-            && chat.thread().is_none()
+            && conversation(chat.thread().as_ref()).is_ok()
             && chat.proposals.offered == Some(true)
     },
     menu: true,
@@ -70,6 +71,19 @@ fn run<'a>(chat: &'a mut Chat, action: Action) -> Handled<'a> {
     Box::pin(chat.proposals(action))
 }
 
+/// The conversation whose suggestions belong on display. `None` is the main
+/// one. A project has none, and an unreadable ID never means the main one.
+fn conversation(thread: Option<&ThreadId>) -> Result<Option<AssistantThreadId>, String> {
+    let Some(thread) = thread else {
+        return Ok(None);
+    };
+    AssistantThreadId::parse(thread.as_str())
+        .ok()
+        .filter(|thread| thread.project_part().is_none())
+        .map(Some)
+        .ok_or_else(|| UNAVAILABLE.into())
+}
+
 /// What this session knows about the suggestions of its selection.
 #[derive(Default)]
 pub(in super::super) struct State {
@@ -78,6 +92,10 @@ pub(in super::super) struct State {
     writable: bool,
     /// The host has more open suggestions than were read.
     partial: bool,
+    /// This host refused the list with every kind.
+    older: bool,
+    /// The conversation of `rows`. `None` is the main one.
+    thread: Option<AssistantThreadId>,
     rows: Vec<Row>,
     /// Sent decisions without an answer.
     open: Vec<Open>,
@@ -85,6 +103,7 @@ pub(in super::super) struct State {
 
 struct Open {
     instance: AssistantInstanceKey,
+    thread: Option<AssistantThreadId>,
     request_id: String,
     id: String,
     /// The host accepts this decision no longer. Before that an unknown
@@ -102,16 +121,30 @@ impl State {
         };
     }
 
+    /// The rows of one conversation are never shown in another one.
+    fn enter(&mut self, thread: Option<AssistantThreadId>) {
+        if self.thread != thread {
+            self.thread = thread;
+            self.rows.clear();
+            self.partial = false;
+        }
+    }
+
     /// The host has no such function.
     fn withdraw(&mut self) {
         self.retire();
         self.offered = Some(false);
     }
 
-    fn find_open(&self, instance: &AssistantInstanceKey, id: &str) -> Option<&Open> {
+    /// Open decisions of the conversation on display.
+    fn open_here(&self, instance: &AssistantInstanceKey) -> impl Iterator<Item = &Open> {
         self.open
             .iter()
-            .find(|open| open.id == id && open.instance == *instance)
+            .filter(move |open| open.instance == *instance && open.thread == self.thread)
+    }
+
+    fn find_open(&self, instance: &AssistantInstanceKey, id: &str) -> Option<&Open> {
+        self.open_here(instance).find(|open| open.id == id)
     }
 
     fn settle(&mut self, request_id: &str) {
@@ -245,6 +278,8 @@ enum Missing {
     Busy,
     /// This device refused the request itself, so nothing was sent.
     Unsent,
+    /// An older host refuses the list with every kind.
+    Refused,
     Unavailable,
     /// The selection or its grant no longer holds.
     Failed(String),
@@ -277,6 +312,30 @@ fn no_function(error: &SdkError) -> bool {
     )
 }
 
+/// One page of the open suggestions. Only the first form names every kind.
+fn listing(
+    all: bool,
+    thread: Option<AssistantThreadId>,
+    offset: u16,
+    expected: Option<u64>,
+) -> Wire {
+    if all {
+        Wire::ListAll {
+            thread,
+            include_closed: false,
+            offset,
+            expected,
+        }
+    } else {
+        Wire::List {
+            thread,
+            include_closed: false,
+            offset,
+            expected,
+        }
+    }
+}
+
 impl Chat {
     /// One exchange. It is never repeated here and leaves the validity of the
     /// view alone. The returned time is the end of the answer.
@@ -285,6 +344,7 @@ impl Chat {
         action: Wire,
         limit: Option<Instant>,
     ) -> Result<(Reply, Instant), Missing> {
+        let first = matches!(action, Wire::ListAll { offset: 0, .. });
         let selected = self.selected()?;
         let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         let request = Request {
@@ -309,6 +369,10 @@ impl Chat {
             Ok(Err(SdkError::InvalidInput { .. })) => return Err(Missing::Unsent),
             Ok(Err(SdkError::RemoteCall(RemoteCallErrorKind::Busy))) => {
                 return Err(Missing::Busy);
+            }
+            // Any other refusal of this kind ends the selection below.
+            Ok(Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol))) if first => {
+                return Err(Missing::Refused);
             }
             Ok(Err(error)) if no_function(&error) => return Err(Missing::Function),
             Ok(reply) => optional(reply)?.ok_or(Missing::Unavailable)?,
@@ -339,14 +403,18 @@ impl Chat {
         let mut rows: Vec<Row> = Vec::new();
         let (mut offset, mut expected, mut pages, mut again) = (0, None, 0, true);
         let mut ends = self.valid_until.ok_or(CHANGED)?;
+        let thread = self.proposals.thread.clone();
+        let mut all = !self.proposals.older;
         let (writable, partial) = loop {
-            let call = Wire::List {
-                thread: None,
-                include_closed: false,
-                offset,
-                expected,
+            let call = listing(all, thread.clone(), offset, expected);
+            let (reply, until) = match self.proposal_exchange(call, limit).await {
+                // Nothing is read yet, and the shorter form is asked for once.
+                Err(Missing::Refused) if all => {
+                    all = false;
+                    continue;
+                }
+                answer => answer?,
             };
-            let (reply, until) = self.proposal_exchange(call, limit).await?;
             ends = ends.min(until);
             match reply.result {
                 Outcome::Proposals {
@@ -378,6 +446,7 @@ impl Chat {
             }
         };
         self.proposals.offered = Some(true);
+        self.proposals.older = !all;
         self.proposals.writable = writable;
         self.proposals.partial = partial;
         self.proposals.rows = rows;
@@ -394,8 +463,12 @@ impl Chat {
     /// time limit: no failure leaves this function, and the validity of the
     /// view stays as it is. After a sent message one later read follows.
     pub(in super::super) async fn load_proposals(&mut self, report: &mut Report, sent: bool) {
-        if self.thread().is_some()
-            || self.permissions.is_none()
+        let Ok(thread) = conversation(self.thread().as_ref()) else {
+            return;
+        };
+        let named = thread.is_some();
+        self.proposals.enter(thread);
+        if self.permissions.is_none()
             || self.require(Capability::ReadConversation).is_err()
             || self.proposals.offered == Some(false)
         {
@@ -432,9 +505,18 @@ impl Chat {
             }
         })
         .await;
+        if named {
+            // The other functions add no rows there, so these come from here.
+            // The commands are left out, because one command alone always
+            // means the main conversation.
+            if self.offers(&SLOT) {
+                place(report, |id| message_rows(self, id));
+            }
+            return;
+        }
         let language = self.language;
         for (index, id) in shown.iter().enumerate() {
-            for row in below(&self.proposals.rows, self.proposal_messages(), id) {
+            for row in below(&self.proposals.rows, self.proposal_messages(), None, id) {
                 let note = tr_args_for(
                     language,
                     "uia_proposals.message",
@@ -452,18 +534,28 @@ impl Chat {
     }
 
     fn proposal_messages(&self) -> &[AssistantHistoryMessage] {
+        if self.thread().is_some() {
+            let page = self.threads.page.as_ref();
+            return page.map_or(&[], |page| page.messages.as_slice());
+        }
         self.history.as_ref().map_or(&[], |visit| visit.latest())
     }
 
-    /// Binds a page and its options to the exact selection and grant.
+    /// Binds a page and its options to the exact selection, grant and
+    /// conversation.
     fn proposal_token(&self) -> Result<String, String> {
         let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
-        digest(&(
+        let token = (
             "harw.cli.personal.proposals.v1",
             self.store.binding(),
             selection_review(self.selected()?)?,
             grant,
-        ))
+        );
+        match self.thread() {
+            // The digest of the main conversation stays as it is.
+            None => digest(&token),
+            Some(thread) => digest(&(token, thread)),
+        }
     }
 
     /// The commands without a screen. The slot is offered only after the host
@@ -474,14 +566,15 @@ impl Chat {
     ) -> Result<Report, String> {
         self.require(Capability::Discover)?;
         self.require(Capability::ReadConversation)?;
-        if self.thread().is_some() {
+        let Ok(thread) = conversation(self.thread().as_ref()) else {
             let text = tr_for(
                 self.language,
                 "uia_proposals.main_only",
-                "Suggestions belong to the main conversation.",
+                "Conversations of a project have no suggestions.",
             );
             return self.proposals_page(Page::saying(text), json!({}));
-        }
+        };
+        self.proposals.enter(thread);
         let action = arguments.action();
         // The list is read by its own step, and the look at a sent decision
         // must not depend on it.
@@ -495,9 +588,8 @@ impl Chat {
 
     async fn proposals(&mut self, action: Action) -> Result<Report, String> {
         self.require(Capability::ReadConversation)?;
-        if self.thread().is_some() {
-            return Err(UNAVAILABLE.into());
-        }
+        let thread = conversation(self.thread().as_ref())?;
+        self.proposals.enter(thread);
         // A decision is never offered for a repetition.
         let again = action.clone();
         let done = match action {
@@ -539,7 +631,7 @@ impl Chat {
                 "uia_proposals.busy",
                 "The host is still busy. Try again.",
             ),
-            Missing::Unsent | Missing::Unavailable => tr_for(
+            Missing::Unsent | Missing::Refused | Missing::Unavailable => tr_for(
                 language,
                 "uia_proposals.unavailable",
                 "The suggestions cannot be read right now.",
@@ -597,7 +689,7 @@ impl Chat {
                 .push(offer(label, Action::Show { id: row.id.clone() }));
         }
         // Also for a suggestion that the list no longer has.
-        for open in state.open.iter().filter(|open| open.instance == *instance) {
+        for open in state.open_here(instance) {
             page.look_up(language, &open.request_id);
         }
         let data = json!({
@@ -672,9 +764,10 @@ impl Chat {
                 watches::title(language),
                 Domain::Watches(watches::Action::Open),
             )),
+            // That view changes only the main conversation.
             Body::LearningWish {
                 wish: Wish::SkipConversation {},
-            } if self.offers(&super::learning_control::SLOT) => Some((
+            } if self.thread().is_none() && self.offers(&super::learning_control::SLOT) => Some((
                 learning_control::title(language),
                 Domain::LearningControl(learning_control::Action::Open),
             )),
@@ -825,6 +918,7 @@ impl Chat {
         // Recorded before the call, so that no failure can lose it.
         self.proposals.open.push(Open {
             instance,
+            thread: self.proposals.thread.clone(),
             request_id: request_id.clone(),
             id: id.clone(),
             final_after: Instant::now() + LEASE,
@@ -981,17 +1075,22 @@ fn anchor<'a>(messages: &'a [AssistantHistoryMessage], source: &ItemId) -> Optio
         .map(|message| message.id.as_str())
 }
 
+/// The ID of a message can repeat in another conversation.
 fn below<'a>(
     rows: &'a [Row],
     messages: &'a [AssistantHistoryMessage],
+    thread: Option<&'a AssistantThreadId>,
     id: &'a str,
 ) -> impl Iterator<Item = &'a Row> {
-    rows.iter()
-        .filter(move |row| anchor(messages, &row.source.message) == Some(id))
+    rows.iter().filter(move |row| {
+        row.source.thread.as_ref() == thread && anchor(messages, &row.source.message) == Some(id)
+    })
 }
 
 fn message_rows(chat: &Chat, id: &str) -> Vec<OptionRow> {
-    below(&chat.proposals.rows, chat.proposal_messages(), id)
+    let state = &chat.proposals;
+    let messages = chat.proposal_messages();
+    below(&state.rows, messages, state.thread.as_ref(), id)
         .map(|row| {
             offer(
                 label(chat.language, row),
@@ -1409,6 +1508,24 @@ mod tests {
             .collect()
     }
 
+    fn instance() -> TestResult<AssistantInstanceKey> {
+        Ok(serde_json::from_value(json!({
+            "scope":{"issuer":"issuer", "issuer_key_fingerprint":vec![1_u8; 32],
+                "tenant":"t", "user_id":"owner"},
+            "instance_id":"personal",
+        }))?)
+    }
+
+    fn open(thread: Option<AssistantThreadId>) -> TestResult<Open> {
+        Ok(Open {
+            instance: instance()?,
+            thread,
+            request_id: "intent-1".into(),
+            id: "a1".into(),
+            final_after: Instant::now(),
+        })
+    }
+
     fn message(id: &str, role: AssistantHistoryRole) -> AssistantHistoryMessage {
         AssistantHistoryMessage {
             id: ItemId(id.into()),
@@ -1454,8 +1571,96 @@ mod tests {
         assert!(is_personal_interaction_item_id(&messages[1].id));
         assert_eq!(anchor(&messages, &ItemId("item-1".into())), Some("item-1"));
         let rows = [row("a1", "pending")?];
-        assert_eq!(below(&rows, &messages, "item-1").count(), 1);
-        assert_eq!(below(&rows, &messages, &initiative).count(), 0);
+        assert_eq!(below(&rows, &messages, None, "item-1").count(), 1);
+        assert_eq!(below(&rows, &messages, None, &initiative).count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_suggestion_stands_only_in_its_own_conversation() -> TestResult {
+        let messages = [message("item-1", AssistantHistoryRole::User)];
+        let (house, trip) = (
+            AssistantThreadId::parse("house")?,
+            AssistantThreadId::parse("trip")?,
+        );
+        let mut named = row("b2", "pending")?;
+        named.source.thread = Some(house.clone());
+        let rows = [row("a1", "pending")?, named];
+        let found = |thread| -> Vec<&str> {
+            below(&rows, &messages, thread, "item-1")
+                .map(|row| row.id.as_str())
+                .collect()
+        };
+        assert_eq!(found(None), ["a1"]);
+        assert_eq!(found(Some(&house)), ["b2"]);
+        assert!(found(Some(&trip)).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_project_and_an_unreadable_id_have_no_suggestions() -> TestResult {
+        let read = |id: &str| -> TestResult<Result<Option<AssistantThreadId>, String>> {
+            Ok(conversation(Some(&ThreadId::try_from_str(id)?)))
+        };
+        assert_eq!(conversation(None), Ok(None));
+        assert_eq!(read("house")?, Ok(Some(AssistantThreadId::parse("house")?)));
+        // Neither of them ever means the main conversation.
+        assert!(read(&format!("project-{}", "a".repeat(64)))?.is_err());
+        assert!(read("two words")?.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn another_conversation_starts_with_no_rows() -> TestResult {
+        let house = Some(AssistantThreadId::parse("house")?);
+        let mut state = State {
+            offered: Some(true),
+            writable: true,
+            partial: true,
+            older: true,
+            thread: None,
+            rows: vec![row("a1", "pending")?],
+            open: vec![open(None)?],
+        };
+        state.enter(None);
+        assert!(state.partial && state.rows.len() == 1);
+        assert!(state.find_open(&instance()?, "a1").is_some());
+        state.enter(house.clone());
+        assert!(state.rows.is_empty() && !state.partial && state.thread == house);
+        assert!(state.offered == Some(true) && state.writable && state.older);
+        // The open decision stays, but only its own conversation names it.
+        assert_eq!(state.open.len(), 1);
+        assert!(state.find_open(&instance()?, "a1").is_none());
+        state.open.push(open(house)?);
+        assert!(state.find_open(&instance()?, "a1").is_some());
+        assert_eq!(state.open_here(&instance()?).count(), 1);
+        state.enter(None);
+        assert!(state.find_open(&instance()?, "a1").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn both_forms_of_the_list_ask_for_the_same_page() -> TestResult {
+        let house = Some(AssistantThreadId::parse("house")?);
+        assert!(matches!(
+            listing(true, house.clone(), 16, Some(7)),
+            Wire::ListAll { thread, include_closed: false, offset: 16, expected: Some(7) }
+                if thread == house
+        ));
+        assert!(matches!(
+            listing(false, house.clone(), 16, Some(7)),
+            Wire::List { thread, include_closed: false, offset: 16, expected: Some(7) }
+                if thread == house
+        ));
+        assert!(matches!(
+            listing(true, None, 0, None),
+            Wire::ListAll {
+                thread: None,
+                offset: 0,
+                expected: None,
+                ..
+            }
+        ));
         Ok(())
     }
 
@@ -1564,25 +1769,18 @@ mod tests {
 
     #[test]
     fn a_retired_selection_keeps_only_open_decisions() -> TestResult {
-        let instance: AssistantInstanceKey = serde_json::from_value(json!({
-            "scope":{"issuer":"issuer", "issuer_key_fingerprint":vec![1_u8; 32],
-                "tenant":"t", "user_id":"owner"},
-            "instance_id":"personal",
-        }))?;
+        let instance = instance()?;
         let mut state = State {
             offered: Some(true),
             writable: true,
             partial: true,
+            older: true,
+            thread: None,
             rows: vec![row("a1", "pending")?],
-            open: vec![Open {
-                instance: instance.clone(),
-                request_id: "intent-1".into(),
-                id: "a1".into(),
-                final_after: Instant::now(),
-            }],
+            open: vec![open(None)?],
         };
         state.retire();
-        assert!(state.offered.is_none() && !state.writable && !state.partial);
+        assert!(state.offered.is_none() && !state.writable && !state.partial && !state.older);
         assert!(state.rows.is_empty() && state.find_open(&instance, "a1").is_some());
         state.settle("intent-2");
         assert_eq!(state.open.len(), 1);

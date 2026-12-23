@@ -72,7 +72,7 @@
     <string name="uia_chat_settings_refused_value">The server does not support this value yet.</string>
     <string name="uia_chat_settings_tool_status">Tool: see its own work</string>
     <string name="uia_chat_settings_tool_sessions">Tool: look at your sessions</string>
-    <string name="uia_chat_settings_tool_web">Tool: read web pages</string>
+    <string name="uia_chat_settings_tool_web">Tool: search the web and read web pages</string>
     <string name="uia_chat_settings_tool_work">Tool: start background work</string>
     <string name="uia_chat_settings_tool_proposals">Tool: make proposals</string>
     <string name="uia_chat_settings_tool_host_files">Tool: work with files on your computers</string>
