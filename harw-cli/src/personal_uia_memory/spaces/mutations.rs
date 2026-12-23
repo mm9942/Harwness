@@ -9,6 +9,7 @@ use std::{
 
 use harw_knowledge::workbench::assistant::link::Standing;
 use harw_memory::{learning_gate::looks_like_instruction, routing::federation::MAX_SELECTION};
+use harw_protocol::uia::AssistantSensitivity;
 use harw_secrets::SecretRecord;
 
 use super::super::{
@@ -35,6 +36,15 @@ impl Outcome {
             details,
         }
     }
+}
+
+/// What a written text is based on. It describes the text and gives no right.
+pub(super) enum Provenance<'a> {
+    Owner,
+    /// Records of this store, each with its own transfer right.
+    Derived(&'a str),
+    /// A copy. The caller proved the right to its source.
+    Copied(model::TransferOrigin),
 }
 
 pub(super) fn conflict() -> HostError {
@@ -222,53 +232,17 @@ impl State {
                 derived_from,
             } => {
                 let body = body.ok_or_else(unavailable)?;
-                check_text(body)?;
-                let selected = selector.checked()?;
-                let mut outcome = self.prepare_write(
+                let from = derived_from
+                    .as_deref()
+                    .map_or(Provenance::Owner, Provenance::Derived);
+                self.write_fact(
                     context,
-                    &selected,
+                    selector.checked()?,
                     *expected_revision,
-                    derived_from.as_deref(),
-                )?;
-                let revision = increment(*expected_revision)?;
-                let fact_digest = ContentDigest::of(body.as_bytes());
-                let retired = self.retire_dependents(&selected, None, context.now)?;
-                let origins = &outcome.origins;
-                let details = json!({
-                    "origin_revisions": origins.iter().map(|o| json!({"source":o.selector, "revision":o.revision})).collect::<Vec<_>>(),
-                    "digest": fact_digest, "retired_derived": retired, "requires_new_read_grants": true,
-                });
-                if commit {
-                    let sealed = self.seal_body(context, &selected, revision, body)?;
-                    let old = self.value_digest(&selected);
-                    self.clear_record_grants(&selected);
-                    let space = self
-                        .spaces
-                        .get_mut(&selected.space)
-                        .ok_or_else(unavailable)?;
-                    space.records.insert(
-                        selected.fact.clone(),
-                        Record {
-                            revision,
-                            updated: context.now,
-                            value: Some(ValueRecord {
-                                digest: fact_digest,
-                                sealed,
-                                origins: std::mem::take(&mut outcome.origins),
-                            }),
-                            author: None,
-                        },
-                    );
-                    // A corrected text keeps what the owner said about the fact.
-                    if let Some(old) = old {
-                        self.carry_terms(&selected, old)?;
-                    }
-                }
-                Ok(Outcome {
-                    record_revision: Some(revision),
-                    deadline: outcome.deadline,
-                    details,
-                })
+                    from,
+                    body,
+                    commit,
+                )
             }
             Action::Grant {
                 scope,
@@ -330,10 +304,81 @@ impl State {
             | Action::History { .. }
             | Action::Ask(_)
             | Action::Temporary(_)
+            // Its source lies outside this state, so `receive` writes it.
+            | Action::Transfer(_)
             // Both are settled before a change reaches this function.
             | Action::Custody(_)
             | Action::Backup(_) => Err(unavailable()),
         }
+    }
+
+    /// One text in one selected destination under its own write grant. It
+    /// releases nothing: every reader needs a new grant.
+    pub(super) fn write_fact(
+        &mut self,
+        context: &Context<'_>,
+        selected: RecordSelector,
+        expected: u64,
+        from: Provenance<'_>,
+        body: &str,
+        commit: bool,
+    ) -> Result<Outcome, HostError> {
+        check_text(body)?;
+        let (derived, transferred) = match from {
+            Provenance::Owner => (None, None),
+            Provenance::Derived(input) => (Some(input), None),
+            Provenance::Copied(origin) => (None, Some(origin)),
+        };
+        let sensitive = transferred.as_ref().is_some_and(|origin| origin.sensitive);
+        let mut outcome = self.prepare_write(context, &selected, expected, derived)?;
+        let revision = increment(expected)?;
+        let fact_digest = ContentDigest::of(body.as_bytes());
+        let retired = self.retire_dependents(&selected, None, context.now)?;
+        let origins = &outcome.origins;
+        let details = json!({
+            "origin_revisions": origins.iter().map(|o| json!({"source":o.selector, "revision":o.revision})).collect::<Vec<_>>(),
+            "digest": fact_digest, "retired_derived": retired, "requires_new_read_grants": true,
+        });
+        if commit {
+            let sealed = self.seal_body(context, &selected, revision, body)?;
+            let old = self.value_digest(&selected);
+            self.clear_record_grants(&selected);
+            let space = self
+                .spaces
+                .get_mut(&selected.space)
+                .ok_or_else(unavailable)?;
+            space.records.insert(
+                selected.fact.clone(),
+                Record {
+                    revision,
+                    updated: context.now,
+                    value: Some(ValueRecord {
+                        digest: fact_digest,
+                        sealed,
+                        origins: std::mem::take(&mut outcome.origins),
+                        transferred,
+                    }),
+                    author: None,
+                },
+            );
+            // A corrected text keeps what the owner said about the fact.
+            if let Some(old) = old {
+                self.carry_terms(&selected, old)?;
+            }
+            // Only the assistant's own hosted store keeps this as terms. In
+            // every other one the origin of the copy remembers it.
+            if sensitive && self.namespace.mode == Mode::Hosted && self.automatic_allowed(&selected)
+            {
+                let (_, value) = self.live_record(&selected)?;
+                let end = self.fact_ends(&selected, value);
+                self.set_terms(&selected, AssistantSensitivity::Sensitive, end)?;
+            }
+        }
+        Ok(Outcome {
+            record_revision: Some(revision),
+            deadline: outcome.deadline,
+            details,
+        })
     }
 
     pub(super) fn seal_body(

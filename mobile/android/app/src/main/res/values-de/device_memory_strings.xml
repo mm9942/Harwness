@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="device_memory_title">Gedächtnis auf diesem Handy</string>
-    <string name="device_memory_detail">Kurze Notizen, die du selbst schreibst. Sie bleiben verschlüsselt auf diesem Handy. Ein lokaler Chat erhält eine nur, wenn du sie für eine Nachricht auswählst.</string>
+    <string name="device_memory_detail">Kurze Notizen, die du selbst schreibst. Sie bleiben verschlüsselt auf diesem Handy. Ein lokaler Chat erhält eine nur, wenn du sie für eine Nachricht auswählst. Nur du kannst eine auf einen Server kopieren.</string>
     <string name="device_memory_search">Erinnerungen suchen</string>
     <string name="device_memory_new">Neue Erinnerung</string>
     <string name="device_memory_loading">Wird geladen …</string>
@@ -60,4 +60,28 @@
     <string name="device_memory_error_destination">Mit dem aktuellen Modell lassen sich keine Erinnerungen senden. Prüfe das gewählte Modell und seinen Anbieter.</string>
     <string name="device_memory_error_invalid">Der Text ist leer, zu lang oder enthält Zeichen, die nicht gespeichert werden können.</string>
     <string name="device_memory_error_storage">Das Gedächtnis konnte nicht gelesen oder geschrieben werden. Bitte versuche es erneut.</string>
+    <string name="device_memory_transfer_to_server">Auf den Server kopieren</string>
+    <string name="device_memory_transfer_from_phone">Erinnerung von diesem Handy kopieren</string>
+    <string name="device_memory_transfer_replace">Durch eine Erinnerung von diesem Handy ersetzen</string>
+    <string name="device_memory_transfer_to_phone">Auf dieses Handy kopieren</string>
+    <string name="device_memory_transfer_question">Diese Erinnerung auf den Server kopieren?</string>
+    <string name="device_memory_transfer_phone_question">Diesen Eintrag auf dieses Handy kopieren?</string>
+    <string name="device_memory_transfer_from">Von: dieses Handy, %1$s, Version %2$s</string>
+    <string name="device_memory_transfer_from_server">Von: Server-Gedächtnis %1$s/%2$s, Version %3$s</string>
+    <string name="device_memory_transfer_target">Nach: Server-Gedächtnis %1$s</string>
+    <string name="device_memory_transfer_target_replaces">Ersetzt dort Version %1$s.</string>
+    <string name="device_memory_transfer_target_later">Nach: das Gedächtnis, das dein Assistent auf dem Server als Schreibziel nutzt</string>
+    <string name="device_memory_transfer_readers">Niemand kann den Eintrag auf dem Server lesen, bis du ein Leserecht dafür vergibst, auch dieses Handy nicht. Frühere Rechte an einem ersetzten Eintrag enden.</string>
+    <string name="device_memory_transfer_readers_shared">Dieses Gedächtnis ist geteilt. Du kannst auch deinen anderen Geräten ein Recht geben.</string>
+    <string name="device_memory_transfer_stays">Das Original bleibt, wo es ist. Entferne es dort selbst, wenn du es nicht mehr willst.</string>
+    <string name="device_memory_transfer_independent">Die Kopie ist unabhängig. Wenn du das Original änderst oder vergisst, ändert sich die Kopie nicht.</string>
+    <string name="device_memory_transfer_unknown">Ohne Bestätigung ist das Ergebnis unbekannt. Die App sendet nicht noch einmal. Prüfe unter „%1$s“, ob der Eintrag vorhanden ist.</string>
+    <string name="device_memory_transfer_next">Öffne die Einstellungen deines Assistenten, dann „%1$s“, und wähle „%2$s“.</string>
+    <string name="device_memory_transfer_choose">Diese Erinnerung wählen</string>
+    <string name="device_memory_transfer_chosen">Eine Erinnerung von diesem Handy ist zum Kopieren ausgewählt.</string>
+    <string name="device_memory_transfer_no_target">Kein Gedächtnis mit Schreibrecht ist als Schreibziel gewählt. Wähle zuerst eines.</string>
+    <string name="device_memory_transfer_offline">Offline-Erinnerungen verlassen dieses Handy nie. Wenn du eine auf dem Server haben willst, schreibe sie dort selbst neu.</string>
+    <string name="device_memory_transfer_done">Auf dieses Handy kopiert.</string>
+    <string name="device_memory_transfer_ended">Diese Prüfung ist beendet. Lade den Eintrag neu.</string>
+    <string name="device_memory_origin">Kopiert aus Server-Gedächtnis %1$s/%2$s, Version %3$s</string>
 </resources>

@@ -334,9 +334,9 @@ pub use device::{
 #[cfg(feature = "local-host")]
 pub use device_memory::{
     DeviceMemoryStore, MobileDeviceMemoryApproval, MobileDeviceMemoryDestination,
-    MobileDeviceMemoryError, MobileDeviceMemoryRow, MobileDeviceMemorySelector,
-    MobileDeviceMemorySpace, MobileDeviceMemoryTurn, MobileDeviceMemoryTurnState,
-    MobileDeviceMemoryUse,
+    MobileDeviceMemoryError, MobileDeviceMemoryOrigin, MobileDeviceMemoryRow,
+    MobileDeviceMemorySelector, MobileDeviceMemorySpace, MobileDeviceMemoryTurn,
+    MobileDeviceMemoryTurnState, MobileDeviceMemoryUse,
 };
 pub use device_tools::{device_tools_enabled, set_device_tools_enabled};
 pub use dod::{

@@ -4,10 +4,13 @@
 //! keystore. A chat gets a memory only after the user picked it for exactly
 //! one message, and an API model only after the user approved exactly that
 //! model and destination. Nothing here is captured, synchronised, offered to a
-//! listener or callable by a model.
+//! listener or callable by a model. A copy leaves for a server or arrives from
+//! one only through the owner's reviewed transfer of exactly one memory.
 
 use std::path::Path;
 use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 
 use crate::{home::AppHome, secrets::PlatformKeystore};
 
@@ -39,6 +42,15 @@ impl MobileDeviceMemorySpace {
     }
 }
 
+/// The server entry a memory was copied from. No `Debug`: it holds names.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct MobileDeviceMemoryOrigin {
+    pub space: String,
+    pub fact: String,
+    pub revision: u64,
+}
+
 /// One stored memory. No `Debug`: it holds the text.
 #[derive(Clone, uniffi::Record)]
 pub struct MobileDeviceMemoryRow {
@@ -49,6 +61,9 @@ pub struct MobileDeviceMemoryRow {
     /// Shortened first line of the text; never stored on its own.
     pub name: String,
     pub text: String,
+    /// Set while the text is still the unchanged copy of a server entry.
+    #[uniffi(default = None)]
+    pub origin: Option<MobileDeviceMemoryOrigin>,
 }
 
 /// Exactly one revision of one memory.
@@ -125,6 +140,8 @@ pub enum MobileDeviceMemoryError {
     Invalid,
     #[error("the memory storage could not be read or written")]
     Storage,
+    #[error("the reviewed entry is no longer current")]
+    NotReviewed,
 }
 
 type MemoryResult<T> = Result<T, MobileDeviceMemoryError>;
@@ -150,6 +167,19 @@ impl DeviceMemoryStore {
     fn shown(&self, resolved: turn::Resolved) -> MemoryResult<MobileDeviceMemoryDestination> {
         let approved = resolved.on_device || self.store().approved(&resolved.digest)?;
         Ok(resolved.into_shown(approved))
+    }
+
+    /// Stores the text of a reviewed server entry as a new memory. Repeating a
+    /// call with its `mutation_id` finds the first copy.
+    #[cfg(any(test, feature = "onion"))]
+    pub(crate) fn keep_copy(
+        &self,
+        space: MobileDeviceMemorySpace,
+        text: &str,
+        origin: MobileDeviceMemoryOrigin,
+        mutation_id: &str,
+    ) -> MemoryResult<MobileDeviceMemoryRow> {
+        self.store().create(space, text, mutation_id, Some(origin))
     }
 }
 
@@ -225,7 +255,7 @@ impl DeviceMemoryStore {
             Some(id) => self
                 .store()
                 .update(space, &id, expected, &text, &mutation_id),
-            None if expected == 0 => self.store().create(space, &text, &mutation_id),
+            None if expected == 0 => self.store().create(space, &text, &mutation_id, None),
             None => Err(MobileDeviceMemoryError::Invalid),
         }
     }
@@ -239,6 +269,22 @@ impl DeviceMemoryStore {
         mutation_id: String,
     ) -> Result<(), MobileDeviceMemoryError> {
         self.store().forget(space, &id, expected, &mutation_id)
+    }
+
+    /// Exactly the revision the owner chose to copy to a server. An offline
+    /// memory is never a source.
+    pub fn transfer_source(
+        &self,
+        selector: MobileDeviceMemorySelector,
+    ) -> Result<MobileDeviceMemoryRow, MobileDeviceMemoryError> {
+        if selector.space != MobileDeviceMemorySpace::Personal {
+            return Err(MobileDeviceMemoryError::DestinationDenied);
+        }
+        let row = self.store().get(selector.space, &selector.id)?;
+        if row.revision != selector.revision {
+            return Err(MobileDeviceMemoryError::Conflict);
+        }
+        Ok(row)
     }
 
     /// Where the next message of an existing local chat goes.

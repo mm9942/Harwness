@@ -225,6 +225,10 @@ private fun CreateMemory(
     TextButton(onClick = onBack) { Text(stringResource(R.string.uia_notes_discard)) }
 }
 
+/** Whether this device can write a new entry there now. Rust checks it again. */
+private fun MobileMemorySource.takesEntries(access: MobileMemoryAccess) =
+    !project && selectedWrite && writable && access.save
+
 @Composable
 internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
     if (result.partial) Text(stringResource(R.string.memory_partial))
@@ -234,6 +238,19 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
         CreateMemory(result.sources[target], target.toUInt(), actions) {
             actions.changed(false)
             adding = null
+        }
+        return
+    }
+    var copying by remember { mutableStateOf<Int?>(null) }
+    val receiver = copying
+    if (receiver != null) {
+        val source = result.sources[receiver]
+        MemoryFromPhone(
+            source.space, source.shared, null, false, actions,
+            { name, text -> Command.Create(receiver.toUInt(), name, text) },
+        ) {
+            actions.changed(false)
+            copying = null
         }
         return
     }
@@ -281,6 +298,12 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
     Text(version)
     Text(summary)
     if (result.access.select) Text(stringResource(R.string.memory_selection_hint))
+    if (MemoryTransferDesk.wanted != null) {
+        Text(stringResource(R.string.device_memory_transfer_chosen))
+        if (result.sources.none { it.takesEntries(result.access) }) {
+            Text(stringResource(R.string.device_memory_transfer_no_target))
+        }
+    }
     result.sources.forEachIndexed { index, source ->
         val position = index.toUInt()
         val order = read.indexOf(position)
@@ -306,9 +329,14 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
                 }) { Text(stringResource(if (position == write) R.string.memory_clear_write else R.string.memory_set_write)) }
             }
         }
-        if (!source.project && source.selectedWrite && source.writable && result.access.save) OutlinedButton(
-            enabled = actions.canChange && !changed, onClick = { adding = index },
-        ) { Text(stringResource(R.string.memory_add, source.space)) }
+        if (source.takesEntries(result.access)) {
+            OutlinedButton(
+                enabled = actions.canChange && !changed, onClick = { adding = index },
+            ) { Text(stringResource(R.string.memory_add, source.space)) }
+            OutlinedButton(
+                enabled = actions.canChange && !changed, onClick = { copying = index },
+            ) { Text(stringResource(R.string.device_memory_transfer_from_phone)) }
+        }
     }
     if (changed) {
         HorizontalDivider()
@@ -412,6 +440,17 @@ private fun MemoryDetails(
 ) {
     val summary = memorySummary(row)
     Text(summary)
+    var copying by remember { mutableStateOf(false) }
+    if (copying) {
+        MemoryFromPhone(
+            "${row.space}/${row.fact}", null, row, text == null, actions,
+            { _, replacement -> Command.Update(index, replacement) },
+        ) {
+            actions.changed(false)
+            copying = false
+        }
+        return
+    }
     if (text == null) Text(stringResource(R.string.memory_text_hidden))
     var replacement by remember { mutableStateOf(text.orEmpty()) }
     val edited = replacement != text.orEmpty()
@@ -432,6 +471,16 @@ private fun MemoryDetails(
             actions.changed(false)
         }) { Text(stringResource(R.string.uia_notes_discard)) }
         return
+    }
+    if (!row.project && access.save && row.canSave) OutlinedButton(
+        enabled = actions.canChange, onClick = { copying = true },
+    ) { Text(stringResource(R.string.device_memory_transfer_replace)) }
+    if (text != null && !row.project && review != null) {
+        var keeping by remember { mutableStateOf(false) }
+        OutlinedButton(onClick = { keeping = true }) {
+            Text(stringResource(R.string.device_memory_transfer_to_phone))
+        }
+        if (keeping) MemoryToPhoneDialog(row, text, review) { keeping = false }
     }
     MemoryPick(row, index, picks, review)
     listOf(

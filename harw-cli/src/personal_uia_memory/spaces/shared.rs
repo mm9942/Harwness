@@ -699,6 +699,7 @@ impl State {
                     digest: ContentDigest::of(entry.text.as_bytes()),
                     sealed: self.seal_body(context, selector, revision, entry.text)?,
                     origins: Vec::new(),
+                    transferred: None,
                 }),
                 author: Some(Author {
                     instance: acting.clone(),

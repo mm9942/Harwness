@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="device_memory_title">Mémoire sur ce téléphone</string>
-    <string name="device_memory_detail">De courtes notes que vous écrivez vous-même. Elles restent chiffrées sur ce téléphone. Une conversation locale n\'en reçoit une que si vous la choisissez pour un message.</string>
+    <string name="device_memory_detail">De courtes notes que vous écrivez vous-même. Elles restent chiffrées sur ce téléphone. Une conversation locale n\'en reçoit une que si vous la choisissez pour un message. Vous seul pouvez en copier une vers un serveur.</string>
     <string name="device_memory_search">Rechercher des souvenirs</string>
     <string name="device_memory_new">Nouveau souvenir</string>
     <string name="device_memory_loading">Chargement…</string>
@@ -60,4 +60,28 @@
     <string name="device_memory_error_destination">Le modèle actuel ne permet pas d\'envoyer des souvenirs. Vérifiez le modèle choisi et son fournisseur.</string>
     <string name="device_memory_error_invalid">Le texte est vide, trop long ou contient des caractères impossibles à enregistrer.</string>
     <string name="device_memory_error_storage">La mémoire n\'a pas pu être lue ou écrite. Réessayez.</string>
+    <string name="device_memory_transfer_to_server">Copier vers le serveur</string>
+    <string name="device_memory_transfer_from_phone">Copier un souvenir de ce téléphone</string>
+    <string name="device_memory_transfer_replace">Remplacer par un souvenir de ce téléphone</string>
+    <string name="device_memory_transfer_to_phone">Copier sur ce téléphone</string>
+    <string name="device_memory_transfer_question">Copier ce souvenir vers le serveur ?</string>
+    <string name="device_memory_transfer_phone_question">Copier cette entrée sur ce téléphone ?</string>
+    <string name="device_memory_transfer_from">De : ce téléphone, %1$s, révision %2$s</string>
+    <string name="device_memory_transfer_from_server">De : mémoire du serveur %1$s/%2$s, révision %3$s</string>
+    <string name="device_memory_transfer_target">Vers : mémoire du serveur %1$s</string>
+    <string name="device_memory_transfer_target_replaces">Y remplace la révision %1$s.</string>
+    <string name="device_memory_transfer_target_later">Vers : la mémoire que votre assistant utilise comme destination d\'écriture sur le serveur</string>
+    <string name="device_memory_transfer_readers">Personne ne peut lire l\'entrée sur le serveur tant que vous n\'accordez pas de droit de lecture, pas même ce téléphone. Les droits antérieurs sur une entrée remplacée prennent fin.</string>
+    <string name="device_memory_transfer_readers_shared">Cette mémoire est partagée. Vous pouvez aussi accorder un droit à vos autres appareils.</string>
+    <string name="device_memory_transfer_stays">L\'original reste où il est. Supprimez-le vous-même à cet endroit si vous n\'en voulez plus.</string>
+    <string name="device_memory_transfer_independent">La copie est indépendante. Modifier ou oublier l\'original ne change pas la copie.</string>
+    <string name="device_memory_transfer_unknown">Sans confirmation, le résultat est inconnu. L\'application ne renvoie rien. Vérifiez sous « %1$s » si l\'entrée est présente.</string>
+    <string name="device_memory_transfer_next">Ouvrez les paramètres de votre assistant, puis « %1$s », et choisissez « %2$s ».</string>
+    <string name="device_memory_transfer_choose">Choisir ce souvenir</string>
+    <string name="device_memory_transfer_chosen">Un souvenir de ce téléphone est choisi pour la copie.</string>
+    <string name="device_memory_transfer_no_target">Aucune mémoire avec un droit d\'écriture n\'est définie comme destination d\'écriture. Définissez-en une d\'abord.</string>
+    <string name="device_memory_transfer_offline">Les souvenirs hors ligne ne quittent jamais ce téléphone. Si vous en voulez un sur le serveur, réécrivez-le vous-même là-bas.</string>
+    <string name="device_memory_transfer_done">Copié sur ce téléphone.</string>
+    <string name="device_memory_transfer_ended">Cette vérification est terminée. Rechargez l\'entrée.</string>
+    <string name="device_memory_origin">Copié depuis la mémoire du serveur %1$s/%2$s, révision %3$s</string>
 </resources>

@@ -3,6 +3,8 @@ package dev.harw.mobile
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -98,8 +100,9 @@ internal fun DeviceMemorySection() {
     var opened by remember { mutableStateOf<String?>(null) }
     var edit by remember { mutableStateOf<DeviceMemoryEdit?>(null) }
     var forgetting by remember { mutableStateOf<MobileDeviceMemoryRow?>(null) }
+    var transferring by remember { mutableStateOf<MobileDeviceMemoryRow?>(null) }
     val rows = found.rows
-    if (!rows.isNullOrEmpty() || edit != null || forgetting != null) SideEffect { protect() }
+    if (!rows.isNullOrEmpty() || edit != null || forgetting != null || transferring != null) SideEffect { protect() }
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(stringResource(R.string.device_memory_title), style = MaterialTheme.typography.titleMedium)
@@ -151,6 +154,10 @@ internal fun DeviceMemorySection() {
                                 protect()
                                 forgetting = row
                             },
+                            onTransfer = {
+                                protect()
+                                transferring = row
+                            },
                         )
                     }
                 }
@@ -185,8 +192,10 @@ internal fun DeviceMemorySection() {
             },
         )
     }
+    transferring?.let { row -> MemoryToServerDialog(row) { transferring = null } }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DeviceMemoryRowView(
     row: MobileDeviceMemoryRow,
@@ -194,6 +203,7 @@ private fun DeviceMemoryRowView(
     onToggle: () -> Unit,
     onEdit: () -> Unit,
     onForget: () -> Unit,
+    onTransfer: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth()) {
         Column(
@@ -214,12 +224,20 @@ private fun DeviceMemoryRowView(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            row.origin?.let {
+                Text(
+                    stringResource(R.string.device_memory_origin, it.space, it.fact, it.revision.toString()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         if (open) {
             SelectionContainer { Text(row.text, style = MaterialTheme.typography.bodyMedium) }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onEdit) { Text(stringResource(R.string.device_memory_edit)) }
                 TextButton(onClick = onForget) { Text(stringResource(R.string.device_memory_forget)) }
+                TextButton(onClick = onTransfer) { Text(stringResource(R.string.device_memory_transfer_to_server)) }
             }
         }
     }

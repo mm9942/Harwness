@@ -290,6 +290,35 @@ pub(super) struct ValueRecord {
     pub digest: ContentDigest,
     pub sealed: SecretRecord,
     pub origins: Vec<Origin>,
+    /// Set only for a reviewed copy from another place. A store without one
+    /// keeps its exact bytes. An older binary refuses a store or a backup that
+    /// has one, so it never drops the origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferred: Option<TransferOrigin>,
+}
+
+/// Kind of place a copied text came from. A private store is never one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Residence {
+    Hosted,
+    Local,
+    Project,
+    Profile,
+}
+
+/// Where a separate copy came from. Names neither the store nor its space,
+/// and gives no right.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TransferOrigin {
+    pub residence: Residence,
+    pub revision: NonZeroU64,
+    pub digest: ContentDigest,
+    pub at: Timestamp,
+    /// The source was left out of automatic recall.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sensitive: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,6 +672,12 @@ impl State {
                             && record.value.as_ref().is_none_or(|value| {
                                 value.origins.len() <= MAX_SELECTION
                                     && value.origins.iter().all(|p| p.selector.valid())
+                                    && value.transferred.as_ref().is_none_or(|from| {
+                                        from.digest == value.digest
+                                            && value.origins.is_empty()
+                                            && space.external.is_none()
+                                            && !namespace.shared
+                                    })
                             })
                     })
             })
@@ -918,6 +953,7 @@ impl State {
                     "mode": self.namespace.mode, "selector": selected, "online": space.online,
                     "revision": record.revision, "updated": record.updated, "forgotten": record.value.is_none(),
                     "origins": origins, "grants": grants,
+                    "transferred": record.value.as_ref().and_then(|value| value.transferred.as_ref()),
                     "source":space.external.as_ref().map(mounts::Root::label),
                     "removes_at": removes_at, "expired": expired, "review_due": review,
                 }))

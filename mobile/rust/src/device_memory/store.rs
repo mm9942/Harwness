@@ -16,7 +16,7 @@ use secrecy_08::{ExposeSecret as _, SecretBox};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use super::{MemoryResult, hash_fields, turn};
+use super::{MemoryResult, MobileDeviceMemoryOrigin, hash_fields, turn};
 use crate::{
     MobileDeviceMemoryApproval, MobileDeviceMemoryError, MobileDeviceMemoryRow,
     MobileDeviceMemorySpace,
@@ -60,6 +60,24 @@ struct Payload {
     /// `None` = forgotten.
     text: Option<String>,
     mutation_id: String,
+    /// Only in a copy of a server entry. Every other record keeps its form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<MobileDeviceMemoryOrigin>,
+}
+
+impl Payload {
+    fn new(
+        text: Option<&str>,
+        mutation_id: &str,
+        origin: Option<MobileDeviceMemoryOrigin>,
+    ) -> Self {
+        Self {
+            updated_at_ms: now_ms(),
+            text: text.map(str::to_owned),
+            mutation_id: mutation_id.to_owned(),
+            origin,
+        }
+    }
 }
 
 impl Drop for Payload {
@@ -192,6 +210,7 @@ impl<'a> Store<'a> {
         space: MobileDeviceMemorySpace,
         text: &str,
         mutation_id: &str,
+        origin: Option<MobileDeviceMemoryOrigin>,
     ) -> MemoryResult<MobileDeviceMemoryRow> {
         check_text(text)?;
         check_mutation(mutation_id)?;
@@ -224,7 +243,8 @@ impl<'a> Store<'a> {
                 return Err(MobileDeviceMemoryError::Full);
             }
         }
-        let record = self.write_record(&seed, space, &id, 1, Some(text), mutation_id)?;
+        let payload = Payload::new(Some(text), mutation_id, origin);
+        let record = self.write_record(&seed, space, &id, 1, payload)?;
         row(space, &id, record).ok_or(MobileDeviceMemoryError::Storage)
     }
 
@@ -253,7 +273,9 @@ impl<'a> Store<'a> {
         if current.revision != expected {
             return Err(MobileDeviceMemoryError::Conflict);
         }
-        let record = self.write_record(&seed, space, id, next, Some(text), mutation_id)?;
+        // An edited text is no longer the copy of a server entry.
+        let payload = Payload::new(Some(text), mutation_id, None);
+        let record = self.write_record(&seed, space, id, next, payload)?;
         turn::forget_record(space, id);
         row(space, id, record).ok_or(MobileDeviceMemoryError::Storage)
     }
@@ -284,7 +306,8 @@ impl<'a> Store<'a> {
         let next = expected
             .checked_add(1)
             .ok_or(MobileDeviceMemoryError::Conflict)?;
-        self.write_record(&seed, space, id, next, None, mutation_id)?;
+        let payload = Payload::new(None, mutation_id, None);
+        self.write_record(&seed, space, id, next, payload)?;
         turn::forget_record(space, id);
         // The record is gone either way; the next forget prunes again.
         let _ = self.prune_tombstones(&seed, space, id);
@@ -517,14 +540,8 @@ impl<'a> Store<'a> {
         space: MobileDeviceMemorySpace,
         id: &str,
         revision: u64,
-        text: Option<&str>,
-        mutation_id: &str,
+        payload: Payload,
     ) -> MemoryResult<Record> {
-        let payload = Payload {
-            updated_at_ms: now_ms(),
-            text: text.map(str::to_owned),
-            mutation_id: mutation_id.to_owned(),
-        };
         let plain = Zeroizing::new(
             serde_json::to_vec(&payload).map_err(|_| MobileDeviceMemoryError::Storage)?,
         );
@@ -675,6 +692,7 @@ fn row(
         updated_at_ms: record.payload.updated_at_ms,
         name: name_of(&text),
         text,
+        origin: record.payload.origin.take(),
     })
 }
 
@@ -749,7 +767,7 @@ fn check_text(text: &str) -> MemoryResult<()> {
 mod tests {
     use super::*;
     use crate::{
-        device_memory::test_support::{Fixture, TestResult, contains, files},
+        device_memory::test_support::{Fixture, TestResult, contains, files, pick},
         secrets::KeystoreError,
     };
     use MobileDeviceMemorySpace::{Offline, Personal};
@@ -856,6 +874,88 @@ mod tests {
         );
         assert!(memory.list(Personal)?.is_empty());
         assert!(path(&fixture, Personal, &row.id).is_file());
+        Ok(())
+    }
+
+    fn origin() -> MobileDeviceMemoryOrigin {
+        MobileDeviceMemoryOrigin {
+            space: "household-space".into(),
+            fact: "breakfast-fact".into(),
+            revision: 4,
+        }
+    }
+
+    #[test]
+    fn only_the_exact_personal_revision_can_leave() -> TestResult {
+        let fixture = Fixture::new()?;
+        let memory = &fixture.memory;
+        let row = fixture.add(Personal, "one")?;
+        assert!(memory.transfer_source(pick(&row))?.text == "one");
+
+        let offline = fixture.add(Offline, "never leaves")?;
+        let denied = Some(MobileDeviceMemoryError::DestinationDenied);
+        assert_eq!(memory.transfer_source(pick(&offline)).err(), denied);
+        // Refused before the id is even looked at.
+        let mut unknown = pick(&offline);
+        unknown.id = "../../key".into();
+        assert_eq!(memory.transfer_source(unknown).err(), denied);
+
+        let edited = memory.save(Personal, Some(row.id.clone()), 1, "two".into(), "e".into())?;
+        assert_eq!(
+            memory.transfer_source(pick(&row)).err(),
+            Some(MobileDeviceMemoryError::Conflict)
+        );
+        assert!(memory.transfer_source(pick(&edited))?.text == "two");
+        memory.forget(Personal, row.id.clone(), 2, "f".into())?;
+        assert_eq!(
+            memory.transfer_source(pick(&edited)).err(),
+            Some(MobileDeviceMemoryError::NotFound)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_names_its_origin_until_the_text_changes() -> TestResult {
+        let fixture = Fixture::new()?;
+        let memory = &fixture.memory;
+        let row = memory.keep_copy(Personal, "Oat milk", origin(), "copy-1")?;
+        let again = memory.keep_copy(Personal, "Oat milk", origin(), "copy-1")?;
+        assert_eq!((&again.id, again.revision), (&row.id, 1));
+        assert!(row.origin == Some(origin()) && again.origin == Some(origin()));
+        assert_eq!(memory.list(Personal)?.len(), 1);
+
+        for name in ["household-space", "breakfast-fact"] {
+            let bytes = serde_json::to_string(name.as_bytes())?;
+            for file in files(&fixture.data())? {
+                let stored = fs::read(&file)?;
+                assert!(!contains(&stored, name));
+                assert!(!contains(&stored, bytes.trim_matches(['[', ']'])));
+            }
+        }
+        let reopened = Fixture::reopen(&fixture.dir, &fixture.keystore)?;
+        assert!(reopened.get(Personal, row.id.clone())?.origin == Some(origin()));
+
+        let second = memory.keep_copy(Personal, "Oat milk", origin(), "copy-2")?;
+        assert!(second.id != row.id);
+        assert_eq!(memory.list(Personal)?.len(), 2);
+
+        let edited = memory.save(Personal, Some(row.id.clone()), 1, "Soy".into(), "e".into())?;
+        assert!(edited.origin.is_none());
+        assert!(memory.get(Personal, row.id)?.origin.is_none());
+        assert!(fixture.add(Personal, "typed here")?.origin.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_without_an_origin_keeps_its_form() -> TestResult {
+        let old = r#"{"updated_at_ms":5,"text":"kept","mutation_id":"m"}"#;
+        let payload: Payload = serde_json::from_str(old)?;
+        assert!(payload.text.as_deref() == Some("kept") && payload.origin.is_none());
+        assert!(serde_json::to_string(&payload)? == old);
+
+        let copy = serde_json::to_string(&Payload::new(Some("kept"), "m", Some(origin())))?;
+        assert!(copy.contains("\"origin\""));
+        assert!(serde_json::from_str::<Payload>(&copy)?.origin == Some(origin()));
         Ok(())
     }
 

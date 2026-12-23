@@ -1,3 +1,5 @@
+#[cfg(feature = "local-host")]
+use super::super::MobilePersonalUiaOwnerReview;
 use super::super::{
     MobileMemoryAccess as Access, MobileMemoryDisclosure, MobileMemoryGrantProposal,
     MobileMemoryGrantRight as DeviceRight, MobileMemoryGrantRow, MobileMemoryGrantState,
@@ -12,6 +14,11 @@ use super::super::{
     MobileSharedMemoryState as SharedState, Pick,
 };
 use super::{Authority, Binding, Command, Projection, Status, View, valid_interval};
+#[cfg(feature = "local-host")]
+use crate::device_memory::{
+    DeviceMemoryStore, MobileDeviceMemoryError, MobileDeviceMemoryOrigin, MobileDeviceMemoryRow,
+    MobileDeviceMemorySpace,
+};
 use harw_protocol::uia::{
     AssistantInstanceId, AssistantMemoryAction as Action, AssistantMemoryDisclosure,
     AssistantMemoryGrantAction as Rights, AssistantMemoryGrantOffer as Offer,
@@ -32,7 +39,11 @@ use harw_protocol::uia::{
 };
 use harw_types::DeviceId;
 use jiff::{SignedDuration, Timestamp};
+#[cfg(feature = "local-host")]
+use std::sync::Arc;
 use std::{num::NonZeroU64, time::Instant};
+#[cfg(feature = "local-host")]
+use zeroize::Zeroizing;
 
 /// Longest end this device can request. A grant without an end lasts until
 /// the owner withdraws it.
@@ -48,6 +59,9 @@ pub(super) enum Bound {
         access: Access,
         rows: Vec<AssistantMemoryRow>,
         next: Option<(String, u16)>,
+        /// Text of one opened entry, only for a copy to this phone.
+        #[cfg(feature = "local-host")]
+        text: Option<Zeroizing<String>>,
     },
     /// Spaces and possible recipients of one host reply. Android names a
     /// position and never supplies an instance ID.
@@ -596,6 +610,59 @@ impl Authority {
             }
             _ => None,
         }
+    }
+
+    /// The one entry the owner opened, with its text. The page stays usable.
+    /// An entry of a project never becomes a memory of this phone.
+    #[cfg(feature = "local-host")]
+    fn opened(&self, now: Instant) -> Option<(&AssistantMemoryRow, &str)> {
+        let Binding::Memory(Bound::Rows {
+            access,
+            rows,
+            text: Some(text),
+            ..
+        }) = &self.state
+        else {
+            return None;
+        };
+        match rows.as_slice() {
+            [row] if now < self.until && access.view && !row.project => Some((row, text.as_str())),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "local-host")]
+#[uniffi::export]
+impl MobilePersonalUiaOwnerReview {
+    /// Stores a separate copy of the opened entry on this phone. The server is
+    /// not contacted, and the page stays usable and is not renewed. Blocks;
+    /// call it off the main thread.
+    pub fn keep_on_device(
+        &self,
+        store: Arc<DeviceMemoryStore>,
+        space: MobileDeviceMemorySpace,
+        mutation_id: String,
+    ) -> Result<MobileDeviceMemoryRow, MobileDeviceMemoryError> {
+        let ended = MobileDeviceMemoryError::NotReviewed;
+        if !self.reader.upgrade().is_some_and(|reader| reader.current()) {
+            return Err(ended);
+        }
+        // Released before the store writes.
+        let (origin, text) = {
+            let page = self.page.lock().map_err(|_| ended)?;
+            let (row, text) = page
+                .as_ref()
+                .and_then(|authority| authority.opened(Instant::now()))
+                .ok_or(ended)?;
+            let origin = MobileDeviceMemoryOrigin {
+                space: row.space.clone(),
+                fact: row.fact.clone(),
+                revision: row.revision,
+            };
+            (origin, Zeroizing::new(text.to_owned()))
+        };
+        store.keep_copy(space, &text, origin, &mutation_id)
     }
 }
 
@@ -1195,6 +1262,8 @@ pub(super) fn project(
                 access,
                 rows,
                 next: next_offset.map(|offset| (query, offset)),
+                #[cfg(feature = "local-host")]
+                text: None,
             };
             (
                 View::Records {
@@ -1212,6 +1281,8 @@ pub(super) fn project(
                 access,
                 rows: vec![row],
                 next: None,
+                #[cfg(feature = "local-host")]
+                text: Some(Zeroizing::new(text.clone())),
             };
             (
                 View::Record {
@@ -1287,6 +1358,8 @@ mod tests {
                 outreach_revision: Some(9),
             }],
             next: Some(("reviewed query".into(), 16)),
+            #[cfg(feature = "local-host")]
+            text: None,
         }
     }
 
@@ -1406,6 +1479,112 @@ mod tests {
         let mut overview = page(until, |_| {});
         overview.state = Binding::Memory(sources(false));
         assert_eq!(status(&overview, 0, now), Some(PickStatus::RefreshRequired));
+    }
+
+    /// The page of one opened entry, as `change` leaves it.
+    #[cfg(feature = "local-host")]
+    fn opened_page(
+        until: Instant,
+        change: impl FnOnce(&mut Access, &mut Vec<AssistantMemoryRow>),
+    ) -> Authority {
+        let mut page = page(until, |_| {});
+        if let Binding::Memory(Bound::Rows {
+            access, rows, text, ..
+        }) = &mut page.state
+        {
+            rows.truncate(1);
+            *text = Some(Zeroizing::new("Oat milk".into()));
+            change(access, rows);
+        }
+        page
+    }
+
+    #[cfg(feature = "local-host")]
+    #[test]
+    fn only_an_opened_own_entry_of_a_current_page_can_be_copied() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(5);
+        let page = opened_page(until, |_, _| {});
+        assert!(page.opened(now).is_some_and(|(row, text)| {
+            row.space == "shared" && row.fact == "food" && row.revision == 4 && text == "Oat milk"
+        }));
+        assert!(page.opened(until).is_none());
+        assert!(matches!(
+            page.resolve(Command::Get { index: 0 }, now),
+            Ok(super::super::Action::Memory(Action::Get { fact, .. })) if fact == "food"
+        ));
+
+        let refused = [
+            opened_page(until, |_, rows| rows.push(rows[0].clone())),
+            opened_page(until, |_, rows| rows.clear()),
+            opened_page(until, |_, rows| rows[0].project = true),
+            opened_page(until, |access, _| access.view = false),
+        ];
+        assert!(refused.iter().all(|page| page.opened(now).is_none()));
+        let mut hidden = opened_page(until, |_, _| {});
+        if let Binding::Memory(Bound::Rows { text, .. }) = &mut hidden.state {
+            *text = None;
+        }
+        assert!(hidden.opened(now).is_none());
+        let mut overview = opened_page(until, |_, _| {});
+        overview.state = Binding::Memory(sources(false));
+        assert!(overview.opened(now).is_none());
+    }
+
+    #[test]
+    fn a_copy_to_the_server_saves_the_exact_revision_only() {
+        let create = |change: fn(&mut Source)| {
+            let mut bound = sources(false);
+            if let Bound::Sources { sources, .. } = &mut bound {
+                let mut source = Source {
+                    space: "home".into(),
+                    project: false,
+                    shared: false,
+                    online: true,
+                    writable: true,
+                    read_position: None,
+                    selected_write: true,
+                };
+                change(&mut source);
+                sources.push(source);
+            }
+            bound.action(Command::Create {
+                source: 0,
+                fact: "milk".into(),
+                text: "Oat milk".into(),
+            })
+        };
+        assert!(matches!(
+            create(|_| {}),
+            Ok(Action::Save { space, fact, expected: 0, text })
+                if space == "home" && fact == "milk" && text == "Oat milk"
+        ));
+        let changes: [fn(&mut Source); 3] = [
+            |source| source.selected_write = false,
+            |source| source.writable = false,
+            |source| source.project = true,
+        ];
+        for change in changes {
+            assert!(matches!(create(change), Err(Status::Denied)));
+        }
+
+        let replace = |can_save: bool| {
+            let mut bound = metadata();
+            if let Bound::Rows { access, rows, .. } = &mut bound {
+                access.save = true;
+                rows[0].can_save = can_save;
+            }
+            bound.action(Command::Update {
+                index: 0,
+                text: "Oat milk".into(),
+            })
+        };
+        assert!(matches!(
+            replace(true),
+            Ok(Action::Save { space, fact, expected: 4, text })
+                if space == "shared" && fact == "food" && text == "Oat milk"
+        ));
+        assert!(matches!(replace(false), Err(Status::Denied)));
     }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;

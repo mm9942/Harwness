@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="device_memory_title">Memoria en este teléfono</string>
-    <string name="device_memory_detail">Notas breves que escribes tú. Permanecen cifradas en este teléfono. Un chat local solo recibe una cuando la eliges para un mensaje.</string>
+    <string name="device_memory_detail">Notas breves que escribes tú. Permanecen cifradas en este teléfono. Un chat local solo recibe una cuando la eliges para un mensaje. Solo tú puedes copiar una a un servidor.</string>
     <string name="device_memory_search">Buscar recuerdos</string>
     <string name="device_memory_new">Nuevo recuerdo</string>
     <string name="device_memory_loading">Cargando…</string>
@@ -60,4 +60,28 @@
     <string name="device_memory_error_destination">Con el modelo actual no se pueden enviar recuerdos. Revisa el modelo elegido y su proveedor.</string>
     <string name="device_memory_error_invalid">El texto está vacío, es demasiado largo o contiene caracteres que no se pueden guardar.</string>
     <string name="device_memory_error_storage">No se pudo leer ni escribir la memoria. Inténtalo de nuevo.</string>
+    <string name="device_memory_transfer_to_server">Copiar al servidor</string>
+    <string name="device_memory_transfer_from_phone">Copiar un recuerdo de este teléfono</string>
+    <string name="device_memory_transfer_replace">Sustituir por un recuerdo de este teléfono</string>
+    <string name="device_memory_transfer_to_phone">Copiar a este teléfono</string>
+    <string name="device_memory_transfer_question">¿Copiar este recuerdo al servidor?</string>
+    <string name="device_memory_transfer_phone_question">¿Copiar esta entrada a este teléfono?</string>
+    <string name="device_memory_transfer_from">Desde: este teléfono, %1$s, revisión %2$s</string>
+    <string name="device_memory_transfer_from_server">Desde: memoria del servidor %1$s/%2$s, revisión %3$s</string>
+    <string name="device_memory_transfer_target">A: memoria del servidor %1$s</string>
+    <string name="device_memory_transfer_target_replaces">Allí sustituye la revisión %1$s.</string>
+    <string name="device_memory_transfer_target_later">A: la memoria que tu asistente usa como destino de escritura en el servidor</string>
+    <string name="device_memory_transfer_readers">Nadie puede leer la entrada en el servidor hasta que des un permiso de lectura para ella, ni siquiera este teléfono. Los permisos anteriores de una entrada sustituida terminan.</string>
+    <string name="device_memory_transfer_readers_shared">Esta memoria es compartida. También puedes dar un permiso a tus otros dispositivos.</string>
+    <string name="device_memory_transfer_stays">El original se queda donde está. Elimínalo allí tú si ya no lo quieres.</string>
+    <string name="device_memory_transfer_independent">La copia es independiente. Cambiar u olvidar el original no cambia la copia.</string>
+    <string name="device_memory_transfer_unknown">Sin confirmación, el resultado es desconocido. La aplicación no vuelve a enviar. Comprueba en «%1$s» si la entrada está allí.</string>
+    <string name="device_memory_transfer_next">Abre los ajustes de tu asistente, luego «%1$s», y elige «%2$s».</string>
+    <string name="device_memory_transfer_choose">Elegir este recuerdo</string>
+    <string name="device_memory_transfer_chosen">Hay un recuerdo de este teléfono elegido para copiar.</string>
+    <string name="device_memory_transfer_no_target">Ninguna memoria con permiso de escritura está elegida como destino de escritura. Elige una primero.</string>
+    <string name="device_memory_transfer_offline">Los recuerdos sin conexión nunca salen de este teléfono. Si quieres uno en el servidor, vuelve a escribirlo allí tú.</string>
+    <string name="device_memory_transfer_done">Copiado a este teléfono.</string>
+    <string name="device_memory_transfer_ended">Esta revisión ha terminado. Vuelve a cargar la entrada.</string>
+    <string name="device_memory_origin">Copiado de la memoria del servidor %1$s/%2$s, revisión %3$s</string>
 </resources>

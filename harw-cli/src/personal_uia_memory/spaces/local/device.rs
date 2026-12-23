@@ -67,7 +67,7 @@ impl DeviceOwner {
     /// The definition is left out on purpose. It changes with every edit at
     /// the host, and each change would leave all conversations of this device
     /// behind under a name that nobody finds. It is part of `confirmation`.
-    fn namespace(&self, mode: Mode) -> Result<Namespace, HostError> {
+    pub(super) fn namespace(&self, mode: Mode) -> Result<Namespace, HostError> {
         if mode == Mode::Hosted {
             return Err(HostError::Revoked);
         }
@@ -152,6 +152,8 @@ fn admit(mode: Mode, action: &Action) -> Result<(), &'static str> {
         | Action::Maintain => true,
         Action::Create { shared, .. } => !shared,
         Action::Write { derived_from, .. } => derived_from.is_none(),
+        // Only from the local into the private store of this device.
+        Action::Transfer(command) => command.within_device(),
         Action::Grant {
             scope,
             allow_canonical_readership,

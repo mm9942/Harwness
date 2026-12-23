@@ -34,6 +34,7 @@ pub(crate) use shared::{
 };
 mod store;
 mod temporary;
+mod transfer;
 
 #[cfg(test)]
 mod tests;
@@ -194,6 +195,8 @@ enum Action {
         #[arg(long)]
         derived_from: Option<String>,
     },
+    /// Genau einen Fakt nach Vorschau als getrennte Kopie an einen anderen Speicherort übertragen.
+    Transfer(transfer::Transfer),
     /// Inhalt und abgeleitete Kopien entfernen, Revisionssperre behalten.
     Forget {
         #[command(flatten)]
@@ -429,7 +432,11 @@ impl Action {
     /// Withdrawal, cleanup and status must work without any device grant.
     fn uses_device_grant(&self) -> bool {
         match self {
-            Self::Read(_) | Self::Search { .. } | Self::Write { .. } | Self::Grant { .. } => true,
+            Self::Read(_)
+            | Self::Search { .. }
+            | Self::Write { .. }
+            | Self::Transfer(_)
+            | Self::Grant { .. } => true,
             Self::Remote(command) => !command.cleanup(),
             _ => false,
         }
@@ -534,6 +541,9 @@ pub(super) fn run(
     {
         return Err(INVALID_CONFIRMATION.into());
     }
+    if let Action::Transfer(command) = &args.action {
+        command.check(args.mode)?;
+    }
     if args.mode != Mode::Hosted && matches!(args.action, Action::Clients(_)) {
         return Err("Für lokale und private Speicher gibt es keine Gerätefreigabe.".into());
     }
@@ -577,6 +587,11 @@ pub(super) fn run(
     };
     let home = crate::home::resolve_home(global.home.clone())?;
     let device = DeviceId::try_from_str(device).map_err(|_| "Ungültige Geräte-ID.")?;
+    if let Action::Transfer(command) = &args.action
+        && !command.hosted()
+    {
+        return transfer::on_device(&home, &device, instance, args, command);
+    }
     #[cfg(feature = "onion-internal-probe")]
     let mut remote_pins = None;
     #[cfg(feature = "onion-internal-probe")]
@@ -696,6 +711,17 @@ pub(super) fn run(
                 }
                 Ok(())
             };
+            if let Action::Transfer(command) = &args.action {
+                return transfer::with_hosted(
+                    &context,
+                    &namespace,
+                    target.profile_name(),
+                    args,
+                    command,
+                    confirmation_scope,
+                    &recheck,
+                );
+            }
             execute(
                 &context,
                 &namespace,
@@ -757,12 +783,97 @@ fn require_host(
     Ok(())
 }
 
+/// Key and request digest of a change, bound to its exact action and text.
+fn change_identity(
+    context: &Context<'_>,
+    namespace: &Namespace,
+    args: &SpaceArgs,
+    body: Option<&str>,
+) -> Result<(String, ContentDigest), HostError> {
+    let id = args
+        .mutation_id
+        .as_deref()
+        .filter(|id| valid_fact_name(id))
+        .ok_or_else(unavailable)?;
+    let key = digest(&("uia-space-mutation/v1", namespace, id))?.to_string();
+    // The action of a transfer names the exact source revision. Without its
+    // text the receipt is still found after the source is gone.
+    let body = body.filter(|_| !matches!(args.action, Action::Transfer(_)));
+    let request = digest(&(
+        "uia-space-request/v1",
+        namespace,
+        &context.identity,
+        id,
+        &args.action,
+        body.map(|text| ContentDigest::of(text.as_bytes())),
+    ))?;
+    // Several assistants use one shared store. The same mutation of another
+    // one is a different request and never a replay.
+    let request = if namespace.shared {
+        let own = context.installed()?;
+        digest(&("uia-shared-request/v1", request, &own.catalog.instance))?
+    } else {
+        request
+    };
+    Ok((key, request))
+}
+
+/// The answer for a change that this store already has. None if it is new.
+fn replay(
+    state: &State,
+    args: &SpaceArgs,
+    id: &str,
+    key: &str,
+    request: ContentDigest,
+) -> Result<Option<Value>, HostError> {
+    let Some(receipt) = state.receipts.get(key) else {
+        return Ok(None);
+    };
+    if receipt.request != request
+        || args
+            .confirm
+            .as_ref()
+            .is_some_and(|token| token != &receipt.confirmation)
+    {
+        return Err(HostError::Denied(
+            "Die Änderungs-ID ist bereits anders belegt.".into(),
+        ));
+    }
+    // Return only the original receipt. Never re-release content or
+    // reconstruct an approval that may already have been withdrawn.
+    Ok(Some(
+        json!({"state": "replayed", "mutation_id": id, "revision": receipt.revision,
+            "record_revision": receipt.record_revision, "receipt": receipt.request }),
+    ))
+}
+
 fn execute(
     context: &Context<'_>,
     namespace: &Namespace,
     args: &SpaceArgs,
     body: Option<&str>,
     confirmation_scope: ContentDigest,
+    recheck: impl FnOnce() -> Result<(), HostError>,
+) -> Result<Value, HostError> {
+    execute_with(
+        context,
+        namespace,
+        args,
+        body,
+        confirmation_scope,
+        None,
+        recheck,
+    )
+}
+
+/// `incoming` is the proved source of a transfer and only that.
+fn execute_with(
+    context: &Context<'_>,
+    namespace: &Namespace,
+    args: &SpaceArgs,
+    body: Option<&str>,
+    confirmation_scope: ContentDigest,
+    incoming: Option<&transfer::Incoming>,
     recheck: impl FnOnce() -> Result<(), HostError>,
 ) -> Result<Value, HostError> {
     // These work even if the local store itself cannot be read.
@@ -811,43 +922,9 @@ fn execute(
             recheck,
         );
     }
-    let id = args
-        .mutation_id
-        .as_deref()
-        .filter(|id| valid_fact_name(id))
-        .ok_or_else(unavailable)?;
-    let key = digest(&("uia-space-mutation/v1", namespace, id))?.to_string();
-    let request = digest(&(
-        "uia-space-request/v1",
-        namespace,
-        &context.identity,
-        id,
-        &args.action,
-        body.map(|text| ContentDigest::of(text.as_bytes())),
-    ))?;
-    // Several assistants use one shared store. The same mutation of another
-    // one is a different request and never a replay.
-    let request = if namespace.shared {
-        let own = context.installed()?;
-        digest(&("uia-shared-request/v1", request, &own.catalog.instance))?
-    } else {
-        request
-    };
-    if let Some(receipt) = state.receipts.get(&key) {
-        if receipt.request != request
-            || args
-                .confirm
-                .as_ref()
-                .is_some_and(|token| token != &receipt.confirmation)
-        {
-            return Err(HostError::Denied(
-                "Die Änderungs-ID ist bereits anders belegt.".into(),
-            ));
-        }
-        // Return only the original receipt. Never re-release content or
-        // reconstruct an approval that may already have been withdrawn.
-        let mut reply = json!({"state": "replayed", "mutation_id": id, "revision": receipt.revision,
-            "record_revision": receipt.record_revision, "receipt": receipt.request });
+    let id = args.mutation_id.as_deref().ok_or_else(unavailable)?;
+    let (key, request) = change_identity(context, namespace, args, body)?;
+    if let Some(mut reply) = replay(&state, args, id, &key, request)? {
         // The change of the key is done. Only its clean-up may still be open.
         if commit && matches!(args.action, Action::Custody(_)) {
             recheck()?;
@@ -962,6 +1039,9 @@ fn execute(
         Action::Shared(command) => {
             state.change_shared(context, command, body, next, commit, recipient.as_ref())?
         }
+        Action::Transfer(command) => {
+            state.receive(context, command, incoming.ok_or_else(unavailable)?, commit)?
+        }
         Action::Custody(_) => backup::review(rotation.ok_or_else(unavailable)?),
         Action::Backup(_) => {
             let loaded = restore.ok_or_else(unavailable)?;
@@ -1021,6 +1101,12 @@ fn execute(
             && command.recipient(context)? != recipient
         {
             return Err(HostError::Revoked);
+        }
+        // The caller cannot open a source in this locked store again.
+        if let (Action::Transfer(command), Some(incoming)) = (&args.action, incoming)
+            && incoming.inside
+        {
+            incoming.require_same(&state, context, command)?;
         }
         recheck()
     };

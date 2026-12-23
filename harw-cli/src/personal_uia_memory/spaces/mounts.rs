@@ -420,6 +420,7 @@ impl State {
                 digest: source.body_digest,
                 sealed: serde_json::from_slice(&sealed).map_err(|_| unavailable())?,
                 origins: Vec::new(),
+                transferred: None,
             };
             self.clear_record_grants(&selector);
             let space = self.spaces.entry(selector.space).or_insert_with(|| Space {

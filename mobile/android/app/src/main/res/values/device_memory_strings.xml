@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="device_memory_title">Memory on this phone</string>
-    <string name="device_memory_detail">Short notes you write yourself. They stay encrypted on this phone. A local chat receives one only when you pick it for a message.</string>
+    <string name="device_memory_detail">Short notes you write yourself. They stay encrypted on this phone. A local chat receives one only when you pick it for a message. Only you can copy one to a server.</string>
     <string name="device_memory_search">Search memories</string>
     <string name="device_memory_new">New memory</string>
     <string name="device_memory_loading">Loading…</string>
@@ -60,4 +60,28 @@
     <string name="device_memory_error_destination">Memories cannot be sent with the current model. Check the selected model and its provider.</string>
     <string name="device_memory_error_invalid">The text is empty, too long or contains characters that cannot be stored.</string>
     <string name="device_memory_error_storage">The memories could not be read or written. Please try again.</string>
+    <string name="device_memory_transfer_to_server">Copy to the server</string>
+    <string name="device_memory_transfer_from_phone">Copy a memory from this phone</string>
+    <string name="device_memory_transfer_replace">Replace with a memory from this phone</string>
+    <string name="device_memory_transfer_to_phone">Copy to this phone</string>
+    <string name="device_memory_transfer_question">Copy this memory to the server?</string>
+    <string name="device_memory_transfer_phone_question">Copy this entry to this phone?</string>
+    <string name="device_memory_transfer_from">From: this phone, %1$s, revision %2$s</string>
+    <string name="device_memory_transfer_from_server">From: server memory %1$s/%2$s, revision %3$s</string>
+    <string name="device_memory_transfer_target">To: server memory %1$s</string>
+    <string name="device_memory_transfer_target_replaces">Replaces revision %1$s there.</string>
+    <string name="device_memory_transfer_target_later">To: the memory that your assistant uses as its write destination on the server</string>
+    <string name="device_memory_transfer_readers">Nobody can read the entry on the server until you give a read right for it, not even this phone. Earlier rights on a replaced entry end.</string>
+    <string name="device_memory_transfer_readers_shared">This memory is shared. You can also give your other devices a right.</string>
+    <string name="device_memory_transfer_stays">The original stays where it is. Remove it there yourself if you no longer want it.</string>
+    <string name="device_memory_transfer_independent">The copy is independent. Changing or forgetting the original does not change the copy.</string>
+    <string name="device_memory_transfer_unknown">Without a confirmation the result is unknown. The app does not send again. Check under “%1$s” whether the entry is there.</string>
+    <string name="device_memory_transfer_next">Open the settings of your assistant, then “%1$s”, and choose “%2$s”.</string>
+    <string name="device_memory_transfer_choose">Choose this memory</string>
+    <string name="device_memory_transfer_chosen">A memory from this phone is chosen for copying.</string>
+    <string name="device_memory_transfer_no_target">No memory with a write right is set as the write destination. Set one first.</string>
+    <string name="device_memory_transfer_offline">Offline memories never leave this phone. If you want one on the server, write it again there yourself.</string>
+    <string name="device_memory_transfer_done">Copied to this phone.</string>
+    <string name="device_memory_transfer_ended">This review has ended. Load the entry again.</string>
+    <string name="device_memory_origin">Copied from server memory %1$s/%2$s, revision %3$s</string>
 </resources>
