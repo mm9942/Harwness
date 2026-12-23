@@ -1005,10 +1005,6 @@ impl LocalConversations {
         Ok(opened)
     }
 
-    pub(crate) fn mode(&self) -> LocalMode {
-        self.mode
-    }
-
     /// Admission for everything that opens no single record. A temporary
     /// conversation keeps its own, which a paused assistant does not pass.
     fn presence(&self) -> Action {

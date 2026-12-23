@@ -41,6 +41,7 @@ impl FleetSnapshot {
 }
 
 impl HubJournal {
+    #[cfg(feature = "hub-fleet-hosted-turns")]
     pub(in crate::fleet) fn has_reserved_process(&self, actor: &Member, id: &str) -> Result<bool> {
         Ok(self
             .snapshot(actor)?
@@ -48,6 +49,7 @@ impl HubJournal {
             .iter()
             .any(|row| row.actor == *actor && row.id == id))
     }
+
     /// Reserve only after observing the original device's live, granted
     /// process offer on the exact adopted worker. An existing receipt is
     /// retained with its original deadline across attempts and handover.

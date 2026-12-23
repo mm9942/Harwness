@@ -108,6 +108,7 @@ impl FleetSnapshot {
 }
 
 impl HubJournal {
+    #[cfg(feature = "hub-fleet-hosted-turns")]
     pub(in crate::fleet) fn has_hosted_turn(&self, actor: &Member, id: &str) -> Result<bool> {
         Ok(self
             .snapshot(actor)?
@@ -115,6 +116,7 @@ impl HubJournal {
             .iter()
             .any(|row| row.actor == *actor && row.id == id))
     }
+
     pub(super) fn require_adopted_worker(
         &self,
         worker: &PeerBinding,

@@ -394,9 +394,9 @@ fn uncommitted_retirement(
     Ok(retired)
 }
 
-#[cfg(feature = "vault-uia-chat")]
+#[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
 use crate::uia_room_operations::{ParkedExpiry, RoomOperations};
-#[cfg(feature = "vault-uia-chat")]
+#[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
 pub(crate) struct ChatLease {
     pub(crate) owner: Arc<OpenedEnrollment>,
     pub(crate) ops: Arc<RoomOperations>,
@@ -408,13 +408,13 @@ struct Entry {
     // Taken and revoked on park. The registry retains only a key-free
     // cancellation fence and the old exact scope/attempt until run exits.
     owner: Option<Arc<OpenedEnrollment>>,
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     parked: Option<i64>,
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     parked_owner_lock: Option<File>,
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     ops: Arc<RoomOperations>,
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
     library: Option<(
         [u8; 32],
         Arc<crate::private_library_owner::PrivateLibraryOwner>,
@@ -473,13 +473,13 @@ impl Registry {
                 token,
                 scope,
                 owner: Some(owner),
-                #[cfg(feature = "vault-uia-chat")]
+                #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
                 parked: None,
-                #[cfg(feature = "vault-uia-chat")]
+                #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
                 parked_owner_lock: None,
-                #[cfg(feature = "vault-uia-chat")]
+                #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
                 ops: Arc::new(RoomOperations::default()),
-                #[cfg(feature = "vault-uia-chat")]
+                #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
                 library: None,
             });
         Ok(token)
@@ -550,7 +550,7 @@ impl Registry {
             .find(|entry| entry.token == token && entry.scope == scope)
             .and_then(|entry| entry.owner.clone())
     }
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     pub(crate) fn chat(&self, token: i64, scope: SelectedScope) -> Option<ChatLease> {
         let entries = self.entries.lock().ok()?;
         entries
@@ -564,7 +564,7 @@ impl Registry {
             })
     }
 
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
     pub(crate) fn register_library(
         &self,
         token: i64,
@@ -592,7 +592,7 @@ impl Registry {
         }
     }
 
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
     pub(crate) fn library(
         &self,
         token: i64,
@@ -607,7 +607,7 @@ impl Registry {
         (*bound == profile && owner.active()).then(|| Arc::clone(owner))
     }
 
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     pub(crate) fn park(
         &self,
         token: i64,
@@ -623,6 +623,7 @@ impl Registry {
         }
         let expiry = entry.ops.park(attempt)?;
         entry.parked = Some(attempt);
+        #[cfg(target_os = "android")]
         if let Some((_, library)) = entry.library.take() {
             library.revoke();
         }
@@ -641,7 +642,7 @@ impl Registry {
     /// Cancellation/publication does not clear it: native Finish must first
     /// unwind the worker and remove the entry that retains the OS owner lock.
     /// This issues no handle and neither consults nor returns vault contents.
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     pub(crate) fn has_pending_parked(&self, scope: SelectedScope) -> Option<bool> {
         let entries = self.entries.lock().ok()?;
         Some(
@@ -651,7 +652,7 @@ impl Registry {
         )
     }
 
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     pub(crate) fn cancel_parked(&self, token: i64, scope: SelectedScope, attempt: i64) -> bool {
         let Ok(entries) = self.entries.lock() else {
             return false;
@@ -664,7 +665,7 @@ impl Registry {
             .is_some_and(|entry| entry.ops.cancel_parked(attempt))
     }
 
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     pub(crate) fn finish_chat(&self, token: i64, scope: SelectedScope, attempt: i64) {
         let mut entries = self
             .entries
@@ -693,15 +694,15 @@ impl Registry {
         {
             // A hard lock still closes a parked writer. Keep its key-free
             // tombstone until the native worker returns, fencing re-open.
-            #[cfg(feature = "vault-uia-chat")]
+            #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
             if let Some(attempt) = entries[index].parked {
                 entries[index].ops.cancel_parked(attempt);
                 return true;
             }
             // Invalidate all old Arc clones before another admission can proceed.
-            #[cfg(feature = "vault-uia-chat")]
+            #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
             entries[index].ops.revoke();
-            #[cfg(feature = "vault-uia-chat")]
+            #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
             if let Some((_, library)) = &entries[index].library {
                 library.revoke();
             }
@@ -722,9 +723,9 @@ impl Drop for Registry {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            #[cfg(feature = "vault-uia-chat")]
+            #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
             entry.ops.revoke();
-            #[cfg(feature = "vault-uia-chat")]
+            #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
             if let Some((_, library)) = &entry.library {
                 library.revoke();
             }

@@ -1,7 +1,7 @@
 //! `harw gateway` wiring of the own-cloud (remote) session ingress.
 //!
 //! # Description
-//! Builds everything [`crate::session_serve_remote::start_remote`] needs from
+//! Builds everything [`crate::session_serve_remote::start_remote_ingress`] needs from
 //! `[session_listener]` (global-only, default off) and `[infrastructure]`:
 //!
 //! - **Node identity:** the long-term ML-DSA-65 key lives in the AuthHub as

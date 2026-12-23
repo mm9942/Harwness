@@ -124,7 +124,7 @@ impl VerifiedDeviceSecrets {
         Zeroizing::new(*kdf.finalize().as_bytes())
     }
 
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
     pub(crate) fn library_authority(
         &self,
         profile: [u8; 32],

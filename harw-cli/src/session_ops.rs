@@ -57,7 +57,6 @@ use harw_protocol::session_wire::{
 };
 use harw_secrets::write_only::{
     KeyShape, REMOTE_PROVIDER_PURPOSE, SecretOwner, SecretPutRequest, StagedSecrets,
-    WriteOnlySecretSink as _,
 };
 use harw_session_host::driver::DriverFuture;
 use harw_session_host::ops::{OpsCaller, OpsPort, OpsRun, OpsSession, SessionAction};

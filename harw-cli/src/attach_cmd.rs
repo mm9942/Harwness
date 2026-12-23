@@ -47,6 +47,7 @@ fn line_options() -> ConnectOptions {
     options
 }
 
+#[cfg(all(unix, not(all(target_os = "linux", feature = "onion"))))]
 const MANAGED_ROLE_DIRECTORY: &str = "onion-rollover-clients";
 
 #[cfg(all(unix, not(all(target_os = "linux", feature = "onion"))))]
@@ -239,13 +240,6 @@ pub(crate) fn resolve_alias(alias: &str) -> Result<Target, String> {
         .map_err(|error| format!("Host-Alias `{alias}`: {error}"))?
         .ok_or_else(|| format!("Host-Alias `{alias}` ist unbekannt"))?;
     target_from_record(&record)
-}
-
-pub(crate) async fn load_node_identity_for_profile(
-    home: &Path,
-    profile: &str,
-) -> Result<LocalNode, String> {
-    load_node_identity(home, profile).await
 }
 
 pub(crate) fn resolve_target(args: &AttachArgs) -> Result<Target, String> {

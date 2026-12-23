@@ -18,7 +18,7 @@ use harwness_sdk::{
     ConnectionProfile, NodeContext, OperatorCommandChannel, OperatorCommandClient,
     OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent,
     OperatorCommandExpressionProfile, OperatorCommandProfile, OperatorCommandReceipt,
-    OperatorCommandState, OperatorCommandStatus, RemoteConnectErrorKind, SdkError,
+    OperatorCommandState, RemoteConnectErrorKind, SdkError,
 };
 use tokio::{runtime::Handle, sync::Mutex};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};

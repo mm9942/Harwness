@@ -41,7 +41,7 @@ mod private_library;
 mod private_library_caption;
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 mod private_library_jni;
-#[cfg(all(feature = "vault-uia-chat", unix))]
+#[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 mod private_library_owner;
 mod projection;
 mod provider;
@@ -72,7 +72,7 @@ mod uia_room_enrollment;
 mod uia_room_handoff;
 #[cfg(all(feature = "vault-uia-jni", target_os = "android"))]
 mod uia_room_jni;
-#[cfg(all(feature = "vault-uia-chat", unix))]
+#[cfg(all(feature = "vault-uia-chat", unix, any(target_os = "android", test)))]
 mod uia_room_operations;
 #[cfg(all(feature = "vault-uia-jni", unix))]
 #[allow(dead_code)] // No interface to submit/read a chat from Kotlin yet.

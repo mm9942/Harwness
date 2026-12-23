@@ -21,7 +21,9 @@ mod steps;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) use assistant::proposal_contributor;
 pub use flow::{PlanCommand, ResumeArgs, VerifyArgs};
-pub use graph::{StartTarget, StepId, Topology};
+#[cfg(all(test, target_os = "linux", feature = "onion"))]
+pub(crate) use graph::Topology;
+pub use graph::{StartTarget, StepId};
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) use maintenance::{extended_health, scheduled_health};
 

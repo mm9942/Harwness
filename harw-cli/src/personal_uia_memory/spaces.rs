@@ -12,7 +12,7 @@ pub(crate) use clients::{fact_shown, install_memory, promote_note_for};
 pub(crate) mod ending;
 mod inference;
 mod learning;
-pub(crate) use learning::{Finding, Kept, RememberDirective, keep_finding};
+pub(crate) use learning::{Finding, RememberDirective, keep_finding};
 mod local;
 pub(crate) use local::service as local_conversations;
 mod model;

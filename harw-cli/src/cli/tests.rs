@@ -1130,6 +1130,22 @@ fn test_session_list_show_and_resume_parse() -> TestResult {
         }) if id == "abc"
     ));
 
+    let backfill = Cli::try_parse_from([
+        "harw",
+        "sessions",
+        "backfill-projects",
+        "--dry-run",
+        "--since",
+        "2026-01-31",
+    ])
+    .map_err(ctx("`harw sessions backfill-projects` sollte parsen"))?;
+    assert!(matches!(
+        backfill.command,
+        Some(Command::Session {
+            action: SessionAction::BackfillProjects(args)
+        }) if args.dry_run && args.since.as_deref() == Some("2026-01-31")
+    ));
+
     let missing = Cli::try_parse_from(["harw", "session", "show"]);
     assert!(missing.is_err(), "`session show` ohne ID muss scheitern");
     Ok(())

@@ -1568,7 +1568,7 @@ fn build_local_gguf_profile(
 }
 
 /// Starts the host over `model` without device tools.
-#[cfg(feature = "local-host")]
+#[cfg(all(test, feature = "local-host"))]
 pub(crate) async fn open_local_with_model(
     home: crate::home::AppHome,
     model: Arc<dyn harw_core::ModelProvider>,

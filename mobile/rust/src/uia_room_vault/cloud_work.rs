@@ -126,7 +126,6 @@ fn valid_id(bytes: &[u8]) -> Result<String, VaultError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::uia_room_vault::tests::{TestResult, Unlock, uia_room};
 
     const PEER: [u8; 32] = [3; 32];

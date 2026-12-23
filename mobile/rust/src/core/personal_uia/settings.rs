@@ -268,19 +268,10 @@ macro_rules! reviewed_exchange {
     (@value $reply:ident, $shared:ident) => {
         ($reply, $shared)
     };
-    ($name:ident, $request:ty, $response:ty, $dial:ident, $method:ident $(, $shared:ident)?) => {
-        impl MobilePersonalUiaVisit {
-            pub(super) async fn $name(
-                &self,
-                request: $request,
-                operation: impl Into<ReviewedOperation>,
-            ) -> Result<reviewed_exchange!(@reply $response $(, $shared)?), Status> {
-                self.reader
-                    .$name(request, operation, PersonalUiaLane::Activity)
-                    .await
-            }
-        }
-
+    // Only the reader's method, for callers that always name their lane.
+    (
+        @lane $name:ident, $request:ty, $response:ty, $dial:ident, $method:ident $(, $shared:ident)?
+    ) => {
         impl PersonalUiaReader {
             pub(super) async fn $name(
                 self: &Arc<Self>,
@@ -366,6 +357,21 @@ macro_rules! reviewed_exchange {
                 reply
             }
         }
+    };
+    ($name:ident, $request:ty, $response:ty, $dial:ident, $method:ident $(, $shared:ident)?) => {
+        impl MobilePersonalUiaVisit {
+            pub(super) async fn $name(
+                &self,
+                request: $request,
+                operation: impl Into<ReviewedOperation>,
+            ) -> Result<reviewed_exchange!(@reply $response $(, $shared)?), Status> {
+                self.reader
+                    .$name(request, operation, PersonalUiaLane::Activity)
+                    .await
+            }
+        }
+
+        reviewed_exchange!(@lane $name, $request, $response, $dial, $method $(, $shared)?);
     };
 }
 
@@ -484,7 +490,7 @@ reviewed_exchange!(
 );
 #[cfg(feature = "onion")]
 reviewed_exchange!(
-    exchange_work_control,
+    @lane exchange_work_control,
     harw_protocol::uia::AssistantWorkControlRequest,
     harw_protocol::uia::AssistantWorkControlReply,
     connect_assistant_work_control,
@@ -492,7 +498,7 @@ reviewed_exchange!(
 );
 #[cfg(feature = "onion")]
 reviewed_exchange!(
-    exchange_session_control,
+    @lane exchange_session_control,
     harw_protocol::uia::AssistantSessionRequest,
     harw_protocol::uia::AssistantSessionReply,
     connect_assistant_session_control,
@@ -518,7 +524,7 @@ reviewed_exchange!(
 
 #[cfg(feature = "onion")]
 reviewed_exchange!(
-    exchange_approvals,
+    @lane exchange_approvals,
     harw_protocol::uia::AssistantApprovalsRequest,
     harw_protocol::uia::AssistantApprovalsReply,
     connect_assistant_approvals,
@@ -640,7 +646,7 @@ reviewed_exchange!(
 
 #[cfg(feature = "onion")]
 reviewed_exchange!(
-    exchange_intents,
+    @lane exchange_intents,
     harw_protocol::uia::AssistantIntentsRequest,
     harw_protocol::uia::AssistantIntentsReply,
     connect_assistant_intents,

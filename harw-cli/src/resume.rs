@@ -742,7 +742,8 @@ impl BackfillReport {
 /// `harw session backfill-projects`. `dry_run`: schreibt nichts (liest über
 /// `meta::peek`, legt keine Sidecars an). Nutzt [`detect_project`] und
 /// `meta::set_project`. `since`: nur Transcripts, deren Änderungszeit
-/// mindestens so neu ist.
+/// mindestens so neu ist. Sessions mit unlesbaren oder fremden Metadaten
+/// zählen auch im Trockenlauf als `skipped`.
 ///
 /// # Errors
 /// [`ResumeError::Io`], wenn das Sessions-Verzeichnis nicht lesbar ist.
@@ -795,7 +796,11 @@ pub fn backfill_projects(
                 }
             }
         }
-        let Ok(meta) = meta::peek(sessions_dir, &id) else {
+        // Ist die gespeicherte Zuordnung nicht prüfbar, bleibt der Sidecar
+        // unverändert; `peek` allein behandelte ihn wie einen fehlenden.
+        let Ok(meta) =
+            meta::assigned_folder(sessions_dir, &id).and_then(|_| meta::peek(sessions_dir, &id))
+        else {
             report.skipped += 1;
             continue;
         };
@@ -1479,6 +1484,19 @@ mod tests {
         let again = backfill_projects(sessions_dir.path(), None, false).map_err(ctx("rerun"))?;
         assert_eq!(again.already_tagged, 1);
         assert_eq!(again.tagged, 0);
+
+        let later = backfill_projects(sessions_dir.path(), Some(jiff::Timestamp::MAX), true)
+            .map_err(ctx("since"))?;
+        assert_eq!((later.scanned, later.skipped), (1, 1));
+
+        let sidecar = meta::meta_path(sessions_dir.path(), &id);
+        fs::write(&sidecar, "{broken").map_err(ctx("damage sidecar"))?;
+        for dry_run in [true, false] {
+            let broken = backfill_projects(sessions_dir.path(), None, dry_run)
+                .map_err(ctx("unreadable sidecar"))?;
+            assert_eq!((broken.tagged, broken.skipped), (0, 1));
+        }
+        assert_eq!(fs::read(&sidecar).map_err(ctx("read sidecar"))?, b"{broken");
         Ok(())
     }
 
@@ -1533,10 +1551,7 @@ mod tests {
         let output = String::from_utf8(output).map_err(ctx("utf-8"))?;
         assert!(output.contains(". broken-1 (unlesbar)\n"), "{output}");
         assert!(output.contains(". healthy-1\n"), "{output}");
-        assert_eq!(
-            fs::read(&sidecar).map_err(ctx("read sidecar"))?,
-            b"{broken"
-        );
+        assert_eq!(fs::read(&sidecar).map_err(ctx("read sidecar"))?, b"{broken");
         Ok(())
     }
 
@@ -1555,12 +1570,13 @@ mod tests {
         std::os::unix::fs::symlink(&target, sessions_root.join("linked-1.jsonl"))
             .map_err(ctx("symlinked transcript"))?;
 
-        for (folder, visible, hidden) in
-            [(&garden, "garden-1", "shop-1"), (&shop, "shop-1", "garden-1")]
-        {
+        for (folder, visible, hidden) in [
+            (&garden, "garden-1", "shop-1"),
+            (&shop, "shop-1", "garden-1"),
+        ] {
             let memory = world.memory(folder)?;
-            let sessions = visible_sessions(&sessions_root, Some(&memory))
-                .map_err(TestError::Unexpected)?;
+            let sessions =
+                visible_sessions(&sessions_root, Some(&memory)).map_err(TestError::Unexpected)?;
             let ids: Vec<_> = sessions.iter().map(|session| session.id.as_str()).collect();
             assert_eq!(ids, [visible]);
             let resolve = |selector: &str| {
@@ -1598,8 +1614,8 @@ mod tests {
         let shop = world.folder("shop")?;
         world.session(&shop, "shop-1")?;
         let memory = world.memory(&garden)?;
-        let sessions = visible_sessions(&world.sessions()?, Some(&memory))
-            .map_err(TestError::Unexpected)?;
+        let sessions =
+            visible_sessions(&world.sessions()?, Some(&memory)).map_err(TestError::Unexpected)?;
         assert!(sessions.is_empty());
         Ok(())
     }

@@ -18,6 +18,7 @@ Working
   analyze [CRATE] [--workspace] [--order bottom-up|top-down]
           [--dry-run] [--max-parallel N]        Workspace dependency analysis
   session list [--all | --host ALIAS] | show ID | resume ID    Saved sessions
+  session backfill-projects [--dry-run] [--since YYYY-MM-DD]    Assign old sessions to projects
 
 Configuration
   config                                        Interactive menu (alias: settings)
@@ -1224,6 +1225,11 @@ Sessions with no user turn at all are no longer saved. Older empty sessions
 are hidden from the `harw -r` picker; they remain reachable via `--all` or
 an explicit ID. A resumed session shows a resume notice instead of a new
 greeting.
+
+`harw session backfill-projects` looks for a project in the paths of old
+sessions that have none and stores it. `--dry-run` only counts, `--since` skips
+sessions last changed before that date. It prints numbers only, also with
+`--json`. Sessions with unreadable metadata are skipped and left unchanged.
 
 ## Checking credentials (`harw auth`)
 

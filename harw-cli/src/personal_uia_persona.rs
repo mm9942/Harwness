@@ -82,8 +82,8 @@ pub(crate) fn disclosure_digest(revision: u64, projection: ContentDigest) -> Con
     ContentDigest::of(&bytes)
 }
 
-/// Only a leading Persona selection or setup question can change the trusted
-/// conversation purpose. Quoted options and all fact selectors stay ordinary conversation.
+/// [`checked_purpose`], with a malformed selection read as `Converse`.
+#[cfg(test)]
 pub(crate) fn purpose(text: &str) -> PersonalTurnPurpose {
     checked_purpose(text).unwrap_or(PersonalTurnPurpose::Converse)
 }
@@ -98,6 +98,9 @@ pub(crate) fn setup_question(text: &str) -> Option<&str> {
     (!question.is_empty()).then_some(question)
 }
 
+/// Only a leading Persona selection or setup question can change the trusted
+/// conversation purpose. Quoted options and all fact selectors stay ordinary conversation.
+/// `None` is a malformed selection, which callers refuse.
 pub(crate) fn checked_purpose(text: &str) -> Option<PersonalTurnPurpose> {
     use PersonalTurnPurpose::*;
     if setup_question(text).is_some() {

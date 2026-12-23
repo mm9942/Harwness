@@ -8,7 +8,7 @@
 //! `harw-session-host`.
 //!
 //! ```text
-//! start_remote(config, model, LocalNode, verifier, TcpListener)
+//! start_remote_ingress(config, model, LocalNode, verifier, Option<TcpListener>)
 //!   |-- SessionHost  own records    <profile>/session-host/remote/host
 //!   |-- transcripts  share off:     <profile>/session-host/remote/sessions
 //!   |                share on:      <profile>/sessions (the TUI's store)
@@ -1538,12 +1538,12 @@ impl RemoteIngress {
     }
 }
 
-/// Compose and start the remote ingress with the production driver over
-/// `model`.
+/// [`start_remote_ingress`] on a TCP listener, as the tests use it. The gateway
+/// calls [`start_remote_ingress`] itself.
 ///
 /// # Errors
-/// A readable message when a directory, an adapter, the driver, the host or
-/// the transport cannot be set up.
+/// See [`start_remote_ingress`].
+#[cfg(test)]
 pub async fn start_remote(
     config: &RemoteServeConfig,
     model: Arc<dyn ModelProvider>,
@@ -1554,7 +1554,12 @@ pub async fn start_remote(
     start_remote_ingress(config, model, local, verifier, Some(listener)).await
 }
 
-/// Start TCP+accepted ingress, or a logical accepted-only listener.
+/// Compose and start the remote ingress with the production driver over
+/// `model`: TCP+accepted ingress, or a logical accepted-only listener.
+///
+/// # Errors
+/// A readable message when a directory, an adapter, the driver, the host or
+/// the transport cannot be set up.
 pub(crate) async fn start_remote_ingress(
     config: &RemoteServeConfig,
     model: Arc<dyn ModelProvider>,
@@ -1789,6 +1794,7 @@ impl harw_session_host::cloud_assistant::CloudAssistantModel for GatewayAssistan
 ///
 /// # Errors
 /// See [`start_remote`].
+#[cfg(test)]
 pub async fn start_remote_with_driver(
     config: &RemoteServeConfig,
     driver: Arc<dyn TurnDriver>,

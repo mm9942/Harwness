@@ -468,4 +468,22 @@ mod tests {
         assert!(matches!(ops.switch(), Err(Admission::Locked)));
         assert!(matches!(ops.reserve(1), Err(Admission::Locked)));
     }
+
+    #[tokio::test]
+    async fn a_parked_response_ends_at_its_deadline() {
+        let ops = RoomOperations::default();
+        ops.reserve(1).expect("idle lease");
+        let token = ops.take(1).expect("running");
+        let gate = ops.publication(1).expect("gate");
+        let attempt = blake3::hash(b"attempt");
+        assert!(gate.begin_response(attempt, RoomActorKind::Text));
+        assert!(gate.generation_observed(attempt, RoomActorKind::Text));
+        let mut expiry = ops.park(1).expect("parked");
+        assert!(expiry.deadline > Instant::now());
+        assert!(!token.is_cancelled());
+        expiry.deadline = Instant::now();
+        expiry.run().await;
+        assert!(token.is_cancelled());
+        assert!(!ops.cancel_parked(1));
+    }
 }

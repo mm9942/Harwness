@@ -1,5 +1,6 @@
-//! `harw session list|show|resume`: gespeicherte Sitzungen auflisten,
-//! einzeln anzeigen und zum Fortsetzen auswählen.
+//! `harw session list|show|resume|backfill-projects`: gespeicherte Sitzungen
+//! auflisten, einzeln anzeigen, zum Fortsetzen auswählen und alten Sitzungen
+//! ein Projekt zuordnen.
 //!
 //! Nutzt dieselbe Sitzungssuche wie `harw -r` ([`crate::resume`]), damit
 //! Liste, Detailansicht und Fortsetzen dieselben Sitzungen und denselben
@@ -20,8 +21,9 @@ use crate::attach_cmd::Target;
 use crate::cli::{GlobalArgs, SessionAction};
 use crate::output::Printer;
 use crate::resume::{
-    DiscoveredSession, ResumeError, hidden_session, metadata_unreadable_label,
-    resolve_session_selector, resolve_visible_session, session_matches_project, visible_sessions,
+    DiscoveredSession, ResumeError, backfill_projects, hidden_session, metadata_unreadable_label,
+    parse_since_date, resolve_session_selector, resolve_visible_session, session_matches_project,
+    visible_sessions,
 };
 use crate::runtime_entry::{LocalMemory, local_principal, profile_memory_context, runtime_spec};
 
@@ -52,7 +54,8 @@ enum RemoteFailure {
 ///
 /// # Returns
 /// `Ok(Some(id))` bei `resume`: der Aufrufer startet danach den Chat mit
-/// dieser Sitzung. `Ok(None)` bei `list`/`show` (Ausgabe bereits erfolgt).
+/// dieser Sitzung. `Ok(None)` bei `list`/`show`/`backfill-projects`
+/// (Ausgabe bereits erfolgt).
 /// `list --host` beendet den Prozess selbst, wenn der Host keine Sitzung
 /// freigibt ([`EMPTY_EXIT`]), den Zugang verweigert ([`UNAUTHORIZED_EXIT`])
 /// oder nicht erreichbar ist ([`UNREACHABLE_EXIT`]).
@@ -103,7 +106,12 @@ pub fn run(g: &GlobalArgs, a: SessionAction) -> Result<Option<String>, String> {
         }
         SessionAction::List { all, .. } => {
             let cwd = crate::jobs_cmd::working_dir(g)?;
-            list(&printer, g.json, &Scope::new(home, sessions_root, Some(cwd))?, all)?;
+            list(
+                &printer,
+                g.json,
+                &Scope::new(home, sessions_root, Some(cwd))?,
+                all,
+            )?;
             Ok(None)
         }
         SessionAction::Show { id } => {
@@ -118,6 +126,13 @@ pub fn run(g: &GlobalArgs, a: SessionAction) -> Result<Option<String>, String> {
                 .resolve(&scope.sessions()?, &id)
                 .map_err(|error| format!("Sitzung kann nicht fortgesetzt werden: {error}"))?;
             Ok(Some(resolved.as_str().to_owned()))
+        }
+        SessionAction::BackfillProjects(args) => {
+            let since = args.since.as_deref().map(parse_since_date).transpose()?;
+            let report = backfill_projects(&sessions_root, since, args.dry_run)
+                .map_err(|error| format!("Sitzungen konnten nicht zugeordnet werden: {error}"))?;
+            printer.value(&report.text(args.dry_run), report.json())?;
+            Ok(None)
         }
     }
 }
@@ -169,11 +184,7 @@ impl Scope {
 
     /// Löst `selector` unter den sichtbaren `sessions` auf. Die vollständige ID
     /// einer Sitzung aus einem anderen Projekt wird mit dessen Ordner abgelehnt.
-    fn resolve(
-        &self,
-        sessions: &[DiscoveredSession],
-        selector: &str,
-    ) -> Result<SessionId, String> {
+    fn resolve(&self, sessions: &[DiscoveredSession], selector: &str) -> Result<SessionId, String> {
         let hidden = self.memory.is_none()
             && matches!(
                 resolve_session_selector(sessions, selector),
@@ -598,9 +609,36 @@ mod tests {
 
     use super::*;
     use crate::cli::{Cli, Command};
-    use crate::runtime_entry::memory_fixture::{World, part_name};
+    use crate::runtime_entry::memory_fixture::{World, part_name, tree};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn backfill_projects_runs_and_a_dry_run_changes_nothing() -> TestResult {
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+        world.session(&shop, "shop-1")?;
+        let before = tree(&world.home)?;
+        let home = world.home.to_str().ok_or("home")?;
+        for (date, valid) in [("2026-01-02", true), ("gestern", false)] {
+            let cli = Cli::try_parse_from([
+                "harw",
+                "--home",
+                home,
+                "session",
+                "backfill-projects",
+                "--dry-run",
+                "--since",
+                date,
+            ])?;
+            let Some(Command::Session { action }) = cli.command else {
+                return Err("session command".into());
+            };
+            assert_eq!(run(&cli.global, action).is_ok(), valid, "{date}");
+        }
+        assert_eq!(tree(&world.home)?, before);
+        Ok(())
+    }
 
     #[test]
     fn remote_list_selects_one_host_and_excludes_local_scope() -> TestResult {
@@ -651,7 +689,9 @@ mod tests {
             assert_eq!(json[0]["id"], "0192-exact-id");
             assert_eq!(json[0]["state"]["state"], "queued");
             assert_eq!(
-                json[0].get("diagnosis").and_then(serde_json::Value::as_bool),
+                json[0]
+                    .get("diagnosis")
+                    .and_then(serde_json::Value::as_bool),
                 covered
             );
             for hidden in ["title", "attached", "model"] {

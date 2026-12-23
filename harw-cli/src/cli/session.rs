@@ -1,7 +1,10 @@
-//! Grammatik von `harw session`: gespeicherte Sitzungen auflisten, anzeigen
-//! und fortsetzen. `list --host` fragt stattdessen einen entfernten Host.
+//! Grammatik von `harw session`: gespeicherte Sitzungen auflisten, anzeigen,
+//! fortsetzen und alten Sitzungen ein Projekt zuordnen. `list --host` fragt
+//! stattdessen einen entfernten Host.
 
 use clap::{Subcommand, ValueHint};
+
+use super::BackfillProjectsArgs;
 
 /// Aktionen des `harw session`-Subcommands.
 #[derive(Debug, Clone, Subcommand)]
@@ -56,4 +59,6 @@ pub enum SessionAction {
         #[arg(value_hint = ValueHint::Other)]
         id: String,
     },
+    /// Ordnet alten Sitzungen ohne Projekt einmalig ihr erkennbares Projekt zu.
+    BackfillProjects(BackfillProjectsArgs),
 }

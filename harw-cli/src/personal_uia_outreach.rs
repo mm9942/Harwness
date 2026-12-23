@@ -25,7 +25,9 @@ pub(crate) use remote::fixture as remote_fixture;
 #[cfg(test)]
 pub(crate) use tests::simulate_receipt_loss;
 
-use std::{fs::File, path::Path};
+#[cfg(test)]
+use std::fs::File;
+use std::path::Path;
 
 use clap::{Args, Subcommand, ValueEnum};
 use harw_ops::proactive::ContactMode;

@@ -516,7 +516,9 @@ impl Dialer {
                 &route.lifetime,
                 cancellation,
                 deadline,
-                managed.owner.connect_assistant_attachments(deadline, cancellation),
+                managed
+                    .owner
+                    .connect_assistant_attachments(deadline, cancellation),
             )
             .await;
         }
@@ -1111,22 +1113,9 @@ impl Dialer {
         }
     }
 
-    /// Acquire a Files channel for this visit. Downloads keep the resulting
-    /// exact connection, so a reconnect cannot reuse connection-bound tickets.
-    pub(super) async fn connect_file_source(
-        &self,
-        anchor: &ValidatedProfile,
-        target: &ValidatedProfile,
-        local: &LocalNode,
-        options: ConnectOptions,
-        scope: u64,
-        cancellation: &ConnectCancellation,
-    ) -> Result<Arc<RemoteConnection>, super::cloud_files::CloudBrowseError> {
-        self.connect_file_lane(anchor, target, local, options, scope, 0, cancellation)
-            .await
-    }
-
     /// Acquire one of the Files lanes of a visit, each on its own circuits.
+    /// Downloads keep the resulting exact connection, so a reconnect cannot
+    /// reuse connection-bound tickets.
     ///
     /// Every lane needs its own visit number as `scope`, because the scope is
     /// part of the channel key: two lanes with one scope would share a
@@ -1716,7 +1705,7 @@ mod tests {
                     tokio::time::Instant::now() + budget,
                     &cancel,
                 )),
-                dialer.connect_file_source(&profile, &profile, &device, files_options, 1, &cancel,),
+                dialer.connect_file_lane(&profile, &profile, &device, files_options, 1, 0, &cancel),
                 async {
                     let client = dialer.owner_status_client(&status_route)?;
                     tokio::try_join!(client.dial(owner_locator), client.dial(hub_locator))

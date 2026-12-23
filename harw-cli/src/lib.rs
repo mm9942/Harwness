@@ -997,7 +997,7 @@ fn reject_misplaced_session_flags(
 /// Lehnt `--json` bei Befehlen ohne JSON-Ausgabe ab.
 ///
 /// # Description
-/// JSON liefern `harw session list|show`, `harw jobs …`, `harw cycle …`,
+/// JSON liefern `harw session list|show|backfill-projects`, `harw jobs …`, `harw cycle …`,
 /// `harw skill …`, `harw dod …`, `harw tool …`, `harw cloud policy …`,
 /// `harw knowledge memory|proposals` und
 /// `harw agent skills|plugins`; diese
@@ -1769,7 +1769,9 @@ fn run_startup_migrations(
                 action: KnowledgeAction::Index { .. },
             }
             | Command::Session {
-                action: SessionAction::List { .. } | SessionAction::Show { .. },
+                action: SessionAction::List { .. }
+                    | SessionAction::Show { .. }
+                    | SessionAction::BackfillProjects(_),
             }
             // PL-97 B3: `harw skill validate` prüft nur ein Verzeichnis.
             | Command::Skill {
@@ -5714,6 +5716,13 @@ mod tests {
 
         for argv in [
             vec!["harw", "session", "list", "--json"],
+            vec![
+                "harw",
+                "session",
+                "backfill-projects",
+                "--dry-run",
+                "--json",
+            ],
             vec!["harw", "jobs", "list", "--json"],
             vec!["harw", "cycle", "list", "--json"],
             // Vor dem Befehl, weil `memory`/`skills` alle folgenden
@@ -6410,6 +6419,20 @@ mod tests {
         let resolved = doctor_home_resolution(None, Some(home.clone()))
             .map_err(ctx("an explicit --home resolves without --config-dir"))?;
         assert_eq!(resolved, home);
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_startup_migrations_session_backfill_skips_home_resolution() -> TestResult {
+        let parent = tempfile::tempdir().map_err(ctx("create temporary parent"))?;
+        let missing_home = parent.path().join("absent-harw-home");
+        let command = Cli::try_parse_from(["harw", "session", "backfill-projects", "--dry-run"])
+            .map_err(ctx("session backfill-projects parses"))?
+            .command;
+
+        run_startup_migrations(&command, Some(missing_home.clone()))
+            .map_err(ctx("the project backfill does not migrate configuration"))?;
+        assert!(!missing_home.exists());
         Ok(())
     }
 
