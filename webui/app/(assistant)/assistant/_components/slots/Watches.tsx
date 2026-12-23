@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type JSX, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from "react";
 
 import { isToken } from "@/lib/assistant";
 import type { Slot, SlotProps } from "./slot";
@@ -7,8 +7,10 @@ import { readWork } from "./WorkList";
 
 // Sources the assistant keeps an eye on. A watch reads only state, title and
 // times the owner may already see. Every change is previewed by the host and
-// then sent once. Titles and ids are foreign text and only ever rendered as
-// text. The selector of a work entry is opaque: it is sent back, never shown.
+// then sent once; only a request for which another server is still being asked
+// is repeated, unchanged. Titles and ids are foreign text and only ever
+// rendered as text. The selector of a work entry is opaque: it is sent back,
+// never shown.
 // A draft lives in this view only.
 
 const events = ["waiting", "completed", "failed", "blocked", "stale", "unreachable", "available"] as const;
@@ -37,6 +39,8 @@ const followed = [
   "asking", "interrupted", "pending", "nothing", "entered", "proposed", "list_full", "dropped", "not_delivered",
 ] as const;
 type Followed = (typeof followed)[number];
+const refusals = ["not_connected", "not_reachable", "no_right", "not_offered", "unknown"] as const;
+type Refusal = (typeof refusals)[number];
 
 type Source =
   | { kind: "approvals" | "work" }
@@ -93,9 +97,13 @@ type Answer =
   | DecisionsReview
   | { status: "created"; row: Row }
   | { status: "decisions_applied"; decisions: Decisions }
+  /** The other server is being asked. `exact` is the change as the bridge sent it. */
+  | { status: "asking"; sharing: string; exact: unknown }
+  /** Only a source on another server has a reason. */
+  | { status: "protected"; reason: Refusal | null }
   | {
-    status: "removed" | "limit_reached" | "conflict" | "protected" | "uncertain" | "unavailable"
-      | "decisions_conflict" | "decisions_protected";
+    status: "removed" | "limit_reached" | "conflict" | "uncertain" | "unavailable" | "decisions_conflict"
+      | "decisions_protected";
   };
 
 const SCOPE_BYTES = 192;
@@ -105,6 +113,8 @@ const MIN_INTERVAL = 60;
 const MAX_DECISIONS = 24;
 const DAY_MINUTES = 1_440;
 const USUAL_LIMITS: Limits = { per_day: 4, quiet_from_minute: 22 * 60, quiet_until_minute: 8 * 60 };
+/** Pauses before the same request is repeated while another server is asked. */
+const PAUSES = [2_000, 4_000, 8_000, 16_000];
 
 const de = {
   tab: "Beobachtungen",
@@ -179,6 +189,9 @@ const de = {
   confirmOff: "Jetzt ausschalten",
   switchedOn: "Die Entscheidungen sind eingeschaltet.",
   switchedOff: "Die Entscheidungen sind ausgeschaltet.",
+  asking: "Der andere Server wird gefragt. Dieselbe Anfrage wird wiederholt.",
+  stillAsking: "Der andere Server wird noch gefragt. Es wurde nichts geändert.",
+  askAgain: "Erneut fragen",
 };
 
 const outcomes = {
@@ -193,6 +206,14 @@ const outcomes = {
   decisions_conflict: "Die Entscheidungen oder ihre Bedingungen haben sich inzwischen geändert. "
     + "Es wurde nichts geändert. Lade die Liste neu.",
   decisions_protected: "Das ist für dieses Gerät nicht erlaubt, oder dem Assistenten fehlt ein nutzbares Modell. "
+    + "Es wurde nichts geändert.",
+};
+const refusalNames: Record<Refusal, string> = {
+  not_connected: "Dieser Computer hat keine eigene geschützte Verbindung zu diesem Server. Es wurde nichts geändert.",
+  not_reachable: "Dieser Server hat nicht geantwortet. Über die Quelle ist nichts bekannt. Es wurde nichts geändert.",
+  no_right: "Dieser Server lässt diesen Assistenten eine solche Quelle nicht sehen. Es wurde nichts geändert.",
+  not_offered: "Diese Art kann auf diesem Server nicht beobachtet werden. Es wurde nichts geändert.",
+  unknown: "Dieser Server hat die Beobachtung aus einem Grund abgelehnt, den diese Version nicht kennt. "
     + "Es wurde nichts geändert.",
 };
 const waitNames: Record<Wait, string> = {
@@ -431,12 +452,19 @@ export function readWatches(data: unknown): Answer | undefined {
       case "removed":
       case "limit_reached":
       case "conflict":
-      case "protected":
       case "uncertain":
       case "unavailable":
       case "decisions_conflict":
       case "decisions_protected":
         return { status: answer.status };
+      case "protected": return {
+        status: "protected",
+        // A word of a newer bridge stays a refusal for an unknown reason.
+        reason: answer.reason === undefined ? null : refusals.find(item => item === answer.reason) ?? "unknown",
+      };
+      case "asking":
+        check(readChange(answer.change).kind === "create");
+        return { status: "asking", sharing: digits(answer.sharing), exact: answer.change };
       case "created": return { status: "created", row: readRow(answer.row) };
       case "watches": {
         const list = rows(answer.rows, 16, readRow);
@@ -510,6 +538,8 @@ function sourceOf({ kind, id, node, work }: Draft): Fields | undefined {
   if (kind === "work") return work ? { kind, work: work.work } : undefined;
   if (!validId(kind, id)) return undefined;
   if (kind === "node") return { kind, node: id };
+  // Project and goal are not offered on another server.
+  if (kind !== "session" && kind !== "job") return { kind, [kind]: id };
   if (node !== "" && !scope(node)) return undefined;
   return { kind, [kind]: id, ...(node === "" ? {} : { node }) };
 }
@@ -704,7 +734,7 @@ function WatchEditor({ draft, sources, ready, picker, onDraft, onPreview }: {
     {kind === "work" && picker}
     {kind !== "work" && kind !== "approvals" && <>
       <IdField label={de.id} value={draft.id} valid={validId(kind, draft.id)} onValue={id => change({ id })} />
-      {kind !== "node" && <IdField label={de.node} value={draft.node} valid={scope(draft.node)}
+      {(kind === "session" || kind === "job") && <IdField label={de.node} value={draft.node} valid={scope(draft.node)}
         onValue={node => change({ node })} />}
     </>}
     <fieldset>
@@ -855,6 +885,11 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
   // Whether this view already showed the decisions.
   const [seen, setSeen] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  // The request of this view which may wait for another server. A null
+  // operation is a preview, built again from the answer.
+  const [asked, setAsked] = useState<{ operation: Fields | null; tries: number; until: number }>();
+  // When the shown answer ends, counted from its arrival and not from a click.
+  const ends = useRef(0);
   if (answer?.status === "watches" && listed !== answer) setListed(answer);
   if (!seen && answer?.status === "watches" && answer.decisions !== null && answer.decisions !== "unread") {
     setSeen(true);
@@ -862,6 +897,7 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
   const valid = answer && "valid_ms" in answer ? answer.valid_ms : undefined;
   useEffect(() => {
     if (valid === undefined) return;
+    ends.current = performance.now() + valid;
     const timer = window.setTimeout(() => setExpired(data), valid);
     return () => window.clearTimeout(timer);
   }, [valid, data]);
@@ -873,6 +909,23 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
   };
   const toList = (label: string) => <button disabled={wait}
     onClick={() => send({ op: "page", sharing: null, after: null })}>{label}</button>;
+
+  const again = (sharing: string, exact: unknown) => asked?.operation
+    ?? { op: "preview", sharing, change: { ...(exact as Fields), kind: "again" } };
+  // No repeat starts after the end of a review.
+  const pause = asked && PAUSES[asked.tries];
+  const repeats = !!asked && pause !== undefined && performance.now() + pause < asked.until;
+  // Closing the view ends the timer. A new view has asked nothing.
+  useEffect(() => {
+    if (answer?.status !== "asking" || !asked || wait) return;
+    const pause = PAUSES[asked.tries];
+    if (pause === undefined || performance.now() + pause >= asked.until) return;
+    const timer = window.setTimeout(() => {
+      setAsked({ ...asked, tries: asked.tries + 1 });
+      send(again(answer.sharing, answer.exact));
+    }, pause);
+    return () => window.clearTimeout(timer);
+  }, [data, wait, asked]);
 
   const shown = (content: ReactNode) => <section className="assistant-details">
     <h2>{de.tab}</h2>
@@ -910,7 +963,11 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
       <WatchEditor draft={draft} sources={sources} ready={!!open && !wait} onDraft={setDraft}
         picker={<WorkPicker picked={draft.work} state={state} wait={wait} run={run}
           onPick={work => setDraft({ ...draft, work })} />}
-        onPreview={change => { if (open) send({ op: "preview", sharing: open.sharing, change }); }} />
+        onPreview={change => {
+          if (!open) return;
+          setAsked({ operation: null, tries: 0, until: Infinity });
+          send({ op: "preview", sharing: open.sharing, change });
+        }} />
       <button onClick={() => changed(draft) ? setLeaving(true) : setDraft(undefined)}>{de.back}</button>
     </>);
   }
@@ -924,7 +981,11 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
         {toList(de.reload)}
       </>}
       <LimitsEditor draft={limits.draft} ready={ready && !wait} onDraft={next => setLimits({ ...limits, draft: next })}
-        onPreview={change => { if (open && ready) send({ op: "preview", sharing: open.sharing, change }); }} />
+        onPreview={change => {
+          if (!open || !ready) return;
+          setAsked(undefined);
+          send({ op: "preview", sharing: open.sharing, change });
+        }} />
       <button onClick={() => JSON.stringify(limits.draft) !== JSON.stringify(limits.start) ? setLeaving(true)
         : setLimits(undefined)}>{de.back}</button>
     </>);
@@ -945,6 +1006,27 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
     {answer.decisions.switch !== null && <SwitchView decisions={answer.decisions} />}
     <div className="assistant-bar">{toList(de.list)}</div>
   </>);
+  if (answer.status === "asking") {
+    const { sharing, exact } = answer;
+    // While a request is under way nothing is known about its end.
+    const under = busy || repeats;
+    return shown(<>
+      <p role="status">{under ? de.asking : de.stillAsking}</p>
+      <div className="assistant-bar">
+        {!under && asked && performance.now() < asked.until && <button disabled={wait} onClick={() => {
+          // The review may have ended since this was rendered.
+          if (performance.now() >= asked.until) {
+            setAsked(undefined);
+            return;
+          }
+          setAsked({ ...asked, tries: 0 });
+          send(again(sharing, exact));
+        }}>{de.askAgain}</button>}
+        {toList(de.list)}
+      </div>
+    </>);
+  }
+  if (answer.status === "protected" && answer.reason !== null) return notice(refusalNames[answer.reason]);
   if (answer.status !== "watches" && answer.status !== "review" && answer.status !== "decisions_review") {
     return notice(outcomes[answer.status]);
   }
@@ -971,6 +1053,7 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
         <button className="primary" disabled={wait} onClick={() => {
           setSpent(data);
           setLimits(undefined);
+          setAsked(undefined);
           send({ op: "apply", sharing, change: exact, review, review_until });
         }}>{answer.limits === null ? de.confirmOff : de.confirmOn}</button>
         {toList(de.back)}
@@ -992,7 +1075,9 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
           setSpent(data);
           // A watch that may already exist is not offered for creation again.
           setDraft(undefined);
-          send({ op: "apply", sharing, change: exact, review, review_until });
+          const operation = { op: "apply", sharing, change: exact, review, review_until };
+          setAsked({ operation, tries: 0, until: ends.current });
+          send(operation);
         }}>{de.confirm}</button>
         {toList(de.back)}
       </div>
@@ -1005,18 +1090,22 @@ function WatchesView({ session, state, busy, run }: SlotProps): JSX.Element {
     {answer.rows.length === 0 && <p>{de.empty}</p>}
     {answer.rows.map(row => <article key={row.id}>
       <RowView row={row} />
-      {answer.writable && <button disabled={wait} onClick={() => send({
-        op: "preview", sharing: answer.sharing, change: { kind: "remove", id: row.id, expected: row.revision },
-      })}>{de.remove}</button>}
+      {answer.writable && <button disabled={wait} onClick={() => {
+        setAsked(undefined);
+        send({
+          op: "preview", sharing: answer.sharing, change: { kind: "remove", id: row.id, expected: row.revision },
+        });
+      }}>{de.remove}</button>}
     </article>)}
     <DecisionsView decisions={answer.decisions} seen={seen} writable={answer.writable} wait={wait}
       onLimits={start => {
         const draft = startLimits(start);
         setLimits({ start: draft, draft });
       }}
-      onOff={() => send({
-        op: "preview", sharing: answer.sharing, change: { kind: "decisions", change: { kind: "off" } },
-      })} />
+      onOff={() => {
+        setAsked(undefined);
+        send({ op: "preview", sharing: answer.sharing, change: { kind: "decisions", change: { kind: "off" } } });
+      }} />
     <div className="assistant-bar">
       {answer.next !== null && <button disabled={wait} onClick={() => send({
         op: "page", sharing: answer.sharing, after: answer.next,

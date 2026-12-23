@@ -267,7 +267,7 @@ pub use core::personal_uia::{
     MobileWatchDecisionMissing, MobileWatchDecisionOutcome, MobileWatchDecisionRow,
     MobileWatchDecisions, MobileWatchDecisionsSwitch, MobileWatchDecisionsWait, MobileWatchEvent,
     MobileWatchField, MobileWatchFreshness, MobileWatchGap, MobileWatchGapReason,
-    MobileWatchPredicate, MobileWatchRow, MobileWatchSource, MobileWatchStatus,
+    MobileWatchPredicate, MobileWatchRefusal, MobileWatchRow, MobileWatchSource, MobileWatchStatus,
     MobileWatchesCommand, MobileWatchesPage, MobileWatchesResult, MobileWatchesReview,
     MobileWeekday, MobileWorkApproval, MobileWorkApprovalDecision, MobileWorkApprovalEffect,
     MobileWorkApprovalKind, MobileWorkApprovalLocalReason, MobileWorkApprovalRequest,

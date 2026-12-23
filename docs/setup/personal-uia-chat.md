@@ -219,6 +219,8 @@ Die Webseite hat eine eigene Kopie mit denselben Grenzen. Sie liegt auf dem Rech
 
 Nennst du in einer Nachricht eine Änderung, kann unter der Antwort ein Vorschlag erscheinen. Das geht für Notizen, Checklisten, Erinnerungen, Recherchen, spätere Überlegungen, regelmäßige Überblicke, Themenrecherchen, Beobachtungen, Pläne, Aufträge, Korrekturen im Gedächtnis, das Beenden eines Eintrags, die Persönlichkeit und Lernwünsche. Ein Vorschlag bewirkt nichts, bis du ihn bestätigst.
 
+Auf einem anderen Server lassen sich der Server selbst (nicht erreichbar, wieder erreichbar) sowie ein Gespräch oder ein Auftrag des Assistenten beobachten. Projekt und Ziel werden dort nicht angeboten. Eine abgelehnte Beobachtung nennt ihren Grund. Solange der andere Server gefragt wird, wird dieselbe Anfrage wiederholt.
+
 Feste Formulierungen erkennt der Server ohne Werkzeug. Für frei formulierte Wünsche muss die Werkzeugklasse für Vorschläge an sein, siehe [Werkzeuge im Gespräch](#werkzeuge-im-gespräch).
 
 Vorschläge gibt es im Hauptgespräch und in benannten Gesprächen. Jedes Gespräch zeigt nur seine eigenen. In einem Projekt mit eigenem Gedächtnis gibt es keine. Zum Ansehen braucht das Gerät das Recht, das Gespräch zu lesen, zum Entscheiden auch das Recht zu senden. Ausgeführt wird ein Vorschlag nur, wenn das Gerät auch das Recht für die jeweilige Funktion hat. Sonst nennt der Vorschlag den Grund.

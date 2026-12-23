@@ -185,7 +185,7 @@ pub use watches::{
     MobileWatchDecisionMissing, MobileWatchDecisionOutcome, MobileWatchDecisionRow,
     MobileWatchDecisions, MobileWatchDecisionsSwitch, MobileWatchDecisionsWait, MobileWatchEvent,
     MobileWatchField, MobileWatchFreshness, MobileWatchGap, MobileWatchGapReason,
-    MobileWatchPredicate, MobileWatchRow, MobileWatchSource, MobileWatchStatus,
+    MobileWatchPredicate, MobileWatchRefusal, MobileWatchRow, MobileWatchSource, MobileWatchStatus,
     MobileWatchesCommand, MobileWatchesPage, MobileWatchesResult, MobileWatchesReview,
 };
 pub use work_control::{

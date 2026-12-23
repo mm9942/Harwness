@@ -206,7 +206,7 @@ pub use slots::{
     MobileWatchDecisionMissing, MobileWatchDecisionOutcome, MobileWatchDecisionRow,
     MobileWatchDecisions, MobileWatchDecisionsSwitch, MobileWatchDecisionsWait, MobileWatchEvent,
     MobileWatchField, MobileWatchFreshness, MobileWatchGap, MobileWatchGapReason,
-    MobileWatchPredicate, MobileWatchRow, MobileWatchSource, MobileWatchStatus,
+    MobileWatchPredicate, MobileWatchRefusal, MobileWatchRow, MobileWatchSource, MobileWatchStatus,
     MobileWatchesCommand, MobileWatchesPage, MobileWatchesResult, MobileWatchesReview,
     MobileWorkApproval, MobileWorkApprovalDecision, MobileWorkApprovalEffect,
     MobileWorkApprovalKind, MobileWorkApprovalLocalReason, MobileWorkApprovalRequest,

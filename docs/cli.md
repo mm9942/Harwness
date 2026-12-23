@@ -392,6 +392,8 @@ harw uia notebook --device D --instance UIA decisions off
 
 A device with the release for watches can also read and change this switch. A switch set by a device waits as soon as you withdraw that release. A switch set here does not depend on it.
 
+On another server you can watch the server itself (not reachable, reachable again) and a chat or a job of the assistant there. A project or goal on another server is not offered. A refused watch names its reason. While the other server is being asked, the same request is repeated.
+
 ### Look back once a day
 
 Once a day the assistant can look back over your conversation and report what it noticed. This is off by default. Run it on the gateway for an owner device. A device with the contact release `manage` can also switch it in its contact rules.

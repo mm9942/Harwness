@@ -1894,5 +1894,101 @@
     "ko": "지금은 이벤트 후 결정을 읽을 수 없습니다.",
     "vi": "Hiện không đọc được các quyết định sau một sự kiện.",
     "hi": "घटना के बाद के निर्णय अभी नहीं पढ़े जा सकते।"
+  },
+  "uia_watches.refused_not_connected": {
+    "en": "This computer has no protected connection of its own to that server. Nothing was changed.",
+    "de": "Dieser Computer hat keine eigene geschützte Verbindung zu diesem Server. Es wurde nichts geändert.",
+    "es": "Este equipo no tiene una conexión protegida propia con ese servidor. No se modificó nada.",
+    "fr": "Cet ordinateur n’a pas sa propre connexion protégée avec ce serveur. Rien n’a été modifié.",
+    "pt": "Este computador não tem uma ligação protegida própria com esse servidor. Nada foi alterado.",
+    "ja": "このコンピューターには、そのサーバーへの保護された接続がありません。何も変更されていません。",
+    "zh-CN": "此计算机没有到该服务器的受保护连接。未更改任何内容。",
+    "ko": "이 컴퓨터에는 해당 서버에 대한 자체 보호 연결이 없습니다. 변경된 내용이 없습니다.",
+    "vi": "Máy tính này không có kết nối được bảo vệ riêng tới máy chủ đó. Không có gì thay đổi.",
+    "hi": "इस कंप्यूटर का उस सर्वर से अपना कोई सुरक्षित कनेक्शन नहीं है। कुछ नहीं बदला गया।"
+  },
+  "uia_watches.refused_not_reachable": {
+    "en": "That server did not answer. Nothing is known about the source. Nothing was changed.",
+    "de": "Dieser Server hat nicht geantwortet. Über die Quelle ist nichts bekannt. Es wurde nichts geändert.",
+    "es": "Ese servidor no respondió. No se sabe nada sobre la fuente. No se modificó nada.",
+    "fr": "Ce serveur n’a pas répondu. On ne sait rien de la source. Rien n’a été modifié.",
+    "pt": "Esse servidor não respondeu. Nada se sabe sobre a fonte. Nada foi alterado.",
+    "ja": "そのサーバーから応答がありませんでした。監視元については何もわかりません。何も変更されていません。",
+    "zh-CN": "该服务器未响应。无法得知来源的任何情况。未更改任何内容。",
+    "ko": "해당 서버가 응답하지 않았습니다. 소스에 대해 알 수 있는 것이 없습니다. 변경된 내용이 없습니다.",
+    "vi": "Máy chủ đó không trả lời. Không biết gì về nguồn. Không có gì thay đổi.",
+    "hi": "उस सर्वर ने उत्तर नहीं दिया। स्रोत के बारे में कुछ पता नहीं है। कुछ नहीं बदला गया।"
+  },
+  "uia_watches.refused_no_right": {
+    "en": "That server does not let this assistant see such a source. Nothing was changed.",
+    "de": "Dieser Server lässt diesen Assistenten eine solche Quelle nicht sehen. Es wurde nichts geändert.",
+    "es": "Ese servidor no permite que este asistente vea una fuente así. No se modificó nada.",
+    "fr": "Ce serveur ne permet pas à cet assistant de voir une telle source. Rien n’a été modifié.",
+    "pt": "Esse servidor não permite que este assistente veja uma fonte assim. Nada foi alterado.",
+    "ja": "そのサーバーは、このアシスタントがそのような監視元を見ることを許可していません。何も変更されていません。",
+    "zh-CN": "该服务器不允许此助手查看这类来源。未更改任何内容。",
+    "ko": "해당 서버는 이 어시스턴트가 이러한 소스를 보는 것을 허용하지 않습니다. 변경된 내용이 없습니다.",
+    "vi": "Máy chủ đó không cho trợ lý này xem nguồn như vậy. Không có gì thay đổi.",
+    "hi": "वह सर्वर इस सहायक को ऐसा स्रोत देखने नहीं देता। कुछ नहीं बदला गया।"
+  },
+  "uia_watches.refused_not_offered": {
+    "en": "This kind cannot be watched on that server. Nothing was changed.",
+    "de": "Diese Art kann auf diesem Server nicht beobachtet werden. Es wurde nichts geändert.",
+    "es": "Este tipo no se puede seguir en ese servidor. No se modificó nada.",
+    "fr": "Ce type ne peut pas être surveillé sur ce serveur. Rien n’a été modifié.",
+    "pt": "Este tipo não pode ser monitorado nesse servidor. Nada foi alterado.",
+    "ja": "この種類はそのサーバーではウォッチできません。何も変更されていません。",
+    "zh-CN": "无法在该服务器上关注此类型。未更改任何内容。",
+    "ko": "이 종류는 해당 서버에서 관찰할 수 없습니다. 변경된 내용이 없습니다.",
+    "vi": "Không thể theo dõi loại này trên máy chủ đó. Không có gì thay đổi.",
+    "hi": "उस सर्वर पर इस प्रकार की निगरानी नहीं हो सकती। कुछ नहीं बदला गया।"
+  },
+  "uia_watches.refused_unknown": {
+    "en": "That server refused the watch for a reason this version does not know. Nothing was changed.",
+    "de": "Dieser Server hat die Beobachtung aus einem Grund abgelehnt, den diese Version nicht kennt. Es wurde nichts geändert.",
+    "es": "Ese servidor rechazó el seguimiento por un motivo que esta versión no conoce. No se modificó nada.",
+    "fr": "Ce serveur a refusé la surveillance pour une raison que cette version ne connaît pas. Rien n’a été modifié.",
+    "pt": "Esse servidor recusou o monitoramento por um motivo que esta versão não conhece. Nada foi alterado.",
+    "ja": "そのサーバーは、このバージョンが認識できない理由でウォッチを拒否しました。何も変更されていません。",
+    "zh-CN": "该服务器因此版本无法识别的原因拒绝了关注。未更改任何内容。",
+    "ko": "해당 서버가 이 버전이 알지 못하는 이유로 관찰을 거부했습니다. 변경된 내용이 없습니다.",
+    "vi": "Máy chủ đó từ chối việc theo dõi vì lý do mà phiên bản này không biết. Không có gì thay đổi.",
+    "hi": "उस सर्वर ने ऐसे कारण से निगरानी अस्वीकार की जिसे यह संस्करण नहीं जानता। कुछ नहीं बदला गया।"
+  },
+  "uia_watches.elsewhere_wait": {
+    "en": "The other server is asked first. This can take a moment, and the same request is repeated a few times.",
+    "de": "Zuerst wird der andere Server gefragt. Das kann einen Moment dauern, und dieselbe Anfrage wird einige Male wiederholt.",
+    "es": "Primero se consulta al otro servidor. Esto puede tardar un momento y la misma solicitud se repite algunas veces.",
+    "fr": "L’autre serveur est d’abord interrogé. Cela peut prendre un moment, et la même demande est répétée quelques fois.",
+    "pt": "Primeiro o outro servidor é consultado. Isso pode demorar um momento, e o mesmo pedido é repetido algumas vezes.",
+    "ja": "まず別のサーバーに問い合わせます。少し時間がかかる場合があり、同じ要求を数回繰り返します。",
+    "zh-CN": "会先询问另一台服务器。这可能需要一点时间，同一请求会重复几次。",
+    "ko": "먼저 다른 서버에 문의합니다. 잠시 걸릴 수 있으며 같은 요청이 몇 번 반복됩니다.",
+    "vi": "Máy chủ kia được hỏi trước. Việc này có thể mất một lát và cùng một yêu cầu được lặp lại vài lần.",
+    "hi": "पहले दूसरे सर्वर से पूछा जाता है। इसमें थोड़ा समय लग सकता है और वही अनुरोध कुछ बार दोहराया जाता है।"
+  },
+  "uia_watches.still_asking": {
+    "en": "The other server is still being asked. Nothing was changed.",
+    "de": "Der andere Server wird noch gefragt. Es wurde nichts geändert.",
+    "es": "Todavía se está consultando al otro servidor. No se modificó nada.",
+    "fr": "L’autre serveur est encore interrogé. Rien n’a été modifié.",
+    "pt": "O outro servidor ainda está sendo consultado. Nada foi alterado.",
+    "ja": "別のサーバーにまだ問い合わせ中です。何も変更されていません。",
+    "zh-CN": "仍在询问另一台服务器。未更改任何内容。",
+    "ko": "다른 서버에 아직 문의 중입니다. 변경된 내용이 없습니다.",
+    "vi": "Vẫn đang hỏi máy chủ kia. Không có gì thay đổi.",
+    "hi": "दूसरे सर्वर से अभी पूछा जा रहा है। कुछ नहीं बदला गया।"
+  },
+  "uia_watches.ask_again": {
+    "en": "Ask again",
+    "de": "Erneut fragen",
+    "es": "Volver a preguntar",
+    "fr": "Redemander",
+    "pt": "Perguntar novamente",
+    "ja": "もう一度問い合わせる",
+    "zh-CN": "再次询问",
+    "ko": "다시 문의",
+    "vi": "Hỏi lại",
+    "hi": "फिर से पूछें"
   }
 }

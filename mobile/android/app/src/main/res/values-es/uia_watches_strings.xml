@@ -161,4 +161,12 @@
     <string name="uia_watches_list_old">Esta lista ya no está actualizada. Vuelve a cargarla.</string>
     <string name="uia_watches_list_partial">No se muestran todas las entradas.</string>
     <string name="uia_watches_list_none">Aquí no hay ninguna lista para esto. Escribe el identificador.</string>
+    <string name="uia_watches_other_hint">Escribe el identificador del chat o de la tarea en ese servidor.</string>
+    <string name="uia_watches_asking">Se está preguntando al otro servidor. Se vuelve a enviar la misma petición.</string>
+    <string name="uia_watches_asking_gave_up">El otro servidor aún no ha respondido. Carga la lista e inténtalo de nuevo.</string>
+    <string name="uia_watches_refused_not_connected">El coordinador no tiene una conexión protegida propia con ese servidor. No se modificó nada.</string>
+    <string name="uia_watches_refused_not_reachable">No se pudo contactar con el otro servidor. No se modificó nada.</string>
+    <string name="uia_watches_refused_no_right">El otro servidor no permite que este asistente vea una fuente así. No se modificó nada.</string>
+    <string name="uia_watches_refused_not_offered">En ese servidor no se puede hacer seguimiento de esto. No se modificó nada.</string>
+    <string name="uia_watches_refused_unknown">Se rechazó el seguimiento por un motivo que esta aplicación no conoce. No se modificó nada.</string>
 </resources>

@@ -13,8 +13,8 @@ use harw_protocol::uia::{
     AssistantWatchDecisionsChange as Switch, AssistantWatchDecisionsWait as Wait,
     AssistantWatchEvent as Event, AssistantWatchField as Field,
     AssistantWatchFreshness as Freshness, AssistantWatchGapReason as GapReason,
-    AssistantWatchPredicate as Predicate, AssistantWatchSource as Source,
-    AssistantWatchStatus as Status,
+    AssistantWatchPredicate as Predicate, AssistantWatchRefusal as Refusal,
+    AssistantWatchSource as Source, AssistantWatchStatus as Status,
 };
 use harw_types::{NodeId, SessionId, WorkId};
 use jiff::Timestamp;
@@ -309,9 +309,13 @@ fn handle(text: &str, bytes: usize) -> Option<String> {
 }
 
 impl Target {
-    /// None if the host would not accept this ID.
+    /// None if the host would not accept this ID. On another node only a
+    /// session or job can be watched.
     #[must_use]
     pub fn source(self, node: Option<NodeId>, text: &str) -> Option<Source> {
+        if node.is_some() && !matches!(self, Self::Session | Self::Job) {
+            return None;
+        }
         Some(match self {
             Self::Session => Source::Session {
                 node,
@@ -587,6 +591,34 @@ pub fn gap(language: UiLanguage, reason: GapReason) -> &'static str {
     tr_for(language, key, english)
 }
 
+/// Why a source on another server was refused.
+#[must_use]
+pub fn refused(language: UiLanguage, why: Refusal) -> &'static str {
+    let (key, english) = match why {
+        Refusal::NotConnected => (
+            "uia_watches.refused_not_connected",
+            "This computer has no protected connection of its own to that server. Nothing was changed.",
+        ),
+        Refusal::NotReachable => (
+            "uia_watches.refused_not_reachable",
+            "That server did not answer. Nothing is known about the source. Nothing was changed.",
+        ),
+        Refusal::NoRight => (
+            "uia_watches.refused_no_right",
+            "That server does not let this assistant see such a source. Nothing was changed.",
+        ),
+        Refusal::NotOffered => (
+            "uia_watches.refused_not_offered",
+            "This kind cannot be watched on that server. Nothing was changed.",
+        ),
+        Refusal::Unknown => (
+            "uia_watches.refused_unknown",
+            "That server refused the watch for a reason this version does not know. Nothing was changed.",
+        ),
+    };
+    tr_for(language, key, english)
+}
+
 /// Why the assistant decides nothing now.
 #[must_use]
 pub fn wait(language: UiLanguage, wait: Wait) -> &'static str {
@@ -760,6 +792,16 @@ mod tests {
             );
             words.extend(
                 [
+                    Refusal::NotConnected,
+                    Refusal::NotReachable,
+                    Refusal::NoRight,
+                    Refusal::NotOffered,
+                    Refusal::Unknown,
+                ]
+                .map(|item| refused(language, item)),
+            );
+            words.extend(
+                [
                     Wait::AnotherDevice,
                     Wait::OwnerChanged,
                     Wait::HostedElsewhere,
@@ -818,6 +860,17 @@ mod tests {
             for (known, translated) in english.iter().zip(words(language)) {
                 assert_ne!(*known, translated);
             }
+        }
+    }
+
+    #[test]
+    fn only_a_session_or_job_is_named_on_another_node() {
+        let node = NodeId::try_from("laptop").ok();
+        for target in [Target::Project, Target::Goal, Target::Node] {
+            assert!(target.source(node.clone(), "x").is_none(), "{target:?}");
+        }
+        for target in [Target::Session, Target::Job] {
+            assert!(target.source(node.clone(), "x").is_some(), "{target:?}");
         }
     }
 

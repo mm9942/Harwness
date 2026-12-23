@@ -161,4 +161,12 @@
     <string name="uia_watches_list_old">This list is no longer current. Load it again.</string>
     <string name="uia_watches_list_partial">Not all entries are shown.</string>
     <string name="uia_watches_list_none">There is no list for this here. Enter the ID.</string>
+    <string name="uia_watches_other_hint">Enter the ID of the chat or job on that server.</string>
+    <string name="uia_watches_asking">The other server is being asked. The same request is sent again.</string>
+    <string name="uia_watches_asking_gave_up">The other server has not answered yet. Load the list and try again.</string>
+    <string name="uia_watches_refused_not_connected">The coordinator has no protected connection of its own to that server. Nothing was changed.</string>
+    <string name="uia_watches_refused_not_reachable">The other server could not be reached. Nothing was changed.</string>
+    <string name="uia_watches_refused_no_right">The other server does not let this assistant see such a source. Nothing was changed.</string>
+    <string name="uia_watches_refused_not_offered">This cannot be watched on that server. Nothing was changed.</string>
+    <string name="uia_watches_refused_unknown">The watch was refused for a reason this app does not know. Nothing was changed.</string>
 </resources>

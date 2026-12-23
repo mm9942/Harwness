@@ -1,7 +1,9 @@
 //! Sources the assistant keeps an eye on. Every page is one host read. A draft
 //! is plain local data, and only a host preview makes one change confirmable.
 //! A watch reads only state, title and times the owner may already see.
-//! Nothing is sent twice, and the handle of a job list entry is never shown.
+//! Nothing is sent twice, except that a request for which another server is
+//! still being asked is repeated unchanged. The handle of a job list entry is
+//! never shown.
 
 use std::{
     num::{NonZeroU16, NonZeroU64},
@@ -18,7 +20,7 @@ use harw_tui::{
             watches::{
                 Action, Draft, End, Input, Limits, Target, USUAL_LIMITS, Wanted, clock, compared,
                 decision, event, events, field, freshness, gap, kind, minute, missing, outcome,
-                status, target, title, wait,
+                refused, status, target, title, wait,
             },
             work_list,
         },
@@ -56,7 +58,14 @@ const PAGE_TIME: Duration = Duration::from_secs(90);
 /// The list does not wait longer for the decisions beside it.
 const DECISIONS_TIME: Duration = Duration::from_secs(20);
 const MAX_DAYS: u16 = 365;
-const SOURCE_ERROR: &str = "Die Angaben passen nicht zur Quelle. Jede Quelle außer approvals braucht --target, und --node gilt nur für session, project, job und goal.";
+/// Pauses before the same request is repeated while another server is asked.
+const WAITS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+];
+const SOURCE_ERROR: &str = "Die Angaben passen nicht zur Quelle. Jede Quelle außer approvals braucht --target, und --node gilt nur für session und job.";
 const REPORT_ERROR: &str = "Diese Quelle meldet das nicht. approvals meldet nur waiting, node nur unreachable und available, und --change gilt für beide nicht. Den Titel gibt es nur bei session und project.";
 const END_ERROR: &str = "Die Bestätigung braucht --expires-at aus der unveränderten Vorschau.";
 const CLOCK_ERROR: &str = "Eine Uhrzeit hat die Form HH:MM, zum Beispiel 08:00.";
@@ -109,7 +118,8 @@ enum Operation {
         /// Kennung der Quelle. Nur approvals hat keine.
         #[arg(long)]
         target: Option<String>,
-        /// Knoten der Quelle, ohne Angabe der Koordinator.
+        /// Knoten der Quelle, ohne Angabe der Koordinator. Nur für session und
+        /// job.
         #[arg(long)]
         node: Option<String>,
         /// Gemeldete Ereignisse, durch Kommas getrennt.
@@ -451,6 +461,21 @@ enum Answer {
     Refused(Refusal),
     /// A change was sent and its effect is unknown.
     Lost,
+    /// The other server is being asked. Nothing was changed.
+    Busy,
+}
+
+/// Whether Busy for this request means that another server is being asked. The
+/// host answers so before any write, so the identical request may follow.
+fn asks_elsewhere(action: &Call) -> bool {
+    let (Call::Preview { change } | Call::Apply { change, .. }) = action else {
+        return false;
+    };
+    matches!(
+        change,
+        Change::Create { source, .. }
+            if source.node().is_some() && !matches!(source, Source::Node { .. })
+    )
 }
 
 /// The decisions after an event as the list shows them. A failed read is never
@@ -1038,6 +1063,16 @@ impl Context<'_> {
         } else {
             self.every_event().into()
         });
+        if matches!(
+            draft.source,
+            Source::Session { node: Some(_), .. } | Source::Job { node: Some(_), .. }
+        ) {
+            let text = self.text(
+                "uia_watches.elsewhere_wait",
+                "The other server is asked first. This can take a moment, and the same request is repeated a few times.",
+            );
+            page.text.push(text.into());
+        }
         page.text.push(self.effect());
         page.options.push(offer(
             self.text("uia_watches.check", "Check this watch").into(),
@@ -1048,7 +1083,7 @@ impl Context<'_> {
                 review: self.review.to_owned(),
             },
         ));
-        if Target::split(&draft.source).is_some() {
+        if draft.source.elsewhere() && Target::split(&draft.source).is_some() {
             let label = self.text("uia_watches.set_node", "Set the node of the source");
             let input = Input::node(draft.clone(), self.review.to_owned());
             page.options.push(self.input(label, input));
@@ -1248,7 +1283,8 @@ impl Context<'_> {
                 "32 watches are the maximum. End one first.",
             ),
             Outcome::Conflict => self.changed(),
-            Outcome::Protected { .. } => self.text(
+            Outcome::Protected { reason: Some(why) } => refused(self.language, *why),
+            Outcome::Protected { reason: None } => self.text(
                 "uia_watches.protected",
                 "This is not allowed for this device. Nothing was changed.",
             ),
@@ -1261,6 +1297,74 @@ impl Context<'_> {
             options: self.back(draft),
             commands: Vec::new(),
         })
+    }
+
+    /// The other server has not answered yet. Only the identical request is
+    /// offered again, and a confirmation only until its review ends.
+    fn asking(&self, request: &Call, about: Option<&str>, draft: Option<&Draft>) -> Page {
+        let text = self.text(
+            "uia_watches.still_asking",
+            "The other server is still being asked. Nothing was changed.",
+        );
+        let again = self.text("uia_watches.ask_again", "Ask again");
+        let mut page = Page {
+            text: vec![text.into()],
+            ..Page::default()
+        };
+        match request {
+            Call::Preview { change } => {
+                // The exact end, so that the change and its name stay the same.
+                if let Change::Create {
+                    source,
+                    predicate,
+                    expires_at: Some(end),
+                    max_events,
+                    ..
+                } = change
+                {
+                    let wanted = Wanted::Create {
+                        source: source.clone(),
+                        predicate: predicate.clone(),
+                        end: End::At(*end),
+                        max_events: *max_events,
+                    };
+                    page.options.push(offer(
+                        again.into(),
+                        Action::Preview {
+                            wanted: Box::new(wanted),
+                            about: about.map(str::to_owned),
+                            draft: draft.cloned().map(Box::new),
+                            review: self.review.to_owned(),
+                        },
+                    ));
+                    page.commands.extend(command(change, self.review));
+                }
+            }
+            Call::Apply {
+                change,
+                review: approval,
+                review_until,
+            } if Timestamp::now() < *review_until => {
+                page.options.push(OptionRow {
+                    label: again.into(),
+                    command: Command::Domain(Domain::Watches(Action::Apply {
+                        change: Box::new(change.clone()),
+                        draft: draft.cloned().map(Box::new),
+                        approval: approval.clone(),
+                        until: *review_until,
+                        review: self.review.to_owned(),
+                    })),
+                    confirmation: Some(self.whole(change, about)),
+                });
+                page.commands
+                    .extend(command(change, self.review).map(|command| {
+                        format!("{command} --confirm {approval} --until {review_until}")
+                    }));
+            }
+            _ => {}
+        }
+        page.options.extend(self.back(draft));
+        page
     }
 
     fn changed(&self) -> &'static str {
@@ -1739,7 +1843,7 @@ impl Chat {
     }
 
     /// One request. A change without a usable answer is lost and never
-    /// repeated.
+    /// repeated. Busy from another server being asked is not such a loss.
     async fn watches_send(
         &mut self,
         action: Call,
@@ -1773,6 +1877,12 @@ impl Chat {
         );
         let reply = match tokio::time::timeout_at(lease.into(), call).await {
             Ok(Ok(reply)) => reply,
+            Ok(Err(SdkError::RemoteCall(RemoteCallErrorKind::Busy)))
+                if asks_elsewhere(&request.action) =>
+            {
+                self.verify().await?;
+                return Ok(Answer::Busy);
+            }
             _ if writes => return Ok(Answer::Lost),
             Ok(Err(error)) => {
                 // An older host refuses only the decisions this way.
@@ -1795,6 +1905,38 @@ impl Chat {
             Err(_) if writes => Ok(Answer::Lost),
             answer => answer,
         }
+    }
+
+    /// Repeats exactly this request a few times while another server is being
+    /// asked. No pause outlasts the lease or the review. Closing the view
+    /// drops this future.
+    async fn watches_asking(
+        &mut self,
+        action: Call,
+        sharing: NonZeroU64,
+        until: Option<Timestamp>,
+    ) -> Result<Answer, String> {
+        let ended = || until.is_some_and(|until| Timestamp::now() >= until);
+        for wait in std::iter::once(None).chain(WAITS.map(Some)) {
+            if let Some(wait) = wait {
+                if ended()
+                    || self
+                        .valid_until
+                        .is_none_or(|lease| Instant::now() + wait >= lease)
+                {
+                    break;
+                }
+                tokio::time::sleep(wait).await;
+                if ended() {
+                    break;
+                }
+            }
+            match self.watches_send(action.clone(), Some(sharing)).await? {
+                Answer::Busy => {}
+                answer => return Ok(answer),
+            }
+        }
+        Ok(Answer::Busy)
     }
 
     async fn watches_accept(
@@ -1848,7 +1990,7 @@ impl Chat {
         let (reply, mut until, review) = match self.watches_send(list(after), sharing).await? {
             Answer::Reply(reply, until, review) => (reply, until, review),
             Answer::Refused(refusal) => return self.watches_refused(&refusal),
-            Answer::Lost => return Err(UNAVAILABLE.into()),
+            Answer::Lost | Answer::Busy => return Err(UNAVAILABLE.into()),
         };
         let Outcome::Page { rows, next, total } = &reply.result else {
             return Err(UNAVAILABLE.into());
@@ -1995,7 +2137,7 @@ impl Chat {
             let reply = match self.watches_send(list(after), Some(sharing)).await? {
                 Answer::Reply(reply, ..) => reply,
                 Answer::Refused(refusal) => return Ok(Err(refusal)),
-                Answer::Lost => return Err(UNAVAILABLE.into()),
+                Answer::Lost | Answer::Busy => return Err(UNAVAILABLE.into()),
             };
             let Outcome::Page { rows, next, .. } = reply.result else {
                 return Err(UNAVAILABLE.into());
@@ -2037,10 +2179,19 @@ impl Chat {
         let action = Call::Preview {
             change: change.clone(),
         };
-        let (reply, until, review) = match self.watches_send(action, Some(sharing)).await? {
+        let answer = self.watches_asking(action.clone(), sharing, None).await?;
+        let (reply, until, review) = match answer {
             Answer::Reply(reply, until, review) => (reply, until, review),
             Answer::Refused(refusal) => return self.watches_refused(&refusal),
             Answer::Lost => return Err(UNAVAILABLE.into()),
+            Answer::Busy => {
+                let page = self.watches_context(review, true).asking(
+                    &action,
+                    about.as_deref(),
+                    draft.as_deref(),
+                );
+                return self.watches_page(json!({ "status": "asking" }), page, None);
+            }
         };
         let json = envelope(&reply, &review, Some(&change));
         let context = self.watches_context(&review, reply.writable);
@@ -2076,7 +2227,25 @@ impl Chat {
             review: approval,
             review_until,
         };
-        let answer = self.watches_send(action, Some(sharing)).await?;
+        // A later "ask again" may come after the review. Nothing is sent
+        // here, so the outcome is known.
+        if asks_elsewhere(&action) && Timestamp::now() >= review_until {
+            return Err(CHANGED.into());
+        }
+        let answer = self
+            .watches_asking(action.clone(), sharing, Some(review_until))
+            .await?;
+        if matches!(answer, Answer::Busy) {
+            let page = self
+                .watches_context(review, true)
+                .asking(&action, None, draft);
+            // An offered confirmation does not outlast its review.
+            let end = Duration::try_from(review_until.duration_since(Timestamp::now()))
+                .ok()
+                .filter(|left| !left.is_zero())
+                .map(|left| Instant::now() + left);
+            return self.watches_page(json!({ "status": "asking" }), page, end);
+        }
         // The change was sent. Whatever cannot be shown now is unconfirmed.
         if let Answer::Reply(reply, until, review) = answer
             && let Some(page) = self
@@ -2107,7 +2276,7 @@ impl Chat {
         let (reply, until, review) = match self.watches_send(action, Some(sharing)).await? {
             Answer::Reply(reply, until, review) => (reply, until, review),
             Answer::Refused(refusal) => return self.watches_refused(&refusal),
-            Answer::Lost => return Err(UNAVAILABLE.into()),
+            Answer::Lost | Answer::Busy => return Err(UNAVAILABLE.into()),
         };
         let Outcome::Decisions { result } = &reply.result else {
             return Err(UNAVAILABLE.into());
@@ -2316,14 +2485,14 @@ mod tests {
     #[test]
     fn a_printed_confirmation_repeats_the_exact_change() -> TestResult {
         let node = || NodeId::try_from("it's here").ok();
-        let project = Target::Project
+        let session = Target::Session
             .source(node(), "-two words")
-            .ok_or("project")?;
+            .ok_or("session")?;
         let job = Target::Job.source(None, "nightly").ok_or("job")?;
         let once = Some(NonZeroU16::MIN);
         for change in [
             create(
-                project,
+                session,
                 Predicate::Change {
                     fields: vec![Field::State, Field::Title],
                     poll_seconds: 60,
@@ -2367,13 +2536,15 @@ mod tests {
         for valid in [
             "--source approvals",
             "--source node --target laptop --on unreachable",
-            "--source goal --target g1 --node laptop --on failed,failed,blocked --days 30",
+            "--source job --target j1 --node laptop --on failed,failed,blocked --days 30",
             "--source session --target s1 --change title --every 3600 --every-event",
         ] {
             assert!(add(valid).is_ok(), "{valid}");
         }
         for wrong in [
             "--source job",
+            "--source project --target p1 --node laptop",
+            "--source goal --target g1 --node laptop",
             "--source approvals --target x",
             "--source approvals --on failed",
             "--source node --target laptop --node other",
@@ -2510,6 +2681,135 @@ mod tests {
                 ..
             }]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_names_its_reason_and_keeps_the_draft() -> TestResult {
+        use harwness_sdk::AssistantWatchRefusal as Why;
+
+        let draft = Draft::new(Source::Approvals, None);
+        let said = |reason| -> TestResult<String> {
+            let page = context(true)
+                .done(Some(&draft), &Outcome::Protected { reason })
+                .ok_or("no page")?;
+            assert!(matches!(
+                page.options.first().map(|option| &option.command),
+                Some(Command::Domain(Domain::Watches(Action::Form { .. })))
+            ));
+            Ok(page.text.join("\n"))
+        };
+        let plain = said(None)?;
+        assert_eq!(
+            plain,
+            "This is not allowed for this device. Nothing was changed."
+        );
+        let mut found = vec![plain];
+        for why in [
+            Why::NotConnected,
+            Why::NotReachable,
+            Why::NoRight,
+            Why::NotOffered,
+            Why::Unknown,
+        ] {
+            let text = said(Some(why))?;
+            assert_eq!(text, refused(UiLanguage::English, why));
+            assert!(!found.contains(&text), "{text}");
+            found.push(text);
+        }
+        Ok(())
+    }
+
+    fn elsewhere() -> TestResult<Change> {
+        let source = Target::Job
+            .source(NodeId::try_from("laptop").ok(), "nightly")
+            .ok_or("job")?;
+        create(source.clone(), Draft::new(source, None).predicate, None)
+    }
+
+    #[test]
+    fn only_a_new_chat_or_job_elsewhere_is_asked_again() -> TestResult {
+        let calls = |change: Change| {
+            [
+                Call::Preview {
+                    change: change.clone(),
+                },
+                Call::Apply {
+                    change,
+                    review: "ab".repeat(32),
+                    review_until: Timestamp::UNIX_EPOCH,
+                },
+            ]
+        };
+        let session = Target::Session
+            .source(NodeId::try_from("laptop").ok(), "s1")
+            .ok_or("session")?;
+        let session = create(session.clone(), Draft::new(session, None).predicate, None)?;
+        for change in [session, elsewhere()?] {
+            assert!(calls(change).iter().all(asks_elsewhere));
+        }
+        let local = Target::Job.source(None, "nightly").ok_or("job")?;
+        let node = Target::Node.source(None, "laptop").ok_or("node")?;
+        let remove = Change::Remove {
+            id: "watch-1".into(),
+            expected: 4,
+        };
+        for change in [
+            create(local.clone(), Draft::new(local, None).predicate, None)?,
+            create(node.clone(), Draft::new(node, None).predicate, None)?,
+            remove,
+        ] {
+            assert!(!calls(change).iter().any(asks_elsewhere));
+        }
+        assert!(!asks_elsewhere(&list(None)));
+        assert!(!asks_elsewhere(&Call::Decisions {
+            action: Decide::Status {}
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_page_repeats_the_identical_change() -> TestResult {
+        let change = elsewhere()?;
+        let preview = Call::Preview {
+            change: change.clone(),
+        };
+        let page = context(true).asking(&preview, None, None);
+        assert!(page.text.join("\n").contains("still being asked"));
+        let Action::Preview { wanted, .. } = parsed(page.commands.first().ok_or("no command")?)?
+        else {
+            return Err("no preview".into());
+        };
+        assert!(exact(*wanted, None)? == change);
+        let approval = "ab".repeat(32);
+        let later = Timestamp::now().checked_add(SignedDuration::from_secs(3_600))?;
+        for (until, open) in [(later, true), (Timestamp::UNIX_EPOCH, false)] {
+            let apply = Call::Apply {
+                change: change.clone(),
+                review: approval.clone(),
+                review_until: until,
+            };
+            let page = context(true).asking(&apply, None, None);
+            let offered = page.options.iter().any(|option| {
+                matches!(
+                    option.command,
+                    Command::Domain(Domain::Watches(Action::Apply { .. }))
+                )
+            });
+            assert_eq!(offered, open);
+            assert_eq!(page.commands.len(), usize::from(open));
+            if let Some(command) = page.commands.first() {
+                let Action::Apply {
+                    change: sent,
+                    until: end,
+                    ..
+                } = parsed(command)?
+                else {
+                    return Err("no confirmation".into());
+                };
+                assert!(*sent == change && end == until);
+            }
+        }
         Ok(())
     }
 

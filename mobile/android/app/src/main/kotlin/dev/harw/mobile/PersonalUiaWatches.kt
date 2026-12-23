@@ -67,6 +67,7 @@ import uniffi.harw_mobile_ffi.MobileWatchField as WatchField
 import uniffi.harw_mobile_ffi.MobileWatchFreshness as Freshness
 import uniffi.harw_mobile_ffi.MobileWatchGapReason as GapReason
 import uniffi.harw_mobile_ffi.MobileWatchPredicate as WatchPredicate
+import uniffi.harw_mobile_ffi.MobileWatchRefusal as WatchRefusal
 import uniffi.harw_mobile_ffi.MobileWatchRow as WatchRow
 import uniffi.harw_mobile_ffi.MobileWatchSource as WatchSource
 import uniffi.harw_mobile_ffi.MobileWatchStatus as WatchStatus
@@ -84,6 +85,8 @@ private val DailyLimits = listOf(1, 2, 4, 8, 12, 24)
 private val UsualLimits = Limits(4.toUByte(), 1_320.toUShort(), 480.toUShort())
 /** How long a read list stays a choice. */
 private const val WatchListFreshMs = 60_000L
+/** Pauses before the same request is sent again while another server is asked. */
+private val AskPauses = listOf(3_000L, 5_000L, 8_000L, 13_000L)
 
 /** The connection whose lists the form offers. Without it there is no list and the id is typed. */
 internal val LocalWatchListConnection = staticCompositionLocalOf<HarwConnection?> { null }
@@ -104,6 +107,9 @@ internal enum class WatchKind(@StringRes val label: Int) {
 
     /** The app has a list of these. It is typed only if the host offers none. */
     val listed get() = this == SESSION || this == PROJECT || this == JOB
+
+    /** The host watches only these on another server. Project and goal are not offered there. */
+    val elsewhere get() = this == SESSION || this == JOB || this == NODE
 
     /** Only these sources have a state to compare. */
     val comparable get() = this != APPROVALS && this != NODE
@@ -148,8 +154,10 @@ internal sealed class WatchListing {
 internal fun watchSource(kind: WatchKind, id: String, node: String, listing: WatchListing): WatchSource? {
     if (!kind.accepts(id)) return null
     if (kind == WatchKind.NODE) return WatchSource.Node(id)
-    val on = if (!kind.listed) node.takeIf { it.isNotEmpty() } else when (listing) {
-        WatchListing.NoList -> node.takeIf { it.isNotEmpty() }
+    // A named other server needs no list, so its id is typed.
+    val other = node.takeIf { kind.elsewhere && it.isNotEmpty() }
+    val on = other ?: if (!kind.listed) null else when (listing) {
+        WatchListing.NoList -> null
         is WatchListing.Ready -> {
             if (listing.rows.none { it.id == id }) return null
             listing.node
@@ -191,6 +199,7 @@ private class WatchDraft {
         private set
     var id by mutableStateOf("")
     var node by mutableStateOf("")
+        private set
     var work by mutableStateOf<MobilePersonalUiaWorkRow?>(null)
     var events by mutableStateOf(kind.usual)
     var polling by mutableStateOf(false)
@@ -211,6 +220,12 @@ private class WatchDraft {
         events = next.usual
         polling = false
         fields = setOf(WatchField.STATE)
+    }
+
+    /** An id of the list of this coordinator never goes to another server, nor the other way round. */
+    fun onServer(value: String) {
+        if (node.isEmpty() != value.isEmpty()) id = ""
+        node = value
     }
 
     private fun entries() =
@@ -274,6 +289,8 @@ private class WatchesWindow {
     var workOffered by mutableStateOf(true)
     var running by mutableStateOf<Job?>(null)
     var writing by mutableStateOf(false)
+    /** The other server is being asked. The same request is sent again. */
+    var asking by mutableStateOf(false)
     var notice by mutableStateOf<Int?>(null)
     var draft by mutableStateOf<WatchDraft?>(null)
     /** What the owner wants to do although it drops the changed entries. */
@@ -296,13 +313,13 @@ private class WatchesWindow {
 
 private fun WatchesCommand.changes() = when (this) {
     is WatchesCommand.Create, is WatchesCommand.Remove, WatchesCommand.Confirm,
-    is WatchesCommand.SwitchDecisionsOn, WatchesCommand.SwitchDecisionsOff -> true
+    WatchesCommand.Repeat, is WatchesCommand.SwitchDecisionsOn, WatchesCommand.SwitchDecisionsOff -> true
     WatchesCommand.Load, WatchesCommand.Next, WatchesCommand.Decisions -> false
 }
 
 /** Shows, creates and ends watches and switches the decisions after their
- * events. A watch only reads. No saved state, automatic retry or background
- * refresh. */
+ * events. A watch only reads. No saved state or background refresh. The only
+ * repeat is the same request while another server is being asked. */
 @Composable
 private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
     val access = props.access
@@ -360,22 +377,47 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
         val other = if (expected === beside) shown else beside
         other?.close()
         val unread = if (writing) R.string.uia_management_unconfirmed else R.string.uia_management_unavailable
-        val started = SystemClock.elapsedRealtime()
+        var sent = SystemClock.elapsedRealtime()
         val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
             var pending: MobileWatchesPage? = null
             try {
-                val reply = access.watches(entry, command, review)
+                var reply = access.watches(entry, command, review)
                 pending = reply
                 ensureActive()
                 if (active !== window || (!writing && !latest.current())) return@launch
-                if (reply == null) {
+                // Closing the view cancels the pause and ends the repeats.
+                for (pause in AskPauses) {
+                    val asked = reply ?: break
+                    val held = asked.review
+                    if (asked.status != Status.BUSY || held == null ||
+                        remainingPersonalUiaGrant(sent, asked.validForMillis, SystemClock.elapsedRealtime()) <= pause
+                    ) break
+                    window.asking = true
+                    // Nothing is on its way during the pause.
+                    window.writing = false
+                    delay(pause)
+                    if (active !== window || !latest.current()) return@launch
+                    // The owner is leaving, so nothing more is sent.
+                    if (window.leaving != null) break
+                    window.writing = writing
+                    sent = SystemClock.elapsedRealtime()
+                    val again = if (writing) WatchesCommand.Confirm else WatchesCommand.Repeat
+                    val next = access.watches(entry, again, held)
+                    pending?.review?.close()
+                    pending = next
+                    reply = next
+                    ensureActive()
+                    if (active !== window || (!writing && !latest.current())) return@launch
+                }
+                val answered = reply
+                if (answered == null) {
                     window.notice = unread
                     return@launch
                 }
-                when (val status = reply.status) {
+                when (val status = answered.status) {
                     Status.READY -> {
                         // A stored answer is final, also after its page ended.
-                        val page = WatchesPage(reply, started, listing)
+                        val page = WatchesPage(answered, sent, listing)
                             .takeIf { it.result != null || it.decisions != null }
                         when {
                             page == null -> window.notice = unread
@@ -408,7 +450,10 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
                         window.limits = null
                         window.notice = R.string.uia_watches_unsupported
                     }
-                    Status.BUSY, Status.UNAVAILABLE -> window.notice = managementNotice(status, null)
+                    Status.BUSY -> window.notice =
+                        if (answered.review != null) R.string.uia_watches_asking_gave_up
+                        else managementNotice(status, null)
+                    Status.UNAVAILABLE -> window.notice = managementNotice(status, null)
                     Status.UNCONFIRMED, Status.APPLIED -> window.notice = unread
                 }
             } catch (cancelled: CancellationException) {
@@ -424,6 +469,7 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
                     window.limits = null
                 }
                 window.writing = false
+                window.asking = false
                 window.running = null
             }
         }
@@ -603,9 +649,11 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
                             return@Column
                         }
                         if (window.running != null) {
-                            Text(stringResource(
-                                if (window.writing) R.string.uia_notes_writing else R.string.uia_management_check,
-                            ))
+                            Text(stringResource(when {
+                                window.asking -> R.string.uia_watches_asking
+                                window.writing -> R.string.uia_notes_writing
+                                else -> R.string.uia_management_check
+                            }))
                             return@Column
                         }
                         window.notice?.let { Text(stringResource(it)) }
@@ -657,7 +705,9 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
                             WatchesResult.Removed -> Text(stringResource(R.string.uia_watches_removed))
                             WatchesResult.LimitReached -> Text(stringResource(R.string.uia_watches_limit))
                             WatchesResult.Conflict -> Text(stringResource(R.string.uia_watches_conflict))
-                            WatchesResult.Protected -> Text(stringResource(R.string.uia_watches_protected))
+                            WatchesResult.Protected -> Text(stringResource(
+                                page?.reply?.refusal?.watchLabel() ?: R.string.uia_watches_protected,
+                            ))
                             null -> Unit
                         }
                         when (val decisions = page?.decisions) {
@@ -997,12 +1047,16 @@ private fun WatchEditor(
     if (kind == WatchKind.WORK) WorkPicker(draft, choices, enabled, onChoose)
     val (listing, reload) = watchListing(kind, coordinator)
     if (kind.typed) {
-        if (listing == WatchListing.NoList) {
-            if (kind.listed) Text(stringResource(R.string.uia_watches_list_none))
+        // For a node the id itself names the server.
+        val elsewhere = kind.elsewhere && kind != WatchKind.NODE
+        if (elsewhere) {
+            IdField(R.string.uia_watches_field_node, draft.node, validScopeId(draft.node), draft::onServer)
+        }
+        val other = elsewhere && draft.node.isNotEmpty()
+        if (other || listing == WatchListing.NoList) {
+            if (other) Text(stringResource(R.string.uia_watches_other_hint))
+            else if (kind.listed) Text(stringResource(R.string.uia_watches_list_none))
             IdField(R.string.uia_watches_field_id, draft.id, kind.accepts(draft.id)) { draft.id = it }
-            if (kind != WatchKind.NODE) {
-                IdField(R.string.uia_watches_field_node, draft.node, validScopeId(draft.node)) { draft.node = it }
-            }
         } else {
             ListedPicker(draft, listing, reload)
         }
@@ -1190,6 +1244,14 @@ private fun WatchStatus.watchLabel() = when (this) {
     WatchStatus.EXPIRED -> R.string.uia_watches_status_expired
     WatchStatus.FINISHED -> R.string.uia_watches_status_finished
     WatchStatus.ACCESS_LOST -> R.string.uia_watches_access_lost
+}
+
+private fun WatchRefusal.watchLabel() = when (this) {
+    WatchRefusal.NOT_CONNECTED -> R.string.uia_watches_refused_not_connected
+    WatchRefusal.NOT_REACHABLE -> R.string.uia_watches_refused_not_reachable
+    WatchRefusal.NO_RIGHT -> R.string.uia_watches_refused_no_right
+    WatchRefusal.NOT_OFFERED -> R.string.uia_watches_refused_not_offered
+    WatchRefusal.UNKNOWN -> R.string.uia_watches_refused_unknown
 }
 
 private fun Freshness.watchLabel() = when (this) {

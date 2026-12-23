@@ -1,8 +1,9 @@
 //! Sources the assistant keeps an eye on. A watch reads only state, title and
 //! times the owner may already see, so no operation needs a code from the
-//! enrolled device. Each change is previewed by the host and sent once.
-//! Without an answer it stays uncertain. The bridge keeps nothing between two
-//! calls.
+//! enrolled device. Each change is previewed by the host and sent once; only a
+//! request for which another server is still being asked may come again,
+//! unchanged. Without an answer it stays uncertain. The bridge keeps nothing
+//! between two calls.
 
 use std::{
     num::{NonZeroU16, NonZeroU64},
@@ -15,9 +16,9 @@ use harwness_sdk::{
     ASSISTANT_WATCHES_PAGE, AssistantWatchChange as Change,
     AssistantWatchDecisionsAction as Decide, AssistantWatchDecisionsChange as Switch,
     AssistantWatchDecisionsResult as Decided, AssistantWatchDecisionsStatus as DecisionsStatus,
-    AssistantWatchDecisionsTerms, AssistantWatchPredicate as Predicate, AssistantWatchRow,
-    AssistantWatchSource as Source, AssistantWatchesAction as Call, AssistantWatchesReply,
-    AssistantWatchesRequest, AssistantWatchesResult as Outcome, SdkError,
+    AssistantWatchDecisionsTerms, AssistantWatchPredicate as Predicate, AssistantWatchRefusal,
+    AssistantWatchRow, AssistantWatchSource as Source, AssistantWatchesAction as Call,
+    AssistantWatchesReply, AssistantWatchesRequest, AssistantWatchesResult as Outcome, SdkError,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
@@ -70,6 +71,14 @@ enum Wanted {
     Remove {
         id: String,
         expected: String,
+    },
+    /// The exact new watch of an earlier preview, asked once more.
+    Again {
+        id: String,
+        source: Source,
+        predicate: Predicate,
+        expires_at: String,
+        max_events: Option<NonZeroU16>,
     },
     /// The switch for the decisions after an event.
     Decisions {
@@ -129,6 +138,21 @@ impl Operation {
                     }
                     Wanted::Remove { id, expected } => Call::Preview {
                         change: removal(id, &expected)?,
+                    },
+                    Wanted::Again {
+                        id,
+                        source,
+                        predicate,
+                        expires_at,
+                        max_events,
+                    } => Call::Preview {
+                        change: Change::Create {
+                            id,
+                            source,
+                            predicate,
+                            expires_at: Some(time(&expires_at)?),
+                            max_events,
+                        },
                     },
                     Wanted::Decisions { change } => Call::Decisions {
                         action: Decide::Preview { change },
@@ -270,12 +294,26 @@ async fn visit(session: &mut Session, home: &Path, operation: Value) -> Result<V
     if lapsed(&call, Timestamp::now()) {
         return Ok(status("decisions_conflict"));
     }
+    let elsewhere = asks_elsewhere(&call);
+    // A repeat may arrive after the review. Nothing is sent, so this is certain.
+    if elsewhere
+        && matches!(&call, Call::Apply { review_until, .. } if Timestamp::now() >= *review_until)
+    {
+        return Ok(status("conflict"));
+    }
     let start = Instant::now();
     let reply = ask(session, home, grant, sharing, call).await;
     let reply = match reply {
         Ok(reply) => reply,
         Err(error) => {
             let reason = Failure::from(error);
+            // Nothing was written yet, so the page repeats the same request.
+            if elsewhere && matches!(reason, Failure::Busy) {
+                return Ok(json!({
+                    "status":"asking", "sharing":sharing.map(|sharing| sharing.to_string()),
+                    "change":change.as_ref().map(show_change),
+                }));
+            }
             // A withdrawn grant still ends the view here. After a change the
             // page first has to learn that its effect is unknown.
             if !writes && matches!(reason, Failure::Denied | Failure::Unsupported) {
@@ -332,7 +370,7 @@ async fn visit(session: &mut Session, home: &Path, operation: Value) -> Result<V
         Outcome::Removed { .. } => Ok(status("removed")),
         Outcome::LimitReached => Ok(status("limit_reached")),
         Outcome::Conflict => Ok(status("conflict")),
-        Outcome::Protected { .. } => Ok(status("protected")),
+        Outcome::Protected { reason } => Ok(protected(*reason)),
         Outcome::Decisions { result } => match &**result {
             Decided::Review {
                 review,
@@ -379,6 +417,19 @@ async fn ask(
         .await
 }
 
+/// Whether Busy for this request means that another server is being asked. The
+/// host answers so before any write.
+fn asks_elsewhere(call: &Call) -> bool {
+    let (Call::Preview { change } | Call::Apply { change, .. }) = call else {
+        return false;
+    };
+    matches!(
+        change,
+        Change::Create { source, .. }
+            if source.node().is_some() && !matches!(source, Source::Node { .. })
+    )
+}
+
 /// The client library checks the end of a review only for the change of a
 /// watch. Before the call it is certain that nothing was changed.
 fn lapsed(call: &Call, now: Timestamp) -> bool {
@@ -423,6 +474,15 @@ async fn read_decisions(
 
 fn status(name: &'static str) -> Value {
     json!({"status":name})
+}
+
+/// Only a source on another server has a reason.
+fn protected(reason: Option<AssistantWatchRefusal>) -> Value {
+    let mut shown = status("protected");
+    if let Some(why) = reason {
+        shown["reason"] = json!(why);
+    }
+    shown
 }
 
 /// The handle of a work entry is of no use on a list, so it stays here.
@@ -642,6 +702,55 @@ mod tests {
         for operation in [apply(shown, exact), json!({"op":"preview"}), Value::Null] {
             assert!(!(SLOT.needs_device)(&operation));
         }
+    }
+
+    #[test]
+    fn a_waiting_preview_is_repeated_with_the_same_change() {
+        let wanted = json!({
+            "kind":"create", "source":{"kind":"job","node":"laptop","job":"nightly"},
+            "predicate":{"kind":"events","on":["completed"]}, "days":7, "max_events":null,
+        });
+        let Ok((_, call)) = parse(json!({"op":"preview","sharing":"3","change":wanted})) else {
+            panic!("a new watch must be previewed");
+        };
+        assert!(asks_elsewhere(&call));
+        let Call::Preview { change } = call else {
+            panic!("a new watch must be previewed");
+        };
+        let mut again = show_change(&change);
+        again["kind"] = json!("again");
+        let Ok((_, call)) = parse(json!({"op":"preview","sharing":"3","change":again})) else {
+            panic!("the same watch must be previewed again");
+        };
+        assert!(asks_elsewhere(&call));
+        assert!(matches!(call, Call::Preview { change: sent } if sent == change));
+        for source in [
+            json!({"kind":"job","job":"nightly"}),
+            json!({"kind":"node","node":"laptop"}),
+        ] {
+            let mut local = wanted.clone();
+            local["source"] = source;
+            let Ok((_, call)) = parse(json!({"op":"preview","sharing":"3","change":local})) else {
+                panic!("a new watch must be previewed");
+            };
+            assert!(!asks_elsewhere(&call));
+        }
+        let remove = json!({"kind":"remove","id":"one","expected":"4"});
+        for operation in [
+            json!({"op":"page","sharing":null,"after":null}),
+            json!({"op":"preview","sharing":"3","change":remove}),
+        ] {
+            assert!(matches!(parse(operation), Ok((_, call)) if !asks_elsewhere(&call)));
+        }
+    }
+
+    #[test]
+    fn a_refusal_carries_its_reason_only_if_there_is_one() {
+        assert_eq!(protected(None), json!({"status":"protected"}));
+        assert_eq!(
+            protected(Some(AssistantWatchRefusal::NoRight)),
+            json!({"status":"protected","reason":"no_right"})
+        );
     }
 
     #[test]

@@ -161,4 +161,12 @@
     <string name="uia_watches_list_old">Diese Liste ist nicht mehr aktuell. Lade sie neu.</string>
     <string name="uia_watches_list_partial">Nicht alle Einträge werden angezeigt.</string>
     <string name="uia_watches_list_none">Dafür gibt es hier keine Liste. Gib die Kennung ein.</string>
+    <string name="uia_watches_other_hint">Gib die Kennung des Chats oder Auftrags auf diesem Server ein.</string>
+    <string name="uia_watches_asking">Der andere Server wird gefragt. Dieselbe Anfrage wird erneut gesendet.</string>
+    <string name="uia_watches_asking_gave_up">Der andere Server hat noch nicht geantwortet. Lade die Liste und versuche es erneut.</string>
+    <string name="uia_watches_refused_not_connected">Der Koordinator hat keine eigene geschützte Verbindung zu diesem Server. Es wurde nichts geändert.</string>
+    <string name="uia_watches_refused_not_reachable">Der andere Server war nicht erreichbar. Es wurde nichts geändert.</string>
+    <string name="uia_watches_refused_no_right">Der andere Server lässt diesen Assistenten keine solche Quelle sehen. Es wurde nichts geändert.</string>
+    <string name="uia_watches_refused_not_offered">Das kann auf diesem Server nicht beobachtet werden. Es wurde nichts geändert.</string>
+    <string name="uia_watches_refused_unknown">Die Beobachtung wurde aus einem Grund abgelehnt, den diese App nicht kennt. Es wurde nichts geändert.</string>
 </resources>

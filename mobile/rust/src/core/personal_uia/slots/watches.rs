@@ -18,9 +18,9 @@ use {
         AssistantWatchDecisionsResult, AssistantWatchDecisionsStatus,
         AssistantWatchDecisionsSwitch, AssistantWatchDecisionsWait, AssistantWatchEvent,
         AssistantWatchField, AssistantWatchFreshness, AssistantWatchGap, AssistantWatchGapReason,
-        AssistantWatchPredicate, AssistantWatchRow, AssistantWatchSource, AssistantWatchStatus,
-        AssistantWatchesAction, AssistantWatchesReply, AssistantWatchesRequest,
-        AssistantWatchesResult,
+        AssistantWatchPredicate, AssistantWatchRefusal, AssistantWatchRow, AssistantWatchSource,
+        AssistantWatchStatus, AssistantWatchesAction, AssistantWatchesReply,
+        AssistantWatchesRequest, AssistantWatchesResult,
     },
     harw_types::{NodeId, SessionId, WorkId},
     jiff::{SignedDuration, Timestamp},
@@ -183,6 +183,17 @@ pub enum MobileWatchChange {
     },
 }
 
+/// Why a new watch of another server was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileWatchRefusal {
+    NotConnected,
+    NotReachable,
+    NoRight,
+    NotOffered,
+    /// A reason of a newer host.
+    Unknown,
+}
+
 /// Local minutes after midnight. The quiet time may span midnight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct MobileWatchDecisionLimits {
@@ -315,6 +326,8 @@ pub enum MobileWatchesCommand {
     },
     /// Sends exactly the previewed change once.
     Confirm,
+    /// Sends the preview again while another server is being asked.
+    Repeat,
     /// Reads the decisions beside a listed page and leaves its review as it
     /// is.
     Decisions,
@@ -361,6 +374,9 @@ pub struct MobileWatchesReview {
 
 #[derive(uniffi::Record)]
 pub struct MobileWatchesPage {
+    /// `Busy` together with a `review` means that the other server is being
+    /// asked. Repeat with `Repeat` after a preview, or with `Confirm` after a
+    /// confirmation.
     pub status: Status,
     pub valid_for_millis: u64,
     pub result: Option<MobileWatchesResult>,
@@ -370,13 +386,18 @@ pub struct MobileWatchesPage {
     /// absent.
     #[uniffi(default = None)]
     pub decisions: Option<MobileWatchDecisions>,
+    /// Only present beside `Protected`. None means that no reason was given.
+    #[uniffi(default = None)]
+    pub refusal: Option<MobileWatchRefusal>,
 }
 
 #[uniffi::export]
 impl MobilePersonalUiaVisit {
     /// `Load` starts without a review. `Decisions` reads beside the listed page
     /// of a review without using it up, or starts without one. Any other
-    /// command consumes the review of the page before, even if it fails.
+    /// command consumes the review of the page before, even if it fails. A
+    /// preview or confirmation which asks another server can answer `Busy`
+    /// with a new `review`, then `Repeat` or `Confirm` sends the same request.
     pub async fn watches(
         &self,
         command: MobileWatchesCommand,
@@ -398,6 +419,7 @@ impl MobilePersonalUiaVisit {
             result: None,
             review: None,
             decisions: None,
+            refusal: None,
         }
     }
 }
@@ -445,6 +467,8 @@ enum Bound {
         review: String,
         review_until: Timestamp,
     },
+    /// A preview which waits for another server. Only the same one follows.
+    Asking(Box<(AssistantWatchChange, MobileWatchChange)>),
     /// The shown decisions, which this device may switch.
     Deciding,
     Switching {
@@ -537,6 +561,10 @@ impl Bound {
                 },
                 None,
             )),
+            (Self::Asking(asked), MobileWatchesCommand::Repeat) => {
+                let (change, shown) = *asked;
+                Ok(previewing(change, shown))
+            }
             (Self::Deciding, MobileWatchesCommand::SwitchDecisionsOn { limits }) => {
                 let limits = limits.into();
                 switching(AssistantWatchDecisionsChange::On { limits })
@@ -585,6 +613,18 @@ fn previewing(
         },
         Some(Previewed::Watch(Box::new((change, shown)))),
     )
+}
+
+/// Whether the host has to ask another server about this change. A node is
+/// answered at once, and worker profiles name the coordinator itself.
+#[cfg(feature = "onion")]
+fn asks_another_server(change: &AssistantWatchChange, own: &NodeId) -> bool {
+    let AssistantWatchChange::Create { source, .. } = change else {
+        return false;
+    };
+    source.elsewhere()
+        && !matches!(source, AssistantWatchSource::Node { .. })
+        && source.node().is_some_and(|node| node != own)
 }
 
 /// Asks the host what this switch means. Limits it cannot accept stay here.
@@ -845,6 +885,28 @@ impl MobilePersonalUiaVisit {
             _ => return Err(Status::RefreshRequired),
         };
         let writing = action.writes();
+        // What may follow if the host is still asking another server.
+        let own = &self.reader.expected.coordinator.node;
+        let asked = match (&action, &previewed) {
+            (AssistantWatchesAction::Preview { change }, Some(Previewed::Watch(previewed)))
+                if asks_another_server(change, own) =>
+            {
+                Some(Bound::Asking(previewed.clone()))
+            }
+            (
+                AssistantWatchesAction::Apply {
+                    change,
+                    review,
+                    review_until,
+                },
+                _,
+            ) if asks_another_server(change, own) => Some(Bound::Reviewed {
+                change: change.clone(),
+                review: review.clone(),
+                review_until: *review_until,
+            }),
+            _ => None,
+        };
         let request = AssistantWatchesRequest {
             instance: self.reader.expected.clone(),
             definition: self.definition.clone(),
@@ -854,6 +916,33 @@ impl MobilePersonalUiaVisit {
             action,
         };
         request.validate().map_err(|_| Status::Denied)?;
+        let exchanged = self.exchange_watches(request, (writing, Some(until))).await;
+        // Only the same request follows, and only until the old end.
+        let left = until.saturating_duration_since(Instant::now());
+        if let (Err(Status::Busy), Some(state), Some(sharing)) =
+            (&exchanged, asked, sharing_revision)
+            && !left.is_zero()
+            && self.reader.current()
+        {
+            return Ok(MobileWatchesPage {
+                status: Status::Busy,
+                valid_for_millis: u64::try_from(left.as_millis())
+                    .unwrap_or(0)
+                    .min(LEASE_MILLIS),
+                result: None,
+                review: Some(Arc::new(MobileWatchesReview {
+                    reader: Arc::downgrade(&self.reader),
+                    page: Mutex::new(Some(Authority {
+                        grant: grant_revision,
+                        sharing,
+                        until,
+                        state,
+                    })),
+                })),
+                decisions: None,
+                refusal: None,
+            });
+        }
         let AssistantWatchesReply {
             grant_revision,
             sharing_revision: sharing,
@@ -862,10 +951,11 @@ impl MobilePersonalUiaVisit {
             writable,
             result,
             ..
-        } = self
-            .exchange_watches(request, (writing, Some(until)))
-            .await
-            .map_err(|status| refused(status, writing, sharing_revision.is_some()))?;
+        } = exchanged.map_err(|status| refused(status, writing, sharing_revision.is_some()))?;
+        let refusal = match &result {
+            AssistantWatchesResult::Protected { reason } => reason.map(Into::into),
+            _ => None,
+        };
         let (result, decisions, next, expires) = match result {
             AssistantWatchesResult::Decisions { result } => {
                 let (shown, next, expires) =
@@ -904,6 +994,7 @@ impl MobilePersonalUiaVisit {
             result,
             review,
             decisions,
+            refusal,
         })
     }
 }
@@ -1011,6 +1102,16 @@ same_variants!(
 );
 #[cfg(feature = "onion")]
 same_variants!(AssistantWatchField, MobileWatchField, State, Title);
+#[cfg(feature = "onion")]
+same_variants!(
+    AssistantWatchRefusal,
+    MobileWatchRefusal,
+    NotConnected,
+    NotReachable,
+    NoRight,
+    NotOffered,
+    Unknown
+);
 #[cfg(feature = "onion")]
 same_variants!(
     AssistantWatchDecisionsWait,
@@ -1387,6 +1488,106 @@ mod tests {
             Err(Status::Unavailable)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn only_a_chat_or_job_of_another_server_is_asked_about() -> TestResult {
+        let own = NodeId::try_from("coord")?;
+        let asks = |source: MobileWatchSource| -> Result<bool, String> {
+            let change = AssistantWatchChange::Create {
+                id: "private-watch".into(),
+                source: AssistantWatchSource::try_from(source).map_err(text)?,
+                predicate: AssistantWatchPredicate::Events {
+                    on: vec![AssistantWatchEvent::Unreachable],
+                },
+                expires_at: None,
+                max_events: None,
+            };
+            Ok(asks_another_server(&change, &own))
+        };
+        let session = |node: Option<&str>| MobileWatchSource::Session {
+            node: node.map(str::to_owned),
+            session: "session".into(),
+        };
+        assert!(asks(session(Some("laptop")))?);
+        assert!(asks(MobileWatchSource::Job {
+            node: Some("laptop".into()),
+            job: "job".into(),
+        })?);
+        for source in [
+            session(None),
+            session(Some("coord")),
+            MobileWatchSource::Node {
+                node: "laptop".into(),
+            },
+            MobileWatchSource::Project {
+                node: Some("laptop".into()),
+                project: "project".into(),
+            },
+        ] {
+            assert!(!asks(source)?);
+        }
+        let remove = AssistantWatchChange::Remove {
+            id: "private-watch".into(),
+            expected: 4,
+        };
+        assert!(!asks_another_server(&remove, &own));
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_preview_only_repeats_itself() -> TestResult {
+        let (action, previewed) = listed(None, true)
+            .action(create(DAY_SECONDS, None))
+            .map_err(text)?;
+        let AssistantWatchesAction::Preview { change } = action else {
+            return Err("no preview".into());
+        };
+        let Some(Previewed::Watch(previewed)) = previewed else {
+            return Err("nothing previewed".into());
+        };
+        let asking = || Bound::Asking(previewed.clone());
+        assert!(matches!(
+            asking().action(MobileWatchesCommand::Repeat),
+            Ok((AssistantWatchesAction::Preview { change: sent }, Some(_))) if sent == change
+        ));
+        for command in [
+            MobileWatchesCommand::Confirm,
+            MobileWatchesCommand::Next,
+            create(DAY_SECONDS, None),
+        ] {
+            assert!(matches!(
+                asking().action(command),
+                Err(Status::RefreshRequired)
+            ));
+        }
+        assert!(matches!(
+            listed(None, true).action(MobileWatchesCommand::Repeat),
+            Err(Status::RefreshRequired)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn every_refusal_keeps_its_reason() {
+        for (wire, shown) in [
+            (
+                AssistantWatchRefusal::NotConnected,
+                MobileWatchRefusal::NotConnected,
+            ),
+            (
+                AssistantWatchRefusal::NotReachable,
+                MobileWatchRefusal::NotReachable,
+            ),
+            (AssistantWatchRefusal::NoRight, MobileWatchRefusal::NoRight),
+            (
+                AssistantWatchRefusal::NotOffered,
+                MobileWatchRefusal::NotOffered,
+            ),
+            (AssistantWatchRefusal::Unknown, MobileWatchRefusal::Unknown),
+        ] {
+            assert_eq!(MobileWatchRefusal::from(wire), shown);
+        }
     }
 
     #[test]

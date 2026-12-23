@@ -161,4 +161,12 @@
     <string name="uia_watches_list_old">Cette liste n’est plus à jour. Chargez-la de nouveau.</string>
     <string name="uia_watches_list_partial">Toutes les entrées ne sont pas affichées.</string>
     <string name="uia_watches_list_none">Il n’y a pas de liste pour cela ici. Saisissez l’identifiant.</string>
+    <string name="uia_watches_other_hint">Saisissez l’identifiant de la discussion ou de la tâche sur ce serveur.</string>
+    <string name="uia_watches_asking">L’autre serveur est interrogé. La même demande est envoyée à nouveau.</string>
+    <string name="uia_watches_asking_gave_up">L’autre serveur n’a pas encore répondu. Chargez la liste et réessayez.</string>
+    <string name="uia_watches_refused_not_connected">Le coordinateur n’a pas de connexion protégée propre vers ce serveur. Rien n’a été modifié.</string>
+    <string name="uia_watches_refused_not_reachable">L’autre serveur n’a pas pu être joint. Rien n’a été modifié.</string>
+    <string name="uia_watches_refused_no_right">L’autre serveur ne laisse pas cet assistant voir une telle source. Rien n’a été modifié.</string>
+    <string name="uia_watches_refused_not_offered">Cela ne peut pas être surveillé sur ce serveur. Rien n’a été modifié.</string>
+    <string name="uia_watches_refused_unknown">La surveillance a été refusée pour une raison que cette application ne connaît pas. Rien n’a été modifié.</string>
 </resources>
