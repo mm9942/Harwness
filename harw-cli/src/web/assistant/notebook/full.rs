@@ -6,7 +6,6 @@ use harw_protocol::{
     channel::MAX_ASSISTANT_REVIEW_MESSAGE_BYTES,
     uia::{ASSISTANT_REMINDER_BYTES, AssistantNoteAuthor},
 };
-use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     AssistantLinkedSchedule, AssistantNoteContent, AssistantNoteLink, AssistantNoteLinkRef,
     AssistantNoteRelation, AssistantNoteRelationKind as Related, AssistantNoteTarget,

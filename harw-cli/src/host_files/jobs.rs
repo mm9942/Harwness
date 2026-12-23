@@ -499,6 +499,8 @@ impl Files {
             hub: Arc::clone(&self.hub),
             scope: self.scope.clone(),
             own: self.own.clone(),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            attached: self.attached.clone(),
         }
     }
 }

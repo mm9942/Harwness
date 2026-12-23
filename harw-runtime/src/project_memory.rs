@@ -2555,12 +2555,12 @@ mod tests {
         let source = world.released("garden", &principal)?;
         let folder = world.reader("shop", &principal, &[&source])?;
         world.start_chat(&chat())?;
-        World::admit_all(&world.reads(&folder, &chat())?)?;
+        World::admit_all(&*world.reads(&folder, &chat())?)?;
         let path = ledger_path(&world.profile_dir(), None, &chat());
         assert!(path.is_file());
 
         std::fs::remove_file(&path)?;
-        assert_eq!(withheld(&world.reads(&folder, &chat())?), [(0, 1)]);
+        assert_eq!(withheld(&*world.reads(&folder, &chat())?), [(0, 1)]);
         assert!(path.is_file());
 
         let mut beyond = ReadLedger::new(&chat(), 9);
@@ -2593,7 +2593,7 @@ mod tests {
         let source = world.released("garden", &principal)?;
         let folder = world.reader("shop", &principal, &[&source])?;
         world.start_chat(&chat())?;
-        World::admit_all(&world.reads(&folder, &chat())?)?;
+        World::admit_all(&*world.reads(&folder, &chat())?)?;
         let path = ledger_path(&profile, None, &chat());
         let other = ledger_path(&profile, None, &SessionId::from_str("other"));
         std::fs::copy(&path, &other)?;

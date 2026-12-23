@@ -1,7 +1,6 @@
 //! Explicit conversion of one previously displayed turn into an owner note.
 //! The client can never set its ID or provide text to the confirmation.
 use harw_protocol::uia::AssistantNoteSuggestion;
-use harw_tui::hosted::HostedConnector as _;
 
 use super::*;
 
