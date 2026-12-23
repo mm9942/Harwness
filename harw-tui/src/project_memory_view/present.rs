@@ -1089,7 +1089,7 @@ fn blocked_text(language: UiLanguage, state: ProjectMemoryState) -> String {
         ),
         ProjectMemoryState::Deleted => (
             "project_memory.blocked_deleted",
-            "The isolated memory was deleted. The project stays isolated.",
+            "The isolated memory was deleted. The project stays isolated. To start a new empty one, run \"harw project new --own-memory\" in the project folder on that computer.",
         ),
         ProjectMemoryState::Unavailable => (
             "project_memory.blocked_unavailable",

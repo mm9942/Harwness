@@ -72,7 +72,7 @@
     <string name="project_memory_ordinary_text">Este proyecto usa la memoria normal.</string>
     <string name="project_memory_locked_text">La carpeta ya no corresponde a este proyecto. Su memoria está bloqueada hasta que decidas.</string>
     <string name="project_memory_deleting_text">Se está borrando la memoria propia de este proyecto.</string>
-    <string name="project_memory_deleted_text">La memoria propia de este proyecto se borró. El proyecto no usa la memoria normal.</string>
+    <string name="project_memory_deleted_text">La memoria propia de este proyecto se borró. El proyecto no usa la memoria normal. Para empezar una nueva y vacía, ejecuta «harw project new --own-memory» en la carpeta del proyecto en ese equipo.</string>
     <string name="project_memory_unavailable_text">La memoria de este proyecto no se puede comprobar ahora. No se sabe cuál se aplica.</string>
     <string name="project_memory_unknown_text">Esta aplicación no conoce el estado de esta memoria. Actualiza la aplicación.</string>
     <string name="project_memory_moved">El proyecto se ha movido aquí</string>

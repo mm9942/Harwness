@@ -20,7 +20,7 @@ export const RELEASE_ENDS =
   "Andere Projekte können ab sofort nicht mehr lesen. Bereits Gesendetes lässt sich nicht zurückholen. Nach einer neuen Freigabe muss dieses Projekt neu ausgewählt werden.";
 export const NO_LONGER_AVAILABLE = "Nicht mehr verfügbar";
 export const DELETE_EFFECT =
-  "Das eigene Gedächtnis wird endgültig gelöscht. Das Projekt bleibt getrennt. Sicherungen und Kopien bei Anbietern werden nicht erreicht.";
+  "Das eigene Gedächtnis wird endgültig gelöscht. Das Projekt bleibt getrennt. Ein neues, leeres startest du danach auf dem Computer im Projektordner mit „harw project new --own-memory“. Sicherungen und Kopien bei Anbietern werden nicht erreicht.";
 export const DELETE_CHATS = "Auch die Chats dieses Projekts löschen";
 export const READ_AGAIN = "Aktuellen Stand lesen";
 

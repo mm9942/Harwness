@@ -72,7 +72,7 @@
     <string name="project_memory_ordinary_text">This project uses the normal memory.</string>
     <string name="project_memory_locked_text">The folder no longer matches this project. Its memory is locked until you decide.</string>
     <string name="project_memory_deleting_text">The own memory of this project is being deleted.</string>
-    <string name="project_memory_deleted_text">The own memory of this project was deleted. The project does not use the normal memory.</string>
+    <string name="project_memory_deleted_text">The own memory of this project was deleted. The project does not use the normal memory. To start a new empty one, run \"harw project new --own-memory\" in the project folder on that computer.</string>
     <string name="project_memory_unavailable_text">The memory of this project cannot be checked right now. It is not known which memory applies.</string>
     <string name="project_memory_unknown_text">This app does not know the state of this memory. Please update the app.</string>
     <string name="project_memory_moved">The project has moved here</string>

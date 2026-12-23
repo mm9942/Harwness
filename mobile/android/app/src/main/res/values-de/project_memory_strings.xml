@@ -72,7 +72,7 @@
     <string name="project_memory_ordinary_text">Dieses Projekt nutzt das normale Gedächtnis.</string>
     <string name="project_memory_locked_text">Der Ordner passt nicht mehr zu diesem Projekt. Sein Gedächtnis ist gesperrt, bis du entscheidest.</string>
     <string name="project_memory_deleting_text">Das eigene Gedächtnis dieses Projekts wird gerade gelöscht.</string>
-    <string name="project_memory_deleted_text">Das eigene Gedächtnis dieses Projekts wurde gelöscht. Das Projekt nutzt nicht das normale Gedächtnis.</string>
+    <string name="project_memory_deleted_text">Das eigene Gedächtnis dieses Projekts wurde gelöscht. Das Projekt nutzt nicht das normale Gedächtnis. Ein neues, leeres startest du auf dem Computer mit diesem Projekt im Projektordner mit „harw project new --own-memory“.</string>
     <string name="project_memory_unavailable_text">Das Gedächtnis dieses Projekts lässt sich gerade nicht prüfen. Welches gilt, ist nicht bekannt.</string>
     <string name="project_memory_unknown_text">Diese App kennt den Zustand dieses Gedächtnisses nicht. Bitte die App aktualisieren.</string>
     <string name="project_memory_moved">Das Projekt ist hierher umgezogen</string>

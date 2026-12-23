@@ -1020,16 +1020,16 @@
     "hi": "हटाना अभी पूरा नहीं हुआ है। यहाँ कुछ भी पढ़ा या सीखा नहीं जाता।"
   },
   "project_memory.blocked_deleted": {
-    "en": "The isolated memory was deleted. The project stays isolated.",
-    "de": "Das abgeschirmte Gedächtnis wurde gelöscht. Das Projekt bleibt abgeschirmt.",
-    "es": "La memoria aislada se eliminó. El proyecto sigue aislado.",
-    "fr": "La mémoire isolée a été supprimée. Le projet reste isolé.",
-    "pt": "A memória isolada foi eliminada. O projeto continua isolado.",
-    "ja": "分離された記憶は削除されました。プロジェクトは分離されたままです。",
-    "zh-CN": "隔离的记忆已删除。项目仍保持隔离。",
-    "ko": "격리된 기억이 삭제되었습니다. 프로젝트는 계속 격리됩니다.",
-    "vi": "Bộ nhớ tách biệt đã bị xóa. Dự án vẫn được tách biệt.",
-    "hi": "अलग रखी गई स्मृति हटा दी गई है। प्रोजेक्ट अलग ही रहता है।"
+    "en": "The isolated memory was deleted. The project stays isolated. To start a new empty one, run \"harw project new --own-memory\" in the project folder on that computer.",
+    "de": "Das abgeschirmte Gedächtnis wurde gelöscht. Das Projekt bleibt abgeschirmt. Ein neues, leeres startest du auf dem Computer mit diesem Projekt im Projektordner mit „harw project new --own-memory“.",
+    "es": "La memoria aislada se eliminó. El proyecto sigue aislado. Para empezar una nueva y vacía, ejecuta «harw project new --own-memory» en la carpeta del proyecto en ese equipo.",
+    "fr": "La mémoire isolée a été supprimée. Le projet reste isolé. Pour en commencer une nouvelle, vide, lancez « harw project new --own-memory » dans le dossier du projet sur cet ordinateur.",
+    "pt": "A memória isolada foi eliminada. O projeto continua isolado. Para começar uma nova e vazia, execute \"harw project new --own-memory\" na pasta do projeto nesse computador.",
+    "ja": "分離された記憶は削除されました。プロジェクトは分離されたままです。新しい空の記憶を始めるには、そのコンピューターのプロジェクトフォルダーで「harw project new --own-memory」を実行してください。",
+    "zh-CN": "隔离的记忆已删除。项目仍保持隔离。要新建一份空的记忆，请在那台电脑的项目文件夹中运行“harw project new --own-memory”。",
+    "ko": "격리된 기억이 삭제되었습니다. 프로젝트는 계속 격리됩니다. 비어 있는 새 기억을 시작하려면 해당 컴퓨터의 프로젝트 폴더에서 \"harw project new --own-memory\"을(를) 실행하세요.",
+    "vi": "Bộ nhớ tách biệt đã bị xóa. Dự án vẫn được tách biệt. Để bắt đầu một bộ nhớ mới còn trống, hãy chạy \"harw project new --own-memory\" trong thư mục dự án trên máy đó.",
+    "hi": "अलग रखी गई स्मृति हटा दी गई है। प्रोजेक्ट अलग ही रहता है। नई खाली स्मृति शुरू करने के लिए उस कंप्यूटर पर प्रोजेक्ट फ़ोल्डर में \"harw project new --own-memory\" चलाएँ।"
   },
   "project_memory.blocked_unavailable": {
     "en": "The server cannot check this memory right now. It can be changed again once that works.",
