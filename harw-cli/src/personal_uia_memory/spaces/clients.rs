@@ -3,9 +3,11 @@
 //! projections. Sensitive destinations still require independent grants.
 //! Spaces shared between assistants need their own switch in the enrollment.
 //! So does granting rights from the device, which happens only in `grants`.
-//! Learning, retention and review of its spaces are in `settings`.
+//! Learning, retention and review of its spaces are in `settings`, texts that
+//! wait for the owner in `candidates`.
 
 mod assistants;
+mod candidates;
 mod grants;
 mod mutation;
 mod project;
@@ -17,6 +19,8 @@ mod tests;
 
 use harw_protocol::uia::{
     ASSISTANT_MEMORY_PAGE, AssistantMemoryAccess, AssistantMemoryAction as Request,
+    AssistantMemoryCandidateAction as CandidateRequest,
+    AssistantMemoryCandidateState as TargetState, AssistantMemoryLearning,
     AssistantMemoryProfileAction as ProfileRequest, AssistantMemoryReply, AssistantMemoryRequest,
     AssistantMemoryResult as ResultView, AssistantMemoryRight, AssistantMemoryRow,
     AssistantMemorySettingsAction as SettingsRequest, AssistantMemorySource,
@@ -51,7 +55,8 @@ pub(super) enum Command {
         /// Einzelne, zum Lesen freigegebene Fakten anzeigen.
         #[arg(long)]
         view: bool,
-        /// Unter bestehendem Schreibrecht im ausgewählten Speicher speichern.
+        /// Unter bestehendem Schreibrecht im ausgewählten Speicher speichern. Gilt auch für
+        /// wartende Vorschläge zum Merken, die das Gerät dann sieht und entscheidet.
         #[arg(long)]
         save: bool,
         /// Freigegebene Fakten und ihre abhängigen Ableitungen vergessen.
@@ -143,6 +148,54 @@ impl Enrollment {
         self.spaces.iter().any(|name| name == space)
     }
 
+    /// Whether this approval still belongs to exactly this device, assistant,
+    /// device grant and coordinator epoch.
+    pub(super) fn stands(
+        &self,
+        context: &Context<'_>,
+        binding: ContentDigest,
+        grant_revision: NonZeroU64,
+        until: Timestamp,
+    ) -> bool {
+        self.identity == context.identity
+            && self.binding == binding
+            && self.grant_revision == grant_revision
+            && self.grant_expiry == until
+            && Some(self.epoch) == context.source_epoch
+            && context.now < self.expires_at
+    }
+
+    pub(super) fn saves(&self) -> bool {
+        self.access.save
+    }
+
+    /// The one space that the conversation writes to, None without one. Every
+    /// other space is no answer, also if it would be ready.
+    pub(super) fn write_target(
+        &self,
+        state: &State,
+        context: &Context<'_>,
+    ) -> Result<Option<WriteTarget>, HostError> {
+        let effective = state.effective(context, profile::Conversation::Canonical)?;
+        let Some(space) = effective.write else {
+            return Ok(None);
+        };
+        let until = self.write_expiry(state, context, &space);
+        Ok(Some(WriteTarget {
+            selection: state.profile(&context.identity)?.revision.get(),
+            learning: state.rules(&space).learning,
+            state: if self.includes(&space) && state.online(&space).is_err() {
+                TargetState::Offline
+            } else if until.is_none() {
+                TargetState::NoRight
+            } else {
+                TargetState::Ready
+            },
+            until: until.unwrap_or(Timestamp::MAX),
+            space: Some(space).filter(|space| self.includes(space)),
+        }))
+    }
+
     fn details(&self) -> Value {
         let mut details = with_term(
             json!({
@@ -159,6 +212,18 @@ impl Enrollment {
         }
         details
     }
+}
+
+/// Where the conversation writes and what this device may do there now.
+pub(super) struct WriteTarget {
+    /// None if the approval does not show this space. Its name stays hidden.
+    pub space: Option<String>,
+    /// Revision of the device's selection.
+    pub selection: u64,
+    pub learning: AssistantMemoryLearning,
+    pub state: TargetState,
+    /// End of the write right.
+    pub until: Timestamp,
 }
 
 /// One expiry for the enrollment and its project pins. The recipient is the
@@ -181,7 +246,7 @@ impl State {
         }
         let current = self.clients.get(&context.identity.slot()?);
         let mut status = json!({
-            "device":context.member.device.as_str(),
+            "device":context.identity.device().as_str(),
             "policy":current.map(Enrollment::details),
             "expired":current.is_some_and(|policy| context.now >= policy.expires_at),
             "live_authorization_required":true
@@ -274,6 +339,10 @@ impl State {
                 if self.clients.len() >= MAX_CLIENTS {
                     return Err(unavailable());
                 }
+                // The same holds for what waited under an older membership.
+                self.drop_waiting(|identity| {
+                    identity.same_device(&context.identity) && identity != &context.identity
+                });
                 let details = enrollment.details();
                 self.clients.insert(context.identity.slot()?, enrollment);
                 (details, expires_at)
@@ -292,6 +361,7 @@ impl State {
                 let disabled = enrollment.projects.is_empty() && enrollment.spaces.is_empty();
                 if disabled {
                     self.clients.remove(&key);
+                    self.drop_waiting(|identity| identity.same_device(&context.identity));
                 }
                 (
                     json!({"withdrawn":target,"disabled":disabled,"other_grants_unchanged":true}),
@@ -305,6 +375,7 @@ impl State {
                 if self.clients.len() == before {
                     return Err(unavailable());
                 }
+                self.drop_waiting(|identity| identity.same_device(&context.identity));
                 (
                     json!({"revoked":true,"other_grants_unchanged":true}),
                     Timestamp::MAX,

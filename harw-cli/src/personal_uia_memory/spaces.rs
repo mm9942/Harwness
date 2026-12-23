@@ -11,7 +11,10 @@ mod clients;
 pub(crate) use clients::install_memory;
 pub(crate) mod ending;
 mod inference;
+mod learning;
+pub(crate) use learning::{Finding, Kept, RememberDirective, keep_finding};
 mod local;
+pub(crate) use local::service as local_conversations;
 mod model;
 mod mounts;
 mod mutations;
@@ -35,7 +38,7 @@ mod temporary;
 #[cfg(test)]
 mod tests;
 
-use std::{fs::File, num::NonZeroU64, path::Path};
+use std::{fs::File, num::NonZeroU64, ops::Deref, path::Path};
 
 use clap::{Args, Subcommand, ValueEnum};
 use harw_memory::routing::federation::RecordSelector;
@@ -256,11 +259,22 @@ struct GrantScope {
     destination: Option<String>,
 }
 
+/// Whose memory this is. A device without an installed assistant has neither
+/// a record nor a membership, and none is ever made up for it.
+#[derive(Clone, Copy)]
+enum MemoryOwner<'a> {
+    Installed {
+        catalog: &'a PersonalUiaRecord,
+        member: &'a VerifiedUserMembership,
+    },
+    /// Local and private stores only.
+    Device(&'a local::DeviceOwner),
+}
+
 struct Context<'a> {
     home: &'a Path,
     instance: &'a File,
-    catalog: &'a PersonalUiaRecord,
-    member: &'a VerifiedUserMembership,
+    owner: MemoryOwner<'a>,
     identity: Identity,
     send: Option<&'a PersonalUiaGrantState>,
     /// Revision and expiry of the device grant that is live for this operation.
@@ -269,6 +283,67 @@ struct Context<'a> {
     processor: Option<&'a str>,
     source_epoch: Option<NonZeroU64>,
     now: Timestamp,
+}
+
+/// The same context with the record and membership of an installed assistant.
+/// Hosted stores, shares and disclosures exist only for this one.
+struct Installed<'c, 'a> {
+    catalog: &'a PersonalUiaRecord,
+    member: &'a VerifiedUserMembership,
+    scope: &'c Context<'a>,
+}
+
+impl<'a> Deref for Installed<'_, 'a> {
+    type Target = Context<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self.scope
+    }
+}
+
+impl<'a> Context<'a> {
+    fn installed(&self) -> Result<Installed<'_, 'a>, HostError> {
+        match self.owner {
+            MemoryOwner::Installed { catalog, member } => Ok(Installed {
+                catalog,
+                member,
+                scope: self,
+            }),
+            MemoryOwner::Device(_) => Err(HostError::Revoked),
+        }
+    }
+
+    /// Name of the assistant for reports. It proves nothing.
+    fn instance_label(&self) -> &str {
+        match self.owner {
+            MemoryOwner::Installed { catalog, .. } => catalog.instance.instance_id.as_str(),
+            MemoryOwner::Device(owner) => owner.verified().instance.instance_id.as_str(),
+        }
+    }
+
+    /// Node whose disk holds the store.
+    fn storage_node(&self) -> &str {
+        match self.owner {
+            MemoryOwner::Installed { catalog, .. } => catalog.coordinator_node.as_str(),
+            MemoryOwner::Device(owner) => owner.node().as_str(),
+        }
+    }
+
+    #[cfg(test)]
+    fn record(&self) -> &'a PersonalUiaRecord {
+        match self.owner {
+            MemoryOwner::Installed { catalog, .. } => catalog,
+            MemoryOwner::Device(_) => panic!("a device owner has no record"),
+        }
+    }
+
+    #[cfg(test)]
+    fn holder(&self) -> &'a VerifiedUserMembership {
+        match self.owner {
+            MemoryOwner::Installed { member, .. } => member,
+            MemoryOwner::Device(_) => panic!("a device owner has no membership"),
+        }
+    }
 }
 
 impl Action {
@@ -587,8 +662,7 @@ pub(super) fn run(
             let context = Context {
                 home: &home,
                 instance: directory,
-                catalog,
-                member,
+                owner: MemoryOwner::Installed { catalog, member },
                 identity: Identity::from_member(member),
                 send: send.as_ref(),
                 device_grant: held.map(|grant| (grant.revision, grant.expires_at)),
@@ -754,7 +828,8 @@ fn execute(
     // Several assistants use one shared store. The same mutation of another
     // one is a different request and never a replay.
     let request = if namespace.shared {
-        digest(&("uia-shared-request/v1", request, &context.catalog.instance))?
+        let own = context.installed()?;
+        digest(&("uia-shared-request/v1", request, &own.catalog.instance))?
     } else {
         request
     };
@@ -834,7 +909,8 @@ fn execute(
             digest(&("uia-shared-review/v1", token, &to.record, &to.pin))?.to_string()
         }
         (Action::Shared(command), None) if command.input() => {
-            digest(&("uia-shared-review/v1", token, context.catalog))?.to_string()
+            let own = context.installed()?;
+            digest(&("uia-shared-review/v1", token, own.catalog))?.to_string()
         }
         _ => token,
     };
@@ -904,14 +980,15 @@ fn execute(
     };
     let mut report = json!({
         "state": if commit { "applied" } else { "preview" },
-        "instance": context.catalog.instance.instance_id.as_str(),
-        "device": context.member.device.as_str(), "mode": args.mode, "operation": args.action,
+        "instance": context.instance_label(),
+        "device": context.identity.device().as_str(), "mode": args.mode, "operation": args.action,
         "mutation_id": id, "revision": next, "record_revision": outcome.record_revision,
         "processor": context.processor, "receipt": request, "details": outcome.details,
     });
     if args.action.discloses() {
-        report["model"] = json!(context.catalog.model_route);
-        report["canonical_session"] = json!(context.catalog.canonical_session);
+        let own = context.installed()?;
+        report["model"] = json!(own.catalog.model_route);
+        report["canonical_session"] = json!(own.catalog.canonical_session);
     }
     if !commit {
         report["confirmation"] = json!(token);

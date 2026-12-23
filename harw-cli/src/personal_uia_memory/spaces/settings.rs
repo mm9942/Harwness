@@ -358,9 +358,12 @@ impl State {
                     space: name.clone(),
                     fact: fact.clone(),
                 };
+                // The owner can also give one text its own end.
                 if limit
                     .and_then(|days| days_after(record.updated, days))
-                    .is_some_and(|end| end <= now)
+                    .into_iter()
+                    .chain(self.fact_ends(&selector, value))
+                    .any(|end| end <= now)
                 {
                     due.insert(selector);
                 } else if !value.origins.is_empty() {
@@ -682,7 +685,7 @@ pub(super) mod tests {
         state.transcript.days = Some(3);
         assert!(!state.valid_settings());
         // The store of several assistants has no settings.
-        let mut shared = State::new(&Namespace::shared(context.catalog, context.member)?);
+        let mut shared = State::new(&Namespace::shared(context.record(), context.holder())?);
         assert!(shared.valid_settings());
         shared.settings.insert("a".into(), row(None));
         assert!(!shared.valid_settings());

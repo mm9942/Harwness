@@ -47,8 +47,10 @@ impl Fixture {
         Context {
             home: self._root.path(),
             instance: &self.instance,
-            catalog: &self.catalog,
-            member: &self.member,
+            owner: MemoryOwner::Installed {
+                catalog: &self.catalog,
+                member: &self.member,
+            },
             identity: Identity::from_member(&self.member),
             send: discloses.then_some(&self.send),
             device_grant: (self.mode == Mode::Hosted)

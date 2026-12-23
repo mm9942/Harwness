@@ -188,7 +188,7 @@ fn a_change_of_the_shared_store_stops_a_prepared_reply() -> TestResult {
         },
     )?;
     let expiry = c.send.ok_or("grant")?.expires_at;
-    let (reply, snapshot) = provider::review(&c, digest(c.catalog)?, expiry, &req, || Ok(()))?;
+    let (reply, snapshot) = provider::review(&c, digest(c.record())?, expiry, &req, || Ok(()))?;
     rig.change(
         &rig.first,
         "create",

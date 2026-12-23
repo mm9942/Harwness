@@ -4,6 +4,7 @@
 use std::{
     collections::HashMap,
     io::{self, IsTerminal},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -33,7 +34,7 @@ pub mod slots;
 mod timing;
 pub use owner::OwnerEditor;
 pub use timing::{ReminderSource, TimingEditor, clock_minutes};
-mod render;
+pub(super) mod render;
 pub use notebook::{FullNote, NoteEditor, NotebookCommand, format_note};
 use slots::{
     Domain, attachments, chat_settings,
@@ -357,6 +358,11 @@ pub trait AssistantConnector: Send + Sync {
     fn reader(&self) -> Option<DocumentReader> {
         None
     }
+
+    /// Local conversations of this device. They never use the driver.
+    fn local(&self) -> Option<Arc<dyn super::local::LocalConnector>> {
+        None
+    }
 }
 
 /// One visible, selectable row.
@@ -478,6 +484,12 @@ fn wipe(view: &mut View) {
     view.returned = None;
 }
 
+/// One line without control and direction characters, for text of others.
+#[must_use]
+pub fn single_line(value: &str) -> String {
+    clean(value).replace('\n', " ")
+}
+
 pub(crate) fn clean(value: &str) -> String {
     value.chars().map(display_char).collect()
 }
@@ -568,6 +580,8 @@ struct Screen {
     conversation: Option<String>,
     /// Unsent parts of the conversations of this assistant only.
     resting: HashMap<Option<String>, Composer>,
+    /// This client can open local conversations.
+    local: bool,
 }
 
 impl Screen {
@@ -1154,6 +1168,9 @@ impl Screen {
             }
             lines.push(line);
         }
+        if self.local && self.editor.is_none() {
+            lines.push(super::local::entry(current_language()).into());
+        }
         if !self.facts.is_empty() {
             lines.extend(self.fact_names());
             lines.push(tr("personal.recall_keys", "Alt+1–8 Remove a memory").into());
@@ -1538,7 +1555,7 @@ pub fn run(
     sender: Sender<Command>,
     replies: Receiver<Result<View, String>>,
 ) -> Result<(), String> {
-    crate::i18n::with_language(language, || run_terminal(sender, replies, None))
+    crate::i18n::with_language(language, || run_terminal(sender, replies, None, None))
 }
 
 /// Enable explicit, local document selection. Only a manually approved draft
@@ -1552,13 +1569,33 @@ pub fn run_with_documents(
     replies: Receiver<Result<View, String>>,
     reader: DocumentReader,
 ) -> Result<(), String> {
-    crate::i18n::with_language(language, || run_terminal(sender, replies, Some(reader)))
+    crate::i18n::with_language(language, || {
+        run_terminal(sender, replies, Some(reader), None)
+    })
+}
+
+/// Like [`run_with_documents`], with a way to the conversations that stay on
+/// this device. They share neither text nor driver with this view.
+///
+/// # Errors
+/// Returns terminal or channel failures without a local path.
+pub fn run_with_local(
+    language: harw_config::UiLanguage,
+    sender: Sender<Command>,
+    replies: Receiver<Result<View, String>>,
+    reader: DocumentReader,
+    local: Arc<dyn super::local::LocalConnector>,
+) -> Result<(), String> {
+    crate::i18n::with_language(language, || {
+        run_terminal(sender, replies, Some(reader), Some(local))
+    })
 }
 
 fn run_terminal(
     sender: Sender<Command>,
     replies: Receiver<Result<View, String>>,
     reader: Option<DocumentReader>,
+    local: Option<Arc<dyn super::local::LocalConnector>>,
 ) -> Result<(), String> {
     let terminal_error = tr(
         "personal.terminal",
@@ -1569,7 +1606,7 @@ fn run_terminal(
     }
     let mut guard = crate::setup::TerminalGuard::enter().map_err(|_| terminal_error)?;
     let terminal = guard.terminal();
-    let mut pane = PersonalPane::open(sender, replies, reader)?;
+    let mut pane = PersonalPane::open(sender, replies, reader)?.with_local(local);
     let mut dirty = true;
     loop {
         dirty |= pane.tick()?;
@@ -1612,7 +1649,7 @@ fn run_terminal(
 }
 
 /// Smallest area in which a prompt can be reviewed at all.
-fn usable(width: u16, height: u16) -> bool {
+pub(super) fn usable(width: u16, height: u16) -> bool {
     width >= 18 && height >= 10
 }
 
@@ -1632,6 +1669,8 @@ pub(crate) enum PaneMode {
     ReadOnly,
     View,
     Closed,
+    /// Local conversations cover the hosted view.
+    Local,
 }
 
 /// The complete personal view without a terminal of its own. `harw uia chat`
@@ -1644,6 +1683,9 @@ pub(crate) struct PersonalPane {
     /// Last history read caused by a live reply.
     reloaded: Option<Instant>,
     usable: bool,
+    local: Option<Arc<dyn super::local::LocalConnector>>,
+    /// Open local conversations. The hosted view rests underneath.
+    visit: Option<super::local::LocalPane>,
 }
 
 impl PersonalPane {
@@ -1668,7 +1710,19 @@ impl PersonalPane {
             loaded: Instant::now(),
             reloaded: None,
             usable: false,
+            local: None,
+            visit: None,
         })
+    }
+
+    /// Offers the conversations that stay on this device.
+    pub(crate) fn with_local(
+        mut self,
+        local: Option<Arc<dyn super::local::LocalConnector>>,
+    ) -> Self {
+        self.screen.local = local.is_some();
+        self.local = local;
+        self
     }
 
     /// Takes over a reply, the job status and all deadlines. Returns whether
@@ -1677,6 +1731,9 @@ impl PersonalPane {
     /// # Errors
     /// Returns display text once the driver is gone.
     pub(crate) fn tick(&mut self) -> Result<bool, String> {
+        if let Some(visit) = &mut self.visit {
+            return Ok(visit.tick());
+        }
         let screen = &mut self.screen;
         let mut dirty = false;
         match self.replies.try_recv() {
@@ -1744,6 +1801,33 @@ impl PersonalPane {
     /// # Errors
     /// Returns display text once the driver is gone.
     pub(crate) fn handle_event(&mut self, event: PaneEvent) -> Result<bool, String> {
+        if let Some(visit) = &mut self.visit {
+            return match visit.handle_event(event) {
+                super::local::Step::Idle => Ok(false),
+                super::local::Step::Redraw => Ok(true),
+                super::local::Step::Leave => {
+                    self.visit = None;
+                    // A hosted view that expired meanwhile must not appear.
+                    self.tick()?;
+                    Ok(true)
+                }
+            };
+        }
+        if let Some(local) = &self.local
+            && matches!(&event, PaneEvent::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers == KeyModifiers::ALT
+                    && key.code == KeyCode::Char('l'))
+        {
+            let free = self.usable
+                && self.screen.editor.is_none()
+                && self.screen.confirmation.is_none()
+                && self.screen.picker.is_none();
+            if free {
+                self.visit = Some(super::local::LocalPane::open(Arc::clone(local), None));
+            }
+            return Ok(free);
+        }
         let screen = &mut self.screen;
         match event {
             PaneEvent::Key(_) if !self.usable => return Ok(false),
@@ -1774,11 +1858,18 @@ impl PersonalPane {
     /// Draws into `area`. `embedded` selects the texts for the chat TUI.
     pub(crate) fn render(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, embedded: bool) {
         self.usable = usable(area.width, area.height);
+        if let Some(visit) = &mut self.visit {
+            visit.render(frame, area);
+            return;
+        }
         render::draw_in(frame, area, &mut self.screen, embedded);
     }
 
     /// Confirmed assistant name, if any, and the kind of the current view.
     pub(crate) fn header(&self) -> (Option<&str>, PaneMode) {
+        if self.visit.is_some() {
+            return (None, PaneMode::Local);
+        }
         let name = self.screen.assistant.as_deref();
         let view = &self.screen.view;
         let mode = if self.screen.waiting {

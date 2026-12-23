@@ -119,7 +119,7 @@ mod tests {
     fn expiry<'a>(context: &Context<'a>, before: Timestamp) -> Expiry<'a> {
         Expiry {
             dir: context.instance,
-            record: context.catalog,
+            record: context.record(),
             before,
         }
     }
@@ -206,8 +206,8 @@ mod tests {
         assert_eq!(live(&local.state()?), ["a", "c"]);
 
         // The store of all assistants has a name of its own.
-        let own = Namespace::hosted(context.catalog)?;
-        let shared = Namespace::shared(context.catalog, context.member)?;
+        let own = Namespace::hosted(context.record())?;
+        let shared = Namespace::shared(context.record(), context.holder())?;
         assert!(own != shared && !own.shared);
         Ok(())
     }

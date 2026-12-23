@@ -970,7 +970,7 @@ pub(super) mod tests {
         assert_eq!(serde_json::to_vec(&state)?, bytes);
 
         // The digest input as every existing store was named with it.
-        let catalog = context.catalog;
+        let catalog = context.record();
         let id = digest(&(
             "uia-space-namespace/v1",
             &catalog.instance,
@@ -1011,7 +1011,7 @@ pub(super) mod tests {
         }
         assert!(!state.valid_profiles());
 
-        let mut shared = State::new(&Namespace::shared(context.catalog, context.member)?);
+        let mut shared = State::new(&Namespace::shared(context.record(), context.holder())?);
         assert!(shared.valid_profiles());
         shared.pins = f.state()?.pins;
         assert!(!shared.valid_profiles());

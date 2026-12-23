@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use tokio::{net::UnixStream, sync::mpsc};
 use zeroize::Zeroizing;
 
+use super::super::personal::local::Stores;
 use crate::{
     device_access::worker_running,
     output::Printer,
@@ -107,6 +108,14 @@ impl Permit {
 
     pub(in crate::attach_cmd::hosted) fn admits(&self, instance: &str) -> bool {
         self.instance().instance_id.as_str() == instance
+    }
+
+    /// The owner device and the assistant that the permission stands on.
+    pub(in crate::attach_cmd::hosted) fn local_owner(&self) -> (String, String) {
+        (
+            self.verified.owner.device.as_str().to_owned(),
+            self.instance().instance_id.as_str().to_owned(),
+        )
     }
 
     fn instance(&self) -> &AssistantInstanceKey {
@@ -576,10 +585,7 @@ impl Client {
     }
 
     async fn status(&mut self) -> Result<LocalStatus, Text> {
-        match self
-            .ask(&LocalRequest::Status {}, Some(REPLY_WAIT))
-            .await?
-        {
+        match self.ask(&LocalRequest::Status {}, Some(REPLY_WAIT)).await? {
             LocalReply::Status { status } => Ok(status),
             _ => Err(text::UNAVAILABLE),
         }
@@ -840,10 +846,7 @@ impl Client {
                         }
                     };
                     let data = json!({"messages": page.rows});
-                    printer.value(
-                        &view.text(),
-                        report(&self.permit, Some(&page.status), data),
-                    )?;
+                    printer.value(&view.text(), report(&self.permit, Some(&page.status), data))?;
                     first = false;
                     last = page.rows.last().map(|row| row.id.clone()).or(last);
                 }
@@ -917,8 +920,9 @@ impl Client {
         let (sender, commands) = mpsc::channel(1);
         let (views, replies) = mpsc::channel(1);
         let language = self.permit.language;
+        let local = Stores::beside(self.permit.home.clone(), Some(self.permit.local_owner()));
         let mut terminal = tokio::task::spawn_blocking(move || {
-            harw_tui::hosted::personal::run_with_documents(language, sender, replies, reader)
+            harw_tui::hosted::personal::run_with_local(language, sender, replies, reader, local)
         });
         tokio::select! {
             result = &mut terminal => result,

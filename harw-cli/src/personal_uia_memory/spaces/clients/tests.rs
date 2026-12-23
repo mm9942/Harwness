@@ -2,6 +2,7 @@
 //! already authenticated connection and granted catalog are synthetic.
 
 mod assistants;
+mod candidates;
 mod conversation;
 mod grants;
 mod projects;
@@ -62,16 +63,16 @@ fn request(
     let c = f.context(true);
     Ok(AssistantMemoryRequest {
         instance: AssistantInstanceRef {
-            key: c.catalog.instance.clone(),
+            key: c.record().instance.clone(),
             coordinator: CoordinatorRef {
-                node: c.catalog.coordinator_node.clone(),
-                key_fingerprint: c.catalog.coordinator_key,
+                node: c.record().coordinator_node.clone(),
+                key_fingerprint: c.record().coordinator_key,
                 epoch: c.source_epoch.ok_or("epoch")?,
             },
         },
         grant_revision: c.send.ok_or("grant")?.revision,
-        definition: c.catalog.definition.clone(),
-        config_revision: c.catalog.config_revision,
+        definition: c.record().definition.clone(),
+        config_revision: c.record().config_revision,
         sharing_revision,
         action,
     })
@@ -86,7 +87,7 @@ fn visit(
     let req = request(f, sharing, action)?;
     let (reply, snapshot) = provider::review(
         &c,
-        digest(c.catalog)?,
+        digest(c.record())?,
         c.send.ok_or("grant")?.expires_at,
         &req,
         || Ok(()),
@@ -243,7 +244,7 @@ fn edits_are_cas_deduplicated_and_checked_for_attachment_at_publication() -> Tes
     assert!(
         provider::review(
             &c,
-            digest(c.catalog)?,
+            digest(c.record())?,
             c.send.ok_or("grant")?.expires_at,
             &req,
             || {
@@ -309,7 +310,7 @@ fn device_binding_lease_and_changed_grant_block_old_replies_and_late_revokes() -
     let c = f.context(true);
     let expiry = c.send.ok_or("grant")?.expires_at;
     let req = request(&f, sharing, get())?;
-    let binding = digest(c.catalog)?;
+    let binding = digest(c.record())?;
     assert!(
         provider::review(
             &c,
@@ -412,7 +413,7 @@ fn a_share_of_an_earlier_coordinator_epoch_makes_room_for_the_next_one() -> Test
     let share = share()?;
     let mut state = f.state()?;
     let context = f.context(true);
-    let mut member = context.member.clone();
+    let mut member = context.holder().clone();
     member.device = DeviceId::try_from_str("other-device")?;
     let identity = Identity::from_member(&member);
     let slot = identity.slot()?;
@@ -427,7 +428,7 @@ fn a_share_of_an_earlier_coordinator_epoch_makes_room_for_the_next_one() -> Test
         return Err("wrong command".into());
     };
     let next = NonZeroU64::new(state.revision + 1).ok_or("revision")?;
-    let binding = digest(context.catalog)?;
+    let binding = digest(context.record())?;
     state.change_clients(&context, command, next, binding, &[])?;
     assert!(state.clients.contains_key(&slot));
     let restarted = Context {

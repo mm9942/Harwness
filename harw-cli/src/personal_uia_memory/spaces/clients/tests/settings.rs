@@ -221,7 +221,7 @@ fn the_start_of_the_host_removes_only_what_is_due() -> TestResult {
     let context = empty.context(false);
     let run = |f: &Fixture| {
         let context = f.context(false);
-        super::super::settings::expire_store(context.instance, context.catalog, || Ok(()))
+        super::super::settings::expire_store(context.instance, context.record(), || Ok(()))
     };
     assert_eq!(run(&empty)?, 0);
     assert_eq!(std::fs::read_dir(context.home)?.count(), 0);

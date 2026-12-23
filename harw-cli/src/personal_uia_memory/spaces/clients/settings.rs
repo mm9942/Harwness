@@ -201,7 +201,8 @@ impl Enrollment {
 }
 
 /// Remove what reached its end while no change of the store did it. Works for
-/// a paused assistant too. The caller treats every failure as nothing done.
+/// a paused assistant too. The answer counts records, not the candidates that
+/// ended. The caller treats every failure as nothing done.
 pub(super) fn maintain(source: &Source) -> Result<usize, HostError> {
     let catalog = projection::catalog_at(&source.remote)?;
     let instance = &source.instance;
@@ -228,7 +229,9 @@ pub(super) fn expire_store(
     // Reading first takes no write lock and creates neither a store nor a key.
     {
         let mut store = store::Store::open(directory, &namespace, false)?;
-        let idle = store.read()?.due(Timestamp::now()).is_empty();
+        let state = store.read()?;
+        let now = Timestamp::now();
+        let idle = state.due(now).is_empty() && !state.candidates_due(now);
         store.current()?;
         if idle {
             return Ok(0);
@@ -242,10 +245,12 @@ pub(super) fn expire_store(
     let next = mutations::increment(state.revision)?;
     let now = Timestamp::now();
     let due = state.due(now);
+    let lapsed = state.candidates_due(now);
     let removed = state.expire(now)?;
-    if removed.is_empty() {
+    if removed.is_empty() && !lapsed {
         return Ok(0);
     }
+    state.expire_candidates(now);
     let request = digest(&("uia-space-maintenance/v1", &namespace, &due, next))?;
     state.revision = next.get();
     state.previous = store.head();

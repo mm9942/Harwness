@@ -25,6 +25,7 @@ use super::{
         storage::{open_private_child, same_identity},
         valid_fact_body,
     },
+    MemoryOwner,
     model::{
         Author, InstanceGrant, InstancePurpose, InstanceRight, ProcessorPin, Record, Space,
         ValueRecord,
@@ -172,8 +173,7 @@ pub(super) fn context<'a>(own: &Context<'a>, root: &'a File) -> Context<'a> {
     Context {
         home: own.home,
         instance: root,
-        catalog: own.catalog,
-        member: own.member,
+        owner: own.owner,
         identity: own.identity.clone(),
         send: own.send,
         device_grant: own.device_grant,
@@ -204,6 +204,7 @@ fn assistant(
     context: &Context<'_>,
     id: &AssistantInstanceId,
 ) -> Result<PersonalUiaRecord, HostError> {
+    let context = &context.installed()?;
     let index = load_profile(context.instance)?;
     let (key, _) = index
         .select(&context.catalog.instance.scope, Some(id))
@@ -220,6 +221,7 @@ fn assistant(
 /// The acting assistant as the catalog holds it now. A pause, retirement or
 /// configuration change stops a turn that was already prepared.
 pub(super) fn require_acting(context: &Context<'_>) -> Result<(), HostError> {
+    let context = &context.installed()?;
     let live = assistant(context, &context.catalog.instance.instance_id)?;
     if !live.is_active()
         || !hosted_here(context.home, &live)
@@ -308,6 +310,7 @@ pub(super) struct Roster<'a> {
 
 impl<'a> Roster<'a> {
     pub(super) fn load(context: &Context<'a>) -> Result<Self, HostError> {
+        let context = &context.installed()?;
         let index = load_profile(context.instance)?;
         let keys: Vec<_> = index
             .entries()
@@ -460,6 +463,7 @@ impl State {
         right: InstanceRight,
         purpose: InstancePurpose,
     ) -> Result<&InstanceGrant, HostError> {
+        let context = &context.installed()?;
         self.shared(space)?;
         let access = Access {
             space: space.to_owned(),
@@ -486,6 +490,7 @@ impl State {
         processor: &str,
         selected: &[RecordSelector],
     ) -> Result<(ContentDigest, Timestamp), HostError> {
+        let context = &context.installed()?;
         let (_, until) = context.device_grant.ok_or_else(unavailable)?;
         let route = context
             .catalog
@@ -582,6 +587,7 @@ impl State {
         recipient: &Recipient,
         next: NonZeroU64,
     ) -> Result<(), HostError> {
+        let context = &context.installed()?;
         self.shared(&access.space)?;
         let key = access.key()?;
         let instance = &recipient.record.instance;
@@ -646,6 +652,7 @@ impl State {
         entry: &Entry<'_>,
         commit: bool,
     ) -> Result<(NonZeroU64, Timestamp), HostError> {
+        let context = &context.installed()?;
         let selector = entry.selector;
         let deadline = self
             .acting_right(
@@ -894,6 +901,7 @@ impl State {
         commit: bool,
         recipient: Option<&Recipient>,
     ) -> Result<Outcome, HostError> {
+        let context = &context.installed()?;
         let done = |details| Outcome {
             record_revision: None,
             deadline: Timestamp::MAX,
@@ -1079,8 +1087,10 @@ fn author_context<'a>(author: &SharedAuthor<'a>, root: &'a File) -> Context<'a> 
     Context {
         home: author.home,
         instance: root,
-        catalog: author.catalog,
-        member: author.member,
+        owner: MemoryOwner::Installed {
+            catalog: author.catalog,
+            member: author.member,
+        },
         identity: Identity::from_member(author.member),
         send: None,
         device_grant: None,
@@ -1096,6 +1106,7 @@ fn lesson_request(
     namespace: &Namespace,
     change: &SharedChange,
 ) -> Result<(String, ContentDigest), HostError> {
+    let context = &context.installed()?;
     let key = digest(&("uia-shared-lesson/v1", namespace, change.id))?.to_string();
     let request = digest(&(
         "uia-shared-lesson-request/v1",

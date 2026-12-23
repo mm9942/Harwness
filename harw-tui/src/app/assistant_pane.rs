@@ -102,7 +102,8 @@ impl AssistantPane {
         let (driver_views, from_driver) = mpsc::channel(1);
         let (to_pane, replies) = mpsc::channel(1);
         connector.open(driver_commands, driver_views)?;
-        let pane = PersonalPane::open(commands, replies, connector.reader())?;
+        let pane = PersonalPane::open(commands, replies, connector.reader())?
+            .with_local(connector.local());
         let bridge = runtime
             .spawn(forward(from_driver, to_pane, self.waker.clone()))
             .abort_handle();
@@ -312,6 +313,7 @@ fn mode_label(mode: PaneMode) -> &'static str {
         PaneMode::ReadOnly => tr("commands.assistant.mode_read_only", "Read only"),
         PaneMode::View => tr("commands.assistant.mode_view", "Details"),
         PaneMode::Closed => tr("commands.assistant.mode_closed", "Not connected"),
+        PaneMode::Local => tr("uia_local.title", "Local conversations"),
     }
 }
 

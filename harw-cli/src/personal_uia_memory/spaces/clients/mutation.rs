@@ -1,19 +1,20 @@
 //! Device mutations reuse the local CAS, grant retirement, provenance cleanup,
 //! tombstones and receipts. Nothing here can grant access to a private
 //! record. Only `grants` does that, after its own switch and exact proposal.
-//! Rights between assistants are reviewed in `assistants`.
+//! Rights between assistants are reviewed in `assistants`, texts that wait for
+//! the owner in `candidates`.
 
 use super::*;
 
-struct Change<'a> {
-    operation: Action,
-    body: Option<&'a str>,
-    expected: u64,
-    current: Option<u64>,
+pub(super) struct Change<'a> {
+    pub(super) operation: Action,
+    pub(super) body: Option<&'a str>,
+    pub(super) expected: u64,
+    pub(super) current: Option<u64>,
 }
 
 impl Enrollment {
-    fn prepare<'a>(
+    pub(super) fn prepare<'a>(
         &self,
         context: &Context<'_>,
         state: &State,
@@ -194,6 +195,28 @@ impl Enrollment {
         }
     }
 
+    /// Apply one prepared change with what belongs to it: a new text keeps the
+    /// terms of its fact, and rights that ended are noted. The caller has made
+    /// room and adds the receipt.
+    pub(super) fn carry_out(
+        &self,
+        context: &Context<'_>,
+        state: &mut State,
+        change: &Change<'_>,
+        next: NonZeroU64,
+        deadline: &mut Timestamp,
+    ) -> Result<mutations::Outcome, HostError> {
+        let ending = self.ending_rights(context, state, &change.operation, change.expected)?;
+        let outcome = state.apply(context, &change.operation, change.body, next, true, None)?;
+        *deadline = (*deadline).min(outcome.deadline);
+        if self.grant
+            && let Some(enrollment) = state.clients.get_mut(&context.identity.slot()?)
+        {
+            enrollment.note_ended(&change.operation, ending, outcome.record_revision)?;
+        }
+        Ok(outcome)
+    }
+
     /// The caller validates the reply and commits under the same ordered
     /// authority. A lost acknowledgement can only produce a metadata receipt.
     pub(super) fn stage(
@@ -209,6 +232,9 @@ impl Enrollment {
             || request.sharing_revision != Some(self.revision)
         {
             return Err(HostError::Revoked);
+        }
+        if let Request::Candidates { action } = &request.action {
+            return self.stage_candidate(context, state, request, action, previous, deadline);
         }
         let fingerprint = digest(&(
             "uia-memory-client-request/v1",
@@ -250,14 +276,7 @@ impl Enrollment {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or_else(unavailable)?;
-        let ending = self.ending_rights(context, state, &change.operation, change.expected)?;
-        let outcome = state.apply(context, &change.operation, change.body, next, true, None)?;
-        *deadline = (*deadline).min(outcome.deadline);
-        if self.grant
-            && let Some(enrollment) = state.clients.get_mut(&context.identity.slot()?)
-        {
-            enrollment.note_ended(&change.operation, ending, outcome.record_revision)?;
-        }
+        let outcome = self.carry_out(context, state, &change, next, deadline)?;
         let revision = match change.operation {
             Action::Select { .. } => state.profile(&context.identity)?.revision,
             Action::Revoke(_) => next,

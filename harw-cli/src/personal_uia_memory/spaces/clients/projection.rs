@@ -25,6 +25,7 @@ pub(super) fn catalog_at(remote: &Path) -> Result<PersonalUiaCatalog, HostError>
 /// The owner's policy for this record. The caller of a visit already holds
 /// the catalog lock, so this takes none. Every failure is unknown.
 fn owner_policy(context: &Context<'_>) -> Option<EffectivePolicy> {
+    let context = &context.installed().ok()?;
     let catalog = catalog_at(&remote_state_dir(context.home).ok()?).ok()?;
     // Another active profile has a catalog of its own, where an absent policy
     // says nothing about this assistant.
@@ -153,6 +154,7 @@ impl Enrollment {
         context: &Context<'_>,
         deadline: &mut Timestamp,
     ) -> Result<ResultView, HostError> {
+        let own = context.installed()?;
         let conversation = profile::Conversation::Canonical;
         let selection = state.profiles.get(&context.identity.slot()?);
         let effective = state.effective(context, conversation)?;
@@ -203,8 +205,8 @@ impl Enrollment {
             read: names(&effective.read),
             write: effective.write.filter(|space| shown(space.as_str())),
             sources,
-            runtime_node: context.catalog.coordinator_node.as_str().to_owned(),
-            processor: context.catalog.model_route.as_ref().and_then(|route| {
+            runtime_node: own.catalog.coordinator_node.as_str().to_owned(),
+            processor: own.catalog.model_route.as_ref().and_then(|route| {
                 // The host does not know where this endpoint runs its model.
                 AssistantMemoryProcessor::shown(route.provider.as_str(), route.model.as_str(), None)
             }),
@@ -377,6 +379,9 @@ impl Enrollment {
                 action: ProfileRequest::Inspect,
             } => self.profile_view(state, context, deadline),
             Request::Settings { action } => self.view_settings(state, context, action, deadline),
+            Request::Candidates { action } => {
+                self.view_candidates(state, context, action, deadline)
+            }
             Request::Search { query, offset } => {
                 self.search(state, context, query, *offset, deadline)
             }

@@ -603,6 +603,12 @@ By default a space keeps every record until you delete it, and proposals wait fo
 
 The settings travel with a backup. Learning without asking falls back to waiting for your decision after a restore. A record that was removed by its age stays removed.
 
+### Let the assistant remember something
+
+Start a message with `/remember` and one fact, or choose the action on a message. By default it becomes a suggestion that waits seven days for you. In a space where learning runs without asking, a short `/remember` line of your own is saved at once and you can undo it. Quoted text, text of the assistant, instructions and sensitive content always wait. With learning off, nothing is saved.
+
+A saved fact gives nobody a new right: a model or another assistant reads it only after your approval. You can mark a fact as sensitive, then it is used only when you name it, and give it an end date, after which it is removed.
+
 ## Renew the key
 
 These commands work on one store at a time. Without an option that is the hosted store of this assistant. Use `local_memory` for the local store, `--memory-mode private` for the private one, and `--shared-store` for the memory that your assistants share.

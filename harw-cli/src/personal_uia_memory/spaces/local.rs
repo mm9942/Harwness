@@ -1,6 +1,13 @@
-//! Device-local owner operations. Only the installed identity, membership,
-//! peer pin and catalog are consulted. No AuthHub, cloud or model client is
-//! constructed. Local data and keys live outside transferable profile roots.
+//! Device-local owner operations. With an installed assistant only its
+//! identity, membership, peer pin and catalog are consulted, and no AuthHub,
+//! cloud or model client is constructed. A device without any installed one
+//! proves itself in `device`, which asks its own AuthHub and no other host.
+//! Local data and keys live outside transferable profile roots.
+
+mod device;
+pub(crate) mod service;
+
+pub(super) use device::DeviceOwner;
 
 use std::os::unix::fs::MetadataExt as _;
 
@@ -69,7 +76,6 @@ pub(super) fn with_live<T>(
     if mode == Mode::Hosted || action.discloses() {
         return Err(unavailable().to_string());
     }
-    let mut run = Some(run);
     let instance = requested
         .map(AssistantInstanceId::parse)
         .transpose()
@@ -80,6 +86,24 @@ pub(super) fn with_live<T>(
         .join(STATE_DIR_NAME)
         .join("remote");
     let remote = open_private(&path).map_err(|_| STORAGE_ERROR)?;
+    // Only an index that lists nothing leads to the memory of this device. An
+    // unreadable one, or a listed assistant that is paused, revoked or
+    // damaged, never does.
+    if load_profile(&remote)
+        .map_err(|err| err.to_string())?
+        .entries()
+        .next()
+        .is_none()
+    {
+        let place = device::Place {
+            home,
+            profile: &profile,
+            path: &path,
+            remote: &remote,
+        };
+        return device::with_live(&place, device, requested, mode, action, run);
+    }
+    let mut run = Some(run);
     let registry = Registry::open(path.clone())?;
     let member = registry.owner_provisioning_membership(device)?;
     let _policy = lock_current_remote(&path, &remote)?;
@@ -117,8 +141,10 @@ pub(super) fn with_live<T>(
                 let context = Context {
                     home,
                     instance: &home_directory,
-                    catalog: &record,
-                    member: &member,
+                    owner: MemoryOwner::Installed {
+                        catalog: &record,
+                        member: &member,
+                    },
                     identity: Identity::from_member(&member),
                     send: None,
                     device_grant: None,

@@ -240,13 +240,14 @@ impl State {
                 });
                 if commit {
                     let sealed = self.seal_body(context, &selected, revision, body)?;
+                    let old = self.value_digest(&selected);
                     self.clear_record_grants(&selected);
                     let space = self
                         .spaces
                         .get_mut(&selected.space)
                         .ok_or_else(unavailable)?;
                     space.records.insert(
-                        selected.fact,
+                        selected.fact.clone(),
                         Record {
                             revision,
                             updated: context.now,
@@ -258,6 +259,10 @@ impl State {
                             author: None,
                         },
                     );
+                    // A corrected text keeps what the owner said about the fact.
+                    if let Some(old) = old {
+                        self.carry_terms(&selected, old)?;
+                    }
                 }
                 Ok(Outcome {
                     record_revision: Some(revision),
@@ -425,9 +430,10 @@ impl State {
         }
         let send = context.send.ok_or_else(unavailable)?;
         let processor = context.processor.ok_or_else(unavailable)?;
+        let own = context.installed()?;
         let approved = MemoryRecord::grant(
-            context.catalog,
-            context.member,
+            own.catalog,
+            own.member,
             send,
             GrantDetails {
                 fact_name: selector.fact,
@@ -438,8 +444,8 @@ impl State {
             revision,
         )?;
         if !approved.permits(
-            context.catalog,
-            context.member,
+            own.catalog,
+            own.member,
             send.revision,
             send.expires_at,
             processor,
@@ -671,8 +677,7 @@ impl Target {
         let context = Context {
             home,
             instance: directory,
-            catalog,
-            member,
+            owner: MemoryOwner::Installed { catalog, member },
             identity: Identity::from_member(member),
             send: None,
             device_grant: None,
@@ -712,8 +717,7 @@ impl Target {
         let context = Context {
             home,
             instance: directory,
-            catalog,
-            member,
+            owner: MemoryOwner::Installed { catalog, member },
             identity: Identity::from_member(member),
             send: None,
             device_grant: Some(grant),

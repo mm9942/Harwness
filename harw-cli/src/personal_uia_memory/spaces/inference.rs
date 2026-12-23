@@ -44,6 +44,7 @@ fn rules(persona: bool) -> String {
 // Only the installed, catalog-pinned definition can cross into this
 // conversation. Never open hosted edits, learned preferences or history.
 fn definition(context: &Context<'_>) -> Result<PersonalPersonaProjection, HostError> {
+    let context = &context.installed()?;
     let profile = harw_home::active_profile_name(context.home);
     let (projection, _) = installed_profile_base(context.home, &profile, context.catalog)?;
     Ok(projection)
@@ -971,7 +972,14 @@ impl Request<'_> {
                     .map(|source| state.remote.describe(source).ok_or_else(unavailable))
                     .collect::<Result<_, _>>()?,
                 persona_digest: payload.persona,
-                persona_definition: query.persona.then(|| context.catalog.definition.clone()),
+                persona_definition: query
+                    .persona
+                    .then(|| {
+                        context
+                            .installed()
+                            .map(|own| own.catalog.definition.clone())
+                    })
+                    .transpose()?,
                 previous: query.previous.clone(),
                 processor: destination.clone(),
                 provider_retention_possible: query.allow_api,
@@ -1208,7 +1216,7 @@ communication_style = "Calm and clear"
     )?;
     let config = harw_config::discover_config(&[initial.home.to_owned(), profile])?;
     let installed = harw_registry_defaults::ConfigAgents::from_config(&config)?;
-    let mut record = initial.catalog.clone();
+    let mut record = initial.record().clone();
     record.definition.id = id.into();
     record.definition.digest = installed
         .executable_agents
@@ -1218,7 +1226,10 @@ communication_style = "Calm and clear"
         .to_string()
         .parse()?;
     let context = Context {
-        catalog: &record,
+        owner: MemoryOwner::Installed {
+            catalog: &record,
+            member: initial.holder(),
+        },
         ..initial
     };
     let state = fixture.state()?;

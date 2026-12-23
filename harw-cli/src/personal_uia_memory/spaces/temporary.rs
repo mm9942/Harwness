@@ -43,13 +43,13 @@ und wird nicht erneut gesendet. Sie gehört nicht zum weiteren Gespräch.";
 pub(super) struct Temporary {
     /// Installierter Provider oder local-gguf für Inferenz im Prozess.
     #[arg(long = "provider-id")]
-    provider: String,
+    pub(super) provider: String,
     /// Installierte Modell-ID, für local-gguf der Name ohne Dateiendung.
     #[arg(long = "model-id")]
-    model: String,
+    pub(super) model: String,
     /// Nur im Modus local. Erlaubt die Übermittlung an genau diesen API-Anbieter.
     #[arg(long)]
-    allow_api: bool,
+    pub(super) allow_api: bool,
 }
 
 /// One complete answer. No `Debug`: private text.

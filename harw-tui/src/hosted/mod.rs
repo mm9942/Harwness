@@ -7,6 +7,7 @@ use std::sync::Arc;
 use harw_protocol::{PortError, PortFuture, SessionPort};
 
 mod driver;
+pub mod local;
 pub mod personal;
 mod replay;
 

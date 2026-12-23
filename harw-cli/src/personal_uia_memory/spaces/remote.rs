@@ -168,6 +168,7 @@ impl Offer {
 
     #[cfg(feature = "onion-internal-probe")]
     fn for_reader(&self, context: &Context<'_>, namespace: &Namespace) -> Result<bool, HostError> {
+        let context = &context.installed()?;
         Ok(self.owner == owner(context, namespace)?
             && self.device == context.member.device
             && self.reader_instance == context.catalog.instance.instance_id)
@@ -442,6 +443,7 @@ fn parse<T: serde::de::DeserializeOwned>(input: Option<&str>) -> Result<T, HostE
 
 #[cfg(feature = "onion-internal-probe")]
 fn owner(context: &Context<'_>, namespace: &Namespace) -> Result<ContentDigest, HostError> {
+    let context = &context.installed()?;
     digest(&(
         "uia-memory-owner/v1",
         namespace,

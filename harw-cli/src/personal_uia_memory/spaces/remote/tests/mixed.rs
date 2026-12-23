@@ -66,7 +66,7 @@ impl Rig {
         let context = self.reader.context(false);
         let request = Request {
             home: context.home,
-            device: &context.member.device,
+            device: context.identity.device(),
             requested: None,
             mode: Mode::Local,
             id,

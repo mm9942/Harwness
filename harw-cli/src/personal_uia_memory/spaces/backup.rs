@@ -354,6 +354,8 @@ fn without_rights(state: &State) -> bool {
         && state.clients.is_empty()
         && state.instance_grants.is_empty()
         && state.receipts.is_empty()
+        && state.candidates.is_empty()
+        && state.saved.is_empty()
         && state.remote.slots() == 0
         && state.previous.is_none()
         && state.follows.is_none()
@@ -492,6 +494,7 @@ pub(super) fn detached(
     confirmation_scope: ContentDigest,
     recheck: impl FnOnce() -> Result<(), HostError>,
 ) -> Result<Value, HostError> {
+    let context = &context.installed()?;
     let Action::Backup(command) = &args.action else {
         return Err(unavailable());
     };
@@ -545,6 +548,7 @@ pub(super) fn create(
     confirmation_scope: ContentDigest,
     recheck: impl FnOnce() -> Result<(), HostError>,
 ) -> Result<Value, HostError> {
+    let context = &context.installed()?;
     let Action::Backup(Command::Create {
         file,
         key_file,

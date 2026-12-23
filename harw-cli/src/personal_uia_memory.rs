@@ -48,6 +48,8 @@ pub(crate) use persona::{
 pub(crate) use spaces::MemorySource;
 pub(crate) use spaces::ending;
 pub(crate) use spaces::install_memory;
+pub(crate) use spaces::local_conversations;
+pub(crate) use spaces::{Finding, Kept, RememberDirective, keep_finding};
 #[cfg(test)]
 pub(crate) use spaces::{LessonCopy, LessonDestination};
 pub(crate) use spaces::{OutreachFact, SpaceSelection, outreach_fact_stands, with_outreach_fact};

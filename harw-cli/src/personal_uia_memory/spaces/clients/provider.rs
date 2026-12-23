@@ -86,8 +86,10 @@ impl AssistantMemoryProvider for Fleet {
         let context = Context {
             home: &source.home,
             instance: &source.directory,
-            catalog: record,
-            member,
+            owner: MemoryOwner::Installed {
+                catalog: record,
+                member,
+            },
             identity: Identity::from_member(member),
             send: None,
             device_grant: Some((admission.grant_revision(), admission.expires_at())),
@@ -170,6 +172,7 @@ pub(super) fn review(
     request: &AssistantMemoryRequest,
     recheck: impl Fn() -> Result<(), HostError>,
 ) -> Result<(AssistantMemoryReply, Snapshot), HostError> {
+    let context = &context.installed()?;
     request.validate().map_err(|_| unavailable())?;
     let record = context.catalog;
     if !record.is_active()
@@ -194,16 +197,12 @@ pub(super) fn review(
         .get(&context.identity.slot()?)
         .cloned()
         .ok_or(HostError::Revoked)?;
-    if enrollment.identity != context.identity
-        || enrollment.binding != binding
-        || enrollment.grant_revision != request.grant_revision
-        || enrollment.grant_expiry != until
-        || enrollment.epoch != request.instance.coordinator.epoch
+    // The epoch of the request is the one of the context, checked above.
+    if !enrollment.stands(context, binding, request.grant_revision, until)
         || request
             .sharing_revision
             .is_some_and(|revision| revision != enrollment.revision)
         || !enrollment.access.admits(&request.action)
-        || context.now >= enrollment.expires_at
     {
         return Err(HostError::Revoked);
     }
@@ -233,6 +232,7 @@ pub(super) fn review(
     // The snapshot below describes exactly what is committed.
     if commit {
         state.expire(context.now)?;
+        state.expire_candidates(context.now);
     }
     let reply = enrollment.reply(context, request, deadline, partial, result);
     reply.validate_for(request).map_err(|_| unavailable())?;
@@ -284,8 +284,10 @@ impl AssistantNotebookWitness for Witness {
         let context = Context {
             home: &self.source.home,
             instance: &self.source.directory,
-            catalog: &self.record,
-            member: &self.member,
+            owner: MemoryOwner::Installed {
+                catalog: &self.record,
+                member: &self.member,
+            },
             identity: Identity::from_member(&self.member),
             send: None,
             device_grant: self.device_grant,
@@ -337,8 +339,9 @@ pub(super) fn release(
         .map(|_| shared::root(&remote.map_err(|_| HostError::Revoked)?))
         .transpose()
         .map_err(|_| PortError::Revoked)?;
+    let own = context.installed().map_err(|_| PortError::Revoked)?;
     let shared_namespace =
-        Namespace::shared(context.catalog, context.member).map_err(|_| PortError::Revoked)?;
+        Namespace::shared(own.catalog, own.member).map_err(|_| PortError::Revoked)?;
     let assistants = root
         .as_ref()
         .map(|root| {

@@ -244,7 +244,7 @@ fn prepared_project_frame_requires_current_trust_placement_and_file_identity() -
         let req = request(&f, revision, project_get())?;
         let (reply, snapshot) = provider::review(
             &c,
-            digest(c.catalog)?,
+            digest(c.record())?,
             c.send.ok_or("grant")?.expires_at,
             &req,
             || Ok(()),

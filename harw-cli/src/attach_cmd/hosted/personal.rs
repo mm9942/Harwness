@@ -7,6 +7,7 @@ mod assigned;
 mod history;
 mod inbox;
 mod info;
+pub(crate) mod local;
 mod notebook;
 mod owner;
 mod setup;
@@ -38,10 +39,11 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use super::{PinnedSource, discovery, in_process::personal as local};
+use super::{PinnedSource, discovery, in_process::personal as own};
 use crate::{cli::GlobalArgs, output::Printer, personal_uia_local_access as local_access};
 use info::LifecycleScope;
 use store::Store;
+pub(crate) use store::{VerifiedDefinition, VerifiedSelection, verified_selections};
 
 /// Separates the protected state of this client from every other surface.
 const DOMAIN: &str = "harw.cli.personal-chat.v1";
@@ -308,7 +310,7 @@ fn run_local(
 ) -> Result<(), String> {
     let language = crate::onboarding::setup_language(home)?;
     let say = |text: local_access::Text| text.show(language).to_owned();
-    let permit = local::Permit::read(home, profile, language)?.ok_or_else(|| {
+    let permit = own::Permit::read(home, profile, language)?.ok_or_else(|| {
         say(if asked {
             local_access::text::OFF
         } else {
@@ -319,27 +321,27 @@ fn run_local(
         return Err(say(local_access::text::INSTANCE));
     }
     let operation = match operation {
-        None => local::Operation::Interactive(artifact::selected),
-        Some(Operation::Status) => local::Operation::Status,
+        None => own::Operation::Interactive(artifact::selected),
+        Some(Operation::Status) => own::Operation::Status,
         Some(Operation::History {
             before,
             item: None,
             part: None,
             follow,
-        }) => local::Operation::History { before, follow },
+        }) => own::Operation::History { before, follow },
         Some(Operation::Send {
             review,
             export: None,
             attach,
-        }) if attach.is_empty() => local::Operation::Send {
+        }) if attach.is_empty() => own::Operation::Send {
             review,
             text: read_message()?,
         },
-        Some(Operation::Receipt) => local::Operation::Receipt,
-        Some(Operation::Acknowledge { review }) => local::Operation::Acknowledge { review },
+        Some(Operation::Receipt) => own::Operation::Receipt,
+        Some(Operation::Acknowledge { review }) => own::Operation::Acknowledge { review },
         Some(_) => return Err(say(local_access::text::ONLY)),
     };
-    local::run(printer, permit, operation)
+    own::run(printer, permit, operation)
 }
 
 /// Reply of the driver to exactly one [`Command`].
@@ -407,6 +409,10 @@ impl AssistantConnector for AssistantSources {
 
     fn reader(&self) -> Option<DocumentReader> {
         Some(artifact::selected)
+    }
+
+    fn local(&self) -> Option<Arc<dyn harw_tui::hosted::local::LocalConnector>> {
+        Some(local::Stores::beside(self.home.clone(), None))
     }
 }
 
@@ -595,6 +601,7 @@ struct ThreadPage {
 }
 
 struct Chat {
+    home: PathBuf,
     language: harw_config::UiLanguage,
     source: Arc<PinnedSource>,
     client: AssistantPresentationClient,
@@ -681,6 +688,7 @@ impl Chat {
         let store = Store::open(&source.enrollment.profile_dir, binding)?;
         let client = discovery::client(&source).await?;
         Ok(Self {
+            home: home.to_owned(),
             language: crate::onboarding::setup_language(home)?,
             source,
             client,
@@ -1211,12 +1219,14 @@ impl Chat {
         let (sender, mut commands) = tokio::sync::mpsc::channel(1);
         let (views, replies) = tokio::sync::mpsc::channel(1);
         let language = self.language;
+        let local = local::Stores::beside(self.home.clone(), None);
         let mut terminal = tokio::task::spawn_blocking(move || {
-            harw_tui::hosted::personal::run_with_documents(
+            harw_tui::hosted::personal::run_with_local(
                 language,
                 sender,
                 replies,
                 artifact::selected,
+                local,
             )
         });
         let drive = async {

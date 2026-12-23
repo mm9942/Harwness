@@ -17,16 +17,21 @@
 //! `Settings` needs the same extension and the selection right. It changes how
 //! a private space learns, how long it keeps records and when it asks for a
 //! review, but only after the host previewed what would be removed.
+//!
+//! `Candidates` needs the same extension and the right to save. It keeps texts
+//! that wait for the owner. A candidate grants nothing, reaches no model and
+//! becomes a fact only through the owner's own confirmation.
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 
-use harw_types::{ContentDigest, DeviceId};
+use harw_types::{ContentDigest, DeviceId, ItemId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AssistantInstanceId, AssistantInstanceRef, DefinitionRef, MAX_PROFILE_ASSISTANTS,
-    UiaProtocolError, notebook2::digest_set,
+    AssistantHistoryRole, AssistantInstanceId, AssistantInstanceRef, AssistantSensitivity,
+    DefinitionRef, MAX_PROFILE_ASSISTANTS, UiaProtocolError, notebook2::digest_set,
+    submit_wire::valid_item,
 };
 
 pub const ASSISTANT_MEMORY_PAGE: usize = 16;
@@ -48,6 +53,13 @@ const MAX_GRANT_DEVICES: usize = 32;
 const MAX_GRANT_PROPOSALS: usize = 8;
 /// Records named for review in one space. The count covers the others.
 pub const ASSISTANT_MEMORY_REVIEW_NAMES: usize = 16;
+/// Texts of one store that wait for the owner.
+pub const ASSISTANT_MEMORY_CANDIDATES: usize = 64;
+/// Every row carries its whole text. Six of them stay below the limit of one
+/// message also if every byte needs an escape.
+pub const ASSISTANT_MEMORY_CANDIDATE_PAGE: usize = 6;
+/// Newest saved facts of this device that a page reports.
+pub const ASSISTANT_MEMORY_CANDIDATE_RECEIPTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +110,8 @@ impl AssistantMemoryAccess {
             // Removing records earlier also needs `forget`. Only the host
             // knows the current limit and checks that.
             Settings { .. } => self.select,
+            // A list shows waiting texts, so it needs the same right.
+            Candidates { .. } => self.save,
         }
     }
 }
@@ -153,6 +167,10 @@ pub enum AssistantMemoryAction {
     Settings {
         action: AssistantMemorySettingsAction,
     },
+    /// Texts that wait for the owner. Needs the same negotiated feature.
+    Candidates {
+        action: AssistantMemoryCandidateAction,
+    },
 }
 
 impl AssistantMemoryAction {
@@ -166,6 +184,7 @@ impl AssistantMemoryAction {
             Self::Profile { action } => action.writes(),
             Self::Rights { action } => action.writes(),
             Self::Settings { action } => action.writes(),
+            Self::Candidates { action } => action.writes(),
             Self::Overview | Self::Search { .. } | Self::Get { .. } => false,
         }
     }
@@ -179,6 +198,7 @@ impl AssistantMemoryAction {
                 | Self::Profile { .. }
                 | Self::Rights { .. }
                 | Self::Settings { .. }
+                | Self::Candidates { .. }
         )
     }
 
@@ -525,6 +545,142 @@ impl AssistantMemorySettingsAction {
     }
 }
 
+/// Editable text of one possible fact.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryCandidateDraft {
+    pub fact: String,
+    pub text: String,
+    #[serde(default)]
+    pub sensitivity: AssistantSensitivity,
+    /// The fact ends then. None follows the rules of its space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<Timestamp>,
+}
+
+impl AssistantMemoryCandidateDraft {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        name(&self.fact) && body(&self.text)
+    }
+}
+
+/// Where the text of a request comes from. The message is attribution and
+/// keeps a repeated request from storing twice. It proves nothing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemoryCandidateSource {
+    /// A visible message of the assistant's own conversation.
+    Message {
+        item: ItemId,
+        role: AssistantHistoryRole,
+    },
+    /// A waiting candidate of this device.
+    Candidate { id: ContentDigest },
+}
+
+impl AssistantMemoryCandidateSource {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Message { item, .. } => valid_item(item),
+            Self::Candidate { id } => digest_set(id),
+        }
+    }
+}
+
+/// Every change answers with `Changed` or `Conflict`.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemoryCandidateAction {
+    List {
+        offset: u16,
+    },
+    /// Let a text wait, or edit the one that waits.
+    Keep {
+        source: AssistantMemoryCandidateSource,
+        /// Revision of the candidate, 0 for a new one.
+        expected: u64,
+        draft: AssistantMemoryCandidateDraft,
+    },
+    /// The owner confirmed this exact text for this exact space.
+    Remember {
+        source: AssistantMemoryCandidateSource,
+        /// The target as the list showed it. The host never picks another one.
+        space: String,
+        /// Revision of the device's selection from the same target.
+        selection: u64,
+        /// Revision of the fact, 0 for a new one.
+        expected: u64,
+        draft: AssistantMemoryCandidateDraft,
+    },
+    Dismiss {
+        id: ContentDigest,
+        /// Revision of the candidate.
+        expected: u64,
+    },
+    /// Forget a fact that was saved from here and is unchanged since.
+    Undo {
+        id: ContentDigest,
+        /// Revision of the fact from its receipt.
+        expected: u64,
+    },
+}
+
+impl AssistantMemoryCandidateAction {
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        match self {
+            Self::Keep { .. }
+            | Self::Remember { .. }
+            | Self::Dismiss { .. }
+            | Self::Undo { .. } => true,
+            Self::List { .. } => false,
+        }
+    }
+
+    /// Revision that this change replaces. A list replaces nothing.
+    fn expected(&self) -> Option<u64> {
+        match self {
+            Self::Keep { expected, .. }
+            | Self::Remember { expected, .. }
+            | Self::Dismiss { expected, .. }
+            | Self::Undo { expected, .. } => Some(*expected),
+            Self::List { .. } => None,
+        }
+    }
+
+    fn valid(&self, sharing: Option<NonZeroU64>) -> bool {
+        match self {
+            Self::List { offset } => {
+                usize::from(*offset) < ASSISTANT_MEMORY_CANDIDATES
+                    && (*offset == 0 || sharing.is_some())
+            }
+            Self::Keep {
+                source,
+                expected,
+                draft,
+            } => sharing.is_some() && *expected != u64::MAX && source.valid() && draft.valid(),
+            Self::Remember {
+                source,
+                space,
+                selection,
+                expected,
+                draft,
+            } => {
+                sharing.is_some()
+                    && name(space)
+                    && *selection != 0
+                    && *expected != u64::MAX
+                    && source.valid()
+                    && draft.valid()
+            }
+            Self::Dismiss { id, expected } | Self::Undo { id, expected } => {
+                sharing.is_some() && digest_set(id) && (1..u64::MAX).contains(expected)
+            }
+        }
+    }
+}
+
 /// Neither right implies the other, and neither gives any work right.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -773,6 +929,7 @@ impl AssistantMemoryAction {
             Profile { action } => action.valid(sharing),
             Rights { action } => action.valid(sharing),
             Settings { action } => action.valid(sharing),
+            Candidates { action } => action.valid(sharing),
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -866,6 +1023,170 @@ pub enum AssistantMemoryResult {
     Settings {
         result: Box<AssistantMemorySettingsResult>,
     },
+    /// Answer to a list of candidates. A change answers as above.
+    Candidates {
+        result: Box<AssistantMemoryCandidateResult>,
+    },
+}
+
+/// What a confirmation could do in the target now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMemoryCandidateState {
+    Ready,
+    Offline,
+    /// The write right for the space is missing.
+    NoRight,
+}
+
+/// The one space that this conversation writes to.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryCandidateTarget {
+    pub space: String,
+    /// The space is marked for release of single records to devices.
+    pub shared: bool,
+    /// Revision of the device's selection. A confirmation repeats it.
+    pub selection: u64,
+    /// `Off` admits neither a candidate nor a confirmation.
+    pub learning: AssistantMemoryLearning,
+    pub state: AssistantMemoryCandidateState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemoryCandidateOrigin {
+    Message {
+        item: ItemId,
+        role: AssistantHistoryRole,
+    },
+    /// A finding of the assistant's own look back.
+    LookBack,
+}
+
+/// Why a text waits instead of being saved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMemoryCandidateReason {
+    Review,
+    NoTarget,
+    Offline,
+    NoRight,
+    Quoted,
+    /// Reads like an order to the assistant. It can only be saved after an
+    /// edit.
+    Instruction,
+    Sensitive,
+    LookBack,
+    /// No room or no free name in the target.
+    NoRoom,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryCandidateRow {
+    pub id: ContentDigest,
+    pub origin: AssistantMemoryCandidateOrigin,
+    /// Target at the time it was kept. Only the current target counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    pub draft: AssistantMemoryCandidateDraft,
+    pub revision: u64,
+    pub reason: AssistantMemoryCandidateReason,
+    pub created: Timestamp,
+    /// The host drops it then. An edit does not move this.
+    pub expires_at: Timestamp,
+}
+
+impl AssistantMemoryCandidateRow {
+    fn valid(&self, now: Timestamp) -> bool {
+        self.draft.valid()
+            && digest_set(&self.id)
+            && match &self.origin {
+                AssistantMemoryCandidateOrigin::Message { item, .. } => valid_item(item),
+                AssistantMemoryCandidateOrigin::LookBack => true,
+            }
+            && self.space.as_deref().is_none_or(name)
+            && self.revision != 0
+            && self.created <= now
+            && self.expires_at > now
+    }
+}
+
+/// A fact that this device saved from here. Never carries its text.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryCandidateReceipt {
+    pub id: ContentDigest,
+    /// The message that it was saved from, if it was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<ItemId>,
+    pub space: String,
+    pub fact: String,
+    /// Revision of the fact after the save.
+    pub revision: u64,
+    /// Saved for an explicit `/remember` without another question.
+    pub automatic: bool,
+    pub at: Timestamp,
+    /// Whether `Undo` can still forget it.
+    pub undo: bool,
+}
+
+impl AssistantMemoryCandidateReceipt {
+    fn valid(&self, now: Timestamp) -> bool {
+        digest_set(&self.id)
+            && self.item.as_ref().is_none_or(valid_item)
+            && name(&self.space)
+            && name(&self.fact)
+            && self.revision != 0
+            && self.at <= now
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryCandidateResult {
+    /// None if the conversation has no space to write to, or none that the
+    /// approval of this device shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<AssistantMemoryCandidateTarget>,
+    /// False if the owner excluded this conversation from memory.
+    pub remembers: bool,
+    /// Newest first, only of this device.
+    pub rows: Vec<AssistantMemoryCandidateRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u16>,
+    pub saved: Vec<AssistantMemoryCandidateReceipt>,
+}
+
+impl AssistantMemoryCandidateResult {
+    fn valid(&self, action: &AssistantMemoryCandidateAction, now: Timestamp) -> bool {
+        let AssistantMemoryCandidateAction::List { offset } = action else {
+            return false;
+        };
+        let mut rows = BTreeSet::new();
+        let mut saved = BTreeSet::new();
+        let next = usize::from(*offset).saturating_add(self.rows.len());
+        self.target
+            .as_ref()
+            .is_none_or(|target| name(&target.space) && target.selection != 0)
+            && (self.remembers || self.rows.is_empty())
+            && self.rows.len() <= ASSISTANT_MEMORY_CANDIDATE_PAGE
+            && self
+                .rows
+                .iter()
+                .all(|row| row.valid(now) && rows.insert(row.id))
+            && self.next_offset.is_none_or(|cursor| {
+                self.rows.len() == ASSISTANT_MEMORY_CANDIDATE_PAGE
+                    && usize::from(cursor) == next
+                    && next < ASSISTANT_MEMORY_CANDIDATES
+            })
+            && self.saved.len() <= ASSISTANT_MEMORY_CANDIDATE_RECEIPTS
+            && self
+                .saved
+                .iter()
+                .all(|row| row.valid(now) && saved.insert(row.id))
+    }
 }
 
 /// Settings of one space that this device may use.
@@ -1747,6 +2068,10 @@ impl AssistantMemoryResult {
                 },
                 R::Changed { revision, .. },
             ) => expected.checked_add(1) == Some(*revision),
+            (A::Candidates { action }, R::Candidates { result }) => result.valid(action, now),
+            (A::Candidates { action }, R::Changed { revision, .. }) => {
+                action.expected().and_then(|old| old.checked_add(1)) == Some(*revision)
+            }
             (action, R::Conflict { current_revision }) => {
                 action.writes() && *current_revision != Some(0)
             }
@@ -2853,5 +3178,292 @@ mod tests {
         assert!(!answer(AssistantMemoryResult::Conflict {
             current_revision: Some(0),
         }));
+    }
+
+    type Waiting = AssistantMemoryCandidateAction;
+    type Source = AssistantMemoryCandidateSource;
+
+    fn waiting(action: Waiting) -> AssistantMemoryAction {
+        AssistantMemoryAction::Candidates { action }
+    }
+
+    fn said(role: AssistantHistoryRole) -> Source {
+        Source::Message {
+            item: ItemId::from_str("m1"),
+            role,
+        }
+    }
+
+    fn drafted(text: &str) -> AssistantMemoryCandidateDraft {
+        AssistantMemoryCandidateDraft {
+            fact: "tea".into(),
+            text: text.into(),
+            sensitivity: AssistantSensitivity::Unspecified,
+            valid_until: None,
+        }
+    }
+
+    fn confirmed(expected: u64, selection: u64) -> Waiting {
+        Waiting::Remember {
+            source: said(AssistantHistoryRole::User),
+            space: "ideas".into(),
+            selection,
+            expected,
+            draft: drafted("Green tea"),
+        }
+    }
+
+    fn row(index: usize, text: &str, now: Timestamp) -> TestResultOf<AssistantMemoryCandidateRow> {
+        Ok(AssistantMemoryCandidateRow {
+            id: ContentDigest::of(format!("row {index}").as_bytes()),
+            origin: AssistantMemoryCandidateOrigin::Message {
+                item: ItemId::from_str(&"m".repeat(128)),
+                role: AssistantHistoryRole::Assistant,
+            },
+            space: Some("s".repeat(60)),
+            draft: AssistantMemoryCandidateDraft {
+                fact: "f".repeat(60),
+                text: text.into(),
+                sensitivity: AssistantSensitivity::Unspecified,
+                valid_until: Some(now),
+            },
+            revision: u64::MAX,
+            reason: AssistantMemoryCandidateReason::Instruction,
+            created: now,
+            expires_at: now.checked_add(jiff::SignedDuration::from_hours(1))?,
+        })
+    }
+
+    type TestResultOf<T> = Result<T, Box<dyn std::error::Error>>;
+
+    fn receipt(index: usize, now: Timestamp) -> AssistantMemoryCandidateReceipt {
+        AssistantMemoryCandidateReceipt {
+            id: ContentDigest::of(format!("saved {index}").as_bytes()),
+            item: Some(ItemId::from_str(&"m".repeat(128))),
+            space: "s".repeat(60),
+            fact: "f".repeat(60),
+            revision: u64::MAX,
+            automatic: false,
+            at: now,
+            undo: false,
+        }
+    }
+
+    fn page(rows: Vec<AssistantMemoryCandidateRow>) -> AssistantMemoryCandidateResult {
+        AssistantMemoryCandidateResult {
+            target: Some(AssistantMemoryCandidateTarget {
+                space: "ideas".into(),
+                shared: false,
+                selection: 3,
+                learning: AssistantMemoryLearning::Manual,
+                state: AssistantMemoryCandidateState::Ready,
+            }),
+            remembers: true,
+            rows,
+            next_offset: None,
+            saved: Vec::new(),
+        }
+    }
+
+    fn listed(result: AssistantMemoryCandidateResult, offset: u16, now: Timestamp) -> bool {
+        AssistantMemoryResult::Candidates {
+            result: Box::new(result),
+        }
+        .validate(&waiting(Waiting::List { offset }), now)
+        .is_ok()
+    }
+
+    #[test]
+    fn candidates_round_trip_and_need_the_extension_and_the_right_to_save() -> TestResult {
+        let id = ContentDigest::of(b"candidate");
+        let mut dated = drafted("Green tea");
+        dated.sensitivity = AssistantSensitivity::Sensitive;
+        dated.valid_until = Some(Timestamp::UNIX_EPOCH);
+        for (action, writes, expected) in [
+            (
+                Waiting::List { offset: 0 },
+                false,
+                r#"{"kind":"candidates","action":{"kind":"list","offset":0}}"#.to_owned(),
+            ),
+            (
+                Waiting::Keep {
+                    source: said(AssistantHistoryRole::Assistant),
+                    expected: 0,
+                    draft: dated,
+                },
+                true,
+                concat!(
+                    r#"{"kind":"candidates","action":{"kind":"keep","source":"#,
+                    r#"{"kind":"message","item":"m1","role":"assistant"},"expected":0,"#,
+                    r#""draft":{"fact":"tea","text":"Green tea","sensitivity":"sensitive","#,
+                    r#""valid_until":"1970-01-01T00:00:00Z"}}}"#
+                )
+                .to_owned(),
+            ),
+            (
+                confirmed(0, 3),
+                true,
+                concat!(
+                    r#"{"kind":"candidates","action":{"kind":"remember","source":"#,
+                    r#"{"kind":"message","item":"m1","role":"user"},"space":"ideas","#,
+                    r#""selection":3,"expected":0,"draft":{"fact":"tea","#,
+                    r#""text":"Green tea","sensitivity":"unspecified"}}}"#
+                )
+                .to_owned(),
+            ),
+            (
+                Waiting::Dismiss { id, expected: 1 },
+                true,
+                format!(
+                    r#"{{"kind":"candidates","action":{{"kind":"dismiss","id":{},"expected":1}}}}"#,
+                    serde_json::to_string(&id)?
+                ),
+            ),
+            (
+                Waiting::Undo { id, expected: 2 },
+                true,
+                format!(
+                    r#"{{"kind":"candidates","action":{{"kind":"undo","id":{},"expected":2}}}}"#,
+                    serde_json::to_string(&id)?
+                ),
+            ),
+        ] {
+            let action = waiting(action);
+            assert_eq!(serde_json::to_string(&action)?, expected);
+            let read: AssistantMemoryAction = serde_json::from_str(&expected)?;
+            assert!(read == action);
+            assert!(action.requires_spaces_v2() && !action.manages_shared());
+            assert_eq!(action.writes(), writes);
+            assert_eq!(action.validate(None).is_ok(), !writes);
+            assert!(action.validate(NonZeroU64::new(1)).is_ok());
+            let save = AssistantMemoryAccess {
+                save: true,
+                ..AssistantMemoryAccess::default()
+            };
+            let others = AssistantMemoryAccess {
+                view: true,
+                save: false,
+                forget: true,
+                select: true,
+                revoke: true,
+            };
+            assert!(save.admits(&action) && !others.admits(&action));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_candidate_names_exact_revisions_and_a_plain_bounded_text() -> TestResult {
+        let sharing = NonZeroU64::new(1);
+        let admitted = |action: Waiting| waiting(action).validate(sharing).is_ok();
+        assert!(!admitted(Waiting::List { offset: 64 }));
+        assert!(waiting(Waiting::List { offset: 6 }).validate(None).is_err());
+        assert!(!admitted(confirmed(u64::MAX, 3)) && !admitted(confirmed(0, 0)));
+        let id = ContentDigest::of(b"candidate");
+        for expected in [0, u64::MAX] {
+            assert!(!admitted(Waiting::Dismiss { id, expected }));
+            assert!(!admitted(Waiting::Undo { id, expected }));
+        }
+        let empty = empty_digest();
+        assert!(!admitted(Waiting::Dismiss {
+            id: empty,
+            expected: 1,
+        }));
+        let long = "x".repeat(ASSISTANT_MEMORY_BYTES + 1);
+        for text in ["  ", "label\u{202e}hidden", "erase\u{1b}[2J", long.as_str()] {
+            assert!(!admitted(Waiting::Keep {
+                source: said(AssistantHistoryRole::User),
+                expected: 0,
+                draft: drafted(text),
+            }));
+        }
+        let source = Source::Message {
+            item: ItemId::from_str("no item"),
+            role: AssistantHistoryRole::User,
+        };
+        assert!(!admitted(Waiting::Keep {
+            source,
+            expected: 0,
+            draft: drafted("Green tea"),
+        }));
+        for extra in [
+            r#"{"kind":"list","offset":0,"device":"other"}"#,
+            r#"{"kind":"undo","id":"x","expected":1,"force":true}"#,
+        ] {
+            assert!(serde_json::from_str::<Waiting>(extra).is_err());
+        }
+        let plain: AssistantMemoryCandidateDraft =
+            serde_json::from_str(r#"{"fact":"tea","text":"Green tea"}"#)?;
+        assert!(plain == drafted("Green tea"));
+        let bare: AssistantMemoryCandidateResult =
+            serde_json::from_str(r#"{"remembers":false,"rows":[],"saved":[]}"#)?;
+        assert!(listed(bare, 0, Timestamp::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_candidate_change_answers_with_its_next_revision() {
+        let id = ContentDigest::of(b"candidate");
+        let changed = |revision| AssistantMemoryResult::Changed {
+            revision,
+            replay: false,
+        };
+        let now = Timestamp::now();
+        let action = waiting(Waiting::Dismiss { id, expected: 4 });
+        assert!(changed(5).validate(&action, now).is_ok());
+        assert!(changed(4).validate(&action, now).is_err());
+        assert!(changed(1).validate(&waiting(confirmed(0, 3)), now).is_ok());
+        let list = waiting(Waiting::List { offset: 0 });
+        assert!(changed(1).validate(&list, now).is_err());
+        let conflict = |current_revision| AssistantMemoryResult::Conflict { current_revision };
+        assert!(conflict(None).validate(&action, now).is_ok());
+        assert!(conflict(Some(0)).validate(&action, now).is_err());
+        assert!(conflict(None).validate(&list, now).is_err());
+        let view = AssistantMemoryResult::Candidates {
+            result: Box::new(page(Vec::new())),
+        };
+        assert!(view.validate(&list, now).is_ok());
+        assert!(view.validate(&action, now).is_err());
+    }
+
+    #[test]
+    fn a_candidate_page_is_bounded_unique_dated_and_fits_one_message() -> TestResult {
+        let now = Timestamp::now();
+        let text = "\"\n".repeat(ASSISTANT_MEMORY_BYTES / 2 - 1) + "\"\"";
+        assert_eq!(text.len(), ASSISTANT_MEMORY_BYTES);
+        let mut rows = Vec::new();
+        for index in 0..ASSISTANT_MEMORY_CANDIDATE_PAGE {
+            rows.push(row(index, &text, now)?);
+        }
+        let mut full = page(rows);
+        full.next_offset = Some(12);
+        full.saved = (0..ASSISTANT_MEMORY_CANDIDATE_RECEIPTS)
+            .map(|index| receipt(index, now))
+            .collect();
+        assert!(listed(full.clone(), 6, now));
+        assert!(serde_json::to_vec(&full)?.len() < 60 * 1024);
+        assert!(!listed(full.clone(), 0, now));
+        let edited = |edit: &dyn Fn(&mut AssistantMemoryCandidateResult)| {
+            let mut page = full.clone();
+            edit(&mut page);
+            listed(page, 6, now)
+        };
+        assert!(edited(&|page| page.target = None));
+        assert!(!edited(&|page| page.remembers = false));
+        assert!(!edited(&|page| page.rows[1].id = page.rows[0].id));
+        assert!(!edited(&|page| page.rows.truncate(5)));
+        assert!(!edited(&|page| page.rows.push(page.rows[0].clone())));
+        assert!(!edited(&|page| page.rows[0].revision = 0));
+        assert!(!edited(&|page| page.rows[0].expires_at = now));
+        assert!(!edited(&|page| page.rows[0].draft.text.push('x')));
+        assert!(!edited(&|page| page.saved[1].id = page.saved[0].id));
+        assert!(!edited(&|page| page.saved[0].revision = 0));
+        assert!(!edited(&|page| page.saved.push(receipt(99, now))));
+        assert!(!edited(&|page| {
+            if let Some(target) = &mut page.target {
+                target.selection = 0;
+            }
+        }));
+        Ok(())
     }
 }

@@ -12,11 +12,11 @@ use super::{
 };
 use crate::i18n::{current_language, tr};
 
-fn paragraph(lines: Vec<Line<'_>>) -> Paragraph<'_> {
+pub(in crate::hosted) fn paragraph(lines: Vec<Line<'_>>) -> Paragraph<'_> {
     Paragraph::new(lines).wrap(Wrap { trim: false })
 }
 
-fn offset(value: usize) -> u16 {
+pub(in crate::hosted) fn offset(value: usize) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
 }
 

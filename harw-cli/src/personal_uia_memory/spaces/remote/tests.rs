@@ -39,8 +39,8 @@ fn fixture() -> TestResult<(Fixture, Fixture, Offer, String)> {
             locator_generation: NonZeroU64::MIN,
             locator_digest: ContentDigest::of(b"pinned locator and port"),
         },
-        device: local.member.device.clone(),
-        reader_instance: local.catalog.instance.instance_id.clone(),
+        device: local.holder().device.clone(),
+        reader_instance: local.record().instance.instance_id.clone(),
         owner: owner(&local, &reader.namespace()?)?,
         processor: None,
     };

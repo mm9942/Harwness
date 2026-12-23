@@ -111,7 +111,7 @@ impl Destination {
             return Err(HostError::Revoked);
         }
         let owner = state.namespace.id.to_string();
-        let node = context.catalog.coordinator_node.as_str();
+        let node = context.storage_node();
         let processor = RemoteProcessor {
             route: &self.binding,
             provider: &self.provider,

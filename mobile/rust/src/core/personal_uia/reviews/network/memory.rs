@@ -1243,7 +1243,8 @@ pub(super) fn project(
         Outcome::Shared { .. }
         | Outcome::Profile { .. }
         | Outcome::Rights { .. }
-        | Outcome::Settings { .. } => {
+        | Outcome::Settings { .. }
+        | Outcome::Candidates { .. } => {
             return Err(Status::Unavailable);
         }
     };

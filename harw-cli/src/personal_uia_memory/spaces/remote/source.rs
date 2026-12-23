@@ -31,6 +31,7 @@ impl State {
         expires_at: &str,
         next: NonZeroU64,
     ) -> Result<Outcome, HostError> {
+        let context = &context.installed()?;
         if self.namespace.mode != Mode::Hosted
             || context.source_epoch.is_none()
             || !context.catalog.is_active()
@@ -91,6 +92,7 @@ impl State {
         request: &MemoryRead,
         permitted: impl Fn(&Offer) -> bool,
     ) -> Result<MemoryPage, HostError> {
+        let context = &context.installed()?;
         let issued = self
             .remote
             .issued
@@ -191,8 +193,7 @@ impl MemorySource {
                         let context = Context {
                             home: &self.home,
                             instance: directory,
-                            catalog,
-                            member,
+                            owner: MemoryOwner::Installed { catalog, member },
                             identity: Identity::from_member(member),
                             send: None,
                             device_grant: device

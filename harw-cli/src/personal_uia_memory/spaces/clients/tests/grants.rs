@@ -142,7 +142,10 @@ fn a_device_without_the_switch_lists_and_withdraws_but_grants_nothing() -> TestR
         assert!(send(&f, propose).is_err());
         assert!(send(&f, approve(right, ContentDigest::of(b"guess"))).is_err());
     }
-    assert!(changed(&send(&f, withdraw(WireRight::Write, revision))?, false));
+    assert!(changed(
+        &send(&f, withdraw(WireRight::Write, revision))?,
+        false
+    ));
     let state = f.state()?;
     assert!(
         state
@@ -158,8 +161,14 @@ fn an_approved_right_has_no_end_and_its_proof_works_only_once() -> TestResult {
     let f = permitted()?;
     let before = sharing(&f)?;
     let (_, revision) = held(&rows(&f)?, WireRight::Read).ok_or("read right")?;
-    assert!(changed(&send(&f, withdraw(WireRight::Read, revision))?, false));
-    assert!(changed(&send(&f, withdraw(WireRight::Read, revision))?, true));
+    assert!(changed(
+        &send(&f, withdraw(WireRight::Read, revision))?,
+        false
+    ));
+    assert!(changed(
+        &send(&f, withdraw(WireRight::Read, revision))?,
+        true
+    ));
     assert!(held(&rows(&f)?, WireRight::Read).is_none());
     // A model right needs the read right first.
     let infer = Rights::Propose {
@@ -251,7 +260,10 @@ fn foreign_derived_and_offline_records_are_never_offered() -> TestResult {
     );
     // The owner can still take a right back.
     let (_, revision) = held(&listed, WireRight::Read).ok_or("read right")?;
-    assert!(changed(&send(&f, withdraw(WireRight::Read, revision))?, false));
+    assert!(changed(
+        &send(&f, withdraw(WireRight::Read, revision))?,
+        false
+    ));
     Ok(())
 }
 
@@ -293,8 +305,10 @@ fn an_expired_right_stays_listed_until_it_is_withdrawn() -> TestResult {
     let until = later.send.ok_or("grant")?.expires_at;
     let ask = |action| -> TestResult<ResultView> {
         let req = request(&f, Some(sharing(&f)?), Request::Rights { action })?;
-        let binding = digest(later.catalog)?;
-        Ok(provider::review(&later, binding, until, &req, || Ok(()))?.0.result)
+        let binding = digest(later.record())?;
+        Ok(provider::review(&later, binding, until, &req, || Ok(()))?
+            .0
+            .result)
     };
     let ResultView::Rights { result } = ask(Rights::List { offset: 0 })? else {
         return Err("missing rights".into());
@@ -322,7 +336,10 @@ fn a_disclosure_without_the_approved_model_is_no_active_right() -> TestResult {
     assert!(send(&f, propose).is_err());
     let guess = approve(WireRight::Inference, ContentDigest::of(b"guess"));
     assert!(send(&f, guess).is_err());
-    assert!(changed(&send(&f, withdraw(WireRight::Inference, revision))?, false));
+    assert!(changed(
+        &send(&f, withdraw(WireRight::Inference, revision))?,
+        false
+    ));
     assert!(held(&rows(&f)?, WireRight::Read).is_some());
     Ok(())
 }
@@ -332,7 +349,7 @@ fn a_proposal_for_another_device_grants_nothing_and_lapses() -> TestResult {
     let f = permitted()?;
     let context = f.context(true);
     let slot = context.identity.slot()?;
-    let mut member = context.member.clone();
+    let mut member = context.holder().clone();
     member.device = DeviceId::try_from_str("other-device")?;
     let other = Identity::from_member(&member);
     let hour = SignedDuration::from_hours(1);
@@ -356,7 +373,10 @@ fn a_proposal_for_another_device_grants_nothing_and_lapses() -> TestResult {
     );
 
     let there = |now| Context {
-        member: &member,
+        owner: MemoryOwner::Installed {
+            catalog: context.record(),
+            member: &member,
+        },
         identity: other.clone(),
         now,
         ..f.context(true)

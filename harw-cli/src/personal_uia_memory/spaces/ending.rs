@@ -157,6 +157,8 @@ fn withdraw(
     if !namespace.shared {
         state.grants.clear();
         state.clients.clear();
+        state.candidates.clear();
+        state.saved.clear();
         state.remote.end_releases();
     }
     if !state.make_room(1, true) {
@@ -287,7 +289,7 @@ mod tests {
         let f = filled()?;
         let context = f.context(false);
         let namespace = f.namespace()?;
-        let end = || withdraw(context.instance, &namespace, context.catalog, || Ok(()));
+        let end = || withdraw(context.instance, &namespace, context.record(), || Ok(()));
         let floor = context.home.join(format!(".memory-floor-{}", namespace.id));
         let data = context
             .home
@@ -298,9 +300,9 @@ mod tests {
         // As if the run had stopped between the new snapshot and its mark.
         fs::write(&floor, &before.0)?;
         end()?;
-        assert!(listed(context.instance, &namespace, context.catalog)?.is_empty());
+        assert!(listed(context.instance, &namespace, context.record())?.is_empty());
         fs::write(&data, &before.1)?;
-        assert!(listed(context.instance, &namespace, context.catalog).is_err());
+        assert!(listed(context.instance, &namespace, context.record()).is_err());
         assert!(end().is_err());
         Ok(())
     }
@@ -310,8 +312,8 @@ mod tests {
         let f = Fixture::new(Mode::Hosted)?;
         let context = f.context(false);
         let namespace = f.namespace()?;
-        assert!(listed(context.instance, &namespace, context.catalog)?.is_empty());
-        withdraw(context.instance, &namespace, context.catalog, || Ok(()))?;
+        assert!(listed(context.instance, &namespace, context.record())?.is_empty());
+        withdraw(context.instance, &namespace, context.record(), || Ok(()))?;
         assert!(store::Store::existing(context.instance, &namespace, false).is_err());
         require_own(&namespace, &[store::Store::directory_name(&namespace)])?;
         assert!(require_own(&namespace, &["memory-spaces-foreign".to_owned()]).is_err());
@@ -324,10 +326,10 @@ mod tests {
         let context = f.context(false);
         let namespace = f.namespace()?;
         let busy = store::Store::existing(context.instance, &namespace, true)?;
-        assert!(listed(context.instance, &namespace, context.catalog).is_err());
-        assert!(withdraw(context.instance, &namespace, context.catalog, || Ok(())).is_err());
+        assert!(listed(context.instance, &namespace, context.record()).is_err());
+        assert!(withdraw(context.instance, &namespace, context.record(), || Ok(())).is_err());
         drop(busy);
-        let found = listed(context.instance, &namespace, context.catalog)?;
+        let found = listed(context.instance, &namespace, context.record())?;
         assert_eq!(found.len(), 2);
         Ok(())
     }

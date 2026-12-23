@@ -55,6 +55,7 @@ use crate::{
     personal_uia_cycle::require_local_writer,
     personal_uia_grant::Target,
     personal_uia_lifecycle::hosted_here,
+    personal_uia_memory::{Finding, keep_finding},
     personal_uia_persona::learning::{may_remember, require_remembered},
     personal_uia_policy::{
         self, Bound, Budget, Decision, Demand, EffectivePolicy, Reservation, Usage, Want,
@@ -1833,6 +1834,37 @@ impl Pass<'_> {
                         Err(_) => tracing::debug!("a look back offered no opening"),
                         Ok(()) => {}
                     }
+                }
+                Ok(Ok(false))
+            }
+            // A remembered topic would lose its origin in a new fact.
+            ("memory", None) if topics.is_empty() => {
+                let sources: Vec<ContentDigest> = proposal
+                    .sources
+                    .iter()
+                    .map(|source| match source {
+                        Ref::Turn { witness, .. } => *witness,
+                        Ref::Work { receipt, .. } => *receipt,
+                        Ref::Topic { digest, .. } => *digest,
+                    })
+                    .collect();
+                let kept = mounted.authorized(approval, |directory, catalog, record, epoch| {
+                    keep_finding(&Finding {
+                        home: &mounted.home,
+                        target: &mounted.target,
+                        directory,
+                        catalog,
+                        record,
+                        epoch,
+                        text: &proposal.text,
+                        sources: &sources,
+                    })
+                });
+                match kept {
+                    Err(error @ HostError::Busy(_)) => return Err(error),
+                    Err(_) => tracing::debug!("a look back kept no memory suggestion"),
+                    // The proposal stays in the report either way.
+                    Ok(_) => {}
                 }
                 Ok(Ok(false))
             }

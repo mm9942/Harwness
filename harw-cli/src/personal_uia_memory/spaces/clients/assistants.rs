@@ -119,6 +119,7 @@ impl Enrollment {
         scope: ContentDigest,
         recheck: impl Fn() -> Result<(), HostError>,
     ) -> Result<(AssistantMemoryReply, Snapshot), HostError> {
+        let own = &own.installed()?;
         if !self.manage_shared
             || (matches!(action, Shared::Get { .. }) && !self.access.view)
             || (action.writes() && request.sharing_revision != Some(self.revision))

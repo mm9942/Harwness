@@ -181,8 +181,12 @@ impl Chat {
                 .into(),
             ),
             Outcome::Profile { profile } => menu.profile(&mut report, profile, reply.partial)?,
-            // The shared view, the rights and the settings have own reports.
-            Outcome::Shared { .. } | Outcome::Rights { .. } | Outcome::Settings { .. } => {
+            // The shared view, the rights, the settings and the suggestions
+            // have own reports.
+            Outcome::Shared { .. }
+            | Outcome::Rights { .. }
+            | Outcome::Settings { .. }
+            | Outcome::Candidates { .. } => {
                 return Err(CHANGED.into());
             }
         }

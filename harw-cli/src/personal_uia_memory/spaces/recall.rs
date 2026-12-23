@@ -91,8 +91,7 @@ fn admitted<'a>(
     let context = Context {
         home,
         instance: directory.instance_handle(),
-        catalog,
-        member,
+        owner: MemoryOwner::Installed { catalog, member },
         identity: Identity::from_member(member),
         send: None,
         device_grant: Some((admission.grant_revision(), admission.expires_at())),
@@ -134,7 +133,7 @@ impl SpaceSelection {
         max_bytes: usize,
     ) -> Option<Self> {
         let (_, context, destination) = admitted(location, catalog, admission, processor).ok()?;
-        let namespace = Namespace::new(catalog, context.member, Mode::Hosted).ok()?;
+        let namespace = Namespace::new(catalog, admission.member(), Mode::Hosted).ok()?;
         let mut store = store::Store::open(context.instance, &namespace, false).ok()?;
         let state = store.read().ok()?;
         let selected = state
@@ -158,7 +157,7 @@ impl SpaceSelection {
         effect: impl FnOnce(Vec<AuthorizedEvidence>, ContentDigest, Timestamp) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
         let (remote, context, destination) = admitted(location, catalog, admission, processor)?;
-        let (directory, member) = (location.1, context.member);
+        let (directory, member) = (location.1, admission.member());
         let namespace = Namespace::new(catalog, member, Mode::Hosted)?;
         let mut store = store::Store::open(context.instance, &namespace, false)?;
         let state = store.read()?;
@@ -278,7 +277,7 @@ impl State {
         Ok(AuthorizedEvidence {
             scope,
             namespace: namespace.to_owned(),
-            storage_node: context.catalog.coordinator_node.as_str().to_owned(),
+            storage_node: context.storage_node().to_owned(),
             selector: selector.clone(),
             revision: record.revision,
             updated: record.updated,
@@ -290,6 +289,7 @@ impl State {
     /// The profile of the canonical conversation, if it recalls without being
     /// asked. An excluded conversation or an unreadable choice never does.
     fn recalling(&self, context: &Context<'_>) -> Result<profile::EffectiveProfile, HostError> {
+        let context = &context.installed()?;
         let profile = self.effective(context, profile::Conversation::Canonical)?;
         if !profile.pinned
             || !profile.automatic_recall
@@ -309,6 +309,7 @@ impl State {
         message: &str,
         max_bytes: usize,
     ) -> Result<Option<SpaceSelection>, HostError> {
+        let context = &context.installed()?;
         let profile = self.recalling(context)?;
         let terms = terms(message);
         if terms.is_empty() {
@@ -320,6 +321,10 @@ impl State {
             Some(Instant::now() + SEARCH_TIME),
             // Everything that a named recall of this one record needs.
             |selector| {
+                // What the owner marked as sensitive needs a named recall.
+                if !self.automatic_allowed(selector) {
+                    return None;
+                }
                 self.authorize_all(context, destination, std::slice::from_ref(selector))
                     .ok()
                     .map(|(_, until)| until)
@@ -367,6 +372,7 @@ impl State {
         destination: &Destination<'_>,
         selector: &RecordSelector,
     ) -> Result<Admission, HostError> {
+        let context = &context.installed()?;
         if !matches!(destination.right, Right::Inference | Right::Outreach)
             || !context.catalog.is_active()
         {
@@ -441,6 +447,7 @@ impl State {
         destination: &Destination<'_>,
         selected: &[RecordSelector],
     ) -> Result<(ContentDigest, Timestamp), HostError> {
+        let context = &context.installed()?;
         if selected.is_empty()
             || selected.len() > harw_memory::routing::federation::MAX_SELECTION
             || self.namespace != Namespace::new(context.catalog, context.member, Mode::Hosted)?
@@ -547,8 +554,7 @@ pub(crate) fn with_outreach_fact<T>(
         let context = Context {
             home,
             instance: directory,
-            catalog,
-            member,
+            owner: MemoryOwner::Installed { catalog, member },
             identity: Identity::from_member(member),
             send: Some(&send),
             device_grant: Some((send.revision, send.expires_at)),
@@ -566,7 +572,7 @@ pub(crate) fn with_outreach_fact<T>(
         let state = store.read()?;
         let approval = state.destination_right(&context, &destination, &selector)?;
         let (_, value) = state.live_record(&selector)?;
-        if !value.origins.is_empty() {
+        if !value.origins.is_empty() || !state.automatic_allowed(&selector) {
             return Err(unavailable());
         }
         let text = state.open_body(&context, &selector)?;
@@ -625,8 +631,7 @@ pub(crate) fn outreach_fact_stands(
     let context = Context {
         home,
         instance: directory,
-        catalog,
-        member,
+        owner: MemoryOwner::Installed { catalog, member },
         identity: Identity::from_member(member),
         send: None,
         device_grant: Some(send),
@@ -647,6 +652,7 @@ pub(crate) fn outreach_fact_stands(
     store.current()?;
     let deadline = approval.deadline.min(send.1);
     if !value.origins.is_empty()
+        || !state.automatic_allowed(&selector)
         || approval.record_revision.get() != fact.revision
         || approval.digest != fact.digest
         || approval.disclosure_revision != fact.grant_revision
@@ -829,7 +835,7 @@ mod tests {
         let excluded = |session: &str| json!({"version": 1, "excluded": [session]}).to_string();
         for (bytes, allowed) in [
             (excluded("another-session"), true),
-            (excluded(context.catalog.canonical_session.as_str()), false),
+            (excluded(context.record().canonical_session.as_str()), false),
             ("{".to_owned(), false),
         ] {
             fs::write(&choice, bytes)?;

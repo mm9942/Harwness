@@ -37,6 +37,7 @@ impl State {
         expires_at: &str,
         next: NonZeroU64,
     ) -> Result<Outcome, HostError> {
+        let context = &context.installed()?;
         if self.namespace.mode != Mode::Local
             || !context.catalog.is_active()
             || !valid_fact_name(alias)
@@ -77,6 +78,7 @@ impl State {
         names: &[String],
         processor: Option<&Destination>,
     ) -> Result<Vec<(String, Attachment)>, HostError> {
+        let context = &context.installed()?;
         if self.namespace.mode != Mode::Local
             || !context.catalog.is_active()
             || !(1..=MAX_SOURCES).contains(&names.len())
@@ -181,6 +183,7 @@ impl Access {
 
     pub(super) fn owner(&self) -> Result<(ContentDigest, AssistantInstanceId), String> {
         self.local(false, |context, state, _, _| {
+            let context = &context.installed()?;
             Ok((
                 owner(context, &state.namespace)?,
                 context.catalog.instance.instance_id.clone(),

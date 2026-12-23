@@ -55,7 +55,7 @@ impl State {
         let rows = self.selected(context, names, Some(processor))?;
         let access = Access::new(
             context.home,
-            &context.member.device,
+            context.identity.device(),
             requested,
             &harw_home::active_profile_name(context.home),
         );

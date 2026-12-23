@@ -28,7 +28,7 @@ fn private_file(path: &Path, value: &impl Serialize) -> TestResult {
 
 impl Rig {
     pub(in super::super) fn new(f: Fixture) -> TestResult<Self> {
-        let first = f.context(false).catalog.clone();
+        let first = f.context(false).record().clone();
         let remote = remote_state_dir(f.context(false).home)?;
         let store = remote.join(STORE);
         let path = store.join("catalog");
@@ -64,13 +64,16 @@ impl Rig {
 
     pub(in super::super) fn context<'a>(&'a self, catalog: &'a PersonalUiaRecord) -> Context<'a> {
         Context {
-            catalog,
+            owner: MemoryOwner::Installed {
+                catalog,
+                member: self.f.context(false).holder(),
+            },
             ..context(&self.f.context(true), &self.root)
         }
     }
 
     pub(in super::super) fn namespace(&self) -> Result<Namespace, HostError> {
-        Namespace::shared(&self.first, self.f.context(false).member)
+        Namespace::shared(&self.first, self.f.context(false).holder())
     }
 
     pub(in super::super) fn state(&self) -> Result<State, HostError> {
@@ -255,7 +258,7 @@ fn an_empty_listing_creates_nothing_and_both_assistants_resolve_one_store() -> T
     assert_eq!(listed["assistants"].as_array().map(Vec::len), Some(2));
     let namespace = rig.namespace()?;
     assert!(store::Store::existing(&rig.root, &namespace, false).is_err());
-    assert!(namespace == Namespace::shared(&rig.second, rig.f.context(false).member)?);
+    assert!(namespace == Namespace::shared(&rig.second, rig.f.context(false).holder())?);
     assert!(namespace != rig.f.namespace()?);
     Ok(())
 }
@@ -431,9 +434,9 @@ fn taught() -> TestResult<Rig> {
     let fixture = rig.f.context(false);
     harw_node_listener::DeviceRegistry::new(&remote_state_dir(fixture.home)?).enroll(
         &harw_node_listener::DeviceRecord {
-            node_id: fixture.member.node.clone(),
-            device: fixture.member.device.clone(),
-            tenant: fixture.member.tenant.clone(),
+            node_id: fixture.holder().node.clone(),
+            device: fixture.holder().device.clone(),
+            tenant: fixture.holder().tenant.clone(),
             tier: harw_types::PermissionTier::Owner,
             revoked: false,
             label: "fixture".into(),
@@ -456,7 +459,7 @@ fn author<'a>(rig: &'a Rig, catalog: &'a PersonalUiaRecord) -> SharedAuthor<'a> 
     SharedAuthor {
         home: fixture.home,
         catalog,
-        member: fixture.member,
+        member: fixture.holder(),
     }
 }
 

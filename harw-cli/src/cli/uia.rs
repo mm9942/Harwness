@@ -89,6 +89,9 @@ pub enum UiaAction {
     /// Erlaubt oder widerruft das eigene Gespräch direkt auf diesem Server.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     LocalAccess(crate::personal_uia_local_access::Args),
+    /// Öffnet eigene Gespräche mit der persönlichen UIA, die auf diesem Gerät bleiben.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Local(crate::attach_cmd::hosted::personal::local::LocalArgs),
     /// Prüft und bestätigt das private PNG-Profilbild einer persönlichen UIA.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Avatar(crate::personal_uia_avatar::Args),
@@ -371,6 +374,7 @@ impl UiaAction {
             Self::Discover { .. }
             | Self::Chat(_)
             | Self::LocalAccess(_)
+            | Self::Local(_)
             | Self::Avatar(_)
             | Self::WebLogin { .. }
             | Self::ProvisionPersonal { .. }

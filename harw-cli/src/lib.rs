@@ -841,7 +841,8 @@ fn starts_tui(cli: &Cli) -> bool {
         #[cfg(all(target_os = "linux", feature = "onion"))]
         Some(Command::Uia {
             action:
-                cli::UiaAction::Work {
+                cli::UiaAction::Local(_)
+                | cli::UiaAction::Work {
                     export_activity: None,
                     ..
                 },
@@ -1513,6 +1514,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             cli::UiaAction::Chat(args) => attach_cmd::hosted::personal::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::LocalAccess(args) => personal_uia_local_access::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Local(args) => attach_cmd::hosted::personal::local::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::WebLogin {
                 host,

@@ -149,6 +149,7 @@ fn dated(end: Timestamp) -> Option<Timestamp> {
 /// Model route of this assistant as the catalog and configuration hold it
 /// now, from the same computation as a recall.
 fn processor(own: &Context<'_>) -> Result<ProcessorPin, HostError> {
+    let own = &own.installed()?;
     let remote = remote_state_dir(own.home).map_err(|_| HostError::Revoked)?;
     let root = spaces::root(&remote)?;
     let recipient = spaces::recipient(
@@ -164,6 +165,7 @@ fn processor(own: &Context<'_>) -> Result<ProcessorPin, HostError> {
 
 /// Another active Owner device of the same user, with its exact membership.
 fn owner_device(own: &Context<'_>, device: &DeviceId) -> Result<Identity, HostError> {
+    let own = &own.installed()?;
     let remote = remote_state_dir(own.home).map_err(|_| HostError::Revoked)?;
     let member = Registry::open(remote.clone())
         .and_then(|registry| registry.owner_provisioning_membership(device))
@@ -182,6 +184,7 @@ fn owner_device(own: &Context<'_>, device: &DeviceId) -> Result<Identity, HostEr
 
 /// An unreadable registry ends the visit and never looks like no device.
 fn owner_devices(own: &Context<'_>) -> Result<Vec<DeviceId>, HostError> {
+    let own = &own.installed()?;
     let remote = remote_state_dir(own.home).map_err(|_| HostError::Revoked)?;
     let scan = DeviceRegistry::new(&remote)
         .scan_bounded(1024 * 1024)
@@ -249,6 +252,7 @@ impl Terms {
         next: NonZeroU64,
         commit: bool,
     ) -> Result<mutations::Outcome, HostError> {
+        let context = &context.installed()?;
         let (revision, expires_at) = context.device_grant.ok_or(HostError::Revoked)?;
         let send = PersonalUiaGrantState {
             node: context.member.node.clone(),
@@ -262,8 +266,7 @@ impl Terms {
         let granting = Context {
             home: context.home,
             instance: context.instance,
-            catalog: context.catalog,
-            member: context.member,
+            owner: context.owner,
             identity: context.identity.clone(),
             send: Some(&send),
             device_grant: context.device_grant,
@@ -368,14 +371,16 @@ fn standing(
         .zip(pin)
         .zip(context.device_grant)
         .is_some_and(|((approved, pin), (revision, end))| {
-            approved.permits(
-                context.catalog,
-                context.member,
-                revision,
-                end,
-                &pin.route,
-                context.now,
-            )
+            context.installed().is_ok_and(|own| {
+                approved.permits(
+                    own.catalog,
+                    own.member,
+                    revision,
+                    end,
+                    &pin.route,
+                    context.now,
+                )
+            })
         });
     if approved {
         Standing::Active
@@ -396,7 +401,7 @@ impl Enrollment {
                         "requested_by":self.identity.device().as_str(),
                         "space":row.scope.space, "fact":row.scope.fact, "right":row.scope.right,
                         "valid_until":row.valid_until,
-                        "command":row.command(context.catalog.instance.instance_id.as_str())?,
+                        "command":row.command(context.instance_label())?,
                     }),
                     row.expires_at,
                 ))
@@ -722,12 +727,20 @@ impl Enrollment {
                 model: pin.map(|pin| pin.model.clone()),
             });
         }
-        if let Some((fact, _)) = row.record {
+        if let Some((fact, record)) = row.record {
             let selector = RecordSelector {
                 space: row.space.to_owned(),
                 fact: fact.to_owned(),
             };
-            *deadline = (*deadline).min(state.record_end(&selector).unwrap_or(*deadline));
+            let own = record
+                .value
+                .as_ref()
+                .and_then(|value| state.fact_ends(&selector, value));
+            *deadline = state
+                .record_end(&selector)
+                .into_iter()
+                .chain(own)
+                .fold(*deadline, Timestamp::min);
         }
         held.sort_by_key(|row| row.right);
         let selected =

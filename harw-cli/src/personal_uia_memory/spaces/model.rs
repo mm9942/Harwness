@@ -52,6 +52,17 @@ impl Identity {
         }
     }
 
+    /// This device itself, without a membership. A real one never has
+    /// revision 0.
+    pub(super) fn of_device(device: DeviceId, node: NodeId, key: [u8; 32]) -> Self {
+        Self {
+            device,
+            node,
+            key,
+            membership: 0,
+        }
+    }
+
     pub(super) fn slot(&self) -> Result<String, HostError> {
         Ok(digest(&("uia-space-profile/v1", self))?.to_string())
     }
@@ -211,6 +222,15 @@ pub(super) struct State {
     /// Learning, retention and review by space. No row is the default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, settings::SpaceSettings>,
+    /// Texts that wait for the owner, by candidate digest. They give nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub candidates: BTreeMap<String, learning::Candidate>,
+    /// Facts saved from there, without their text, by the same digest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub saved: BTreeMap<String, learning::Saved>,
+    /// Sensitivity and end that the owner gave one exact text of a record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub terms: BTreeMap<String, learning::Terms>,
     /// How long local and private turns stay.
     #[serde(
         default,
@@ -460,6 +480,9 @@ impl State {
             presets: BTreeMap::new(),
             pins: BTreeMap::new(),
             settings: BTreeMap::new(),
+            candidates: BTreeMap::new(),
+            saved: BTreeMap::new(),
+            terms: BTreeMap::new(),
             transcript: settings::TranscriptPolicy::default(),
         }
     }
@@ -470,6 +493,7 @@ impl State {
         self.turns.len()
             + self.presets.len()
             + self.pins.len()
+            + self.candidates.len()
             + self
                 .clients
                 .values()
@@ -525,8 +549,10 @@ impl State {
     /// that were derived under such a right and turns that quote a record go
     /// with it, exactly as after a withdrawal. A later field that gives a
     /// right must be ended here as well. Automatic learning is such an
-    /// approval and asks again. Profiles, pins, retention, reminders and the
-    /// transcript rule only narrow and therefore stay.
+    /// approval and asks again. Waiting candidates and the offer to undo a save
+    /// belong to one approved device and go too. Profiles, pins, retention,
+    /// reminders, the transcript rule and the terms of a text only narrow and
+    /// therefore stay.
     pub(super) fn withdraw_all(&mut self, now: Timestamp) -> Result<Withdrawn, HostError> {
         let turns = self.turns.len();
         let mut derived = Vec::new();
@@ -557,7 +583,11 @@ impl State {
         self.clients.clear();
         self.instance_grants.clear();
         self.receipts.clear();
+        self.candidates.clear();
+        self.saved.clear();
+        self.prune_terms();
         self.remote = remote::Federation::default();
+        self.retire_detached_turns()?;
         self.end_automatic_learning()?;
         self.retired = self.revision;
         self.previous = None;
@@ -594,6 +624,7 @@ impl State {
                 .all(|(key, turn)| turn.valid(key, self.revision))
             && self.valid_profiles()
             && self.valid_settings()
+            && self.valid_candidates(namespace)
             && self.grants.len() <= MAX_GRANTS
             && self.spaces.len() <= MAX_SPACES
             && self
@@ -651,8 +682,8 @@ impl State {
             .ok_or_else(unavailable)
     }
 
-    /// A record past the end that its space sets is gone for every reader,
-    /// also before the next commit removes it.
+    /// A record past the end that its space sets or that the owner gave its
+    /// text is gone for every reader, also before the next commit removes it.
     pub(super) fn live_record(
         &self,
         selector: &RecordSelector,
@@ -662,13 +693,14 @@ impl State {
             .records
             .get(&selector.fact)
             .ok_or_else(unavailable)?;
-        if self
-            .record_end(selector)
-            .is_some_and(|end| end <= Timestamp::now())
+        let value = record.value.as_ref().ok_or_else(unavailable)?;
+        let now = Timestamp::now();
+        if self.record_end(selector).is_some_and(|end| end <= now)
+            || self.fact_ended(selector, value, now)
         {
             return Err(unavailable());
         }
-        Ok((record, record.value.as_ref().ok_or_else(unavailable)?))
+        Ok((record, value))
     }
 
     pub(super) fn grant(
@@ -711,7 +743,9 @@ impl State {
         let (record, value, read, granted) = self.granted_read(context, selector)?;
         let deadline = self
             .ends_with_origins(selector, value)
-            .map_or(granted, |end| granted.min(end));
+            .into_iter()
+            .chain(self.fact_ends(selector, value))
+            .fold(granted, Timestamp::min);
         Ok((record, value, read, deadline))
     }
 
@@ -822,7 +856,7 @@ impl State {
                     "revision": self.revision, "offline_cache": false, "automatic_sync": false,
                     "gateway_recall": self.namespace.mode == Mode::Hosted,
                     "remote": self.remote.status(context),
-                    "custody": "local_hpke_v3", "device": context.member.device.as_str(),
+                    "custody": "local_hpke_v3", "device": context.identity.device().as_str(),
                 });
                 if self.namespace.mode != Mode::Hosted {
                     status["transcript"] = json!(self.transcript);
@@ -874,10 +908,12 @@ impl State {
                     self.reviews(&selected.space, &due, context.now)
                         .contains(&selected)
                 });
-                let removes_at = record
-                    .value
-                    .as_ref()
-                    .and_then(|value| self.ends_with_origins(&selected, value));
+                let removes_at = record.value.as_ref().and_then(|value| {
+                    self.ends_with_origins(&selected, value)
+                        .into_iter()
+                        .chain(self.fact_ends(&selected, value))
+                        .min()
+                });
                 Ok(json!({
                     "mode": self.namespace.mode, "selector": selected, "online": space.online,
                     "revision": record.revision, "updated": record.updated, "forgotten": record.value.is_none(),

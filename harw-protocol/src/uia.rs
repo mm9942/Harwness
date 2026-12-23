@@ -40,23 +40,27 @@ pub use learning::{
 };
 mod memory;
 pub use memory::{
-    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, ASSISTANT_MEMORY_REVIEW_NAMES,
+    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_CANDIDATE_PAGE, ASSISTANT_MEMORY_CANDIDATE_RECEIPTS,
+    ASSISTANT_MEMORY_CANDIDATES, ASSISTANT_MEMORY_PAGE, ASSISTANT_MEMORY_REVIEW_NAMES,
     ASSISTANT_SHARED_MEMORY_GRANTS, ASSISTANT_SHARED_MEMORY_RECORDS,
     ASSISTANT_SHARED_MEMORY_SPACES, AssistantConversationClass, AssistantMemoryAccess,
-    AssistantMemoryAction, AssistantMemoryDisclosure, AssistantMemoryGrantAction,
-    AssistantMemoryGrantOffer, AssistantMemoryGrantProposal, AssistantMemoryGrantResult,
-    AssistantMemoryGrantRight, AssistantMemoryGrantRow, AssistantMemoryGrantState,
-    AssistantMemoryHeldRight, AssistantMemoryLearning, AssistantMemoryNarrowing,
-    AssistantMemoryPreset, AssistantMemoryProcessor, AssistantMemoryProfileAction,
-    AssistantMemoryProfileSource, AssistantMemoryProfileView, AssistantMemoryReply,
-    AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRetention, AssistantMemoryRight,
-    AssistantMemoryRow, AssistantMemorySettingsAction, AssistantMemorySettingsResult,
-    AssistantMemorySettingsRow, AssistantMemorySource, AssistantMemorySourceKind,
-    AssistantMemorySourceResidence, AssistantMemorySpaceSettings, AssistantMemoryTranscript,
-    AssistantSharedMemoryAction, AssistantSharedMemoryAssistant, AssistantSharedMemoryGrant,
-    AssistantSharedMemoryPurpose, AssistantSharedMemoryRecord, AssistantSharedMemoryResult,
-    AssistantSharedMemoryRight, AssistantSharedMemorySpace, AssistantSharedMemoryState,
-    AssistantTranscriptResidence,
+    AssistantMemoryAction, AssistantMemoryCandidateAction, AssistantMemoryCandidateDraft,
+    AssistantMemoryCandidateOrigin, AssistantMemoryCandidateReason,
+    AssistantMemoryCandidateReceipt, AssistantMemoryCandidateResult, AssistantMemoryCandidateRow,
+    AssistantMemoryCandidateSource, AssistantMemoryCandidateState, AssistantMemoryCandidateTarget,
+    AssistantMemoryDisclosure, AssistantMemoryGrantAction, AssistantMemoryGrantOffer,
+    AssistantMemoryGrantProposal, AssistantMemoryGrantResult, AssistantMemoryGrantRight,
+    AssistantMemoryGrantRow, AssistantMemoryGrantState, AssistantMemoryHeldRight,
+    AssistantMemoryLearning, AssistantMemoryNarrowing, AssistantMemoryPreset,
+    AssistantMemoryProcessor, AssistantMemoryProfileAction, AssistantMemoryProfileSource,
+    AssistantMemoryProfileView, AssistantMemoryReply, AssistantMemoryRequest,
+    AssistantMemoryResult, AssistantMemoryRetention, AssistantMemoryRight, AssistantMemoryRow,
+    AssistantMemorySettingsAction, AssistantMemorySettingsResult, AssistantMemorySettingsRow,
+    AssistantMemorySource, AssistantMemorySourceKind, AssistantMemorySourceResidence,
+    AssistantMemorySpaceSettings, AssistantMemoryTranscript, AssistantSharedMemoryAction,
+    AssistantSharedMemoryAssistant, AssistantSharedMemoryGrant, AssistantSharedMemoryPurpose,
+    AssistantSharedMemoryRecord, AssistantSharedMemoryResult, AssistantSharedMemoryRight,
+    AssistantSharedMemorySpace, AssistantSharedMemoryState, AssistantTranscriptResidence,
 };
 mod outreach;
 pub use outreach::{
@@ -103,6 +107,8 @@ pub use settings::{
     AssistantModelChoice, AssistantSettingsChange, AssistantSettingsReply,
     AssistantSettingsRequest, MAX_ASSISTANT_MODEL_CHOICES,
 };
+mod fact_suggestion;
+pub use fact_suggestion::{AssistantFactSuggestion, assistant_fact_name};
 mod note_suggestion;
 mod receipt_wire;
 pub use note_suggestion::AssistantNoteSuggestion;
