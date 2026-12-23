@@ -40,8 +40,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
+import uniffi.harw_mobile_ffi.MobileResultDecisionAnswer
 import uniffi.harw_mobile_ffi.MobileResultDecisionCommand as Command
 import uniffi.harw_mobile_ffi.MobileResultDecisionContent as Content
+import uniffi.harw_mobile_ffi.MobileResultDecisionGap as Gap
 import uniffi.harw_mobile_ffi.MobileResultDecisionKind as Decision
 import uniffi.harw_mobile_ffi.MobileResultDecisionOutcome as CheckOutcome
 import uniffi.harw_mobile_ffi.MobileResultDecisionOutput
@@ -91,9 +93,10 @@ private class DecisionWindow {
     }
 }
 
-/** Shows finished results and stores decisions. It never sends a message. No
- * saved state, automatic retry or background refresh: after each decision the
- * owner reloads the list. */
+/** Shows and compares finished results and stores decisions. It never sends a
+ * message, and no decision changes or informs another server. No saved state,
+ * automatic retry or background refresh: after each decision the owner reloads
+ * the list. */
 @Composable
 private fun PersonalUiaResultDecision(props: PersonalUiaSlotProps) {
     val access = props.access
@@ -160,13 +163,16 @@ private fun PersonalUiaResultDecision(props: PersonalUiaSlotProps) {
                         val page = if (result == null || writing) null else DecisionPage(reply, result, started)
                         when (result) {
                             Outcome.Missing -> window.notice = R.string.uia_result_decision_missing
+                            is Outcome.Unavailable -> window.notice = result.gap.resultDecisionLabel()
+                            Outcome.Incomparable -> window.notice = R.string.uia_result_decision_incomparable
                             is Outcome.Conflict -> window.notice =
                                 if (result.gone) R.string.uia_result_decision_gone else R.string.uia_result_decision_conflict
                             Outcome.Protected -> window.notice = R.string.uia_result_decision_protected
                             is Outcome.Applied -> {
                                 if (writing) { window.saved = result } else { window.notice = unread }
                             }
-                            is Outcome.Results, is Outcome.View, is Outcome.Review, null -> {
+                            is Outcome.Results, is Outcome.View, is Outcome.Comparison,
+                            is Outcome.Review, null -> {
                                 if (page == null) {
                                     window.notice = unread
                                 } else if (page.live()) {
@@ -285,8 +291,16 @@ private fun PersonalUiaResultDecision(props: PersonalUiaSlotProps) {
                         if (page?.reply?.review == null) {
                             Text(stringResource(R.string.uia_result_decision_read_only))
                         } else {
+                            if (content.comparable) {
+                                OutlinedButton(enabled = enabled, onClick = {
+                                    if (window.page === page) step(window, Command.Compare)
+                                }) { Text(stringResource(R.string.uia_teams_compare)) }
+                            }
                             if (!props.canChange()) Text(stringResource(R.string.uia_management_pending))
-                            DecisionInput(window.note, changes, onNote = { window.note = it }) { decision ->
+                            DecisionInput(
+                                window.note, changes, elsewhere = content.server != null,
+                                onNote = { window.note = it },
+                            ) { decision ->
                                 val note = window.note.takeUnless { it.isBlank() }
                                 if (window.page === page && resultDecisionNoteValid(decision, window.note)) {
                                     step(window, Command.Preview(decision, note))
@@ -294,13 +308,17 @@ private fun PersonalUiaResultDecision(props: PersonalUiaSlotProps) {
                             }
                         }
                     }
+                    is Outcome.Comparison -> ComparisonFacts(content, enabled) {
+                        if (window.page === page) step(window, Command.Open(it.toUInt()))
+                    }
                     is Outcome.Review -> {
+                        content.server?.let { Text(stringResource(R.string.uia_result_decision_server, it)) }
                         Text(
                             stringResource(content.decision.resultDecisionLabel()),
                             style = MaterialTheme.typography.titleSmall,
                         )
                         Text(content.note ?: stringResource(R.string.uia_result_decision_no_note))
-                        Text(stringResource(R.string.uia_result_decision_effect))
+                        DecisionEffect(elsewhere = content.server != null)
                         if (!props.canChange()) Text(stringResource(R.string.uia_management_pending))
                     }
                     else -> Unit
@@ -332,8 +350,13 @@ private fun PersonalUiaResultDecision(props: PersonalUiaSlotProps) {
 
 @Composable
 private fun ResultRows(page: Outcome.Results, enabled: Boolean, onOpen: (Int) -> Unit) {
+    if (page.ownOnly) Text(stringResource(R.string.uia_result_decision_own_only))
+    if (page.restricted) Text(stringResource(R.string.uia_result_decision_restricted))
     if (page.partial) Text(stringResource(R.string.uia_result_decision_partial))
-    else if (page.rows.isEmpty()) Text(stringResource(R.string.uia_result_decision_empty))
+    else if (page.rows.isEmpty()) Text(stringResource(
+        if (page.ownOnly) R.string.uia_result_decision_empty_own else R.string.uia_result_decision_empty,
+    ))
+    val servers = page.rows.any { it.server != null }
     page.rows.forEachIndexed { index, row ->
         HorizontalDivider()
         val from = row.from
@@ -342,19 +365,32 @@ private fun ResultRows(page: Outcome.Results, enabled: Boolean, onOpen: (Int) ->
             else stringResource(R.string.uia_result_decision_from, from),
             style = MaterialTheme.typography.titleSmall,
         )
+        if (servers) ServerLine(row.server)
         Text(stringResource(
             if (row.decided) R.string.uia_result_decision_decided else R.string.uia_result_decision_undecided,
         ))
         Text(personalUiaTimestamp(row.updatedAt), style = MaterialTheme.typography.bodySmall)
-        TextButton(enabled = enabled, onClick = { onOpen(index) }) {
+        if (row.canOpen) TextButton(enabled = enabled, onClick = { onOpen(index) }) {
             Text(stringResource(R.string.uia_result_decision_open))
         }
     }
     HorizontalDivider()
 }
 
+/** Assistants on two servers can have the same name. */
+@Composable
+private fun ServerLine(server: String?) {
+    Text(
+        if (server == null) stringResource(R.string.uia_result_decision_here)
+        else stringResource(R.string.uia_result_decision_server, server),
+        style = MaterialTheme.typography.bodySmall,
+    )
+}
+
 @Composable
 private fun ResultView(view: Outcome.View) {
+    // Also shown if the host left the content out.
+    view.server?.let { Text(stringResource(R.string.uia_result_decision_server, it)) }
     when (val content = view.content) {
         null -> Text(stringResource(R.string.uia_result_decision_no_content))
         is Content.Cycle -> {
@@ -373,6 +409,25 @@ private fun ResultView(view: Outcome.View) {
             val output = content.output
             if (output == null) Text(stringResource(R.string.uia_result_decision_artifact)) else ForeignText(output)
         }
+        is Content.Peer -> {
+            val small = MaterialTheme.typography.bodySmall
+            Text(stringResource(R.string.uia_result_decision_evidence), style = MaterialTheme.typography.labelMedium)
+            Text(
+                stringResource(R.string.uia_result_decision_from, content.from),
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Text(stringResource(teamKindLabel(content.kind)), style = small)
+            Text(
+                stringResource(R.string.uia_result_decision_state, stringResource(content.state.workListLabel())),
+                style = small,
+            )
+            Text(
+                stringResource(R.string.uia_result_decision_receipt, content.receipt),
+                style = small, fontFamily = FontFamily.Monospace,
+            )
+            val output = content.output
+            if (output == null) Text(stringResource(R.string.uia_result_decision_no_content)) else ForeignText(output)
+        }
     }
     HorizontalDivider()
     val current = view.current
@@ -387,6 +442,52 @@ private fun ResultView(view: Outcome.View) {
         view.history.forEach { DecisionFacts(it) }
     }
     HorizontalDivider()
+}
+
+/** Every answer to one task next to each other. No answer is preferred, and one without a result says why. */
+@Composable
+private fun ComparisonFacts(found: Outcome.Comparison, enabled: Boolean, onOpen: (Int) -> Unit) {
+    Text(stringResource(R.string.uia_teams_comparison), style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.uia_teams_compare_hint))
+    if (found.partial) Text(stringResource(R.string.uia_result_decision_partial))
+    else if (found.rows.size == 1) Text(stringResource(R.string.uia_teams_compare_single))
+    found.criteria.forEachIndexed { index, criterion ->
+        Text("• $criterion")
+        if (index.toUInt() in found.disagreements) {
+            Text(stringResource(R.string.uia_teams_mark_disagreement), style = MaterialTheme.typography.labelMedium)
+        }
+    }
+    found.rows.forEachIndexed { index, row ->
+        HorizontalDivider()
+        AnswerFacts(found.criteria, row)
+        if (row.canOpen) TextButton(enabled = enabled, onClick = { onOpen(index) }) {
+            Text(stringResource(R.string.uia_result_decision_open))
+        }
+    }
+    HorizontalDivider()
+}
+
+@Composable
+private fun AnswerFacts(criteria: List<String>, row: MobileResultDecisionAnswer) {
+    Text(
+        stringResource(R.string.uia_result_decision_from, row.from),
+        style = MaterialTheme.typography.titleSmall,
+    )
+    ServerLine(row.server)
+    if (row.asked) Text(stringResource(R.string.uia_result_decision_asked))
+    val gap = row.gap
+    val output = row.output
+    when {
+        gap != null -> Text(stringResource(gap.resultDecisionLabel()))
+        // Its checks already hold every outcome.
+        output != null -> ForeignText(output)
+        else -> {
+            criteria.zip(row.outcomes).forEach { (criterion, outcome) ->
+                Text("$criterion: ${stringResource(outcome.resultDecisionLabel())}")
+            }
+            Text(stringResource(R.string.uia_teams_compare_omitted))
+        }
+    }
 }
 
 /** Untrusted text of another assistant: plain, and always with its label. */
@@ -424,10 +525,18 @@ private fun DecisionFacts(record: MobileResultDecisionRecord) {
 }
 
 @Composable
-private fun DecisionInput(note: String, enabled: Boolean, onNote: (String) -> Unit, onPreview: (Decision) -> Unit) {
+private fun DecisionEffect(elsewhere: Boolean) {
+    Text(stringResource(R.string.uia_result_decision_effect))
+    if (elsewhere) Text(stringResource(R.string.uia_result_decision_effect_elsewhere))
+}
+
+@Composable
+private fun DecisionInput(
+    note: String, enabled: Boolean, elsewhere: Boolean, onNote: (String) -> Unit, onPreview: (Decision) -> Unit,
+) {
     val blank = note.isBlank()
     val valid = resultDecisionNoteValid(Decision.ACCEPTED, note)
-    Text(stringResource(R.string.uia_result_decision_effect))
+    DecisionEffect(elsewhere)
     OutlinedTextField(
         value = note, onValueChange = onNote, modifier = Modifier.fillMaxWidth(), enabled = enabled,
         label = { Text(stringResource(R.string.uia_result_decision_note)) },
@@ -454,15 +563,20 @@ private fun SavedDecision(saved: Outcome.Applied, copy: Boolean, onDraft: (Strin
     Text(stringResource(
         if (saved.replay) R.string.uia_result_decision_replayed else R.string.uia_result_decision_saved,
     ))
+    val server = saved.server
+    if (server != null) Text(stringResource(R.string.uia_result_decision_server, server))
     DecisionFacts(saved.record)
     val note = saved.record.note
     if (saved.record.decision != Decision.CLARIFICATION_REQUESTED || note == null) return
-    val message = stringResource(R.string.uia_result_decision_message, note)
+    val message = if (server == null) stringResource(R.string.uia_result_decision_message, note)
+        else stringResource(R.string.uia_result_decision_message_elsewhere, server, note)
     if (copy) {
         Text(stringResource(R.string.uia_result_decision_copy))
         SelectionContainer { Text(message) }
     } else {
-        Text(stringResource(R.string.uia_result_decision_unsent))
+        Text(stringResource(
+            if (server == null) R.string.uia_result_decision_unsent else R.string.uia_result_decision_unsent_elsewhere,
+        ))
         OutlinedButton(onClick = { onDraft(message) }) {
             Text(stringResource(R.string.uia_result_decision_draft))
         }
@@ -473,6 +587,16 @@ internal fun Decision.resultDecisionLabel(): Int = when (this) {
     Decision.ACCEPTED -> R.string.uia_result_decision_accepted
     Decision.REJECTED -> R.string.uia_result_decision_rejected
     Decision.CLARIFICATION_REQUESTED -> R.string.uia_result_decision_clarification
+}
+
+/** Work without a readable result. None of these is an empty result. */
+internal fun Gap.resultDecisionLabel(): Int = when (this) {
+    Gap.MISSING -> R.string.uia_result_decision_gap_missing
+    Gap.DAMAGED -> R.string.uia_result_decision_gap_damaged
+    Gap.UNCONFIRMED -> R.string.uia_result_decision_gap_unconfirmed
+    Gap.OPEN -> R.string.uia_result_decision_gap_open
+    Gap.FAILED -> R.string.uia_result_decision_gap_failed
+    Gap.CANCELLED -> R.string.uia_result_decision_gap_cancelled
 }
 
 internal fun CheckOutcome.resultDecisionLabel(): Int = when (this) {

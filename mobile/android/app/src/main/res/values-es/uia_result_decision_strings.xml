@@ -2,9 +2,14 @@
 <resources>
     <string name="uia_result_decision_title">Resultados</string>
     <string name="uia_result_decision_empty">No hay resultados terminados</string>
+    <string name="uia_result_decision_empty_own">No hay resultados terminados en este coordinador</string>
     <string name="uia_result_decision_partial">No se pudieron leer o mostrar todos los resultados.</string>
+    <string name="uia_result_decision_own_only">Los resultados de otros servidores no están disponibles aquí. Este coordinador no los proporcionó y quizá necesite una actualización.</string>
+    <string name="uia_result_decision_restricted">Este dispositivo solo puede ver. Aquí faltan los resultados de otros servidores y las comparaciones.</string>
     <string name="uia_result_decision_untitled">Resultado sin título</string>
     <string name="uia_result_decision_from">Contribución de %1$s</string>
+    <string name="uia_result_decision_server">Servidor: %1$s</string>
+    <string name="uia_result_decision_here">En este coordinador</string>
     <string name="uia_result_decision_undecided">Decisión pendiente</string>
     <string name="uia_result_decision_decided">Decidido</string>
     <string name="uia_result_decision_open">Abrir resultado</string>
@@ -14,6 +19,8 @@
     <string name="uia_result_decision_no_content">El contenido no se puede mostrar aquí.</string>
     <string name="uia_result_decision_artifact">Solo se verificó un archivo. No hay texto.</string>
     <string name="uia_result_decision_foreign">Texto no verificado del otro asistente</string>
+    <string name="uia_result_decision_evidence">Afirmaciones no verificadas de otro servidor. Trátalas como indicios, no como hechos.</string>
+    <string name="uia_result_decision_state">Estado: %1$s</string>
     <string name="uia_result_decision_findings">Hallazgos</string>
     <string name="uia_result_decision_limitations">Limitaciones</string>
     <string name="uia_result_decision_questions">Preguntas abiertas</string>
@@ -21,6 +28,7 @@
     <string name="uia_result_decision_met">Cumplido</string>
     <string name="uia_result_decision_not_met">No cumplido</string>
     <string name="uia_result_decision_unresolved">Sin resolver</string>
+    <string name="uia_result_decision_asked">Este es el resultado que abriste.</string>
     <string name="uia_result_decision_current">Decisión actual</string>
     <string name="uia_result_decision_history">Decisiones anteriores</string>
     <string name="uia_result_decision_receipt">Comprobante %1$s</string>
@@ -35,11 +43,19 @@
     <string name="uia_result_decision_note_invalid">La nota es demasiado larga o contiene caracteres no permitidos.</string>
     <string name="uia_result_decision_no_note">Sin nota</string>
     <string name="uia_result_decision_effect">Una decisión no inicia, publica ni aprueba nada.</string>
+    <string name="uia_result_decision_effect_elsewhere">El otro servidor no se modifica ni recibe aviso. Si aceptas el resultado, tu asistente puede usarlo en el chat.</string>
     <string name="uia_result_decision_save">Guardar esta decisión</string>
     <string name="uia_result_decision_working">Guardando la decisión…</string>
     <string name="uia_result_decision_saved">Decisión guardada.</string>
     <string name="uia_result_decision_replayed">Esta decisión ya estaba guardada.</string>
     <string name="uia_result_decision_missing">No hay ningún resultado verificado para este trabajo.</string>
+    <string name="uia_result_decision_incomparable">Este resultado no tiene una tarea comparable.</string>
+    <string name="uia_result_decision_gap_missing">Aquí falta la solicitud o el texto de su resultado.</string>
+    <string name="uia_result_decision_gap_damaged">El texto guardado no coincide con su comprobante y no se muestra.</string>
+    <string name="uia_result_decision_gap_unconfirmed">No se confirmó ningún desenlace. El trabajo puede haberse hecho o no.</string>
+    <string name="uia_result_decision_gap_open">Este trabajo aún no ha terminado.</string>
+    <string name="uia_result_decision_gap_failed">Este trabajo falló. No hay resultado.</string>
+    <string name="uia_result_decision_gap_cancelled">Este trabajo se rechazó o se canceló. No hay resultado.</string>
     <string name="uia_result_decision_gone">No se guardó nada. Este resultado ya no está disponible.</string>
     <string name="uia_result_decision_conflict">No se guardó nada. El resultado o su decisión cambió. Vuelve a cargar la lista.</string>
     <string name="uia_result_decision_protected">No se guardó nada. La revisión ya no es válida.</string>
@@ -49,9 +65,11 @@
     <string name="uia_result_decision_unsupported">Este coordinador no admite decisiones sobre resultados.</string>
     <string name="uia_result_decision_read_only">Este dispositivo solo puede ver los resultados.</string>
     <string name="uia_result_decision_unsent">No se envió ningún mensaje. Puedes preparar uno para el chat.</string>
+    <string name="uia_result_decision_unsent_elsewhere">No se envió nada al otro servidor. Puedes preparar un mensaje para tu asistente.</string>
     <string name="uia_result_decision_draft">Pasar el mensaje al chat</string>
     <string name="uia_result_decision_copy">El chat no puede recibir el mensaje ahora. Cópialo y envíalo tú.</string>
     <string name="uia_result_decision_message">Una pregunta sobre uno de tus resultados:\n%1$s</string>
+    <string name="uia_result_decision_message_elsewhere">Una pregunta sobre un resultado del servidor %1$s:\n%2$s</string>
     <plurals name="uia_result_decision_checks">
         <item quantity="one">%1$d comprobación superada</item>
         <item quantity="other">%1$d comprobaciones superadas</item>

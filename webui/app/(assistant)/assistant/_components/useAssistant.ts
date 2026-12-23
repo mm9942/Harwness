@@ -93,6 +93,7 @@ const domainReads: Record<string, readonly string[]> = {
   projects: ["leave", "list", "open"],
   proposals: ["list", "preview", "status"],
   remember: ["again", "list", "look", "preview", "start"],
+  result_decision: ["compare", "list", "open", "preview"],
   sessions: ["check", "follow", "history", "list", "notices", "open", "preview", "rights"],
   threads: ["open", "preview", "switch"],
   topics: ["checks", "evidence", "open", "page", "preview", "runs"],

@@ -140,10 +140,11 @@ pub use remember::{
     MobileRememberSubject, MobileRememberTarget, MobileRememberTargetState, MobileRememberView,
 };
 pub use result_decision::{
-    MobileResultDecisionCheck, MobileResultDecisionCommand, MobileResultDecisionContent,
-    MobileResultDecisionKind, MobileResultDecisionOutcome, MobileResultDecisionOutput,
-    MobileResultDecisionPage, MobileResultDecisionRecord, MobileResultDecisionResult,
-    MobileResultDecisionReview, MobileResultDecisionRow,
+    MobileResultDecisionAnswer, MobileResultDecisionCheck, MobileResultDecisionCommand,
+    MobileResultDecisionContent, MobileResultDecisionGap, MobileResultDecisionKind,
+    MobileResultDecisionOutcome, MobileResultDecisionOutput, MobileResultDecisionPage,
+    MobileResultDecisionRecord, MobileResultDecisionResult, MobileResultDecisionReview,
+    MobileResultDecisionRow,
 };
 pub use sessions::{
     MobileAssistantSessionChange, MobileAssistantSessionChat, MobileAssistantSessionMessage,

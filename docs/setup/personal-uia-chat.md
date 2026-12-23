@@ -155,6 +155,8 @@ harw uia chat --host ALIAS --instance UIA activity --follow
 harw uia chat --host ALIAS --instance UIA tasks [--state running|waiting|finished] [--after CURSOR]
 harw uia chat --host ALIAS --instance UIA tasks --work HANDLE
 harw uia chat --host ALIAS --instance UIA results list
+harw uia chat --host ALIAS --instance UIA results show --peer WORK
+harw uia chat --host ALIAS --instance UIA results compare --peer WORK
 harw uia chat --host ALIAS --instance UIA forget --confirm
 ```
 
@@ -167,6 +169,8 @@ Mit einem Satz wie „Zurück zur Idee mit dem Gartenhaus“ sucht der Koordinat
 `tasks` zeigt, woran die Assistenz arbeitet, was wartet und was beendet ist. `--work` öffnet einen Eintrag mit dem Wert aus der Liste. Meldet der Host eine Lücke, ist die Liste ausdrücklich unvollständig. `activity --follow` liest die laufende Arbeit alle 30 Sekunden, höchstens eine Stunde lang, und gibt nur Änderungen aus. Beide Befehle lesen nur und brauchen keine Statusreferenz. Sie erfordern auf einem Owner-Gerät die Rechte `ObserveActivity`, `Discover`, `ReadConversation` und `SendMessage`.
 
 `results list` und `results show` zeigen geprüfte Ergebnisse. `results decide` speichert nach einer Vorschau die Entscheidung `accepted`, `rejected` oder `clarification-requested`. Eine Entscheidung startet, veröffentlicht und genehmigt nichts. Die Ausgabe nennt jeweils den vollständigen nächsten Befehl.
+
+Die Liste enthält auch Ergebnisse von Assistenzen auf anderen Servern, immer mit dem Namen des Servers. `--peer WORK` öffnet ein solches Ergebnis, `--work WORK` meint immer eine Arbeit auf diesem Server. Der Text der anderen Assistenz ist ein ungeprüfter Hinweis, kein Nachweis. Eine Entscheidung bleibt auf deinem Server und ändert auf dem anderen nichts. `results compare` zeigt mit `--work` oder `--peer` die Antworten auf dieselbe Aufgabe nebeneinander und entscheidet nicht, welche stimmt. Fehlt ein Ergebnis, nennt die Ausgabe den Grund. Ergebnisse von anderen Servern und Vergleiche gibt es nur auf einem Gerät, das entscheiden darf. Ein älterer Server zeigt nur seine eigenen Ergebnisse und die Ausgabe sagt das.
 
 Das Gerät speichert die Auswahl, die zuletzt geladene Nachrichten-ID, einen gegebenenfalls offenen Versandbeleg und die aktuelle Statusreferenz verschlüsselt im Profil unter `personal-uia-chat`. Die Schlüssel liegen lokal im geschützten Profil. Ein vollständiger Zugriff auf Profil und Schlüssel kann diese Daten offenlegen. Nachrichten werden lokal nicht gespeichert, außer du schaltest die [Offline-Kopie](#offline-kopie-des-gesprächs) ein. `forget --confirm` entfernt die lokalen Daten für die ausgewählte Instanz, auch die Offline-Kopie. Auf dem Koordinator bleiben Verlauf und freigegebene Aufträge erhalten.
 

@@ -1,22 +1,25 @@
 //! Decisions on finished results. The owner reads one verified result,
 //! previews a decision and confirms it. A decision starts, publishes and
-//! grants nothing. The app names a result by its position on one page and
-//! never supplies a stored id, a digest, a revision or a review token.
+//! grants nothing, and it never changes or informs another server. A
+//! comparison only reads. The app names a result by its position on one page
+//! and never supplies a stored id, a digest, a revision or a review token.
 
 use super::super::MobilePersonalUiaSettingsStatus as Status;
-use super::MobilePersonalUiaVisit;
+use super::{MobileContributionKind, MobilePersonalUiaVisit, MobilePersonalUiaWorkState};
 use std::sync::Arc;
 
 #[cfg(feature = "onion")]
 use {
     super::super::{PersonalUiaReader, valid_interval},
     harw_protocol::uia::{
-        AssistantCapability, AssistantCheckOutcome, AssistantDecidableResult,
-        AssistantDecisionRecord, AssistantPermissionsRequest, AssistantResultContent,
-        AssistantResultDecision, AssistantResultDecisionAction, AssistantResultDecisionChange,
-        AssistantResultDecisionReply, AssistantResultDecisionRequest,
-        AssistantResultDecisionResult, AssistantResultReference, AssistantResultTarget,
+        AssistantCapability, AssistantCheckOutcome, AssistantComparedResult,
+        AssistantContributionResult, AssistantDecidableResult, AssistantDecisionRecord,
+        AssistantPermissionsRequest, AssistantResultContent, AssistantResultDecision,
+        AssistantResultDecisionAction, AssistantResultDecisionChange, AssistantResultDecisionReply,
+        AssistantResultDecisionRequest, AssistantResultDecisionResult, AssistantResultGap,
+        AssistantResultReference, AssistantResultTarget,
     },
+    harw_types::NodeId,
     jiff::Timestamp,
     std::{
         num::NonZeroU64,
@@ -57,7 +60,8 @@ pub enum MobileResultDecisionKind {
 /// Every position refers to the page of the passed review.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileResultDecisionCommand {
-    /// The newest verified results, those without a decision first.
+    /// The newest verified results, those without a decision first, also those
+    /// from other servers if the host provides them.
     Load,
     Open {
         index: u32,
@@ -68,6 +72,8 @@ pub enum MobileResultDecisionCommand {
     },
     /// Sends exactly the previewed decision once.
     Confirm,
+    /// Puts the opened result next to the other answers to its task.
+    Compare,
 }
 
 /// One verified result without its content.
@@ -79,6 +85,29 @@ pub struct MobileResultDecisionRow {
     pub from: Option<String>,
     pub updated_at: String,
     pub decided: bool,
+    /// Exactly for a result from another server. Assistants on two servers can
+    /// have the same ID.
+    #[uniffi(default = None)]
+    pub server: Option<String>,
+    /// False if this device may not open the result.
+    #[uniffi(default = true)]
+    pub can_open: bool,
+}
+
+/// Why work has no readable result. None of these is an empty result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileResultDecisionGap {
+    /// The host has no such request, or no text for its confirmed result.
+    Missing,
+    /// The stored text does not match its receipt.
+    Damaged,
+    /// The other server did not confirm an outcome.
+    Unconfirmed,
+    /// Not finished yet.
+    Open,
+    Failed,
+    /// Declined or cancelled.
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -117,6 +146,33 @@ pub enum MobileResultDecisionContent {
         /// None if only an artifact was verified.
         output: Option<MobileResultDecisionOutput>,
     },
+    /// Statements from another server, which the view names.
+    Peer {
+        from: String,
+        kind: MobileContributionKind,
+        state: MobilePersonalUiaWorkState,
+        /// The receipt of the other server that this text belongs to.
+        receipt: String,
+        /// None if the host could not show the text.
+        output: Option<MobileResultDecisionOutput>,
+    },
+}
+
+/// One answer to a task, also if there is no result. Neither text nor a gap
+/// means that the text did not fit here. Opening the row shows it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileResultDecisionAnswer {
+    pub from: String,
+    /// Exactly for an answer from another server.
+    pub server: Option<String>,
+    /// True for the result that the comparison started from.
+    pub asked: bool,
+    /// One entry for each criterion in the order of the task. Empty if there
+    /// is a gap.
+    pub outcomes: Vec<MobileResultDecisionOutcome>,
+    pub output: Option<MobileResultDecisionOutput>,
+    pub gap: Option<MobileResultDecisionGap>,
+    pub can_open: bool,
 }
 
 /// A stored decision with its receipt.
@@ -135,6 +191,13 @@ pub enum MobileResultDecisionResult {
         rows: Vec<MobileResultDecisionRow>,
         /// An empty partial page does not mean that there is no result.
         partial: bool,
+        /// The host answered only the list for older apps, so results from
+        /// other servers are not in it.
+        #[uniffi(default = false)]
+        own_only: bool,
+        /// This device may not see results from other servers.
+        #[uniffi(default = false)]
+        restricted: bool,
     },
     View {
         /// None if the host could not show the content.
@@ -143,17 +206,43 @@ pub enum MobileResultDecisionResult {
         history: Vec<MobileResultDecisionRecord>,
         /// False if this device may only view results.
         writable: bool,
+        /// Exactly for a result from another server, also without content.
+        #[uniffi(default = None)]
+        server: Option<String>,
+        /// `Compare` can follow.
+        #[uniffi(default = false)]
+        comparable: bool,
     },
     /// There is no verified result to decide on.
     Missing,
+    /// There is no readable result from the other server.
+    Unavailable {
+        gap: MobileResultDecisionGap,
+    },
+    /// The answers to one task. Untrusted statements of their authors.
+    Comparison {
+        /// Criteria of the task in its order.
+        criteria: Vec<String>,
+        /// Positions of the criteria that one answer met and another did not.
+        disagreements: Vec<u32>,
+        rows: Vec<MobileResultDecisionAnswer>,
+        /// More answers exist, or some could not be read.
+        partial: bool,
+    },
+    /// The opened result has no task to compare.
+    Incomparable,
     Review {
         decision: MobileResultDecisionKind,
         note: Option<String>,
+        #[uniffi(default = None)]
+        server: Option<String>,
     },
     Applied {
         record: MobileResultDecisionRecord,
         /// The same decision had already been stored.
         replay: bool,
+        #[uniffi(default = None)]
+        server: Option<String>,
     },
     /// The result or its decision changed. Nothing was stored.
     Conflict {
@@ -214,71 +303,145 @@ struct Authority {
     grant: NonZeroU64,
     sharing: NonZeroU64,
     until: Instant,
+    /// The host knows results from other servers and comparisons.
+    all: bool,
     state: Bound,
+}
+
+/// One row that can be opened, with its server.
+#[cfg(feature = "onion")]
+struct Listed {
+    target: AssistantResultTarget,
+    server: Option<NodeId>,
 }
 
 /// What the next command can refer to.
 #[cfg(feature = "onion")]
 enum Bound {
-    Rows(Vec<AssistantResultTarget>),
+    /// None for a row that cannot be opened, so that every position stays.
+    Rows(Vec<Option<Listed>>),
     Opened {
         target: AssistantResultTarget,
         result: AssistantResultReference,
         /// Revision of the newest decision, zero if there is none.
         expected: u64,
+        server: Option<NodeId>,
+        comparable: bool,
     },
     Reviewed {
         change: AssistantResultDecisionChange,
         review: String,
         review_until: Timestamp,
+        server: Option<NodeId>,
     },
 }
 
 #[cfg(feature = "onion")]
 impl Bound {
+    fn rows(listed: Vec<Option<Listed>>) -> Option<Self> {
+        listed
+            .iter()
+            .any(Option::is_some)
+            .then_some(Self::Rows(listed))
+    }
+
+    /// The next action with the server of its result, if it is another one.
     fn action(
         self,
         command: MobileResultDecisionCommand,
-    ) -> Result<AssistantResultDecisionAction, Status> {
+    ) -> Result<(AssistantResultDecisionAction, Option<NodeId>), Status> {
         match (self, command) {
-            (Self::Rows(targets), MobileResultDecisionCommand::Open { index }) => {
-                let target = usize::try_from(index)
+            (Self::Rows(listed), MobileResultDecisionCommand::Open { index }) => {
+                let Listed { target, server } = usize::try_from(index)
                     .ok()
-                    .and_then(|index| targets.into_iter().nth(index))
+                    .and_then(|index| listed.into_iter().nth(index))
+                    .flatten()
                     .ok_or(Status::RefreshRequired)?;
-                Ok(AssistantResultDecisionAction::Inspect { target })
+                Ok((AssistantResultDecisionAction::Inspect { target }, server))
             }
             (
                 Self::Opened {
                     target,
                     result,
                     expected,
+                    server,
+                    ..
                 },
                 MobileResultDecisionCommand::Preview { decision, note },
-            ) => Ok(AssistantResultDecisionAction::Preview {
-                change: AssistantResultDecisionChange {
-                    target,
-                    result,
-                    expected,
-                    decision: decision.into(),
-                    note,
+            ) => Ok((
+                AssistantResultDecisionAction::Preview {
+                    change: AssistantResultDecisionChange {
+                        target,
+                        result,
+                        expected,
+                        decision: decision.into(),
+                        note,
+                    },
                 },
-            }),
+                server,
+            )),
+            (
+                Self::Opened {
+                    target,
+                    server,
+                    comparable: true,
+                    ..
+                },
+                MobileResultDecisionCommand::Compare,
+            ) => Ok((AssistantResultDecisionAction::Compare { target }, server)),
             (
                 Self::Reviewed {
                     change,
                     review,
                     review_until,
+                    server,
                 },
                 MobileResultDecisionCommand::Confirm,
-            ) => Ok(AssistantResultDecisionAction::Apply {
-                change,
-                review,
-                review_until,
-            }),
+            ) => Ok((
+                AssistantResultDecisionAction::Apply {
+                    change,
+                    review,
+                    review_until,
+                },
+                server,
+            )),
             _ => Err(Status::RefreshRequired),
         }
     }
+}
+
+/// What the request asked for, as far as its answer does not repeat it.
+#[cfg(feature = "onion")]
+struct Asked {
+    /// The host knows results from other servers and comparisons.
+    all: bool,
+    /// The other server of the opened result.
+    server: Option<NodeId>,
+    comparing: bool,
+    previewed: Option<AssistantResultDecisionChange>,
+}
+
+/// Only an older host refuses the list with other servers, and it answers
+/// like a lost connection.
+#[cfg(feature = "onion")]
+fn only_older(status: Status, loading: bool) -> bool {
+    loading && status == Status::Unavailable
+}
+
+/// Criteria that one answer met and another did not. An unresolved one and a
+/// gap contradict nothing.
+#[cfg(feature = "onion")]
+fn disagreements(criteria: usize, rows: &[AssistantComparedResult]) -> Vec<u32> {
+    (0..criteria)
+        .filter(|index| {
+            let said = |outcome: AssistantCheckOutcome| {
+                rows.iter()
+                    .any(|row| row.outcomes.get(*index) == Some(&outcome))
+            };
+            said(AssistantCheckOutcome::Met) && said(AssistantCheckOutcome::NotMet)
+        })
+        .filter_map(|index| u32::try_from(index).ok())
+        .collect()
 }
 
 /// The history also holds decisions on earlier results, whose revisions go on.
@@ -298,17 +461,34 @@ fn project(
     result: AssistantResultDecisionResult,
     expires: Timestamp,
     writable: bool,
-    previewed: Option<AssistantResultDecisionChange>,
+    asked: Asked,
 ) -> Result<(MobileResultDecisionResult, Option<Bound>, Timestamp), Status> {
     Ok(match result {
         AssistantResultDecisionResult::List { rows, partial } => {
+            // The host names no other server for a read-only device.
+            let can_open = |row: &AssistantDecidableResult| writable || row.target.in_first_view();
             let shown = MobileResultDecisionResult::Results {
-                rows: rows.iter().map(Into::into).collect(),
+                rows: rows
+                    .iter()
+                    .map(|row| MobileResultDecisionRow {
+                        can_open: can_open(row),
+                        ..row.into()
+                    })
+                    .collect(),
                 partial,
+                own_only: !asked.all,
+                restricted: asked.all && !writable,
             };
-            let targets: Vec<_> = rows.into_iter().map(|row| row.target).collect();
-            let next = (!targets.is_empty()).then_some(Bound::Rows(targets));
-            (shown, next, expires)
+            let listed = rows
+                .into_iter()
+                .map(|row| {
+                    can_open(&row).then_some(Listed {
+                        target: row.target,
+                        server: row.server,
+                    })
+                })
+                .collect();
+            (shown, Bound::rows(listed), expires)
         }
         AssistantResultDecisionResult::View {
             target,
@@ -318,35 +498,86 @@ fn project(
             content,
             ..
         } => {
+            // The host leaves out content that does not fit.
+            let server = match &content {
+                Some(AssistantResultContent::Peer { server, .. }) => Some(server.clone()),
+                _ => asked.server,
+            };
+            let comparable =
+                writable && asked.all && !matches!(target, AssistantResultTarget::Cycle { .. });
             let next = writable.then(|| Bound::Opened {
                 target,
                 result,
                 expected: newest(current.as_ref(), &history),
+                server: server.clone(),
+                comparable,
             });
             let shown = MobileResultDecisionResult::View {
                 content: content.map(Into::into),
                 current: current.map(Into::into),
                 history: history.into_iter().map(Into::into).collect(),
                 writable,
+                server: server.map(|server| server.0),
+                comparable,
             };
             (shown, next, expires)
         }
-        AssistantResultDecisionResult::Unavailable { .. } => {
-            (MobileResultDecisionResult::Missing, None, expires)
+        AssistantResultDecisionResult::Unavailable { reason, .. } => {
+            let shown = match reason {
+                Some(gap) => MobileResultDecisionResult::Unavailable { gap: gap.into() },
+                None if asked.comparing => MobileResultDecisionResult::Incomparable,
+                None => MobileResultDecisionResult::Missing,
+            };
+            (shown, None, expires)
+        }
+        AssistantResultDecisionResult::Compared {
+            target,
+            criteria,
+            rows,
+            partial,
+        } => {
+            let disagreements = disagreements(criteria.len(), &rows);
+            let mut listed = Vec::with_capacity(rows.len());
+            let mut answers = Vec::with_capacity(rows.len());
+            for row in rows {
+                let can_open = writable && row.gap.is_none();
+                answers.push(MobileResultDecisionAnswer {
+                    from: row.from.as_str().to_owned(),
+                    server: row.server.as_ref().map(|server| server.0.clone()),
+                    asked: row.target == target,
+                    outcomes: row.outcomes.into_iter().map(Into::into).collect(),
+                    output: row.untrusted_output.map(|output| (*output).into()),
+                    gap: row.gap.map(Into::into),
+                    can_open,
+                });
+                listed.push(can_open.then_some(Listed {
+                    target: row.target,
+                    server: row.server,
+                }));
+            }
+            let shown = MobileResultDecisionResult::Comparison {
+                criteria,
+                disagreements,
+                rows: answers,
+                partial,
+            };
+            (shown, Bound::rows(listed), expires)
         }
         AssistantResultDecisionResult::Review {
             review,
             review_until,
         } => {
-            let change = previewed.ok_or(Status::Unavailable)?;
+            let change = asked.previewed.ok_or(Status::Unavailable)?;
             let shown = MobileResultDecisionResult::Review {
                 decision: change.decision.into(),
                 note: change.note.clone(),
+                server: asked.server.as_ref().map(|server| server.0.clone()),
             };
             let next = Bound::Reviewed {
                 change,
                 review,
                 review_until,
+                server: asked.server,
             };
             (shown, Some(next), expires.min(review_until))
         }
@@ -354,6 +585,7 @@ fn project(
             MobileResultDecisionResult::Applied {
                 record: record.into(),
                 replay,
+                server: asked.server.map(|server| server.0),
             },
             None,
             expires,
@@ -391,12 +623,14 @@ impl MobilePersonalUiaVisit {
         command: MobileResultDecisionCommand,
         reviewed: Option<Arc<MobileResultDecisionReview>>,
     ) -> Result<MobileResultDecisionPage, Status> {
+        // The app counts from here as well, so a second read below adds no time.
         let started = Instant::now();
         if !self.reader.current() {
             return Err(Status::RefreshRequired);
         }
-        let (grant_revision, sharing_revision, until, action) = match reviewed {
-            None if command == MobileResultDecisionCommand::Load => {
+        let loading = command == MobileResultDecisionCommand::Load;
+        let (grant_revision, sharing_revision, until, all, (action, server)) = match reviewed {
+            None if loading => {
                 let permissions = self
                     .exchange_permissions(
                         AssistantPermissionsRequest {
@@ -419,7 +653,8 @@ impl MobilePersonalUiaVisit {
                     permissions.grant_revision,
                     None,
                     started + Duration::from_millis(budget),
-                    AssistantResultDecisionAction::List {},
+                    true,
+                    (AssistantResultDecisionAction::ListAll {}, None),
                 )
             }
             Some(review) if review.reader.ptr_eq(&Arc::downgrade(&self.reader)) => {
@@ -431,17 +666,28 @@ impl MobilePersonalUiaVisit {
                     .and_then(|mut slot| slot.take())
                     .filter(|saved| started < saved.until)
                     .ok_or(Status::RefreshRequired)?;
-                let action = saved.state.action(command)?;
-                (saved.grant, Some(saved.sharing), saved.until, action)
+                let step = saved.state.action(command)?;
+                (
+                    saved.grant,
+                    Some(saved.sharing),
+                    saved.until,
+                    saved.all,
+                    step,
+                )
             }
             _ => return Err(Status::RefreshRequired),
         };
         let writing = action.writes();
-        let previewed = match &action {
-            AssistantResultDecisionAction::Preview { change } => Some(change.clone()),
-            _ => None,
+        let mut asked = Asked {
+            all,
+            server,
+            comparing: matches!(action, AssistantResultDecisionAction::Compare { .. }),
+            previewed: match &action {
+                AssistantResultDecisionAction::Preview { change } => Some(change.clone()),
+                _ => None,
+            },
         };
-        let request = AssistantResultDecisionRequest {
+        let request = |action| AssistantResultDecisionRequest {
             instance: self.reader.expected.clone(),
             definition: self.definition.clone(),
             config_revision: self.config_revision,
@@ -449,7 +695,18 @@ impl MobilePersonalUiaVisit {
             sharing_revision,
             action,
         };
-        request.validate().map_err(|_| Status::Denied)?;
+        let first = request(action);
+        first.validate().map_err(|_| Status::Denied)?;
+        let operation = (writing, Some(until));
+        let answer = match self.exchange_result_decision(first, operation).await {
+            // Asked again once. Neither read changes anything there.
+            Err(status) if only_older(status, loading) => {
+                asked.all = false;
+                let older = request(AssistantResultDecisionAction::List {});
+                self.exchange_result_decision(older, operation).await
+            }
+            answer => answer,
+        };
         let AssistantResultDecisionReply {
             grant_revision,
             sharing_revision: sharing,
@@ -458,11 +715,9 @@ impl MobilePersonalUiaVisit {
             writable,
             result,
             ..
-        } = self
-            .exchange_result_decision(request, (writing, Some(until)))
-            .await
-            .map_err(|status| refused(status, writing, sharing_revision.is_some()))?;
-        let (result, next, expires) = project(result, expires_at, writable, previewed)?;
+        } = answer.map_err(|status| refused(status, writing, sharing_revision.is_some()))?;
+        let all = asked.all;
+        let (result, next, expires) = project(result, expires_at, writable, asked)?;
         let valid_for_millis = valid_interval(checked_at, expires).min(LEASE_MILLIS);
         let until = started + Duration::from_millis(valid_for_millis);
         if Instant::now() >= until || !self.reader.current() {
@@ -479,6 +734,7 @@ impl MobilePersonalUiaVisit {
                     grant: grant_revision,
                     sharing,
                     until,
+                    all,
                     state,
                 })),
             })
@@ -526,6 +782,20 @@ impl From<AssistantCheckOutcome> for MobileResultDecisionOutcome {
 }
 
 #[cfg(feature = "onion")]
+impl From<AssistantResultGap> for MobileResultDecisionGap {
+    fn from(item: AssistantResultGap) -> Self {
+        match item {
+            AssistantResultGap::Missing => Self::Missing,
+            AssistantResultGap::Damaged => Self::Damaged,
+            AssistantResultGap::Unconfirmed => Self::Unconfirmed,
+            AssistantResultGap::Open => Self::Open,
+            AssistantResultGap::Failed => Self::Failed,
+            AssistantResultGap::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
 impl From<&AssistantDecidableResult> for MobileResultDecisionRow {
     fn from(item: &AssistantDecidableResult) -> Self {
         Self {
@@ -533,6 +803,8 @@ impl From<&AssistantDecidableResult> for MobileResultDecisionRow {
             from: item.from.as_ref().map(|from| from.as_str().to_owned()),
             updated_at: item.updated_at.to_string(),
             decided: !item.requires_owner_acceptance,
+            server: item.server.as_ref().map(|server| server.0.clone()),
+            can_open: item.target.in_first_view(),
         }
     }
 }
@@ -546,6 +818,26 @@ impl From<AssistantDecisionRecord> for MobileResultDecisionRecord {
             note: item.note,
             decided_at: item.decided_at.to_string(),
             receipt: item.receipt.to_string(),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantContributionResult> for MobileResultDecisionOutput {
+    fn from(item: AssistantContributionResult) -> Self {
+        Self {
+            findings: item.findings,
+            limitations: item.limitations,
+            open_questions: item.open_questions,
+            checks: item
+                .checks
+                .into_iter()
+                .map(|check| MobileResultDecisionCheck {
+                    criterion: check.criterion,
+                    outcome: check.outcome.into(),
+                    note: check.note,
+                })
+                .collect(),
         }
     }
 }
@@ -566,23 +858,22 @@ impl From<AssistantResultContent> for MobileResultDecisionContent {
             },
             AssistantResultContent::Contribution { from, output } => Self::Contribution {
                 from: from.as_str().to_owned(),
-                output: output.map(|output| {
-                    let output = *output;
-                    MobileResultDecisionOutput {
-                        findings: output.findings,
-                        limitations: output.limitations,
-                        open_questions: output.open_questions,
-                        checks: output
-                            .checks
-                            .into_iter()
-                            .map(|check| MobileResultDecisionCheck {
-                                criterion: check.criterion,
-                                outcome: check.outcome.into(),
-                                note: check.note,
-                            })
-                            .collect(),
-                    }
-                }),
+                output: output.map(|output| (*output).into()),
+            },
+            // The view names the server, also if this content is left out.
+            AssistantResultContent::Peer {
+                from,
+                work_kind,
+                state,
+                receipt,
+                untrusted_output,
+                ..
+            } => Self::Peer {
+                from: from.as_str().to_owned(),
+                kind: work_kind.into(),
+                state: state.into(),
+                receipt: receipt.to_string(),
+                output: untrusted_output.map(|output| (*output).into()),
             },
         }
     }
@@ -591,6 +882,7 @@ impl From<AssistantResultContent> for MobileResultDecisionContent {
 #[cfg(all(test, feature = "onion"))]
 mod tests {
     use super::*;
+    use harw_protocol::uia::{AssistantContributionKind, AssistantInstanceId, AssistantWorkState};
     use harw_types::{ContentDigest, WorkId};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -599,6 +891,67 @@ mod tests {
         AssistantResultTarget::Contribution {
             work: WorkId("private-work".into()),
         }
+    }
+
+    fn cycle() -> AssistantResultTarget {
+        AssistantResultTarget::Cycle {
+            trigger: WorkId("daily".into()),
+            work: WorkId("work:1".into()),
+        }
+    }
+
+    fn peer() -> AssistantResultTarget {
+        AssistantResultTarget::Peer {
+            work: WorkId("work:1".into()),
+        }
+    }
+
+    fn server() -> Option<NodeId> {
+        Some(NodeId("server-b".into()))
+    }
+
+    fn row(target: AssistantResultTarget, server: Option<NodeId>) -> AssistantDecidableResult {
+        AssistantDecidableResult {
+            target,
+            title: None,
+            from: None,
+            server,
+            updated_at: Timestamp::UNIX_EPOCH,
+            requires_owner_acceptance: true,
+        }
+    }
+
+    fn view(
+        target: AssistantResultTarget,
+        content: Option<AssistantResultContent>,
+    ) -> AssistantResultDecisionResult {
+        AssistantResultDecisionResult::View {
+            target,
+            result: result(),
+            requires_owner_acceptance: true,
+            current: None,
+            history: Vec::new(),
+            content,
+        }
+    }
+
+    fn asked() -> Asked {
+        Asked {
+            all: true,
+            server: None,
+            comparing: false,
+            previewed: None,
+        }
+    }
+
+    fn show(
+        result: AssistantResultDecisionResult,
+        writable: bool,
+        asked: Asked,
+    ) -> Result<(MobileResultDecisionResult, Option<Bound>), String> {
+        project(result, Timestamp::MAX, writable, asked)
+            .map(|(shown, next, _)| (shown, next))
+            .map_err(|status| format!("{status:?}"))
     }
 
     fn result() -> AssistantResultReference {
@@ -629,9 +982,15 @@ mod tests {
     #[test]
     fn each_page_only_permits_its_own_next_step() {
         let open = |index| MobileResultDecisionCommand::Open { index };
+        let rows = || {
+            Bound::Rows(vec![Some(Listed {
+                target: target(),
+                server: None,
+            })])
+        };
         assert!(matches!(
-            Bound::Rows(vec![target()]).action(open(0)),
-            Ok(AssistantResultDecisionAction::Inspect { .. })
+            rows().action(open(0)),
+            Ok((AssistantResultDecisionAction::Inspect { .. }, None))
         ));
         for command in [
             open(1),
@@ -639,9 +998,10 @@ mod tests {
             preview(),
             MobileResultDecisionCommand::Load,
             MobileResultDecisionCommand::Confirm,
+            MobileResultDecisionCommand::Compare,
         ] {
             assert!(matches!(
-                Bound::Rows(vec![target()]).action(command),
+                rows().action(command),
                 Err(Status::RefreshRequired)
             ));
         }
@@ -649,16 +1009,23 @@ mod tests {
             target: target(),
             result: result(),
             expected: 3,
+            server: None,
+            comparable: false,
         };
         assert!(matches!(
             opened().action(preview()),
-            Ok(AssistantResultDecisionAction::Preview { change })
+            Ok((AssistantResultDecisionAction::Preview { change }, None))
                 if change.expected == 3 && change.note.as_deref() == Some("Too short")
         ));
-        assert!(matches!(
-            opened().action(MobileResultDecisionCommand::Confirm),
-            Err(Status::RefreshRequired)
-        ));
+        for command in [
+            MobileResultDecisionCommand::Confirm,
+            MobileResultDecisionCommand::Compare,
+        ] {
+            assert!(matches!(
+                opened().action(command),
+                Err(Status::RefreshRequired)
+            ));
+        }
     }
 
     #[test]
@@ -674,23 +1041,27 @@ mod tests {
             review: "token".into(),
             review_until: Timestamp::UNIX_EPOCH,
         };
-        let (shown, next, until) =
-            project(review.clone(), Timestamp::MAX, true, Some(change.clone()))
-                .map_err(|status| format!("{status:?}"))?;
+        let previewed = Asked {
+            previewed: Some(change.clone()),
+            ..asked()
+        };
+        let (shown, next, until) = project(review.clone(), Timestamp::MAX, true, previewed)
+            .map_err(|status| format!("{status:?}"))?;
         assert_eq!(until, Timestamp::UNIX_EPOCH);
         assert_eq!(
             shown,
             MobileResultDecisionResult::Review {
                 decision: MobileResultDecisionKind::Accepted,
                 note: None,
+                server: None,
             }
         );
         let next = next.ok_or("no review")?;
         assert!(matches!(
             next.action(MobileResultDecisionCommand::Confirm),
-            Ok(AssistantResultDecisionAction::Apply { change: sent, .. }) if sent == change
+            Ok((AssistantResultDecisionAction::Apply { change: sent, .. }, None)) if sent == change
         ));
-        assert!(project(review, Timestamp::MAX, true, None).is_err());
+        assert!(project(review, Timestamp::MAX, true, asked()).is_err());
         Ok(())
     }
 
@@ -706,11 +1077,7 @@ mod tests {
                 content: None,
             }
         };
-        let next = |result, writable| {
-            project(result, Timestamp::MAX, writable, None)
-                .map(|(_, next, _)| next)
-                .map_err(|status| format!("{status:?}"))
-        };
+        let next = |result, writable| show(result, writable, asked()).map(|(_, next)| next);
         assert!(next(view(None, Vec::new()), false)?.is_none());
         assert!(matches!(
             next(view(None, Vec::new()), true)?,
@@ -721,7 +1088,10 @@ mod tests {
             next(view(None, vec![record(4)?]), true)?,
             Some(Bound::Opened { expected: 4, .. })
         ));
-        let missing = AssistantResultDecisionResult::Unavailable { target: target() };
+        let missing = AssistantResultDecisionResult::Unavailable {
+            target: target(),
+            reason: None,
+        };
         assert!(next(missing, true)?.is_none());
         Ok(())
     }
@@ -741,5 +1111,358 @@ mod tests {
             refused(Status::Unavailable, true, true),
             Status::Unavailable
         );
+    }
+
+    #[test]
+    fn a_result_from_another_server_keeps_its_server() -> TestResult {
+        let list = AssistantResultDecisionResult::List {
+            rows: vec![row(target(), None), row(peer(), server())],
+            partial: false,
+        };
+        let (shown, next) = show(list, true, asked())?;
+        let MobileResultDecisionResult::Results {
+            rows,
+            own_only: false,
+            restricted: false,
+            ..
+        } = shown
+        else {
+            return Err("list".into());
+        };
+        assert_eq!(rows[0].server, None);
+        assert_eq!(rows[1].server.as_deref(), Some("server-b"));
+        assert!(rows.iter().all(|row| row.can_open));
+        let (action, found) = next
+            .ok_or("rows")?
+            .action(MobileResultDecisionCommand::Open { index: 1 })
+            .map_err(|status| format!("{status:?}"))?;
+        assert!(matches!(
+            action,
+            AssistantResultDecisionAction::Inspect { target } if target == peer()
+        ));
+        assert!(found == server());
+
+        let content = AssistantResultContent::Peer {
+            from: AssistantInstanceId::parse("two")?,
+            server: NodeId("server-b".into()),
+            work_kind: AssistantContributionKind::Review,
+            state: AssistantWorkState::Completed,
+            receipt: ContentDigest::of(b"receipt"),
+            untrusted_output: None,
+        };
+        let expected = MobileResultDecisionContent::Peer {
+            from: "two".into(),
+            kind: MobileContributionKind::Review,
+            state: MobilePersonalUiaWorkState::Completed,
+            receipt: ContentDigest::of(b"receipt").to_string(),
+            output: None,
+        };
+        // The host can leave the content out, but not the server.
+        for (content, expected) in [(Some(content), Some(expected)), (None, None)] {
+            let opened = Asked {
+                server: found.clone(),
+                ..asked()
+            };
+            let (shown, next) = show(view(peer(), content), true, opened)?;
+            let MobileResultDecisionResult::View {
+                content: shown,
+                server: named,
+                comparable: true,
+                ..
+            } = shown
+            else {
+                return Err("view".into());
+            };
+            assert_eq!(shown, expected);
+            assert_eq!(named.as_deref(), Some("server-b"));
+            let (action, found) = next
+                .ok_or("opened")?
+                .action(preview())
+                .map_err(|status| format!("{status:?}"))?;
+            assert!(found == server());
+            let AssistantResultDecisionAction::Preview { change } = action else {
+                return Err("preview".into());
+            };
+            let review = AssistantResultDecisionResult::Review {
+                review: "token".into(),
+                review_until: Timestamp::UNIX_EPOCH,
+            };
+            let previewed = Asked {
+                server: found,
+                previewed: Some(change),
+                ..asked()
+            };
+            let (shown, next) = show(review, true, previewed)?;
+            assert!(matches!(
+                shown,
+                MobileResultDecisionResult::Review { server: Some(named), .. }
+                    if named == "server-b"
+            ));
+            let (_, found) = next
+                .ok_or("reviewed")?
+                .action(MobileResultDecisionCommand::Confirm)
+                .map_err(|status| format!("{status:?}"))?;
+            assert!(found == server());
+            let applied = AssistantResultDecisionResult::Applied {
+                record: record(1)?,
+                current_revision: NonZeroU64::MIN,
+                replay: false,
+            };
+            let confirmed = Asked {
+                server: found,
+                ..asked()
+            };
+            let (shown, next) = show(applied, true, confirmed)?;
+            assert!(matches!(
+                shown,
+                MobileResultDecisionResult::Applied { server: Some(named), .. }
+                    if named == "server-b"
+            ));
+            assert!(next.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_only_device_opens_only_local_results() -> TestResult {
+        let list = || AssistantResultDecisionResult::List {
+            rows: vec![row(peer(), server()), row(cycle(), None)],
+            partial: true,
+        };
+        let bound = || -> Result<Bound, String> {
+            show(list(), false, asked())?
+                .1
+                .ok_or_else(|| "rows".to_owned())
+        };
+        let (shown, _) = show(list(), false, asked())?;
+        let MobileResultDecisionResult::Results {
+            rows,
+            partial: true,
+            own_only: false,
+            restricted: true,
+        } = shown
+        else {
+            return Err("list".into());
+        };
+        assert!(!rows[0].can_open && rows[1].can_open);
+        assert!(matches!(
+            bound()?.action(MobileResultDecisionCommand::Open { index: 0 }),
+            Err(Status::RefreshRequired)
+        ));
+        assert!(matches!(
+            bound()?.action(MobileResultDecisionCommand::Open { index: 1 }),
+            Ok((AssistantResultDecisionAction::Inspect { target }, None)) if target == cycle()
+        ));
+        let peers = AssistantResultDecisionResult::List {
+            rows: vec![row(peer(), server())],
+            partial: true,
+        };
+        assert!(show(peers, false, asked())?.1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_host_names_no_other_server_and_compares_nothing() -> TestResult {
+        let older = || Asked {
+            all: false,
+            ..asked()
+        };
+        let list = AssistantResultDecisionResult::List {
+            rows: Vec::new(),
+            partial: false,
+        };
+        for writable in [true, false] {
+            assert_eq!(
+                show(list.clone(), writable, older())?.0,
+                MobileResultDecisionResult::Results {
+                    rows: Vec::new(),
+                    partial: false,
+                    own_only: true,
+                    restricted: false,
+                }
+            );
+        }
+        let (shown, next) = show(view(target(), None), true, older())?;
+        assert!(matches!(
+            shown,
+            MobileResultDecisionResult::View {
+                comparable: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            next.ok_or("opened")?
+                .action(MobileResultDecisionCommand::Compare),
+            Err(Status::RefreshRequired)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_opened_contribution_can_be_compared() -> TestResult {
+        for (target, writable, comparable) in [
+            (target(), true, true),
+            (peer(), true, true),
+            (cycle(), true, false),
+            (target(), false, false),
+            (peer(), false, false),
+        ] {
+            let (shown, next) = show(view(target.clone(), None), writable, asked())?;
+            assert!(matches!(
+                shown,
+                MobileResultDecisionResult::View { comparable: found, .. } if found == comparable
+            ));
+            assert_eq!(next.is_some(), writable);
+            let Some(next) = next else { continue };
+            let action = next.action(MobileResultDecisionCommand::Compare);
+            if comparable {
+                assert!(matches!(
+                    action,
+                    Ok((AssistantResultDecisionAction::Compare { target: sent }, _))
+                        if sent == target
+                ));
+            } else {
+                assert!(matches!(action, Err(Status::RefreshRequired)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_gap_stays_distinct_and_permits_no_next_step() -> TestResult {
+        use AssistantResultGap as Gap;
+        use MobileResultDecisionGap as Shown;
+        for comparing in [false, true] {
+            let answer = |reason| {
+                show(
+                    AssistantResultDecisionResult::Unavailable {
+                        target: peer(),
+                        reason,
+                    },
+                    true,
+                    Asked {
+                        comparing,
+                        ..asked()
+                    },
+                )
+            };
+            for (reason, gap) in [
+                (Gap::Missing, Shown::Missing),
+                (Gap::Damaged, Shown::Damaged),
+                (Gap::Unconfirmed, Shown::Unconfirmed),
+                (Gap::Open, Shown::Open),
+                (Gap::Failed, Shown::Failed),
+                (Gap::Cancelled, Shown::Cancelled),
+            ] {
+                let (shown, next) = answer(Some(reason))?;
+                assert_eq!(shown, MobileResultDecisionResult::Unavailable { gap });
+                assert!(next.is_none());
+            }
+            let (shown, next) = answer(None)?;
+            assert_eq!(
+                shown,
+                if comparing {
+                    MobileResultDecisionResult::Incomparable
+                } else {
+                    MobileResultDecisionResult::Missing
+                }
+            );
+            assert!(next.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_comparison_keeps_differences_gaps_and_positions() -> TestResult {
+        use AssistantCheckOutcome::{Met, NotMet, Unresolved};
+        let from = AssistantInstanceId::parse("two")?;
+        let answer = |target, server, outcomes, gap| AssistantComparedResult {
+            target,
+            from: from.clone(),
+            server,
+            outcomes,
+            untrusted_output: None,
+            gap,
+        };
+        let other = AssistantResultTarget::Contribution {
+            work: WorkId("work:2".into()),
+        };
+        let compared = |writable| {
+            show(
+                AssistantResultDecisionResult::Compared {
+                    target: target(),
+                    criteria: vec!["One".into(), "Two".into(), "Three".into()],
+                    rows: vec![
+                        answer(
+                            peer(),
+                            server(),
+                            Vec::new(),
+                            Some(AssistantResultGap::Failed),
+                        ),
+                        answer(target(), None, vec![Met, Met, Met], None),
+                        answer(other.clone(), None, vec![Met, NotMet, Unresolved], None),
+                    ],
+                    partial: true,
+                },
+                writable,
+                Asked {
+                    comparing: true,
+                    ..asked()
+                },
+            )
+        };
+        let (shown, _) = compared(true)?;
+        let MobileResultDecisionResult::Comparison {
+            criteria,
+            disagreements,
+            rows,
+            partial: true,
+        } = shown
+        else {
+            return Err("comparison".into());
+        };
+        assert_eq!(criteria.len(), 3);
+        assert_eq!(disagreements, [1]);
+        assert_eq!(rows[0].gap, Some(MobileResultDecisionGap::Failed));
+        assert_eq!(rows[0].server.as_deref(), Some("server-b"));
+        assert!(rows[0].outcomes.is_empty() && !rows[0].can_open && !rows[0].asked);
+        // Neither text nor a gap is still a result.
+        assert!(rows[1].asked && rows[1].can_open && rows[1].gap.is_none());
+        assert!(!rows[2].asked && rows[2].can_open && rows[2].output.is_none());
+        assert_eq!(rows[2].outcomes.len(), 3);
+        let open = |index| -> Result<_, String> {
+            let next = compared(true)?.1.ok_or("rows")?;
+            Ok(next.action(MobileResultDecisionCommand::Open { index }))
+        };
+        for index in [0, 3] {
+            assert!(matches!(open(index)?, Err(Status::RefreshRequired)));
+        }
+        assert!(matches!(
+            open(1)?,
+            Ok((AssistantResultDecisionAction::Inspect { target: sent }, None)) if sent == target()
+        ));
+        assert!(matches!(
+            open(2)?,
+            Ok((AssistantResultDecisionAction::Inspect { target: sent }, None)) if sent == other
+        ));
+        assert!(compared(false)?.1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_refused_first_list_is_asked_again() {
+        assert!(only_older(Status::Unavailable, true));
+        assert!(!only_older(Status::Unavailable, false));
+        for status in [
+            Status::Denied,
+            Status::Unsupported,
+            Status::Revoked,
+            Status::Busy,
+            Status::RefreshRequired,
+            Status::Unconfirmed,
+        ] {
+            assert!(!only_older(status, true), "{status:?}");
+            assert!(!only_older(status, false), "{status:?}");
+        }
     }
 }

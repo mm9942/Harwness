@@ -5,9 +5,17 @@ import type { Slot, SlotProps } from "./slot";
 // Decisions on finished results. A decision is only recorded: it starts,
 // publishes and approves nothing. Every text of a result is foreign and only
 // ever rendered as text. `item` and `review` are opaque handles of the bridge.
+// Assistants on two servers can have the same name, so a result from another
+// server is never shown without it.
 
 type Decision = "accepted" | "rejected" | "clarification_requested";
-type Row = { item: string; title: string | null; from: string | null; updated_at: string; open: boolean };
+type Gap = "missing" | "damaged" | "unconfirmed" | "open" | "failed" | "cancelled";
+type OtherServers = "included" | "hidden" | "not_offered";
+type Kind = "analysis" | "review";
+type Row = {
+  item: string; title: string | null; from: string | null; server: string | null; updated_at: string;
+  open: boolean; can_open: boolean;
+};
 type Stored = {
   revision: string; decision: Decision; note: string | null; decided_at: string; receipt: string;
 };
@@ -15,20 +23,39 @@ type Check = { criterion: string; outcome: string; note: string | null };
 type Output = { findings: string[]; limitations: string[]; open_questions: string[]; checks: Check[] };
 type Content =
   | { kind: "cycle"; objective: string; criteria: string[]; verified_criteria: number }
-  | { kind: "contribution"; from: string; output: Output | null };
-type Results = { status: "results"; valid_ms: number; partial: boolean; rows: Row[] };
-type Result = {
-  status: "result"; valid_ms: number; writable: boolean; content: Content | null;
-  current: Stored | null; history: Stored[];
+  | { kind: "contribution"; from: string; output: Output | null }
+  | {
+    kind: "peer"; from: string; server: string; work_kind: Kind; state: "completed"; receipt: string;
+    output: Output | null;
+  };
+type Results = {
+  status: "results"; valid_ms: number; partial: boolean; other_servers: OtherServers; rows: Row[];
 };
-type Review = { status: "review"; valid_ms: number; review: string; decision: Decision; note: string | null };
+type Result = {
+  status: "result"; valid_ms: number; writable: boolean; peer: boolean; comparable: boolean;
+  content: Content | null; current: Stored | null; history: Stored[];
+};
+// Without a text and a gap the text was too long for the comparison.
+type Compared = {
+  item: string; from: string; server: string | null; outcomes: string[]; output: Output | null; gap: Gap | null;
+};
+type Comparison = {
+  status: "comparison"; valid_ms: number; partial: boolean; criteria: string[]; rows: Compared[];
+};
+type Review = {
+  status: "review"; valid_ms: number; review: string; decision: Decision; note: string | null; peer: boolean;
+};
 type Answer =
   | Results
   | Result
+  | Comparison
   | Review
-  | { status: "saved"; replay: boolean; record: Stored }
+  | { status: "saved"; replay: boolean; record: Stored; peer: boolean }
   | { status: "conflict"; gone: boolean }
-  | { status: "protected" | "uncertain" | "missing" | "changed" | "unavailable" };
+  | { status: "missing"; reason: Gap | null }
+  | {
+    status: "protected" | "uncertain" | "changed" | "unavailable" | "no_comparison" | "compare_unsupported";
+  };
 
 const NOTE_BYTES = 1024;
 
@@ -39,10 +66,28 @@ const checks: Record<string, string> = { met: "Erfüllt", not_met: "Nicht erfül
 const outcomes = {
   protected: "Es wurde nichts gespeichert. Die Prüfung ist nicht mehr gültig.",
   uncertain: "Das Ergebnis ist unbekannt. Lade neu, bevor du etwas änderst.",
-  missing: "Für diese Arbeit gibt es kein geprüftes Ergebnis.",
   changed: "Die Ansicht ist nicht mehr aktuell. Es wurde nichts gespeichert.",
   unavailable: "Ergebnisse sind für dieses Gerät nicht verfügbar.",
+  no_comparison: "Dieses Ergebnis hat keine Aufgabe, deren Antworten sich vergleichen lassen, oder es gibt es nicht mehr.",
+  compare_unsupported: "Dieser Server kann Ergebnisse noch nicht vergleichen. Er braucht eine neuere harw-Version.",
 };
+const MISSING = "Für diese Arbeit gibt es kein geprüftes Ergebnis.";
+const CONTENT_MISSING = "Der Inhalt kann hier nicht gezeigt werden.";
+const gaps: Record<Gap, string> = {
+  missing: "Auf deinem Server ist kein Text zu dieser Arbeit gespeichert.",
+  damaged: "Der gespeicherte Text passt nicht zu seinem Beleg. Er wird nicht gezeigt.",
+  unconfirmed: "Der Ausgang dieser Arbeit ist nicht bestätigt. Vielleicht gibt es ein Ergebnis.",
+  open: "Diese Arbeit ist noch nicht fertig.",
+  failed: "Diese Arbeit ist fehlgeschlagen. Es gibt kein Ergebnis.",
+  cancelled: "Diese Arbeit wurde abgelehnt oder abgebrochen. Es gibt kein Ergebnis.",
+};
+const otherServers: Record<OtherServers, string | null> = {
+  included: null,
+  hidden: "Ergebnisse von anderen Servern sieht nur ein Gerät, das entscheiden darf.",
+  not_offered:
+    "Ergebnisse von anderen Servern sind auf diesem Server nicht verfügbar. Er braucht eine neuere harw-Version.",
+};
+const kinds: Record<Kind, string> = { analysis: "Analyse", review: "Prüfung" };
 
 type Fields = Record<string, unknown>;
 
@@ -89,6 +134,11 @@ function decision(value: unknown): Decision {
   return value;
 }
 
+function gap(value: unknown): Gap {
+  check(typeof value === "string" && Object.hasOwn(gaps, value));
+  return value as Gap;
+}
+
 function readStored(value: unknown): Stored {
   const row = fields(value);
   const found = {
@@ -121,6 +171,15 @@ function readContent(value: unknown): Content {
       verified_criteria,
     };
   }
+  if (content.kind === "peer") {
+    const { work_kind, state } = content;
+    check(work_kind === "analysis" || work_kind === "review");
+    check(state === "completed");
+    return {
+      kind: "peer", from: filled(content.from), server: filled(content.server), work_kind, state,
+      receipt: filled(content.receipt), output: maybe(content.output, readOutput),
+    };
+  }
   check(content.kind === "contribution");
   return { kind: "contribution", from: filled(content.from), output: maybe(content.output, readOutput) };
 }
@@ -129,8 +188,23 @@ function readRow(value: unknown): Row {
   const row = fields(value);
   return {
     item: filled(row.item), title: maybe(row.title, filled), from: maybe(row.from, filled),
-    updated_at: date(row.updated_at), open: flag(row.open),
+    server: maybe(row.server, filled), updated_at: date(row.updated_at), open: flag(row.open),
+    can_open: flag(row.can_open),
   };
+}
+
+function readCompared(value: unknown, criteria: number): Compared {
+  const row = fields(value);
+  const found = {
+    item: filled(row.item), from: filled(row.from), server: maybe(row.server, filled),
+    outcomes: rows(row.outcomes, 8, filled), output: maybe(row.output, readOutput), gap: maybe(row.gap, gap),
+  };
+  check(found.gap === null ? found.outcomes.length === criteria : found.outcomes.length === 0 && found.output === null);
+  return found;
+}
+
+function unique(list: { item: string }[]) {
+  check(new Set(list.map(row => row.item)).size === list.length);
 }
 
 /** `undefined` means unreadable. This never throws. */
@@ -140,30 +214,51 @@ export function readResultDecision(data: unknown): Answer | undefined {
     switch (answer.status) {
       case "protected":
       case "uncertain":
-      case "missing":
       case "changed":
       case "unavailable":
+      case "no_comparison":
+      case "compare_unsupported":
         return { status: answer.status };
+      case "missing": return { status: "missing", reason: maybe(answer.reason, gap) };
       case "conflict": return { status: "conflict", gone: flag(answer.gone) };
       case "results": {
         const list = rows(answer.rows, 20, readRow);
-        check(new Set(list.map(row => row.item)).size === list.length);
+        unique(list);
+        const { other_servers } = answer;
+        check(other_servers === "included" || other_servers === "hidden" || other_servers === "not_offered");
         return {
-          status: "results", valid_ms: lifetime(answer.valid_ms), partial: flag(answer.partial), rows: list,
+          status: "results", valid_ms: lifetime(answer.valid_ms), partial: flag(answer.partial), other_servers,
+          rows: list,
+        };
+      }
+      case "comparison": {
+        const criteria = rows(answer.criteria, 8, filled);
+        const list = rows(answer.rows, 8, row => readCompared(row, criteria.length));
+        check(list.length > 0);
+        unique(list);
+        return {
+          status: "comparison", valid_ms: lifetime(answer.valid_ms), partial: flag(answer.partial), criteria,
+          rows: list,
         };
       }
       case "result": return {
         status: "result", valid_ms: lifetime(answer.valid_ms), writable: flag(answer.writable),
+        peer: flag(answer.peer), comparable: flag(answer.comparable),
         content: maybe(answer.content, readContent), current: maybe(answer.current, readStored),
         history: rows(answer.history, 8, readStored),
       };
       case "review": {
         const found = { decision: decision(answer.decision), note: maybe(answer.note, filled) };
         check(found.decision !== "clarification_requested" || found.note !== null);
-        return { status: "review", valid_ms: lifetime(answer.valid_ms), review: filled(answer.review), ...found };
+        return {
+          status: "review", valid_ms: lifetime(answer.valid_ms), review: filled(answer.review), ...found,
+          peer: flag(answer.peer),
+        };
       }
       case "saved":
-        return { status: "saved", replay: flag(answer.replay), record: readStored(answer.record) };
+        return {
+          status: "saved", replay: flag(answer.replay), record: readStored(answer.record), peer: flag(answer.peer),
+        };
       default: return undefined;
     }
   } catch {
@@ -172,18 +267,38 @@ export function readResultDecision(data: unknown): Answer | undefined {
 }
 
 /** Only a draft. The person sends it in the chat, or does not. */
-export function followUp(note: string): string {
-  return `Rückfrage zu einem deiner Ergebnisse:\n${note}`;
+export function followUp(note: string, peer: boolean): string {
+  return `Rückfrage zu ${peer ? "einem Ergebnis von einem anderen Server" : "einem deiner Ergebnisse"}:\n${note}`;
 }
 
 function Time({ value }: { value: string }) {
   return <time dateTime={value}>{new Date(value).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" })}</time>;
 }
 
+function Server({ name }: { name: string | null }) {
+  return name === null ? null : <> · Server <bdi>{name}</bdi></>;
+}
+
+function Sender({ from, server }: { from: string; server: string | null }) {
+  return <>Beitrag von <bdi>{from}</bdi><Server name={server} /></>;
+}
+
 function name(row: Row): JSX.Element {
-  if (row.title !== null) return <bdi>{row.title}</bdi>;
-  if (row.from !== null) return <>Beitrag von <bdi>{row.from}</bdi></>;
-  return <>Ergebnis</>;
+  if (row.title !== null) return <><bdi>{row.title}</bdi><Server name={row.server} /></>;
+  if (row.from !== null) return <Sender from={row.from} server={row.server} />;
+  return <>Ergebnis<Server name={row.server} /></>;
+}
+
+function Effect({ peer }: { peer: boolean }) {
+  return <>
+    <p>Eine Entscheidung startet, veröffentlicht und genehmigt nichts.</p>
+    {peer && <PeerEffect />}
+  </>;
+}
+
+function PeerEffect() {
+  return <p>Die Entscheidung bleibt auf deinem Server und ändert auf dem anderen nichts. Ein angenommenes Ergebnis
+    kann deine Assistenz im Chat verwenden.</p>;
 }
 
 function Entries({ label, values }: { label: string; values: string[] }) {
@@ -193,31 +308,75 @@ function Entries({ label, values }: { label: string; values: string[] }) {
   </>;
 }
 
+function outcome(value: string): string {
+  return Object.hasOwn(checks, value) ? checks[value]! : "Nicht unterstützt";
+}
+
+function Foreign({ output }: { output: Output }) {
+  return <section aria-label="Ungeprüfter Text der anderen Assistenz">
+    <p><strong>Ungeprüfter Text der anderen Assistenz</strong></p>
+    <Entries label="Erkenntnisse" values={output.findings} />
+    <Entries label="Einschränkungen" values={output.limitations} />
+    <Entries label="Offene Fragen" values={output.open_questions} />
+    {output.checks.length > 0 && <>
+      <h5>Eigene Einschätzung</h5>
+      <ul>{output.checks.map(row => <li key={row.criterion}>
+        <bdi>{row.criterion}</bdi>: {outcome(row.outcome)}
+        {row.note !== null && <> · <bdi>{row.note}</bdi></>}
+      </li>)}</ul>
+    </>}
+  </section>;
+}
+
 function Shown({ content }: { content: Content | null }) {
-  if (content === null) return <p>Der Inhalt kann hier nicht gezeigt werden.</p>;
+  if (content === null) return <p>{CONTENT_MISSING}</p>;
   if (content.kind === "cycle") return <>
     <h4>Ziel</h4>
     <p className="harw-data-block-text"><bdi>{content.objective}</bdi></p>
     <p>{content.verified_criteria === 1 ? "1 Prüfung" : `${content.verified_criteria} Prüfungen`} bestanden</p>
     <ul>{content.criteria.map(criterion => <li key={criterion}><bdi>{criterion}</bdi></li>)}</ul>
   </>;
+  if (content.kind === "peer") return <>
+    <h4><Sender from={content.from} server={content.server} /></h4>
+    <p>{kinds[content.work_kind]} · Als fertig gemeldet</p>
+    <p>Beleg des anderen Servers <code>{content.receipt}</code></p>
+    {content.output === null ? <p>{CONTENT_MISSING}</p> : <Foreign output={content.output} />}
+  </>;
   const { from, output } = content;
   return <>
-    <h4>Beitrag von <bdi>{from}</bdi></h4>
-    {output === null ? <p>Nur eine Datei wurde geprüft. Es gibt keinen Text.</p> : <section
-      aria-label="Ungeprüfter Text der anderen Assistenz">
-      <p><strong>Ungeprüfter Text der anderen Assistenz</strong></p>
-      <Entries label="Erkenntnisse" values={output.findings} />
-      <Entries label="Einschränkungen" values={output.limitations} />
-      <Entries label="Offene Fragen" values={output.open_questions} />
-      {output.checks.length > 0 && <>
-        <h5>Eigene Einschätzung</h5>
-        <ul>{output.checks.map(row => <li key={row.criterion}>
-          <bdi>{row.criterion}</bdi>: {Object.hasOwn(checks, row.outcome) ? checks[row.outcome] : "Nicht unterstützt"}
-          {row.note !== null && <> · <bdi>{row.note}</bdi></>}
-        </li>)}</ul>
+    <h4><Sender from={from} server={null} /></h4>
+    {output === null ? <p>Nur eine Datei wurde geprüft. Es gibt keinen Text.</p> : <Foreign output={output} />}
+  </>;
+}
+
+/** Judges nothing and offers no decision. Each one needs its opened result. */
+function Answers({ answer, wait, open }: { answer: Comparison; wait: boolean; open: (item: string) => void }) {
+  const { criteria, partial, rows: list } = answer;
+  return <>
+    <p>Jede Antwort ist eine ungeprüfte Aussage ihrer Assistenz. Hier wird nicht entschieden, welche stimmt.</p>
+    {partial && <p role="status">Es gibt weitere Antworten, oder einige waren nicht lesbar.</p>}
+    {!partial && list.length === 1 && <p>Zu dieser Aufgabe gibt es noch keine andere Antwort.</p>}
+    {criteria.map((criterion, index) => {
+      const says = (value: string) => list.some(row => row.outcomes[index] === value);
+      return <section key={criterion}>
+        <h4><bdi>{criterion}</bdi>{says("met") && says("not_met") && <> · Widerspruch</>}</h4>
+        <ul>{list.map(row => {
+          const found = row.outcomes[index];
+          return <li key={row.item}>
+            <Sender from={row.from} server={row.server} />: {found === undefined ? "kein Ergebnis" : outcome(found)}
+          </li>;
+        })}</ul>
+      </section>;
+    })}
+    {list.map((row, index) => <article key={row.item}>
+      <h4>{index + 1} · <Sender from={row.from} server={row.server} /></h4>
+      {row.gap !== null ? <p>{gaps[row.gap]}</p> : <>
+        {row.output === null
+          ? <p>Dieser Text ist zu lang für den Vergleich. Öffne das Ergebnis, um ihn zu lesen.</p>
+          : <Foreign output={row.output} />}
+        <button disabled={wait} onClick={() => open(row.item)}>Ergebnis öffnen</button>
       </>}
-    </section>}
+    </article>)}
   </>;
 }
 
@@ -251,6 +410,7 @@ function ResultDecision({ session, state, busy, run }: SlotProps): JSX.Element {
     setDraft(undefined);
     void run({ action: "domain", domain: "result_decision", operation });
   };
+  const open = (item: string) => send({ op: "open", item });
   const load = (label: string) => <div className="assistant-bar">
     <button disabled={wait} onClick={() => send({ op: "list" })}>{label}</button>
   </div>;
@@ -264,13 +424,14 @@ function ResultDecision({ session, state, busy, run }: SlotProps): JSX.Element {
     {load("Neu laden")}
   </>;
   if (answer.status === "saved") {
-    const { record, replay } = answer;
+    const { record, replay, peer } = answer;
     const message = record.decision === "clarification_requested" && record.note !== null
-      ? followUp(record.note) : undefined;
+      ? followUp(record.note, peer) : undefined;
     const copy = copied?.data === data ? copied : undefined;
     return <>
       <p role="status">{replay ? "Diese Entscheidung war bereits gespeichert." : "Entscheidung gespeichert."}</p>
       <Entry record={record} />
+      {peer && <PeerEffect />}
       {message !== undefined && <>
         <label>Vorbereitete Nachricht
           <textarea readOnly rows={4} value={message} />
@@ -289,7 +450,11 @@ function ResultDecision({ session, state, busy, run }: SlotProps): JSX.Element {
       {load("Zur Liste")}
     </>;
   }
-  if (answer.status !== "results" && answer.status !== "result" && answer.status !== "review") return <>
+  if (answer.status === "missing") return <>
+    <p role="status">{answer.reason === null ? MISSING : gaps[answer.reason]}</p>
+    {load("Neu laden")}
+  </>;
+  if (!("valid_ms" in answer)) return <>
     <p role="status">{outcomes[answer.status]}</p>
     {load("Neu laden")}
   </>;
@@ -300,14 +465,19 @@ function ResultDecision({ session, state, busy, run }: SlotProps): JSX.Element {
     {answer.rows.map(row => <article key={row.item}>
       <h4>{name(row)}</h4>
       <p>{row.open ? "Entscheidung offen" : "Entschieden"} · <Time value={row.updated_at} /></p>
-      <button disabled={wait} onClick={() => send({ op: "open", item: row.item })}>Ergebnis öffnen</button>
+      {row.can_open && <button disabled={wait} onClick={() => open(row.item)}>Ergebnis öffnen</button>}
     </article>)}
+    {otherServers[answer.other_servers] !== null && <p>{otherServers[answer.other_servers]}</p>}
     {load("Neu laden")}
+  </>;
+  if (answer.status === "comparison") return <>
+    <Answers answer={answer} wait={wait} open={open} />
+    {load("Zur Liste")}
   </>;
   if (answer.status === "review") return <div role="group" aria-label="Entscheidung bestätigen">
     <h4>{decisions[answer.decision]}</h4>
     {answer.note === null ? <p>Keine Notiz</p> : <p className="harw-data-block-text"><bdi>{answer.note}</bdi></p>}
-    <p>Eine Entscheidung startet, veröffentlicht und genehmigt nichts.</p>
+    <Effect peer={answer.peer} />
     <div className="assistant-bar">
       <button className="primary" disabled={wait} onClick={() => send({ op: "apply", review: answer.review })}>
         Diese Entscheidung speichern
@@ -321,14 +491,18 @@ function ResultDecision({ session, state, busy, run }: SlotProps): JSX.Element {
   const blank = note.trim() === "";
   const preview = (choice: Decision) => send({ op: "preview", decision: choice, note: blank ? null : note });
   return <>
+    {answer.peer && <p>Das kommt von einem anderen Server. Es ist ein ungeprüfter Hinweis, kein Nachweis.</p>}
     <Shown content={answer.content} />
+    {answer.comparable && <div className="assistant-bar">
+      <button disabled={wait} onClick={() => send({ op: "compare" })}>Mit den anderen Antworten vergleichen</button>
+    </div>}
     <h4>{answer.current === null ? "Entscheidung offen" : "Aktuelle Entscheidung"}</h4>
     {answer.current !== null && <Entry record={answer.current} />}
     {answer.history.length > 0 && <details>
       <summary>Frühere Entscheidungen</summary>
       {answer.history.map(record => <article key={record.receipt}><Entry record={record} /></article>)}
     </details>}
-    <p>Eine Entscheidung startet, veröffentlicht und genehmigt nichts.</p>
+    <Effect peer={answer.peer} />
     {answer.writable ? <>
       <label>Notiz
         <textarea rows={3} value={note} disabled={wait}

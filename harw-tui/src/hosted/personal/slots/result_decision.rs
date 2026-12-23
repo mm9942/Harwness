@@ -17,9 +17,14 @@ use zeroize::Zeroizing;
 /// live selection. `review` belongs to the page that offered the input.
 #[derive(Clone)]
 pub enum Action {
-    /// The newest results, those without a decision first.
+    /// The newest results, those without a decision first. Also results from
+    /// other servers.
     Open,
     Inspect {
+        target: AssistantResultTarget,
+    },
+    /// The answers to the task of this result next to each other.
+    Compare {
         target: AssistantResultTarget,
     },
     Preview {
@@ -154,6 +159,20 @@ mod tests {
         ] {
             assert!(reject.finish(&note).is_err());
         }
+    }
+
+    #[test]
+    fn a_note_on_a_result_from_another_server_keeps_its_target() {
+        let target = AssistantResultTarget::Peer {
+            work: WorkId("work".into()),
+        };
+        let mut reject = input(AssistantResultDecision::Rejected);
+        reject.change.target = target.clone();
+        assert!(matches!(
+            reject.finish("Too old"),
+            Ok(Command::Domain(Domain::ResultDecision(Action::Preview { change, .. })))
+                if change.target == target
+        ));
     }
 
     #[test]

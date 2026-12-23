@@ -255,7 +255,7 @@ covers messages, notes and the remaining views.
 | `tasks --work HANDLE` | Show one entry of that list. |
 | `activity --follow` | Read the running work every 30 seconds for at most one hour and print only changes. |
 | `contact` | Show when the assistant may write first. Change one setting with `--contact-mode off\|follow-ups\|personal`, `--research on\|off` or `--interval-hours N`, together with `--review` from `data.review`. Less contact applies at once. More contact returns a preview. Repeat the same change with the new `data.review` to apply it. |
-| `results list\|show\|decide` | Read verified results and store a decision after a preview. A decision starts nothing. |
+| `results list\|show\|compare\|decide` | Read verified results, compare the answers to one task and store a decision after a preview. `--work` names work on this server, `--peer` work of an assistant on another server. The list always names the other server. Its text is unverified evidence. A decision starts nothing and changes nothing on the other server. Only a device that may decide sees and compares results from other servers. An older server shows only its own results and says so. |
 | `automation inspect\|remind\|research\|edit\|resume` | Manage reminders and page checks with a timing rule. |
 | `sessions list\|show\|history\|follow\|notices\|tell\|stop` | See other chats through this assistant. `tell` and `stop` need a preview first. An unknown outcome is never sent again. `notices` only shows that an approval is open. |
 | `offline-copy show\|on\|off` | Keep an [encrypted copy](setup/personal-uia-chat.md#offline-kopie-des-gesprächs) of the newest messages on this device. Off by default. Without a connection it is shown read-only and never as the current state. |
