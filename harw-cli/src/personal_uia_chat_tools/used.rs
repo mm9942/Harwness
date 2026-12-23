@@ -53,6 +53,8 @@ pub(crate) enum UsedTool {
     Web,
     Work,
     Proposals,
+    HostFiles,
+    HostCommands,
 }
 
 impl UsedTool {
@@ -66,6 +68,8 @@ impl UsedTool {
             Self::Web => Some(AssistantChatToolClass::Web),
             Self::Work => Some(AssistantChatToolClass::Work),
             Self::Proposals => Some(AssistantChatToolClass::Proposals),
+            Self::HostFiles => Some(AssistantChatToolClass::HostFiles),
+            Self::HostCommands => Some(AssistantChatToolClass::HostCommands),
         }
     }
 }
@@ -373,6 +377,11 @@ mod tests {
             (UsedTool::Web, Some(AssistantChatToolClass::Web)),
             (UsedTool::Work, Some(AssistantChatToolClass::Work)),
             (UsedTool::Proposals, Some(AssistantChatToolClass::Proposals)),
+            (UsedTool::HostFiles, Some(AssistantChatToolClass::HostFiles)),
+            (
+                UsedTool::HostCommands,
+                Some(AssistantChatToolClass::HostCommands),
+            ),
         ] {
             assert_eq!(tool.class(), class);
         }

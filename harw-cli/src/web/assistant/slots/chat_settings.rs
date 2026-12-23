@@ -17,7 +17,7 @@ use harwness_sdk::{
     AssistantChatSettingsAction as Call, AssistantChatSettingsChange as Change,
     AssistantChatSettingsReply as Reply, AssistantChatSettingsRequest as Request,
     AssistantChatSettingsResult as Outcome, AssistantChatToolClass, AssistantModelChoice,
-    AssistantTurnPurpose, AssistantTurnRestriction, SdkError,
+    AssistantTurnPurpose, AssistantTurnRestriction, RemoteCallErrorKind, SdkError,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -133,7 +133,7 @@ async fn visit(
         .ok_or(Failure::Unsupported)?
         .grant_revision;
     let (call, change, confirm) = match operation {
-        Operation::Show {} => (Call::Inspect {}, None, None),
+        Operation::Show {} => (Call::InspectAll {}, None, None),
         Operation::Preview { expected, change } => {
             let call = Call::Preview {
                 expected: number(&expected)?,
@@ -166,10 +166,22 @@ async fn visit(
             )
             .map_err(|()| Failure::Review)?;
     }
+    let shows = matches!(call, Call::InspectAll {});
     let writes = call.writes();
     let previews = change.is_some();
     let start = Instant::now();
-    let reply = match exchange(session, home, grant, call).await {
+    let mut answer = exchange(session, home, grant, call).await;
+    // An older host refuses the form that names every tool class. Neither read
+    // changes anything there.
+    if shows
+        && matches!(
+            answer,
+            Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+        )
+    {
+        answer = exchange(session, home, grant, Call::Inspect {}).await;
+    }
+    let reply = match answer {
         Ok(reply) => reply,
         Err(error) => {
             let reason = Failure::from(error);
@@ -439,6 +451,8 @@ fn tool_name(class: AssistantChatToolClass) -> &'static str {
         T::Web => "Webseiten lesen",
         T::Work => "Hintergrundarbeit starten",
         T::Proposals => "Vorschläge machen",
+        T::HostFiles => "mit Dateien auf deinen Rechnern arbeiten",
+        T::HostCommands => "feste Befehle auf deinen Rechnern ausführen",
     }
 }
 

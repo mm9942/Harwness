@@ -700,4 +700,6 @@ private fun MobileChatToolClass.chatSettingsLabel(): Int = when (this) {
     MobileChatToolClass.WEB -> R.string.uia_chat_settings_tool_web
     MobileChatToolClass.WORK -> R.string.uia_chat_settings_tool_work
     MobileChatToolClass.PROPOSALS -> R.string.uia_chat_settings_tool_proposals
+    MobileChatToolClass.HOST_FILES -> R.string.uia_chat_settings_tool_host_files
+    MobileChatToolClass.HOST_COMMANDS -> R.string.uia_chat_settings_tool_host_commands
 }

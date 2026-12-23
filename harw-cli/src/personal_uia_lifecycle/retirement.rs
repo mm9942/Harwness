@@ -632,6 +632,7 @@ fn exports(target: &Target) -> Result<Vec<Holding>, HostError> {
             "chat-attachments-v1" => "chat_attachments",
             "personal-reflection-v1.sealed" => "look_back",
             "chat-tools-used-v1.sealed" => "chat_tools_used",
+            "chat-confirmations-v1.sealed" => "chat_confirmations",
             "turn-metrics-v1.sealed" => "turn_metrics",
             "intents-v1.sealed" => "intent_proposals",
             "wake-decisions-v1.sealed" => "wake_decisions",

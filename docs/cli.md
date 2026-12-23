@@ -47,7 +47,8 @@ Agents and knowledge
   uia discover --host ALIAS                     Personal UIAs visible to this device (Linux with Onion)
   uia provision-personal | configure-personal-model | grant-personal
       | revoke-personal | export-personal-reference | capabilities
-      | budget | policy | work | memory | persona | cycle-personal | team  (Linux with Onion)
+      | budget | policy | work | memory | persona | cycle-personal | team
+      | outreach | notebook                     (Linux with Onion)
   knowledge index [build [--source docs|knowledge] [--force] | status]
             | memory [ARGS…] | proposals [ARGS…]
             | diary today | diary show … | diary search … | diary agents | diary note
@@ -67,6 +68,10 @@ Services
 
 System
   init | onboard | doctor [--config-dir DIR]
+  setup status | plan | resume | verify | start | progress | next
+      | skip | unskip | cancel                  Reviewed local setup steps
+  diagnose [--host ALIAS] list | status | logs | trace | compare | bundle | …
+                                                Endpoint diagnosis (Linux with Onion)
   update [--check] [--channel stable|beta] [--yes] [--restart]
       | update --rollback [--yes] [--restart] | update --dismiss
   dod status | doctor | sensors
@@ -253,6 +258,12 @@ covers messages, notes and the remaining views.
 | `results list\|show\|decide` | Read verified results and store a decision after a preview. A decision starts nothing. |
 | `automation inspect\|remind\|research\|edit\|resume` | Manage reminders and page checks with a timing rule. |
 | `sessions list\|show\|history\|follow\|notices\|tell\|stop` | See other chats through this assistant. `tell` and `stop` need a preview first. An unknown outcome is never sent again. `notices` only shows that an approval is open. |
+| `offline-copy show\|on\|off` | Keep an [encrypted copy](setup/personal-uia-chat.md#offline-kopie-des-gesprächs) of the newest messages on this device. Off by default. Without a connection it is shown read-only and never as the current state. |
+| `proposals list\|show\|confirm\|dismiss\|withdraw\|status` | Decide on [suggestions](setup/personal-uia-chat.md#vorschläge-unter-einer-nachricht) from the main conversation. A decision needs a preview first and is sent once. `status` reads the outcome of a decision without an answer. |
+
+No command sets which tools the conversation may use. You switch each class on in
+the app, the web page or the full-screen view, see the
+[chat guide](setup/personal-uia-chat.md#werkzeuge-im-gespräch).
 
 `tasks` and `activity --follow` only read. They need an Owner device with the
 `Discover`, `ReadConversation`, `SendMessage` and `ObserveActivity` permissions.
@@ -316,6 +327,26 @@ harw uia notebook --device D --instance UIA decisions off
 ```
 
 `on` first shows a preview and applies it with `--confirm`. `status` lists the last decisions with their reason. No event is decided twice, also after a crash.
+
+### Look back once a day
+
+Once a day the assistant can look back over your conversation and report what it noticed. This is off by default. Run it on the gateway for an owner device.
+
+```sh
+harw uia outreach --device DEVICE --instance UIA reflection
+harw uia outreach --device DEVICE --instance UIA reflection on --at 04:00 --time-zone Europe/Berlin
+harw uia outreach --device DEVICE --instance UIA reflection off
+```
+
+`on` first shows a preview with the provider, the model and the sources. Repeat it with `--confirm` and the value from `confirmation`. It has no end and holds until `off`. `off` applies at once and removes what the look back stored for itself.
+
+- `--at` is the earliest local time, `04:00` by default. `--time-zone` defaults to the zone of this system. `--with-topics` also reads the topics that are allowed for the personal contact mode.
+- It runs at most once a day, only while the gateway runs and only if there is something new. It makes one model request without tools. A day that was started stays used, also after an unclear answer.
+- It reads messages sent after you turned it on. It also reads verified results if the device may observe activity. A conversation excluded from memory is never read.
+- The [assistant policy](#limit-one-assistant) must allow memory capture and background observation.
+- The result is one report in the notices inbox (`harw uia chat ... notices`) with at most five proposals. The report changes nothing by itself. Proposed notes wait in `learning list`. Whether the assistant writes to you first about a topic is still decided by your contact rules.
+
+Without `on` or `off` the command shows the state, the last run and in `waiting_for` why it waits. The value is `conversation_excluded`, `assistant_policy`, `device_changed`, `route_changed`, `time` or `no_new_messages`. It shows no text from the conversation. A [backup](setup/personal-uia-lifecycle.md) does not include the look back.
 
 ### Keep conversations on this device
 
@@ -395,6 +426,9 @@ nor has a permanent approval for its present role. Restore that role, or
 review a new grant. Sending also needs `model_configured` and
 gateway steering permission. `runtime_verified` is always false. After mounting
 the configuration, verify the picker on the enrolled phone. No file is needed.
+
+To let one device see the state of the setup steps, use `--share-steps`, see the
+[chat guide](setup/personal-uia-chat.md#einrichtungsschritte-teilen).
 
 ### Manage personal instances on the gateway
 
@@ -944,6 +978,21 @@ Commands without a JSON form — such as interactive dialogs like
 with `--json` with the message `` `<command>` does not support --json ``
 instead of ignoring the flag. The exit status is then non-zero.
 
+## Diagnose an endpoint (`harw diagnose`)
+
+On Linux with `onion`, `harw diagnose` reads released diagnosis data of a phone or a server. It never reads chat text. The [device guide](guides/personal-device-access.md#diagnose-an-endpoint) describes the whole procedure and the grants.
+
+```sh
+harw diagnose --host ALIAS list
+harw diagnose --host ALIAS compare --phone PHONE --server SERVER --seconds 20
+harw diagnose --host ALIAS bundle --device DEVICE --output diagnosis.json
+```
+
+`PHONE`, `SERVER` and `DEVICE` are values from `list`. `compare` and `bundle` need an interactive terminal and ask you to type a confirmation.
+
+- `compare` records steps and times on both devices for one chat and says where it hangs: the phone, the connection or the server. It also says if the server is only waiting or has finished, if the phone shows another chat, if nothing hangs or if the place is not known. The phone must share its display with recording, and the server grant must allow recordings. `--seconds` takes 5 to 600, 20 by default. `--purpose` is `stalled` (default), `slow`, `connection` or `other`. Ctrl+C ends it early.
+- `bundle` shows the complete file and saves exactly that after you confirm. It never overwrites a file. The file holds no chat text and no device or session IDs. The grant must allow the export separately, on the server with `harw diagnose allow --export`. `--capture ID`, up to four times, keeps only those recordings. `--seconds` takes 10 to 600, 120 by default, and sets how long the source keeps the reviewed content.
+
 ## Harw-DoD (`harw dod`)
 
 `harw dod` reads and controls the Harw-DoD suite (Detect · Orient · Defend,
@@ -972,7 +1021,7 @@ agree.
 | `model set <provider>/<model>` | Writes `[dod.triage] model` into the home config (`<home>/config.toml`). Refused under `sudo` (exit 3). |
 | `model clear` | Removes `[dod.triage] model` from the home config. Refused under `sudo` (exit 3). |
 
-On Linux with `onion`, a personal assistant may look at a new finding of its own assignment by itself. This is off until you allow it and holds until you withdraw it. It needs the `diagnose` release of the assignment and a permission from `harw uia notebook ... diagnose requester allow`. `--source` takes the position of a source in that permission.
+On Linux with `onion`, a personal assistant may look at a new finding of its own assignment by itself. This is off until you allow it and holds until you withdraw it. It also ends with the read grant of the assignment, and after a new assignment, a new grant or a new diagnostic permission. It needs the `diagnose` release of the assignment and a permission from `harw uia notebook ... diagnose requester allow`. `--source` takes the position of a source in that permission.
 
 ```sh
 harw dod assistant --owner-device D --instance UIA --rule RULE checks allow --permission REVISION --source 1 --status
@@ -980,7 +1029,7 @@ harw dod assistant --owner-device D --instance UIA --rule RULE checks show
 harw dod assistant --owner-device D --instance UIA --rule RULE checks withdraw
 ```
 
-`allow` and `withdraw` first show a preview and are repeated with `--confirm`. The checks only read. By default there are at most 4 in 24 hours, each with at most 12 queries and 45 seconds.
+`allow` and `withdraw` first show a preview and are repeated with `--confirm`. The checks only read. By default there are at most 4 in 24 hours, each with at most 12 queries and 45 seconds. See [Assign a DoD incident](setup/dod-assistant.md#cover-several-rules).
 
 The service actions only call `systemctl` and write (or remove) the one
 guard file; they never run `cargo` or `make`, and harw never talks to the

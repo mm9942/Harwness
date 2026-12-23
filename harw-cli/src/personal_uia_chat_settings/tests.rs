@@ -158,7 +158,15 @@ fn tools_stay_enabled_until_withdrawn() -> TestResult {
     // A file without the field is what an earlier build wrote.
     let stored = serde_json::to_value(&earlier)?;
     assert!(stored.get("tools").is_none());
-    for class in [T::Status, T::Sessions, T::Web, T::Work, T::Proposals] {
+    for class in [
+        T::Status,
+        T::Sessions,
+        T::Web,
+        T::Work,
+        T::Proposals,
+        T::HostFiles,
+        T::HostCommands,
+    ] {
         assert!(!earlier.allows_tool(class));
     }
 
@@ -180,6 +188,10 @@ fn tools_stay_enabled_until_withdrawn() -> TestResult {
     fixture.store(|next| next.tools = vec![T::Proposals])?;
     let settings = current(&fixture.directory, &fixture.record)?;
     assert!(settings.allows_tool(T::Proposals) && !settings.allows_tool(T::Status));
+    // The two classes of the hosts are independent of each other.
+    fixture.store(|next| next.tools = vec![T::HostFiles])?;
+    let settings = current(&fixture.directory, &fixture.record)?;
+    assert!(settings.allows_tool(T::HostFiles) && !settings.allows_tool(T::HostCommands));
     Ok(())
 }
 

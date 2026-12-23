@@ -53,7 +53,7 @@ mod workspace;
 #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
 pub(crate) use own_machine::install_own_commands;
 #[cfg(all(target_os = "linux", feature = "onion"))]
-pub(crate) use own_machine::{OwnMachine, Sender};
+pub(crate) use own_machine::{OwnMachine, Sender, own_commands};
 
 const NOTE: &str = "It uses the right that each host gave this computer's own enrolment; it \
                     cannot give rights.";
@@ -857,7 +857,6 @@ pub(crate) fn install_own_machine(home: &Path, own: OwnMachine) {
 /// right of this computer, and this machine itself with the right of `sender`.
 /// `None` if the profile cannot be used.
 #[cfg(all(target_os = "linux", feature = "onion"))]
-#[allow(dead_code)] // Called by the chat tools of the personal assistant.
 pub(crate) fn for_sender(home: &Path, sender: Sender) -> Option<Arc<dyn HostFiles>> {
     let hub = Hub::of(home).ok()?;
     Some(Arc::new(Files::of_sender(hub, sender)))
@@ -865,7 +864,6 @@ pub(crate) fn for_sender(home: &Path, sender: Sender) -> Option<Arc<dyn HostFile
 
 /// What the tool descriptions say about the rights behind [`for_sender`].
 #[cfg(all(target_os = "linux", feature = "onion"))]
-#[allow(dead_code)] // Called by the chat tools of the personal assistant.
 pub(crate) fn sender_note() -> String {
     format!("{NOTE} {SENDER_NOTE}")
 }

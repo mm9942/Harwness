@@ -185,6 +185,14 @@ pub fn tool_line(language: UiLanguage, class: AssistantChatToolClass, enabled: b
         T::Web => ("uia_chat_settings.tool_web", "Tool: read web pages"),
         T::Work => ("uia_chat_settings.tool_work", "Tool: start background work"),
         T::Proposals => ("uia_chat_settings.tool_proposals", "Tool: make proposals"),
+        T::HostFiles => (
+            "uia_chat_settings.tool_host_files",
+            "Tool: work with files on your computers",
+        ),
+        T::HostCommands => (
+            "uia_chat_settings.tool_host_commands",
+            "Tool: run fixed commands on your computers",
+        ),
     };
     let state = if enabled {
         AssistantWorkingContext::On

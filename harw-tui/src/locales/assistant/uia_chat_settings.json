@@ -935,6 +935,30 @@
     "vi": "Công cụ: đưa ra đề xuất",
     "hi": "टूल: प्रस्ताव देना"
   },
+  "uia_chat_settings.tool_host_files": {
+    "en": "Tool: work with files on your computers",
+    "de": "Werkzeug: mit Dateien auf deinen Rechnern arbeiten",
+    "es": "Herramienta: trabajar con archivos en tus equipos",
+    "fr": "Outil : travailler avec les fichiers de vos ordinateurs",
+    "pt": "Ferramenta: trabalhar com arquivos nos seus computadores",
+    "ja": "ツール: あなたのコンピューター上のファイルを扱う",
+    "zh-CN": "工具：处理你电脑上的文件",
+    "ko": "도구: 내 컴퓨터의 파일 다루기",
+    "vi": "Công cụ: làm việc với tệp trên các máy của bạn",
+    "hi": "टूल: आपके कंप्यूटरों की फ़ाइलों पर काम करना"
+  },
+  "uia_chat_settings.tool_host_commands": {
+    "en": "Tool: run fixed commands on your computers",
+    "de": "Werkzeug: feste Befehle auf deinen Rechnern ausführen",
+    "es": "Herramienta: ejecutar comandos fijos en tus equipos",
+    "fr": "Outil : exécuter des commandes fixes sur vos ordinateurs",
+    "pt": "Ferramenta: executar comandos fixos nos seus computadores",
+    "ja": "ツール: あなたのコンピューターで固定コマンドを実行する",
+    "zh-CN": "工具：在你的电脑上运行固定命令",
+    "ko": "도구: 내 컴퓨터에서 고정 명령 실행하기",
+    "vi": "Công cụ: chạy lệnh cố định trên các máy của bạn",
+    "hi": "टूल: आपके कंप्यूटरों पर तय कमांड चलाना"
+  },
   "uia_chat_settings.tool_note": {
     "en": "The assistant may use this in its replies until you turn it off. The rights of each device still apply.",
     "de": "Der Assistent darf das in seinen Antworten nutzen, bis du es ausschaltest. Die Rechte jedes Geräts gelten weiterhin.",

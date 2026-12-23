@@ -109,6 +109,10 @@ pub(super) fn install(mount: &Mount<'_>) -> Result<(), HostError> {
             return Err(HostError::Revoked);
         }
     }
+    crate::personal_uia_chat_tools::install_session_controller(
+        mount.remote_dir,
+        mount.host.session_controller(),
+    );
     mount
         .host
         .install_persistent_uia_session_control(Arc::new(Fleet {

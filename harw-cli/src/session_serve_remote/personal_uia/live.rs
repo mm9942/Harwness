@@ -1123,8 +1123,9 @@ async fn reserve(
     Err(HostError::Busy("personal UIA thread busy".into()))
 }
 
-fn wire_tool(used: used::Used) -> AssistantUsedTool {
-    AssistantUsedTool {
+/// None for a source that an older client cannot read.
+fn wire_tool(used: used::Used) -> Option<AssistantUsedTool> {
+    Some(AssistantUsedTool {
         tool: match used.tool {
             used::UsedTool::Peer => AssistantUsedToolKind::Peer,
             used::UsedTool::Investigation => AssistantUsedToolKind::Investigation,
@@ -1133,13 +1134,14 @@ fn wire_tool(used: used::Used) -> AssistantUsedTool {
             used::UsedTool::Web => AssistantUsedToolKind::Web,
             used::UsedTool::Work => AssistantUsedToolKind::Work,
             used::UsedTool::Proposals => AssistantUsedToolKind::Proposals,
+            used::UsedTool::HostFiles | used::UsedTool::HostCommands => return None,
         },
         outcome: match used.outcome {
             used::UsedOutcome::Done => AssistantUsedToolOutcome::Done,
             used::UsedOutcome::Refused => AssistantUsedToolOutcome::Refused,
             used::UsedOutcome::Unknown => AssistantUsedToolOutcome::Unknown,
         },
-    }
+    })
 }
 
 impl Provider {
@@ -1172,7 +1174,7 @@ impl Provider {
         };
         for ((detail, message), row) in details.iter_mut().zip(&page.messages).zip(rows) {
             if message.role == AssistantHistoryRole::Assistant {
-                detail.tools = row.map(|row| row.into_iter().map(wire_tool).collect());
+                detail.tools = row.and_then(|row| row.into_iter().map(wire_tool).collect());
             }
         }
     }
@@ -2111,6 +2113,10 @@ mod tests {
                     serde_json::to_value(stored)?
                 );
             }
+        }
+        for tool in [Tool::HostFiles, Tool::HostCommands] {
+            let outcome = Outcome::Done;
+            assert!(wire_tool(Used { tool, outcome }).is_none());
         }
         Ok(())
     }

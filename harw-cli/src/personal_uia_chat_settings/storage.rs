@@ -117,12 +117,14 @@ pub(super) fn supported(purpose: AssistantTurnPurpose) -> bool {
 
 /// The classes that have tools today, in the order of the settings page. A
 /// package that adds the first tool of another class adds it here.
-pub(super) const TOOL_CLASSES: [AssistantChatToolClass; 5] = [
+pub(super) const TOOL_CLASSES: [AssistantChatToolClass; 7] = [
     AssistantChatToolClass::Status,
     AssistantChatToolClass::Sessions,
     AssistantChatToolClass::Web,
     AssistantChatToolClass::Work,
     AssistantChatToolClass::Proposals,
+    AssistantChatToolClass::HostFiles,
+    AssistantChatToolClass::HostCommands,
 ];
 
 /// Every class is supported today. A later one is refused until its first tool

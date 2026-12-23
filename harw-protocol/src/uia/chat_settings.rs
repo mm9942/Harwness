@@ -168,7 +168,7 @@ impl AssistantChatBudget {
     }
 }
 
-const MAX_TOOL_CLASSES: usize = 5;
+const MAX_TOOL_CLASSES: usize = 7;
 
 /// A group of tools that the assistant may use in a conversation. Enabling one replaces no right of a device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -179,6 +179,19 @@ pub enum AssistantChatToolClass {
     Web,
     Work,
     Proposals,
+    /// The approved files of the hosts of the owner.
+    HostFiles,
+    /// The fixed commands of the hosts of the owner.
+    HostCommands,
+}
+
+impl AssistantChatToolClass {
+    /// Whether an older client can read the name of this class. Only the
+    /// answer to `inspect_all` names another one.
+    #[must_use]
+    pub const fn in_first_view(self) -> bool {
+        !matches!(self, Self::HostFiles | Self::HostCommands)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -240,6 +253,9 @@ impl AssistantChatSettingsChange {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantChatSettingsAction {
     Inspect {},
+    /// Like `inspect`, and also names the tool classes that an older client
+    /// cannot read. An older host refuses it.
+    InspectAll {},
     Preview {
         expected: u64,
         change: AssistantChatSettingsChange,
@@ -276,7 +292,7 @@ impl AssistantChatSettingsRequest {
         self.instance.validate()?;
         self.definition.validate()?;
         let valid = match &self.action {
-            A::Inspect {} => true,
+            A::Inspect {} | A::InspectAll {} => true,
             A::Preview { expected, change } => *expected < u64::MAX && change.valid(),
             A::Apply {
                 expected,
@@ -381,7 +397,7 @@ impl AssistantChatSettingsReply {
         }
         let valid = match (&request.action, &self.result) {
             (
-                A::Inspect {},
+                inspect @ (A::Inspect {} | A::InspectAll {}),
                 R::View {
                     default_purpose,
                     worker,
@@ -411,7 +427,8 @@ impl AssistantChatSettingsReply {
                     && tools.as_ref().is_none_or(|tools| {
                         tools.len() <= MAX_TOOL_CLASSES
                             && tools.iter().enumerate().all(|(i, tool)| {
-                                !tools[..i].iter().any(|other| other.class == tool.class)
+                                (tool.class.in_first_view() || matches!(inspect, A::InspectAll {}))
+                                    && !tools[..i].iter().any(|other| other.class == tool.class)
                             })
                     })
             }
@@ -592,6 +609,51 @@ mod tests {
                 answer
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_tool_class_is_only_named_to_a_client_that_asks_for_all() -> TestResult {
+        let all = || request(json!({"kind":"inspect_all"}));
+        let shown = |classes: &[&str]| {
+            let mut view = view();
+            view["tools"] = classes
+                .iter()
+                .map(|class| json!({"class":class,"enabled":false}))
+                .collect();
+            reply(3, view)
+        };
+        let first = ["status", "sessions", "web", "work", "proposals"];
+        let new = ["host_files", "host_commands"];
+        for sent in [inspect(), all()] {
+            let typed: AssistantChatSettingsRequest =
+                serde_json::from_value(sent.clone()).map_err(ctx("request"))?;
+            assert!(typed.validate().is_ok() && !typed.action.writes());
+            assert_eq!(
+                serde_json::to_value(&typed).map_err(ctx("encode request"))?,
+                sent
+            );
+            assert!(accepts(sent.clone(), reply(3, view()))?);
+            assert!(accepts(sent, shown(&first))?);
+        }
+        for class in new {
+            assert!(!accepts(inspect(), shown(&[class]))?, "{class}");
+            assert!(accepts(all(), shown(&[class]))?, "{class}");
+            assert!(!accepts(all(), shown(&[class, class]))?, "{class}");
+        }
+        let answer = shown(&[&first[..], &new[..]].concat());
+        assert!(accepts(all(), answer.clone())?);
+        assert!(!accepts(inspect(), answer.clone())?);
+        let typed: AssistantChatSettingsReply =
+            serde_json::from_value(answer.clone()).map_err(ctx("reply"))?;
+        assert_eq!(
+            serde_json::to_value(&typed).map_err(ctx("encode reply"))?,
+            answer
+        );
+        assert!(!accepts(all(), reply(0, json!({"kind":"unchanged"})))?);
+        assert!(valid(preview(
+            json!({"kind":"tool","class":"host_files","enabled":true})
+        ))?);
         Ok(())
     }
 

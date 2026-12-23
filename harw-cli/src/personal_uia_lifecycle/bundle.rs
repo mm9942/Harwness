@@ -208,6 +208,8 @@ pub(super) fn classify(name: &str, legacy: bool) -> Name {
         // repeat a day and send the same sources again.
         "personal-reflection-v1.sealed" => Name::LeftOut("look_back"),
         "chat-tools-used-v1.sealed" => Name::LeftOut("chat_tools_used"),
+        // An older copy could start an action again that was already confirmed.
+        "chat-confirmations-v1.sealed" => Name::LeftOut("chat_confirmations"),
         "turn-metrics-v1.sealed" => Name::LeftOut("turn_metrics"),
         // An older copy could offer a change again that was already made.
         "intents-v1.sealed" => Name::LeftOut("intent_proposals"),

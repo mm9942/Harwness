@@ -75,6 +75,8 @@
     <string name="uia_chat_settings_tool_web">Herramienta: leer páginas web</string>
     <string name="uia_chat_settings_tool_work">Herramienta: iniciar trabajo en segundo plano</string>
     <string name="uia_chat_settings_tool_proposals">Herramienta: hacer propuestas</string>
+    <string name="uia_chat_settings_tool_host_files">Herramienta: trabajar con archivos en tus equipos</string>
+    <string name="uia_chat_settings_tool_host_commands">Herramienta: ejecutar comandos fijos en tus equipos</string>
     <string name="uia_chat_settings_tool_note">El asistente puede usar esto en sus respuestas hasta que lo desactives. Los permisos de cada dispositivo siguen vigentes.</string>
     <string name="uia_chat_settings_tools_unknown">El servidor no indica qué herramientas están activadas.</string>
 </resources>

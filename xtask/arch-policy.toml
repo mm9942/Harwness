@@ -366,8 +366,8 @@ layer = "A"
 layer = "A"
 [packages."harw-cli"]
 layer = "A"
-# Owner-controlled Cloud Files publishing and SQLite state for read-only
-# access from the session host.
+# Owner-controlled Cloud Files publishing, changes, uploads and SQLite state
+# for the session host. Reading and writing are separate rights.
 [packages."harw-cloud-files"]
 layer = "A"
 # Sealing of Cloud Files v2 for host, phone and tools. Needs the endpoint

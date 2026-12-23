@@ -43,6 +43,7 @@ Alle folgenden Aktionen stehen nach `harw uia outreach --device "$DEVICE" --inst
 | `mode --time-zone Europe/Berlin --quiet-from 22:00 --quiet-until 08:00` | Dauerhafte Ruhezeiten festlegen. Alle drei Angaben gehören zusammen |
 | `allow --space ideas --fact sketch --low-risk --allow-canonical-readership` | Ein Thema für `mode personal` erlauben. Der Befehl startet keinen Kontakt und braucht dieselben Quellfreigaben wie `enable` |
 | `disallow --space ideas --fact sketch` | Diese Erlaubnis entziehen und daraus entstandene offene Anlässe zurückziehen. Eine einzelne Freigabe desselben Themens bleibt |
+| `reflection`, `reflection on [--at HH:MM] [--time-zone ZONE] [--with-topics]` und `reflection off` | Täglicher Rückblick. Am Anfang aus. `on` zeigt eine Vorschau und braucht `--confirm`, `off` wirkt sofort |
 | `status` | Freigabestatus, Pause, offene Anlässe und jüngste Ergebnisse ohne Nachrichtentext |
 | `pause --until "$RESUME"` | Noch nicht begonnene Anlässe zurückstellen und einen laufenden Entwurf verwerfen |
 | `mute --space ideas --fact sketch` | Das Thema für die Instanz sperren und offene Anlässe verwerfen |

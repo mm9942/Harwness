@@ -15,11 +15,19 @@
 //! Without any the list is empty, and the model request is sent as if this
 //! file did not exist.
 //!
+//! A tool that acts on something beyond the work, requests and proposals of
+//! this assistant has no effect in its own call. It only prepares one action
+//! through [`confirm`]: the host shows the owner everything, and only the
+//! owner's next message can start it. This holds for the instructions and stops
+//! of other chats and for every change and command on a host.
+//!
 //! To add a tool, implement [`Adapter`] in a file of its own and add one line
 //! to [`adapters`]. The first tool of a new class also needs its entry in
 //! `personal_uia_chat_settings::storage::TOOL_CLASSES`.
 
+mod confirm;
 mod context;
+mod hosts;
 mod proposals;
 mod sessions;
 mod status;
@@ -52,7 +60,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 pub(crate) use self::proposals::{noted, running_schedule, zoned};
+pub(crate) use self::sessions::install_session_controller;
 use self::{
+    confirm::{Act, Confirm, Prepared},
     context::Context,
     used::{Used, UsedOutcome, UsedTool},
 };
@@ -97,6 +107,9 @@ enum Effect {
     External,
     /// Starts work.
     Work,
+    /// Only writes down one action. The host shows it to the owner in full, and
+    /// it needs a new message of the owner.
+    Prepare,
 }
 
 /// When the results of a turn are checked again.
@@ -162,6 +175,13 @@ trait Adapter: Send + Sync {
     fn still_allowed(&self, _when: When) -> bool {
         true
     }
+
+    /// Every check of a confirmed action that has no effect, and then the
+    /// effect itself, or why nothing is done. None if this adapter prepares no
+    /// such action. The class is already checked.
+    fn ready(&self, _prepared: &Prepared) -> Option<Result<Act, String>> {
+        None
+    }
 }
 
 /// The owner's message that a turn answers.
@@ -181,7 +201,7 @@ fn adapters(
     admission: &AssistantAdmission,
     record: &PersonalUiaRecord,
     message: &Message,
-    context: Option<&Arc<Context>>,
+    context: Option<(&Arc<Context>, &Arc<Confirm>)>,
 ) -> Vec<Arc<dyn Adapter>> {
     let mut all: Vec<Arc<dyn Adapter>> = Vec::new();
     if let Some(asker) = Asker::new(home, admission, record) {
@@ -191,13 +211,15 @@ fn adapters(
     if let Some(investigator) = Investigator::new(home, admission, record) {
         all.push(Arc::new(Checks(investigator)));
     }
-    if let Some(context) = context {
+    if let Some((context, confirm)) = context {
         all.push(Arc::new(status::Status::new(context)));
         all.push(Arc::new(sessions::SessionTools::new(context)));
+        all.push(Arc::new(sessions::SessionActions::new(context, confirm)));
         all.push(Arc::new(web::Web::new(context, message)));
         all.push(Arc::new(work::Work::new(context, message)));
         all.push(Arc::new(proposals::Proposals::new(context, message)));
         all.push(Arc::new(proposals::Persona::new(context)));
+        all.extend(hosts::adapters(context, confirm));
     }
     all
 }
@@ -224,8 +246,8 @@ fn specs(adapters: &[Arc<dyn Adapter>], allows: &Allows) -> Vec<ToolSpec> {
 }
 
 /// The tools of one foreground turn. Blocks, and is None if nothing is
-/// allowed now. `message` identifies the owner's message for good, and
-/// `digest` is the one of its text.
+/// allowed now and no prepared action waits for an answer. `message` identifies
+/// the owner's message for good, and `digest` is the one of its text.
 pub(crate) fn for_turn(
     home: &Path,
     admission: &AssistantAdmission,
@@ -238,7 +260,7 @@ pub(crate) fn for_turn(
         digest,
     };
     let tools = ChatTools::new(home, admission, record, &message);
-    (!tools.offered().is_empty()).then(|| Arc::new(tools))
+    (tools.waits() || !tools.offered().is_empty()).then(|| Arc::new(tools))
 }
 
 /// The tools that a turn of this conversation would get now. Blocks.
@@ -263,6 +285,10 @@ pub(crate) struct ChatTools {
     /// lock of its own, because a check must not wait for a running call.
     relied: Mutex<Vec<Arc<dyn Adapter>>>,
     started: Instant,
+    /// What the owner has to confirm. None without the context.
+    confirm: Option<Arc<Confirm>>,
+    /// The action that the message of this turn confirmed.
+    acted: Mutex<Option<Used>>,
 }
 
 impl ChatTools {
@@ -274,15 +300,22 @@ impl ChatTools {
     ) -> Self {
         // Without the context no tool with a class exists. The turn goes on.
         let context = Context::open(home, admission, record).ok().map(Arc::new);
-        let adapters = adapters(home, admission, record, message, context.as_ref());
-        Self::with(
-            adapters,
-            Arc::new(move |class| {
-                context
-                    .as_ref()
-                    .is_some_and(|context| context.allows(class))
-            }),
-        )
+        let confirm = context
+            .as_ref()
+            .map(|context| Arc::new(Confirm::new(context, message)));
+        let both = context.as_ref().zip(confirm.as_ref());
+        let adapters = adapters(home, admission, record, message, both);
+        Self {
+            confirm,
+            ..Self::with(
+                adapters,
+                Arc::new(move |class| {
+                    context
+                        .as_ref()
+                        .is_some_and(|context| context.allows(class))
+                }),
+            )
+        }
     }
 
     fn with(adapters: Vec<Arc<dyn Adapter>>, allows: Allows) -> Self {
@@ -292,7 +325,23 @@ impl ChatTools {
             calls: Calls::default(),
             relied: Mutex::default(),
             started: Instant::now(),
+            confirm: None,
+            acted: Mutex::default(),
         }
+    }
+
+    /// Whether this message meets a prepared or an already confirmed action.
+    fn waits(&self) -> bool {
+        self.confirm.as_ref().is_some_and(|confirm| confirm.waits())
+    }
+
+    /// The checks of a confirmed action, by the adapter that prepared it.
+    fn ready(&self, confirm: &Confirm, prepared: &Prepared) -> Result<Act, String> {
+        self.adapters
+            .iter()
+            .filter(|adapter| usable(adapter, &self.allows))
+            .find_map(|adapter| adapter.ready(prepared))
+            .unwrap_or_else(|| Err(confirm::not_possible(confirm.language())))
     }
 
     /// Who offers this name now.
@@ -303,13 +352,26 @@ impl ChatTools {
         })
     }
 
-    /// Which tools the calls of this turn used, without any content.
+    /// Which tools this turn used, without any content. A confirmation is the
+    /// whole turn, so no call follows it.
     pub(crate) fn used(&self) -> Vec<Used> {
-        self.calls.used()
+        let acted = *self.acted.lock().unwrap_or_else(PoisonError::into_inner);
+        acted.into_iter().chain(self.calls.used()).collect()
     }
 }
 
 impl PersonalToolAuthority for ChatTools {
+    fn confirmed(&self) -> Option<String> {
+        let confirm = self.confirm.as_ref()?;
+        let answer = confirm.confirmed(|prepared| self.ready(confirm, prepared))?;
+        *self.acted.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer.used);
+        Some(answer.text)
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.confirm.as_ref()?.notice()
+    }
+
     fn offered(&self) -> Vec<ToolSpec> {
         specs(&self.adapters, &self.allows)
     }
@@ -530,7 +592,7 @@ struct Calls(Mutex<Done>);
 struct Done {
     rows: Vec<(ToolName, Value, ToolCallResult)>,
     used: Vec<Used>,
-    /// The model saw content of sessions or of its background work.
+    /// The model saw content of sessions, of hosts or of its background work.
     private: bool,
     /// The model saw text of a web page.
     web: bool,
@@ -538,12 +600,15 @@ struct Done {
 
 impl Done {
     /// Text that was read could ask the model to pass on what it saw or to
-    /// start work. Then the owner has to say so in a message.
+    /// start work. Then the owner has to say so in a message. A prepared action
+    /// does nothing without such a message, so only text of a web page, which
+    /// anybody can write, excludes it.
     fn excludes(&self, tool: UsedTool, effect: Effect) -> bool {
         match effect {
             Effect::Read => false,
             Effect::External => self.private || (self.web && tool != UsedTool::Web),
             Effect::Work => self.private || self.web,
+            Effect::Prepare => self.web,
         }
     }
 }
@@ -590,7 +655,13 @@ impl Calls {
                     last.outcome = outcome;
                 }
                 if result.is_success() {
-                    done.private |= matches!(tool, UsedTool::Status | UsedTool::Sessions);
+                    done.private |= matches!(
+                        tool,
+                        UsedTool::Status
+                            | UsedTool::Sessions
+                            | UsedTool::HostFiles
+                            | UsedTool::HostCommands
+                    );
                     done.web |= tool == UsedTool::Web;
                 }
                 result
@@ -907,6 +978,8 @@ mod tests {
             fixture(T::Sessions, Effect::Read),
             fixture(T::Web, Effect::External),
             fixture(T::Work, Effect::Work),
+            fixture(T::HostFiles, Effect::Read),
+            fixture(T::HostCommands, Effect::Prepare),
         ];
         let all: Vec<_> = all.iter().collect();
         for (first, second, allowed) in [
@@ -922,6 +995,15 @@ mod tests {
             (T::Web, T::Sessions, true),
             (T::Work, T::Work, true),
             (T::Peer, T::Web, true),
+            (T::HostFiles, T::Peer, false),
+            (T::HostFiles, T::Web, false),
+            (T::HostFiles, T::Work, false),
+            (T::HostFiles, T::HostCommands, true),
+            (T::Sessions, T::HostCommands, true),
+            (T::Status, T::HostCommands, true),
+            (T::Web, T::HostCommands, false),
+            (T::Web, T::HostFiles, true),
+            (T::HostCommands, T::Web, false),
         ] {
             let tools = tools(&all, true);
             assert!(use_tool(&tools, first, 1).is_success());
@@ -1007,6 +1089,95 @@ mod tests {
                 outcome: UsedOutcome::Unknown
             }]
         );
+        Ok(())
+    }
+
+    /// Prepares one action and counts how often it was carried out.
+    struct Preparing {
+        confirm: Arc<Confirm>,
+        acted: Arc<AtomicUsize>,
+    }
+
+    impl Adapter for Preparing {
+        fn tool(&self) -> UsedTool {
+            UsedTool::HostFiles
+        }
+
+        fn effect(&self) -> Effect {
+            Effect::Prepare
+        }
+
+        fn offered(&self) -> Vec<ToolSpec> {
+            vec![tool("hostfiles", "Fixture", BTreeMap::new(), &[])]
+        }
+
+        fn call(&self, call: &ToolCall) -> Reply {
+            self.confirm.prepare(
+                confirm::Action::Host {
+                    tool: "hosts.manage".into(),
+                    arguments: call.arguments.clone(),
+                    question: ContentDigest::of(b"question"),
+                },
+                &confirm::Preview::default(),
+            )
+        }
+
+        fn ready(&self, _: &Prepared) -> Option<Result<Act, String>> {
+            let acted = Arc::clone(&self.acted);
+            Some(Ok(Box::new(move || {
+                acted.fetch_add(1, Ordering::SeqCst);
+                confirm::Outcome {
+                    text: "Done on the host.".into(),
+                    outcome: UsedOutcome::Done,
+                }
+            })))
+        }
+    }
+
+    fn preparing(confirm: Arc<Confirm>, acted: &Arc<AtomicUsize>, enabled: bool) -> ChatTools {
+        let adapter = Preparing {
+            confirm: Arc::clone(&confirm),
+            acted: Arc::clone(acted),
+        };
+        ChatTools {
+            confirm: Some(confirm),
+            ..ChatTools::with(vec![Arc::new(adapter)], Arc::new(move |_| enabled))
+        }
+    }
+
+    #[test]
+    fn only_the_owners_next_message_carries_out_a_prepared_action() -> TestResult {
+        let chat = confirm::fixture::Chat::new()?;
+        let acted = Arc::new(AtomicUsize::new(0));
+        let row = |outcome| Used {
+            tool: UsedTool::HostFiles,
+            outcome,
+        };
+        for enabled in [true, false] {
+            let turn = preparing(chat.turn(&ItemId::new(), "Tidy up")?, &acted, true);
+            assert!(!turn.waits() && turn.confirmed().is_none() && turn.notice().is_none());
+            assert!(use_tool(&turn, UsedTool::HostFiles, 1).is_success());
+            let phrase = chat.phrase()?;
+            assert!(turn.notice().is_some_and(|notice| notice.contains(&phrase)));
+            assert_eq!(turn.used(), [row(UsedOutcome::Done)]);
+
+            // The class can end between the preview and the confirmation.
+            let id = ItemId::new();
+            for _ in 0..2 {
+                let turn = preparing(chat.turn(&id, &phrase)?, &acted, enabled);
+                assert!(turn.waits());
+                let reply = turn.confirmed().ok_or("no reply")?;
+                assert_eq!(reply == "Done on the host.", enabled);
+                let outcome = if enabled {
+                    UsedOutcome::Done
+                } else {
+                    UsedOutcome::Refused
+                };
+                assert_eq!(turn.used(), [row(outcome)]);
+                assert!(turn.notice().is_none());
+            }
+            assert_eq!(acted.load(Ordering::SeqCst), 1);
+        }
         Ok(())
     }
 

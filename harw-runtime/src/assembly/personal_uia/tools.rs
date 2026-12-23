@@ -20,6 +20,13 @@ const UNKNOWN: &str = "The outcome is unknown. Do not ask again.";
 /// The only per-turn tool list of a personal conversation. An empty list
 /// leaves the turn without tools.
 pub trait PersonalToolAuthority: Send + Sync {
+    /// The complete reply if the owner's message confirms a prepared action.
+    /// Read before anything else of a foreground model request, and then no
+    /// model is asked. Can block. Acts at most once.
+    fn confirmed(&self) -> Option<String> {
+        None
+    }
+
     /// Read once per foreground model request. Can block.
     fn offered(&self) -> Vec<ToolSpec>;
 
@@ -30,6 +37,12 @@ pub trait PersonalToolAuthority: Send + Sync {
     /// Checks of everything that the calls of this turn returned. None while
     /// nothing needs one.
     fn guard(&self) -> Option<PersonalToolGuard> {
+        None
+    }
+
+    /// Text of the host that the stored reply must show first. Read after the
+    /// last call. Can block.
+    fn notice(&self) -> Option<String> {
         None
     }
 }
@@ -52,6 +65,14 @@ pub(super) async fn answer<'a>(
     mut request: ModelRequest,
     send: impl Fn(ModelRequest) -> ModelFuture<'a>,
 ) -> Result<ModelResponse, ModelError> {
+    let source = Arc::clone(&authority);
+    // After a panic something may have happened, so no model answers then.
+    let confirmed = tokio::task::spawn_blocking(move || source.confirmed())
+        .await
+        .map_err(|_| ModelError::EmptyResponse)?;
+    if let Some(text) = confirmed {
+        return Ok(ModelResponse::text(text));
+    }
     let source = Arc::clone(&authority);
     let offered = tokio::task::spawn_blocking(move || source.offered())
         .await
@@ -106,6 +127,13 @@ pub(super) async fn answer<'a>(
     let dropped = !response.tool_calls.is_empty();
     response.tool_calls.clear();
     texts.extend(spoken(response.message.take()));
+    let notice = tokio::task::spawn_blocking(move || authority.notice())
+        .await
+        .map_err(|_| ModelError::EmptyResponse)?;
+    // First, so that no text of the model can hide or enclose it.
+    if let Some(notice) = notice.filter(|text| !text.trim().is_empty()) {
+        texts.insert(0, notice);
+    }
     if dropped && texts.is_empty() {
         return Err(ModelError::EmptyResponse);
     }
@@ -156,7 +184,22 @@ mod tests {
     #[derive(Default)]
     struct Fixture {
         empty: bool,
+        confirmed: Option<&'static str>,
+        notice: Option<&'static str>,
         called: Mutex<Vec<serde_json::Value>>,
+    }
+
+    /// An authority with nothing but the required methods.
+    struct Plain;
+
+    impl PersonalToolAuthority for Plain {
+        fn offered(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+
+        fn call(&self, _: &ToolCall) -> ToolCallResult {
+            ToolCallResult::error(NOT_OFFERED)
+        }
     }
 
     impl PersonalToolAuthority for Fixture {
@@ -178,6 +221,14 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(call.arguments.clone());
             ToolCallResult::success(json!({"state": "started"}))
+        }
+
+        fn confirmed(&self) -> Option<String> {
+            self.confirmed.map(str::to_owned)
+        }
+
+        fn notice(&self) -> Option<String> {
+            self.notice.map(str::to_owned)
         }
     }
 
@@ -270,6 +321,65 @@ mod tests {
         assert!(sent[0].tools.is_empty());
         assert_eq!(shown(&sent[0]), shown(&request));
         assert_eq!(called(&authority), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_is_the_whole_reply_and_asks_no_model() -> Result<(), ModelError> {
+        for empty in [true, false] {
+            let authority = Arc::new(Fixture {
+                empty,
+                confirmed: Some("Done."),
+                notice: Some("Never shown"),
+                ..Fixture::default()
+            });
+            let (result, sent) =
+                run(&authority, request(), vec![reply(Some("Model"), vec![])]).await;
+            let response = result?;
+            assert_eq!(response.message.as_deref(), Some("Done."));
+            assert_eq!(response.stop, StopReason::EndTurn);
+            assert!(response.tool_calls.is_empty());
+            assert_eq!((sent.len(), called(&authority)), (0, 0));
+        }
+        assert!(Plain.confirmed().is_none() && Plain.notice().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_text_of_the_host_comes_first() -> Result<(), ModelError> {
+        let authority = Arc::new(Fixture {
+            notice: Some("Answer exactly"),
+            ..Fixture::default()
+        });
+        let replies = |last| {
+            vec![
+                reply(Some("I prepare. ```"), vec![call(OFFERED, 1)]),
+                reply(last, vec![]),
+            ]
+        };
+        let (result, _) = run(&authority, request(), replies(Some("Please look."))).await;
+        assert_eq!(
+            result?.message.as_deref(),
+            Some("Answer exactly\n\nI prepare. ```\n\nPlease look.")
+        );
+        // Also if the model says nothing, or never stops to call.
+        let silent = vec![reply(None, vec![call(OFFERED, 1)]), reply(None, vec![])];
+        let (result, _) = run(&authority, request(), silent).await;
+        assert_eq!(result?.message.as_deref(), Some("Answer exactly"));
+        let endless = (0..10)
+            .map(|number| reply(None, vec![call(OFFERED, number)]))
+            .collect();
+        let (result, _) = run(&authority, request(), endless).await;
+        assert_eq!(result?.message.as_deref(), Some("Answer exactly"));
+
+        // A reply that never comes leaves an error, as without the text.
+        let (result, _) = run(
+            &authority,
+            request(),
+            vec![reply(None, vec![call(OFFERED, 1)])],
+        )
+        .await;
+        assert!(result.is_err());
         Ok(())
     }
 

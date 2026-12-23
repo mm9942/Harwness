@@ -319,8 +319,8 @@ fn a_reviewed_change_is_stored_once_and_found_again() -> TestResult {
 fn a_tool_class_is_off_until_the_owner_enables_it() -> TestResult {
     use AssistantChatToolClass as T;
     let fixture = Fixture::new()?;
-    let shown = || -> TestResult<Vec<(T, bool)>> {
-        match fixture.validated(&Action::Inspect {}, false)? {
+    let read = |action: &Action| -> TestResult<Vec<(T, bool)>> {
+        match fixture.validated(action, false)? {
             Outcome::View {
                 tools: Some(tools), ..
             } => Ok(tools
@@ -330,6 +330,8 @@ fn a_tool_class_is_off_until_the_owner_enables_it() -> TestResult {
             _ => Err("expected the tools".into()),
         }
     };
+    // An older client gets only the classes that it can read.
+    let shown = || read(&Action::Inspect {});
     let all = |on: &[T]| -> Vec<(T, bool)> {
         [T::Status, T::Sessions, T::Web, T::Work, T::Proposals]
             .map(|class| (class, on.contains(&class)))
@@ -364,6 +366,13 @@ fn a_tool_class_is_off_until_the_owner_enables_it() -> TestResult {
     let (apply, _) = fixture.reviewed(4, &switch(T::Proposals, false), "five")?;
     fixture.validated(&apply, true)?;
     assert_eq!(shown()?, all(&[T::Work]));
+
+    let (apply, _) = fixture.reviewed(5, &switch(T::HostFiles, true), "six")?;
+    fixture.validated(&apply, true)?;
+    assert_eq!(shown()?, all(&[T::Work]));
+    let mut every = all(&[T::Work]);
+    every.extend([(T::HostFiles, true), (T::HostCommands, false)]);
+    assert_eq!(read(&Action::InspectAll {})?, every);
     Ok(())
 }
 

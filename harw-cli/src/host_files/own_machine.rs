@@ -80,7 +80,6 @@ pub(crate) fn install_own_commands(home: &Path, commands: Option<DeviceCommands>
 /// may run on this machine now, by its own enrolment and command grants. `peer`
 /// comes from the authenticated message. `None` without operator commands, or
 /// if the device is not enrolled exactly like this.
-#[allow(dead_code)] // Called by the chat tools of the personal assistant.
 pub(crate) async fn own_commands(home: &Path, peer: &HostPeer) -> Option<Arc<dyn HostCommandPort>> {
     #[cfg(feature = "onion-operator-command")]
     {

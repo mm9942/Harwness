@@ -68,6 +68,8 @@ const kinds: Record<string, string> = {
 const toolNames: Record<string, string> = {
   status: "Eigene Arbeit ansehen", sessions: "Deine Sitzungen ansehen", web: "Webseiten lesen",
   work: "Hintergrundarbeit starten", proposals: "Vorschläge machen",
+  host_files: "Mit Dateien auf deinen Rechnern arbeiten",
+  host_commands: "Feste Befehle auf deinen Rechnern ausführen",
 };
 const resources: Record<string, string> = {
   tokens: "Token", wall_seconds: "Arbeitszeit", cost: "Kosten", web_requests: "Webanfragen",
@@ -217,7 +219,7 @@ export function readChatSettings(data: unknown): Answer | undefined {
           restriction: maybe(answer.restriction, filled), working_context: filled(answer.working_context),
           worker: maybe(answer.worker, readModel), reflection: maybe(answer.reflection, readModel),
           choices: list(answer.choices, 8, readModel), disclosures, budget: maybe(answer.budget, readBudget),
-          tools: maybe(answer.tools ?? null, value => list(value, 5, readTool)),
+          tools: maybe(answer.tools ?? null, value => list(value, 7, readTool)),
         };
       }
       case "review": return {

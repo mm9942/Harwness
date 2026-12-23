@@ -522,7 +522,8 @@ impl Desk<'_> {
         }
         let settings = storage::read(self.directory, &self.record.instance)?;
         let outcome = match action {
-            Action::Inspect {} => self.view(&settings),
+            Action::Inspect {} => self.view(&settings, false),
+            Action::InspectAll {} => self.view(&settings, true),
             Action::Preview { expected, change } if self.writable => {
                 self.preview(&settings, *expected, change)?
             }
@@ -569,7 +570,9 @@ impl Desk<'_> {
         }
     }
 
-    fn view(&self, settings: &Settings) -> Outcome {
+    /// An older client cannot read the name of a new tool class, so only
+    /// `all` names each of them.
+    fn view(&self, settings: &Settings, all: bool) -> Outcome {
         Outcome::View {
             default_purpose: settings.default_purpose,
             restriction: settings.restriction,
@@ -589,11 +592,13 @@ impl Desk<'_> {
             budget: self.budget().map(Box::new),
             tools: Some(
                 TOOL_CLASSES
+                    .into_iter()
+                    .filter(|class| all || class.in_first_view())
                     .map(|class| AssistantChatTool {
                         class,
                         enabled: settings.allows_tool(class),
                     })
-                    .to_vec(),
+                    .collect(),
             ),
         }
     }

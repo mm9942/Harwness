@@ -158,6 +158,8 @@ pub enum MobileChatToolClass {
     Web,
     Work,
     Proposals,
+    HostFiles,
+    HostCommands,
 }
 
 #[cfg(feature = "onion")]
@@ -169,6 +171,8 @@ impl From<AssistantChatToolClass> for MobileChatToolClass {
             AssistantChatToolClass::Web => Self::Web,
             AssistantChatToolClass::Work => Self::Work,
             AssistantChatToolClass::Proposals => Self::Proposals,
+            AssistantChatToolClass::HostFiles => Self::HostFiles,
+            AssistantChatToolClass::HostCommands => Self::HostCommands,
         }
     }
 }
@@ -182,6 +186,8 @@ impl From<MobileChatToolClass> for AssistantChatToolClass {
             MobileChatToolClass::Web => Self::Web,
             MobileChatToolClass::Work => Self::Work,
             MobileChatToolClass::Proposals => Self::Proposals,
+            MobileChatToolClass::HostFiles => Self::HostFiles,
+            MobileChatToolClass::HostCommands => Self::HostCommands,
         }
     }
 }
@@ -698,13 +704,18 @@ impl MobilePersonalUiaVisit {
         }
         let budget =
             valid_interval(permissions.checked_at, permissions.expires_at).min(LEASE_MILLIS);
-        self.read_chat_settings(
-            started,
-            permissions.grant_revision,
-            started + Duration::from_millis(budget),
-            AssistantChatSettingsAction::Inspect {},
-        )
-        .await
+        let until = started + Duration::from_millis(budget);
+        let grant = permissions.grant_revision;
+        let all = AssistantChatSettingsAction::InspectAll {};
+        match self.read_chat_settings(started, grant, until, all).await {
+            // An older host refuses the form that names every tool class.
+            // Neither read changes anything there.
+            Err(Status::Unavailable) => {
+                let known = AssistantChatSettingsAction::Inspect {};
+                self.read_chat_settings(started, grant, until, known).await
+            }
+            page => page,
+        }
     }
 
     /// One read or preview. It stores nothing and is never repeated here.
@@ -715,7 +726,10 @@ impl MobilePersonalUiaVisit {
         until: Instant,
         action: AssistantChatSettingsAction,
     ) -> Result<MobileChatSettingsPage, Status> {
-        let first = matches!(action, AssistantChatSettingsAction::Inspect {});
+        let first = matches!(
+            action,
+            AssistantChatSettingsAction::Inspect {} | AssistantChatSettingsAction::InspectAll {}
+        );
         let previewed = match &action {
             AssistantChatSettingsAction::Preview { expected, change } => {
                 Some((*expected, change.clone()))

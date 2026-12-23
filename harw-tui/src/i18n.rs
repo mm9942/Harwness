@@ -43,6 +43,10 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
         include_str!("locales/assistant/uia_chat_settings.json"),
     ),
     (
+        "uia_chat_confirm",
+        include_str!("locales/assistant/uia_chat_confirm.json"),
+    ),
+    (
         "uia_persona_editor",
         include_str!("locales/assistant/uia_persona_editor.json"),
     ),

@@ -1,6 +1,6 @@
 # Harwness Cloud Files over Onion
 
-**Status:** Design draft; no implementation, rollout, or enabling of shares.  
+**Status:** Historic. This is the design of version 1 (read-only), which has been implemented. Version 2 adds writing, trash, resumable transfers, search and commands; see the [version 2 plan](../../planning/pr180-persistent-uia/28-files-and-transfers.md) and the [guide](../../../mobile/CLOUD-FILES.md).\
 **Target:** `dev`. Source observations are pinned to [42b85317](https://github.com/mm9942/Harwness/commit/42b85317b15bc2baef362ebd00b51239d7c89324), not a claim about later commits.
 
 ## 1. Product contract
@@ -62,3 +62,5 @@ Use a sibling file service over the existing authenticated Harw transport. That 
    - Android opens a completed harmless PDF/EPUB in a local app with read-only access, offers Save as, and behaves correctly on cancel, disconnect, low storage and no viewer. No partials are handed off or retained indefinitely. Existing Cloud Library and local Files are unaffected.
 
 **Open before implementation:** validate existing transport stream/reconnect guarantees and frame limits; enumerate deployed source account/Home/Harw private state layouts; decide exact transfer quotas and staging TTL against realistic Onion latency and Android storage; confirm platform support policy for strict confinement. Hub-mediated discovery/routing, uploads, edit/writeback, background sync, previews and bulk export are explicitly outside V1.
+
+Uploads and editing, listed above as outside V1, are part of version 2; hub-mediated routing is still not offered.

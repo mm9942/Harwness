@@ -1,6 +1,6 @@
 # Mit einer persönlichen UIA über Onion sprechen
 
-Auf dem Linux-Client das aktive Profil mit dem bereits eingerichteten Onion-Zugang zum Koordinator verwenden. `ALIAS` ist der gespeicherte Hostname aus diesem Profil. Die Anmeldung und der Hostschlüssel müssen zum eingerichteten Gerät passen. Die Oberfläche öffnet eine persönliche Unterhaltung. Allgemeine Sitzungen und Programmierwerkzeuge sind davon getrennt.
+Auf dem Linux-Client das aktive Profil mit dem bereits eingerichteten Onion-Zugang zum Koordinator verwenden. `ALIAS` ist der gespeicherte Hostname aus diesem Profil. Die Anmeldung und der Hostschlüssel müssen zum eingerichteten Gerät passen. Die Oberfläche öffnet eine persönliche Unterhaltung. Allgemeine Sitzungen und Programmierwerkzeuge sind davon getrennt. Andere Chats, Webseiten oder Hosts erreicht die UIA nur über Werkzeuge, die du einschaltest, siehe [Werkzeuge im Gespräch](#werkzeuge-im-gespräch).
 
 ```sh
 harw uia discover --host ALIAS
@@ -97,7 +97,7 @@ Für `mark-read` den Wert aus `data.read_review` verwenden. Der Lesestand gilt b
 
 ## Rechte und Bedienaktionen
 
-Die Übersicht gibt Auskunft über freigegebene Instanzen. Für jede weitere Aktion prüft der Koordinator die konkrete Berechtigung erneut. Die JSON-Statusansicht zeigt die Rechte in `data.capabilities`, den Prüfstand in `data.permissions_verified` und die zugehörigen Methoden und Eingaben in `data.operator_routes`. Ein älterer Koordinator kann diese zusätzliche Abfrage ablehnen. In diesem Fall bleibt der Umfang optionaler Rechte ungeklärt. `check_at_use` erfordert weiterhin die erfolgreiche Aushandlung und Prüfung beim Aufruf. Dem Gesprächsmodell stehen keine lokalen Werkzeuge zur Verfügung.
+Die Übersicht gibt Auskunft über freigegebene Instanzen. Für jede weitere Aktion prüft der Koordinator die konkrete Berechtigung erneut. Die JSON-Statusansicht zeigt die Rechte in `data.capabilities`, den Prüfstand in `data.permissions_verified` und die zugehörigen Methoden und Eingaben in `data.operator_routes`. Ein älterer Koordinator kann diese zusätzliche Abfrage ablehnen. In diesem Fall bleibt der Umfang optionaler Rechte ungeklärt. `check_at_use` erfordert weiterhin die erfolgreiche Aushandlung und Prüfung beim Aufruf. Am Anfang hat das Gesprächsmodell keine Werkzeuge. Welche du einschalten kannst, steht unter [Werkzeuge im Gespräch](#werkzeuge-im-gespräch).
 
 Die folgenden Befehle zeigen jeweils die freigegebene Ansicht. Bei Änderungen den gerade geprüften Wert aus `data.review` für die jeweilige Aktion übernehmen.
 
@@ -115,7 +115,7 @@ harw uia chat --host ALIAS --instance UIA resume-work --review TOKEN
 
 `pause-work` und `resume-work` verwenden den Wert aus `data.work_review` von `lifecycle`. Sie sperren oder erlauben nur neue Arbeit. Gespräch, laufende Arbeit und Konfigurationsrevision bleiben unverändert. Solange `data.work_paused` den Wert `null` hat, meldet der Host den Zustand nicht und beide Befehle sind nicht verfügbar.
 
-Die Einrichtungsansicht ruft die zuletzt an dieses Gerät freigegebene Übergabe aus dem Notizbuch ab. Sie erfordert eine eigene Notizbuchfreigabe und das aktuelle Recht, den Verlauf zu lesen und Nachrichten zu senden. Eine fehlende Übergabe oder Prüfung bleibt ausdrücklich unbekannt. Die angezeigten lokalen Beobachtungen gelten für den angegebenen Zeitpunkt. Der Abruf prüft keine Verbindung zum Anbieter oder Gateway und speichert keine Kopie auf dem Client.
+Die Einrichtungsansicht ruft die zuletzt an dieses Gerät freigegebene Übergabe aus dem Notizbuch ab. Sie erfordert eine eigene Notizbuchfreigabe und das aktuelle Recht, den Verlauf zu lesen und Nachrichten zu senden. Eine fehlende Übergabe oder Prüfung bleibt ausdrücklich unbekannt. Die angezeigten lokalen Beobachtungen gelten für den angegebenen Zeitpunkt. Der Abruf prüft keine Verbindung zum Anbieter oder Gateway und speichert keine Kopie auf dem Client. Wurden die Einrichtungsschritte mit `--share-steps` geteilt, zeigt die Ansicht auch diese, siehe [Einrichtungsschritte teilen](#einrichtungsschritte-teilen).
 
 Die Persona-Ansicht zeigt bei eigener Freigabe den Revisionszähler. Die [Freigabe beschreibender Felder für einen Prozessor](../design/personal-uia-persona-disclosure.md) bleibt eine gesonderte Entscheidung. Das Modellmenü enthält nur die vom Owner genehmigten Einträge. Jede Änderung erhöht die Konfigurationsrevision. Ältere Belege und Auftragsbezüge können damit ungültig werden. Bei unklarer Bestätigung zuerst den aktuellen Zustand lesen.
 
@@ -127,6 +127,23 @@ harw uia grant-personal --device DEVICE --instance UIA --manage-lifecycle --conf
 ```
 
 Das Recht erfordert ein Owner-Gerät und gilt deshalb bis zum Widerruf mit `harw uia revoke-personal`. `--expires-at` wird für Owner-Geräte abgelehnt. Bittet ein Gerät selbst um Zugang, beantwortet `harw device approve` die Anfrage. Bei einer aktiven Instanz weitere gewünschte Rechte ausdrücklich in beide Aufrufe aufnehmen. Während einer Pause bleiben bisherige Leserechte wirksam. Neue Nachrichten und Aufträge sind gesperrt. Die Wiederherstellung der Betriebsfreigabe für eine pausierte Instanz kann ohne weitere Zugriffe erfolgen. Übergabe, Übernahme und Stilllegung sind lokale Owner-Aktionen.
+
+### Einrichtungsschritte teilen
+
+Mit `--share-steps` sieht ein Gerät zusätzlich zur Übergabe den Stand der Einrichtungsschritte. Führe die Befehle auf dem Gateway aus. Das Notizbuch muss für dieses Gerät eingeschaltet sein.
+
+```sh
+harw setup plan --step handoff --device DEVICE --instance UIA --source-receipt RECEIPT --share-steps
+harw setup resume --step handoff --device DEVICE --instance UIA --source-receipt RECEIPT --share-steps --confirm PLAN
+harw setup resume --step handoff --device DEVICE --instance UIA --source-receipt RECEIPT --share-steps --confirm PLAN --approve-effect STEP
+```
+
+`RECEIPT` ist die `receipt_id` des geprüften Schritts `bootstrap`. `PLAN` ist der Wert `confirm` aus der ersten Ausgabe, `STEP` der Wert `approve_effect` aus der zweiten. Wiederhole alle anderen Optionen unverändert.
+
+- Die Option gilt nur mit `--step handoff`. Ohne sie wird nur die Übergabe geteilt.
+- Nur dieses eine Gerät sieht Art, Stand und Zeit der Schritte des aktuellen Einrichtungsplans. Namen, Pfade und Adressen sind nicht dabei. Das Gerät darf damit keinen Schritt ausführen.
+- Ein Plan, der sich nicht lesen lässt, erscheint als unbekannt.
+- Das Teilen gilt, bis du dem Gerät den Notizbuchzugriff mit `harw uia notebook --device DEVICE --instance UIA disable` entziehst. Der Befehl zeigt zuerst eine Vorschau. Wiederhole ihn mit `--confirm` und dem Wert aus `confirmation`. Das beendet auch künftige Termine und Beobachtungen dieses Geräts. Eine spätere Übergabe ohne die Option beendet das Teilen nicht.
 
 ## Hintergrundarbeit und lokale Daten
 
@@ -151,8 +168,104 @@ Mit einem Satz wie „Zurück zur Idee mit dem Gartenhaus“ sucht der Koordinat
 
 `results list` und `results show` zeigen geprüfte Ergebnisse. `results decide` speichert nach einer Vorschau die Entscheidung `accepted`, `rejected` oder `clarification-requested`. Eine Entscheidung startet, veröffentlicht und genehmigt nichts. Die Ausgabe nennt jeweils den vollständigen nächsten Befehl.
 
-Das Gerät speichert die Auswahl, die zuletzt geladene Nachrichten-ID, einen gegebenenfalls offenen Versandbeleg und die aktuelle Statusreferenz verschlüsselt im Profil unter `personal-uia-chat`. Die Schlüssel liegen lokal im geschützten Profil. Ein vollständiger Zugriff auf Profil und Schlüssel kann diese Daten offenlegen. Ein lokales Gesprächsarchiv wird nicht angelegt. `forget --confirm` entfernt die lokalen Daten für die ausgewählte Instanz. Auf dem Koordinator bleiben Verlauf und freigegebene Aufträge erhalten.
+Das Gerät speichert die Auswahl, die zuletzt geladene Nachrichten-ID, einen gegebenenfalls offenen Versandbeleg und die aktuelle Statusreferenz verschlüsselt im Profil unter `personal-uia-chat`. Die Schlüssel liegen lokal im geschützten Profil. Ein vollständiger Zugriff auf Profil und Schlüssel kann diese Daten offenlegen. Nachrichten werden lokal nicht gespeichert, außer du schaltest die [Offline-Kopie](#offline-kopie-des-gesprächs) ein. `forget --confirm` entfernt die lokalen Daten für die ausgewählte Instanz, auch die Offline-Kopie. Auf dem Koordinator bleiben Verlauf und freigegebene Aufträge erhalten.
 
+## Offline-Kopie des Gesprächs
+
+Mit der Offline-Kopie kannst du die neuesten Nachrichten auch ohne Verbindung lesen. Sie ist am Anfang aus. Du schaltest sie für jede UIA einzeln ein.
+
+```sh
+harw uia chat --host ALIAS --instance UIA offline-copy show
+harw uia chat --host ALIAS --instance UIA offline-copy on
+harw uia chat --host ALIAS --instance UIA offline-copy off
+```
+
+In der Vollbildansicht findest du sie in der Zugriffsübersicht (F4) unter „Offline-Kopie“. Das Gerät braucht das Recht, das Gespräch zu lesen. Mit `--local` gibt es keine Offline-Kopie.
+
+`on` speichert nur deine Wahl. Nachrichten werden erst gespeichert, wenn du danach die neueste Seite öffnest, mit `history` oder F5.
+
+**Was gespeichert wird**
+
+- Die neuesten 8 Nachrichten aus bis zu 8 Gesprächen. Kommt ein weiteres dazu, fällt das älteste weg.
+- Höchstens 7 Tage ab der letzten Bestätigung und nie länger als die Freigabe des Geräts.
+- Die Kopie liegt verschlüsselt im Profil neben den übrigen Chatdaten.
+- Nicht gespeichert werden ältere Seiten, weitere Teile langer Nachrichten, Dateien, Angaben zu Werkzeugen, Vorschläge und laufender Text. Lange Nachrichten sind als gekürzt gekennzeichnet.
+
+**Ohne Verbindung**
+
+`offline-copy show`, `history` und die Vollbildansicht zeigen dann die Kopie der zuletzt ausgewählten UIA mit dem Zeitpunkt der letzten Bestätigung. Sie ist nie der aktuelle Stand. Du kannst daraus nichts senden oder ändern. Ein einzelner Befehl zeigt immer das Hauptgespräch. Benannte Gespräche siehst du in der Vollbildansicht.
+
+Mit `--json` steht dann `offline` auf `true` und `data.status` auf `offline_copy`. Dazu kommen `data.confirmed_at` und `data.messages`, `data.review` ist `null`. Mit Verbindung meldet `offline-copy show` in `data.status` den Wert `on` oder `off`.
+
+**Wann die Kopie gelöscht wird**
+
+- `off` löscht sie und geht auch ohne Verbindung.
+- Die Nachrichten verschwinden auch, wenn die Zeit abgelaufen ist, wenn du eine andere UIA auswählst oder wenn sich Definition, Konfiguration oder Freigabe der UIA ändern. Deine Wahl bleibt dabei eingeschaltet.
+- Verliert das Gerät das Leserecht oder den Zugang, wird alles gelöscht. Das gilt auch, wenn sich die Anmeldung, der Schlüssel oder der gespeicherte Hostschlüssel ändert, und bei `forget`.
+- Eine Datei, die sich nicht lesen lässt, wird gelöscht und nie angezeigt.
+- Lässt sich die Kopie nicht löschen, sagt der Befehl das.
+
+**In der App und auf der Webseite**
+
+Die App hat einen eigenen Schalter und dieselben Grenzen. Dort bleibt die Kopie je UIA erhalten, auch wenn du eine andere UIA auswählst. Sie wird gelöscht, wenn du sie ausschaltest, ein anderes Serverprofil wählst, den Zugang verlierst oder die App zurücksetzt.
+
+Die Webseite hat eine eigene Kopie mit denselben Grenzen. Sie liegt auf dem Rechner, auf dem die Webseite läuft, und nicht im Browser. Du siehst sie nur in einer Anmeldung, die diese UIA schon bestätigt hat, und nur solange der Server nicht erreichbar ist. Sie zeigt den Namen, den Zeitpunkt der letzten Bestätigung und die Nachrichten, nur zum Lesen. Beim Abmelden oder wenn das Recht wegfällt, wird sie gelöscht. Wird die Liste der UIAs neu geladen, verschwinden die Nachrichten, und deine Wahl bleibt.
+
+## Vorschläge unter einer Nachricht
+
+Nennst du in einer Nachricht eine Änderung, kann unter der Antwort ein Vorschlag erscheinen. Das geht für Notizen, Checklisten, Erinnerungen, Recherchen, Beobachtungen, Pläne, Aufträge, Korrekturen im Gedächtnis, das Beenden eines Eintrags, die Persönlichkeit und Lernwünsche. Ein Vorschlag bewirkt nichts, bis du ihn bestätigst.
+
+Feste Formulierungen erkennt der Server ohne Werkzeug. Für frei formulierte Wünsche muss die Werkzeugklasse für Vorschläge an sein, siehe [Werkzeuge im Gespräch](#werkzeuge-im-gespräch).
+
+Vorschläge gibt es nur im Hauptgespräch. Zum Ansehen braucht das Gerät das Recht, das Gespräch zu lesen, zum Entscheiden auch das Recht zu senden. Ausgeführt wird ein Vorschlag nur, wenn das Gerät auch das Recht für die jeweilige Funktion hat. Sonst nennt der Vorschlag den Grund.
+
+Alle Befehle stehen nach `harw uia chat --host ALIAS --instance UIA`:
+
+```text
+proposals list
+proposals show --id ID
+proposals confirm --id ID --expected REVISION --review TOKEN
+proposals dismiss --id ID --expected REVISION --review TOKEN
+proposals withdraw --id ID --expected REVISION --review TOKEN
+proposals status --request REQUEST
+```
+
+1. `show` zeigt die genaue Wirkung und die möglichen nächsten Befehle. Mit `--json` steht `REVISION` in `data.proposal.revision` und `TOKEN` in `data.review`.
+2. `confirm`, `dismiss` und `withdraw` zeigen zuerst nur eine Vorschau.
+3. Zum Ausführen wiederholst du denselben Befehl mit `--confirm`, `--until` und `--request`. Alle drei Werte sind nötig. Die Textausgabe zeigt den vollständigen Befehl. Mit `--json` stehen sie in `data.confirm`, `data.until` und `data.request_id`. Die Vorschau gilt 90 Sekunden.
+
+`withdraw` nimmt einen bestätigten Vorschlag zurück, solange er noch nicht begonnen hat. Eine Entscheidung wird nur einmal gesendet. Fehlt die Antwort, liest `status`, was daraus wurde, und sendet nichts.
+
+Möchtest du einen Vorschlag ändern, schreibe es im Chat neu und verwirf den alten. Ist noch eine Frage offen, antworte mit einer neuen Nachricht. Ein offener Vorschlag verschwindet nach höchstens 30 Tagen ohne Hinweis.
+
+## Werkzeuge im Gespräch
+
+Werkzeuge sind in Klassen eingeteilt. Am Anfang sind alle Klassen aus. Du schaltest sie auf einem Owner-Gerät einzeln und nach einer Vorschau ein. Den Schalter findest du unter „Limits und Modelle“ in der Zugriffsübersicht (F4), in der App und auf der Webseite. Einen Befehl unter `harw uia chat` gibt es dafür nicht.
+
+Eine Klasse bleibt an, bis du sie ausschaltest. Sie ersetzt kein Recht des Geräts. Beides wird bei jeder Nutzung neu geprüft. Die Liste zeigt nur Klassen, die Server und Client kennen.
+
+| Klasse | Was die UIA damit kann |
+|---|---|
+| Eigene Arbeit | Ihre eigenen Aufträge und Termine lesen. |
+| Sitzungen | Deine anderen Chats lesen, soweit die Sitzungsrechte des Geräts reichen. Eine Anweisung oder einen Stopp vorbereiten, wenn der Server das anbietet. Dafür braucht das Gerät ein eigenes Recht, und du wählst die Chats einzeln aus. Eine Freigabeanfrage beantwortet sie nie. |
+| Webseiten | Eine genau genannte öffentliche HTTPS-Seite lesen. Deine Netzwerkregeln, deine Liste erlaubter Webseiten und dein Tageslimit gelten. Eine Suche gibt es nicht. |
+| Hintergrundarbeit | Einen Auftrag starten, um den du in deiner Nachricht bittest. Das geht nur in Projekten, die für dieses Gerät freigegeben sind. |
+| Vorschläge | Einen Vorschlag notieren, siehe [Vorschläge unter einer Nachricht](#vorschläge-unter-einer-nachricht). |
+| Dateien auf Hosts | Freigegebene Dateien lesen. Änderungen und Kopien vorbereiten. |
+| Befehle auf Hosts | Fest hinterlegte, freigegebene Befehle vorbereiten. Eine freie Befehlszeile gibt es nicht. |
+
+Eine andere UIA fragen und die lesende Diagnose sind keine Klassen. Sie haben eigene Erlaubnisse: `harw uia team ... request allow` ([Befehlsübersicht](../cli.md#let-one-assistant-ask-another)) und `harw uia notebook ... diagnose requester allow` ([Diagnose](personal-uia-diagnosis.md#die-uia-selbst-nachsehen-lassen)).
+
+**Vorbereitete Aktionen bestätigen**
+
+Anweisungen und Stopps für andere Chats sowie jede Änderung und jeder Befehl auf einem Host werden nur vorbereitet. Der Server zeigt über der Antwort die vollständige Vorschau und einen Code. Es passiert nichts, bis du auf demselben Gerät mit einer neuen Nachricht antwortest, die genau aus `ok` und diesem Code besteht. Nur die zuletzt vorbereitete Aktion zählt. Der Code läuft nach kurzer Zeit ab. Ist der Ausgang einer Aktion unbekannt, wird sie nicht noch einmal gestartet.
+
+**Was in derselben Antwort nicht mehr geht**
+
+- Hat die UIA Sitzungen, eigene Arbeit oder Hosts gelesen, kann sie keine andere UIA fragen, keine Webseite lesen, keine Arbeit starten und keinen Vorschlag notieren.
+- Hat sie eine Webseite gelesen, kann sie keine andere UIA fragen, keine Arbeit starten, keinen Vorschlag notieren und keine Aktion vorbereiten.
+
+Schreibe dafür eine neue Nachricht. Welche Arten von Werkzeugen eine Antwort benutzt hat, zeigt der [Verlauf](#verlauf-und-versand-im-terminal).
 
 ## Notizen über ein freigegebenes Gerät
 
@@ -252,6 +365,7 @@ Nach `inspect` die Aktion mit der angegebenen Revision und `--review` aus der zu
 * Strg+B öffnet die Terminverwaltung. Zum Erstellen zuerst mit Strg+N eine eigene aktive, ungeschützte Textnotiz mit höchstens 4.096 UTF-8-Bytes wählen. In der Terminansicht die neue Termin-ID, Zeitzone, Fälligkeit und Ablauf mit Leerzeichen getrennt eingeben. Die CLI verwendet `scheduling remind --id ID --note NOTE --note-revision N --time-zone UTC --due-at TIME --expires-at TIME`. Beide Zeitangaben benötigen einen UTC-Versatz. Vor der Bestätigung den gesamten Erinnerungstext prüfen. `pause`, `cancel` und `snooze --due-at TIME` verwenden die aktuelle Termin-ID und Revision. Nur einmalige Erinnerungen lassen sich auf einen späteren Zeitpunkt vor Ablauf verschieben. In Bearbeitung befindliche Termine bleiben gesperrt.
 * `automation inspect` zeigt Erinnerungen und Seitenprüfungen sowie die beiden Rechte dieses Geräts. `automation remind` legt eine einmalige oder wiederkehrende Erinnerung aus einer eigenen Notiz an, `automation research` die wiederkehrende Prüfung einer öffentlichen HTTPS-Seite auf einen Suchbegriff. `automation edit` ändert nur die angegebenen Teile, `automation resume` setzt einen pausierten oder mit `--expires-at` einen abgelaufenen Termin fort. Den Zeitplan geben `--time-zone Europe/Berlin` und `--timing` an, zum Beispiel `--timing "mon,fri 08:00 x10 2027-03-01T00:00:00Z"`. Bei einer Kalenderregel braucht die Bestätigung zusätzlich `--starts-at` aus der Vorschau. Alle Formen stehen in der [Befehlsübersicht](../cli.md#use-a-personal-instance-from-an-enrolled-client).
 * Strg+O zeigt Kontaktregeln und aktuelle Ruhezeiten. `outreach quiet-hours --id ID --from 21:00 --to 07:00` darf die bisherige Ruhezeit nur erweitern. `withdraw --id ID` zieht eine einzelne Kontaktmöglichkeit zurück. `pause --pause-until TIME` erlaubt bis zu 24 Stunden Pause. `stop` beendet Initiativen bis zur erneuten lokalen Einwilligung oder bis ein Gerät mit der Freigabe `manage` sie über `contact` nach Vorschau wieder einschaltet. `watch --enabled true` oder `false` steuert bei eigener Freigabe die Anzeige ungelesener Nachrichten auf diesem Gerät im Vordergrund. Die Anzeige löst keine Systembenachrichtigung aus und markiert keine Nachricht als gelesen. Alle Änderungen verwenden `--revision N` aus `data.policy_revision`.
+* Den täglichen Rückblick schaltest du nur auf dem Gateway ein, mit `harw uia outreach ... reflection`. Einzelheiten stehen in der [Befehlsübersicht](../cli.md#look-back-once-a-day).
 
 ### Endpunktstatus
 

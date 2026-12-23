@@ -1,7 +1,12 @@
-//! The owner's hosted sessions, read-only. Each tool exists only while this
-//! device holds the separate right for it. A session that is foreign, missing,
-//! isolated or outside the approved selection always gives the same answer.
-//! Steering, cancelling and answering an approval have no tool here.
+//! The owner's hosted sessions. Each tool exists only while this device holds
+//! the separate right for it. A session that is foreign, missing, isolated or
+//! outside the approved selection always gives the same answer.
+//!
+//! The tools in this file only read. An instruction and a stop are prepared in
+//! [`control`] and need the owner's confirmation. Answering an approval has no
+//! tool at all.
+
+mod control;
 
 use std::{
     collections::BTreeMap,
@@ -21,6 +26,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(super) use self::control::SessionActions;
+pub(crate) use self::control::install_session_controller;
 use super::{
     Adapter, ENDED, EVIDENCE, Effect, NOT_NOW, Reply, UsedTool, When,
     context::{Context, settled},
@@ -108,40 +115,19 @@ impl SessionTools {
         }
     }
 
-    fn access(&self) -> Result<SessionAccess, HostError> {
-        let context = &self.context;
-        context.owner()?;
-        settled(|| {
-            context.grants.session_access(
-                &context.member,
-                context.revision,
-                context.expires_at,
-                &context.record,
-            )
-        })?
-        .ok_or(HostError::Revoked)
-    }
-
     fn answer(&self, ask: &Ask) -> Result<Value, HostError> {
         let context = &self.context;
         let allowed = || context.allows(AssistantChatToolClass::Sessions);
         if !allowed() {
             return Err(HostError::Revoked);
         }
-        let access = self.access()?;
+        let access = access(context)?;
         permits(&access, ask)?;
-        let source = &context.source;
-        let transcripts = transcript_root(&source.home, &source.remote)?;
-        let sessions = Sessions {
-            records: RecordStore::new(&source.remote.join("host")),
-            transcripts: &transcripts,
-            epoch: Some(source.instance.coordinator.epoch.get()),
-            tenant: &context.member.tenant,
-            own: conversations(&open_private(&source.remote)?, &context.catalog)?,
-        };
-        let value = read(&sessions, &access, &context.record.instance, ask)?;
+        let value = inside(context, |sessions| {
+            read(sessions, &access, &context.record.instance, ask)
+        })?;
         // What was read counts only while exactly this access still holds.
-        if !allowed() || self.access()? != access {
+        if !allowed() || self::access(context)? != access {
             return Err(HostError::Revoked);
         }
         let mut relied = self.relied.lock().unwrap_or_else(PoisonError::into_inner);
@@ -173,7 +159,7 @@ impl Adapter for SessionTools {
     }
 
     fn offered(&self) -> Vec<ToolSpec> {
-        self.access()
+        access(&self.context)
             .map(|access| specs(&access.rights))
             .unwrap_or_default()
     }
@@ -205,11 +191,41 @@ impl Adapter for SessionTools {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         relied.is_none_or(|relied| match when {
-            When::Sending => self.access().is_ok_and(|access| access == relied),
+            When::Sending => access(&self.context).is_ok_and(|access| access == relied),
             // The exact revision of the grant is held, and with it the access.
             When::Storing => self.context.owner().is_ok(),
         })
     }
+}
+
+/// What the approving device behind this message may do with sessions now.
+fn access(context: &Context) -> Result<SessionAccess, HostError> {
+    context.owner()?;
+    settled(|| {
+        context.grants.session_access(
+            &context.member,
+            context.revision,
+            context.expires_at,
+            &context.record,
+        )
+    })?
+    .ok_or(HostError::Revoked)
+}
+
+/// Look at the sessions of this owner on this host.
+fn inside<T>(
+    context: &Context,
+    look: impl FnOnce(&Sessions<'_>) -> Result<T, HostError>,
+) -> Result<T, HostError> {
+    let source = &context.source;
+    let transcripts = transcript_root(&source.home, &source.remote)?;
+    look(&Sessions {
+        records: RecordStore::new(&source.remote.join("host")),
+        transcripts: &transcripts,
+        epoch: Some(source.instance.coordinator.epoch.get()),
+        tenant: &context.member.tenant,
+        own: conversations(&open_private(&source.remote)?, &context.catalog)?,
+    })
 }
 
 /// A session outside the selection looks like a missing one.
@@ -294,7 +310,7 @@ fn part<T: Serialize>(rows: Vec<T>, offset: u16, next: Option<u16>) -> (Vec<T>, 
     (rows, next, shortened)
 }
 
-/// One tool for each held right. No description names a session.
+/// One tool for each held right to read. No description names a session.
 fn specs(rights: &[Right]) -> Vec<ToolSpec> {
     let offset = || {
         property(
@@ -339,7 +355,7 @@ fn specs(rights: &[Right]) -> Vec<ToolSpec> {
                 BTreeMap::from([("offset".to_owned(), offset())]),
                 &[],
             )),
-            // Neither can be granted, and neither has a tool.
+            // Neither reads anything. Their tools are in `control`.
             Right::Steer | Right::Cancel => {}
         }
     }

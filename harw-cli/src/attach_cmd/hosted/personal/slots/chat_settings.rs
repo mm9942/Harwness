@@ -239,7 +239,13 @@ impl Chat {
     }
 
     async fn chat_settings_open(&mut self, owner: String) -> Result<Report, String> {
-        let (reply, start) = match self.chat_settings_call(Call::Inspect {}).await? {
+        let answer = match self.chat_settings_call(Call::InspectAll {}).await? {
+            // An older host refuses the form that names every tool class.
+            // Neither read changes anything there.
+            Answer::Lost => self.chat_settings_call(Call::Inspect {}).await?,
+            answer => answer,
+        };
+        let (reply, start) = match answer {
             Answer::Reply(reply, start) => (*reply, start),
             Answer::Missing(missing) => return self.chat_settings_missing(missing).await,
             Answer::Lost => return Err(UNAVAILABLE.into()),

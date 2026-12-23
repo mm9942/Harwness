@@ -75,6 +75,8 @@
     <string name="uia_chat_settings_tool_web">Werkzeug: Webseiten lesen</string>
     <string name="uia_chat_settings_tool_work">Werkzeug: Hintergrundarbeit starten</string>
     <string name="uia_chat_settings_tool_proposals">Werkzeug: Vorschläge machen</string>
+    <string name="uia_chat_settings_tool_host_files">Werkzeug: mit Dateien auf deinen Rechnern arbeiten</string>
+    <string name="uia_chat_settings_tool_host_commands">Werkzeug: feste Befehle auf deinen Rechnern ausführen</string>
     <string name="uia_chat_settings_tool_note">Der Assistent darf das in seinen Antworten nutzen, bis du es ausschaltest. Die Rechte jedes Geräts gelten weiterhin.</string>
     <string name="uia_chat_settings_tools_unknown">Der Server meldet nicht, welche Werkzeuge an sind.</string>
 </resources>
