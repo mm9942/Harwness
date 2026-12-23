@@ -151,6 +151,12 @@ internal class PersonalUiaAccess(
         entry: PersonalUiaEntry, review: uniffi.harw_mobile_ffi.MobilePersonalUiaNoticeReview, id: String,
     ) = if (matchesSelection(entry)) visit.acknowledgeNotice(review, id).takeIf { matchesSelection(entry) } else null
 
+    /** The tools the server reports now. It changes nothing. */
+    suspend fun toolInventory(
+        entry: PersonalUiaEntry, surface: uniffi.harw_mobile_ffi.MobileAssistantToolSurface,
+        next: uniffi.harw_mobile_ffi.MobileAssistantToolsNext?,
+    ) = if (matchesSelection(entry)) visit.assistantToolInventory(surface, next).takeIf { matchesSelection(entry) } else null
+
     suspend fun devices(
         entry: PersonalUiaEntry, after: String?,
     ): uniffi.harw_mobile_ffi.MobilePersonalUiaDevices? {

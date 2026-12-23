@@ -83,8 +83,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.MobileCore
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.MobileOnionRecoveryEndpoint
@@ -110,6 +112,8 @@ private val Digest = Regex("[0-9a-f]{64}")
 private val Checkpoint = Regex("[0-9a-f]{128}")
 private val Counter = Regex("[0-9a-f]{16}")
 private val RolloverLock = Any()
+/** One rotation read at a time: a concurrent status read can be busy, which would look unknown. */
+private val RotationReads = Mutex()
 
 /** Outlives the screen that started a recovery, which may still read its file. */
 private val RecoveryCleanup by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
@@ -366,13 +370,26 @@ internal suspend fun readOnionRotation(app: HarwApplication, profile: ServerProf
         return now.profile == profile && now.profileReady && now.canSetUp && !now.stopping && !now.forgetting
     }
     if (!current()) return null
-    return try {
-        AndroidOnionRollover(app).rotation(connection.fleetCore(), profile, ::current).takeIf { current() }
-    } catch (error: CancellationException) {
-        throw error
-    } catch (_: Exception) {
-        null
+    return RotationReads.withLock {
+        try {
+            AndroidOnionRollover(app).rotation(connection.fleetCore(), profile, ::current).takeIf { current() }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
     }
+}
+
+/** One finished connection attempt whose rotation state is worth a look. */
+internal data class OnionRotationCheck(val profile: ServerProfile, val phase: ConnectionPhase, val attempt: UInt)
+
+internal fun onionRotationCheck(state: WorkspaceState): OnionRotationCheck? {
+    val profile = state.profile ?: return null
+    val ended = state.phase == ConnectionPhase.CONNECTED || state.phase == ConnectionPhase.FAILED ||
+        state.phase == ConnectionPhase.RECONNECTING
+    if (!ended || state.workerProfile || !state.profileReady || !state.canSetUp || state.stopping || state.forgetting) return null
+    return OnionRotationCheck(profile, state.phase, state.attempt)
 }
 
 /** Identity of the problem worth a notice. Routine rotations have none. */

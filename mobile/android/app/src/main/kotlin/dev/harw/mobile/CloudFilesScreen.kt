@@ -391,6 +391,7 @@ internal fun CloudFilesScreen(
                 if (folder != null && terminal != null) CloudTerminalButton(browser, terminal, folder)
             }
         }
+        if (pane == CloudPane.Files) ServerVisibilityNote(Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
         if (pane != CloudPane.Transfers) CloudTransferHint(transfers, browser::openTransfers)
         if (pane == CloudPane.Files) CloudFilesTop(browser, folder, add) {
             prompt = CloudPrompt.Actions(browser.selectedEntries)

@@ -3,6 +3,7 @@
 
 mod approvals;
 mod attachments;
+mod capabilities;
 mod chat_settings;
 mod contact;
 mod defense;
@@ -43,6 +44,11 @@ pub use attachments::{
 };
 #[cfg(feature = "onion")]
 pub(super) use attachments::{attachment_refs, message_files, settle_files};
+pub use capabilities::{
+    MobileAssistantToolAccess, MobileAssistantToolCoverage, MobileAssistantToolGroup,
+    MobileAssistantToolReason, MobileAssistantToolRow, MobileAssistantToolSurface,
+    MobileAssistantToolsNext, MobileAssistantToolsPage, MobileAssistantToolsResult,
+};
 pub use chat_settings::{
     MobileChatSettingsBudget, MobileChatSettingsBudgetRow, MobileChatSettingsChange,
     MobileChatSettingsCommand, MobileChatSettingsDisclosure, MobileChatSettingsDisclosureKind,
@@ -214,13 +220,14 @@ pub enum MobilePersonalUiaFunction {
     Defense,
     Sessions,
     Projects,
+    Capabilities,
 }
 
 /// Whether the selected host offers this function now. Local state only.
 type Available = fn(&MobilePersonalUiaVisit) -> bool;
 
 /// Every function once, in the order the app shows them.
-const FUNCTIONS: [(MobilePersonalUiaFunction, Available); 25] = [
+const FUNCTIONS: [(MobilePersonalUiaFunction, Available); 26] = [
     (MobilePersonalUiaFunction::Live, live::available),
     (MobilePersonalUiaFunction::Notices, notices::available),
     (MobilePersonalUiaFunction::Approvals, approvals::available),
@@ -270,6 +277,10 @@ const FUNCTIONS: [(MobilePersonalUiaFunction, Available); 25] = [
     (MobilePersonalUiaFunction::Defense, defense::available),
     (MobilePersonalUiaFunction::Sessions, sessions::available),
     (MobilePersonalUiaFunction::Projects, projects::available),
+    (
+        MobilePersonalUiaFunction::Capabilities,
+        capabilities::available,
+    ),
 ];
 
 #[uniffi::export]

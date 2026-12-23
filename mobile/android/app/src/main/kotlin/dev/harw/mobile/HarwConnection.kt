@@ -730,6 +730,14 @@ internal class HarwConnection(private val context: Context, private val localBac
             scope.launch {
                 state.map(::dodAlertScope).distinctUntilChanged().collectLatest { dodAnswers.activate(it) }
             }
+            // Every finished dial is checked, whichever screen is open. The read never dials.
+            scope.launch {
+                state.map(::onionRotationCheck).distinctUntilChanged().collect { check ->
+                    val app = context as? HarwApplication ?: return@collect
+                    if (check == null) return@collect
+                    readOnionRotation(app, check.profile)?.let { updateOnionRotationNotice(app, it) }
+                }
+            }
             scope.launch {
                 cloudFilePins.changes.drop(1).collect {
                     cloudTransfers.hostsChanged()

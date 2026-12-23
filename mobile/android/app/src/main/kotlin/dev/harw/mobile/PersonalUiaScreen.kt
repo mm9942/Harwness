@@ -516,6 +516,7 @@ internal fun PersonalUiaScreen(
             Modifier.weight(1f).verticalScroll(scroll).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            ServerVisibilityNote()
             if (presentation != null || requests.read != null || selection.unavailable || selection.unavailableHistory != null) {
                 Text(
                     stringResource(personalUiaScreenStatus(

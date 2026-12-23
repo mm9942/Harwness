@@ -647,6 +647,15 @@ reviewed_exchange!(
     intents
 );
 
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_capabilities,
+    harw_protocol::uia::AssistantCapabilitiesRequest,
+    harw_protocol::uia::AssistantCapabilitiesReply,
+    connect_assistant_capabilities,
+    capabilities
+);
+
 #[cfg(all(test, feature = "onion"))]
 mod tests {
     use super::*;
