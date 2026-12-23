@@ -19,6 +19,11 @@ impl AuditEventId {
         Self(Uuid::now_v7())
     }
 
+    /// Restore the id of an already persisted event; this never mints one.
+    pub(crate) fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(Uuid::from_bytes(bytes))
+    }
+
     /// Borrow the raw 16-byte UUID representation (used in `canonical_bytes`).
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 16] {

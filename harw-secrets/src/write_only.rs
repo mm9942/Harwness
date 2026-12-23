@@ -238,6 +238,13 @@ fn store_error(error: &SecretsError) -> WriteOnlyError {
             WriteOnlyError::Store(format!("Schluessel-Dienst nicht erreichbar: {reason}"))
         }
         SecretsError::NotFound { .. } => WriteOnlyError::Store("Id nicht gefunden".to_owned()),
+        SecretsError::AuditHistoryUnusable { .. } => WriteOnlyError::Store(
+            "Audit-Protokoll des Speichers ist beschaedigt oder fehlt; Aenderungen sind gesperrt"
+                .to_owned(),
+        ),
+        SecretsError::StoreBusy => {
+            WriteOnlyError::Store("Speicher ist durch einen anderen Prozess gesperrt".to_owned())
+        }
         _ => WriteOnlyError::Store("versiegelter Speicher meldet einen Fehler".to_owned()),
     }
 }

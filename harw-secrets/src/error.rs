@@ -152,6 +152,30 @@ pub enum SecretsError {
     /// callers should not include record contents or secret material.
     #[msg("secret record persistence format {operation} failed: {reason}")]
     PersistenceFormat { operation: String, reason: String },
+
+    /// The persisted audit history is missing, damaged or of an unknown
+    /// format, so no mutation may continue it. `reason` is a fixed text: it
+    /// never names secrets, ids, hashes, counts or paths.
+    #[msg(
+        "audit history of the secret store is unusable: {reason}; stored secrets stay readable, changes are refused until audit.log and checkpoints.log are restored"
+    )]
+    AuditHistoryUnusable { reason: &'static str },
+
+    /// Another handle or process held the store lock for the whole waiting
+    /// time. Nothing was changed.
+    #[msg("the secret store is locked by another process")]
+    StoreBusy,
+
+    /// A mutation failed and undoing it failed as well, or the undo could not
+    /// be confirmed as durable. The disk may hold the state before or after
+    /// the change. After a failed [`crate::store::SecretStore::rotate`] the
+    /// caller must therefore keep **both** KEKs, the current and the next one.
+    #[msg("{cause}; undoing the change could not be confirmed: {rollback}")]
+    RollbackIncomplete {
+        #[source]
+        cause: Box<SecretsError>,
+        rollback: Box<SecretsError>,
+    },
 }
 
 /// Failure modes of the append-only, hash-chained audit log (§4).
@@ -352,6 +376,44 @@ mod tests {
         assert!(!display.contains("plaintext-secret"));
         assert!(!display.contains("seed bytes"));
         assert!(!display.contains("key bytes"));
+    }
+
+    #[test]
+    fn audit_history_unusable_display_contains_only_the_fixed_reason() {
+        let error = SecretsError::AuditHistoryUnusable {
+            reason: "audit.log is damaged",
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "audit history of the secret store is unusable: audit.log is damaged; stored secrets stay readable, changes are refused until audit.log and checkpoints.log are restored"
+        );
+        assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn store_busy_display_names_no_process_or_path() {
+        let error = SecretsError::StoreBusy;
+
+        assert_eq!(
+            error.to_string(),
+            "the secret store is locked by another process"
+        );
+        assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn rollback_incomplete_reports_both_failures_and_keeps_the_cause_as_source() {
+        let error = SecretsError::RollbackIncomplete {
+            cause: Box::new(SecretsError::Io(std::io::Error::other("audit write"))),
+            rollback: Box::new(SecretsError::Io(std::io::Error::other("undo rename"))),
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "i/o error accessing secret store: audit write; undoing the change could not be confirmed: i/o error accessing secret store: undo rename"
+        );
+        assert!(error.source().is_some());
     }
 
     #[test]

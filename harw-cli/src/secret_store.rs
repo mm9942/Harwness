@@ -365,6 +365,11 @@ fn store_error_message(error: SecretsError) -> String {
         SecretsError::DekWrapperUnavailable { reason, .. } => {
             format!("sealed secret could not be stored: {reason}")
         }
+        error @ (SecretsError::AuditHistoryUnusable { .. }
+        | SecretsError::StoreBusy
+        | SecretsError::RollbackIncomplete { .. }) => {
+            format!("sealed secret could not be stored: {error}")
+        }
         _ => "sealed secret could not be stored".to_owned(),
     }
 }
@@ -779,15 +784,10 @@ pub fn open_configured_secret_resolver_for_active_provider(
 /// dieselbe KEK-Auflösung, derselbe Pfad — und ruft anschließend
 /// [`SecretStore::verify_persisted_audit_chain`] auf. Das ist ein bewusster
 /// Wechsel gegenüber der vorherigen Fassung dieser Funktion (die
-/// [`SecretStore::audit_log`] zurückgab): jene Kette ist die **im Speicher
-/// gehaltene** Kette einer frisch geöffneten Instanz, die
-/// [`SecretStore::open`]/[`SecretStore::open_with_key_material`] stets leer
-/// beginnen und die nur um Mutationen wächst, die innerhalb genau dieser
-/// Instanz passieren — der Gateway-Prozess ruft nie `create`/`rotate`/
-/// `delete` auf, also war diese Kette in der Praxis immer leer und eine
-/// Manipulationsprüfung darauf prüfte nichts. Die auf der Platte
-/// persistierte Datei ist dagegen von genau der Angriffsrichtung betroffen,
-/// die diese periodische Prüfung entdecken soll.
+/// [`SecretStore::audit_log`] zurückgab): jene Kette ist der Stand beim
+/// Öffnen des Handles oder bei seiner letzten Änderung. Die Prüfung braucht
+/// dagegen die Datei, wie sie jetzt auf der Platte liegt, und den genauen
+/// Befund, den das Öffnen auf [`SecretStore::audit_history_known`] verkürzt.
 ///
 /// **Warum je Aufruf neu öffnen, statt ein Handle zu halten:** unverändert
 /// gegenüber der vorherigen Fassung. `open_configured_secret_resolver` hält
@@ -1315,8 +1315,7 @@ mod tests {
 
     /// Der wichtigste Test dieses Knotens: die geprüfte Kette ist die auf der
     /// Platte persistierte `audit.log`-Datei — nicht die im Speicher
-    /// gehaltene Kette der frisch geöffneten Instanz (die stets leer wäre,
-    /// siehe `SecretStore::open_with_key_material`s Doku). Eine Mutation
+    /// gehaltene Kette der frisch geöffneten Instanz. Eine Mutation
     /// durch eine separate `SecretStore`-Instanz an derselben Wurzel muss
     /// hier sichtbar werden, weil sie auf die Platte durchgeschrieben wurde.
     #[test]

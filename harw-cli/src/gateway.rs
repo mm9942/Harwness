@@ -1205,12 +1205,11 @@ pub(crate) async fn shutdown_signal() {
 /// „niemand hat nachgesehen" unterscheiden (siehe `harw_secrets::audit::telemetry`-
 /// Moduldoku, Abschnitt „Die Falle"). Die zweite Fassung rief ihn zwar auf,
 /// aber auf [`harw_secrets::SecretStore::audit_log`] einer frisch geöffneten
-/// Instanz: `SecretStore::open`/`open_with_key_material` lesen `audit.log`
-/// nie von der Platte zurück, jede Instanz beginnt leer und wächst nur um
-/// Mutationen, die innerhalb genau dieser Instanz passieren. Da dieser
-/// Gateway-Prozess selbst nie `create`/`rotate`/`delete` aufruft, war diese
-/// Kette in der Praxis **immer leer** — eine Manipulationsprüfung auf einer
-/// stets leeren Kette prüft nichts. Und die Angriffsrichtung, um die es
+/// Instanz: `SecretStore::open`/`open_with_key_material` lasen `audit.log`
+/// damals nie von der Platte zurück, die Kette war in diesem Prozess also
+/// immer leer. Heute lädt das Öffnen die Historie; ein offener Handle zeigt
+/// aber nur den Stand beim Öffnen oder seiner letzten Änderung. Die Prüfung
+/// liest deshalb weiter selbst die Datei, denn die Angriffsrichtung, um die es
 /// geht (ein Angreifer schreibt an `audit.log` vorbei oder manipuliert es
 /// nachträglich), ist von einer im Speicher gehaltenen Kette per Definition
 /// nicht sichtbar.
