@@ -76,7 +76,7 @@
     <string name="uia_memory_profile_local_choice">On this phone</string>
     <string name="uia_memory_profile_local_choice_detail">Memories of this phone, only the ones you attach to a message.</string>
     <string name="uia_memory_profile_local_none_detail">This chat uses no memories. You cannot attach any.</string>
-    <string name="uia_memory_profile_local_no_server">Memories of a server cannot be used in chats on this phone.</string>
+    <string name="uia_memory_profile_local_no_server">A memory of your server is used only when you attach it to one message.</string>
     <string name="uia_memory_profile_local_runs">The chat runs on this phone.</string>
     <string name="uia_memory_profile_local_model">Model on this phone: %1$s</string>
     <string name="uia_memory_profile_local_model_remote">Model: %1$s / %2$s, %3$s</string>

@@ -84,4 +84,22 @@
     <string name="device_memory_transfer_done">Copied to this phone.</string>
     <string name="device_memory_transfer_ended">This review has ended. Load the entry again.</string>
     <string name="device_memory_origin">Copied from server memory %1$s/%2$s, revision %3$s</string>
+    <string name="device_memory_source">%1$s: %2$s (revision %3$s, %4$s)</string>
+    <string name="device_memory_source_unavailable">Source unavailable. The connection, the entry or its right has changed, or this model is not allowed. Nothing was sent.</string>
+    <string name="device_memory_use_source_unavailable">Stopped, because the server memory is no longer available: %1$s</string>
+    <string name="device_memory_server_title">On your server</string>
+    <string name="device_memory_server_detail">Only the search you type here is sent, never the chat. One entry per message.</string>
+    <string name="device_memory_server_open">Show server memories</string>
+    <string name="device_memory_server_search">Search server memories</string>
+    <string name="device_memory_server_find">Search</string>
+    <string name="device_memory_server_choose">Choose an assistant</string>
+    <string name="device_memory_server_not_offered">This server does not offer its memories for chats on this phone.</string>
+    <string name="device_memory_release_right">Use in chats on this phone</string>
+    <string name="device_memory_release_on_phone">Models on this phone</string>
+    <string name="device_memory_release_allow">Allow: %1$s</string>
+    <string name="device_memory_release_effect_phone">The text goes to a model on this phone when you pick this entry for a message. It is not stored on the phone.</string>
+    <string name="device_memory_release_effect_remote">The text goes to %1$s / %2$s at %3$s when you pick this entry for a message in a chat on this phone. What this provider has received cannot be taken back.</string>
+    <string name="device_memory_release_approve_first">An API model appears here after you have approved it once for memories in a chat on this phone.</string>
+    <string name="device_memory_release_unknown">The server did not return this list. It is not known which rights exist.</string>
+    <string name="device_memory_release_server_decides">The server decides whether this is possible for this entry. You see its answer before anything changes.</string>
 </resources>

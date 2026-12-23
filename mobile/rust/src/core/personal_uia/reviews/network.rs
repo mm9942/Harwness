@@ -21,6 +21,8 @@ mod learning;
 mod memory;
 mod outreach;
 mod planning;
+#[cfg(feature = "local-host")]
+mod release;
 mod scheduling;
 mod suggestion;
 
@@ -45,6 +47,7 @@ enum Action {
     Learning(AssistantLearningAction),
     Planning(AssistantPlanningAction, Option<planning::Preview>),
     Memory(AssistantMemoryAction),
+    MemoryRights(memory::RightsPage),
     Outreach(AssistantOutreachAction, Option<outreach::Preview>),
     Scheduling(AssistantSchedulingAction, Option<scheduling::Preview>),
     ReminderNotes(scheduling::Notes),
@@ -65,7 +68,10 @@ impl Authority {
             Binding::Outreach(bound) => bound.action(command),
             Binding::Scheduling(bound) => bound.action(command),
             Binding::Planning(targets) => targets.action(command),
-            Binding::Memory(records) => records.action(command).map(Action::Memory),
+            Binding::Memory(records) => match records.rights_page(&command) {
+                Some(page) => Ok(Action::MemoryRights(page)),
+                None => records.action(command).map(Action::Memory),
+            },
         }
     }
 }
@@ -260,9 +266,14 @@ impl MobilePersonalUiaVisit {
                 };
                 request.validate().map_err(|_| Status::Denied)?;
                 // Only this exact connection can say whether it knows shared memory.
-                let (reply, share) = self.exchange_memory(request, (writing, until)).await?;
-                (memory::project(reply, search, share)?, writing)
+                let (reply, known) = self.exchange_memory(request, (writing, until)).await?;
+                (memory::project(reply, search, known)?, writing)
             }
+            Action::MemoryRights(page) => (
+                self.memory_rights(page, grant_revision, sharing_revision, until)
+                    .await?,
+                false,
+            ),
         };
         let Projection {
             grant,
@@ -289,6 +300,10 @@ impl MobilePersonalUiaVisit {
                     until,
                     state,
                 })),
+                #[cfg(feature = "local-host")]
+                definition: self.definition.clone(),
+                #[cfg(feature = "local-host")]
+                config_revision: self.config_revision,
             })
         });
         Ok(Page {

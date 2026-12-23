@@ -1006,7 +1006,7 @@ mod tests {
         assert_eq!(answer.used.outcome, UsedOutcome::Refused);
         assert!(chat.stored()?.pending.is_none());
         let acted = Cell::new(0);
-        let again = confirm(&chat.turn(&id, &phrase)?, &acted);
+        let again = confirm(&*chat.turn(&id, &phrase)?, &acted);
         assert_eq!(again, Some(("Not now".into(), UsedOutcome::Refused)));
         assert_eq!(acted.get(), 0);
         Ok(())
@@ -1027,7 +1027,7 @@ mod tests {
             ..Stored::default()
         })?;
         let acted = Cell::new(0);
-        let answer = confirm(&chat.turn(&id, "ok 123456")?, &acted);
+        let answer = confirm(&*chat.turn(&id, "ok 123456")?, &acted);
         let unknown = unknown(UiLanguage::English);
         assert_eq!(answer, Some((unknown, UsedOutcome::Unknown)));
         assert_eq!(acted.get(), 0);
@@ -1089,7 +1089,7 @@ mod tests {
 
         // The same submission again neither confirms nor drops it.
         let acted = Cell::new(0);
-        assert!(confirm(&chat.turn(&id, &phrase)?, &acted).is_none());
+        assert!(confirm(&*chat.turn(&id, &phrase)?, &acted).is_none());
         assert_eq!(chat.phrase()?, phrase);
         // A new one replaces it.
         chat.turn(&ItemId::new(), "Stop")?.prepare(

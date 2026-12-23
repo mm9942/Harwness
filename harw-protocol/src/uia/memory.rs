@@ -21,6 +21,11 @@
 //! `Candidates` needs the same extension and the right to save. It keeps texts
 //! that wait for the owner. A candidate grants nothing, reaches no model and
 //! becomes a fact only through the owner's own confirmation.
+//!
+//! `Release` needs an extension of its own, the right to view and a separate
+//! right for every single destination. It hands one exact revision of a fact
+//! to one turn of a conversation that runs on the device. A text from `Get` is
+//! for display only and never for a model.
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 
@@ -60,6 +65,10 @@ pub const ASSISTANT_MEMORY_CANDIDATES: usize = 64;
 pub const ASSISTANT_MEMORY_CANDIDATE_PAGE: usize = 6;
 /// Newest saved facts of this device that a page reports.
 pub const ASSISTANT_MEMORY_CANDIDATE_RECEIPTS: usize = 16;
+/// Longest life of a released text.
+pub const ASSISTANT_MEMORY_RELEASE_SECONDS: i64 = 120;
+const MAX_RELEASE_OFFSET: usize = 1024;
+const MAX_ORIGIN: usize = 300;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +121,14 @@ impl AssistantMemoryAccess {
             Settings { .. } => self.select,
             // A list shows waiting texts, so it needs the same right.
             Candidates { .. } => self.save,
+            // The host also checks who may grant, and every single right.
+            Release { action } => match action {
+                AssistantMemoryReleaseAction::List { .. } => true,
+                AssistantMemoryReleaseAction::Propose { .. }
+                | AssistantMemoryReleaseAction::Approve { .. }
+                | AssistantMemoryReleaseAction::Take { .. } => self.view,
+                AssistantMemoryReleaseAction::Withdraw { .. } => self.revoke,
+            },
         }
     }
 }
@@ -171,6 +188,11 @@ pub enum AssistantMemoryAction {
     Candidates {
         action: AssistantMemoryCandidateAction,
     },
+    /// Use of one fact by one model of the device. Needs its own negotiated
+    /// feature on top of the same one.
+    Release {
+        action: AssistantMemoryReleaseAction,
+    },
 }
 
 impl AssistantMemoryAction {
@@ -185,6 +207,7 @@ impl AssistantMemoryAction {
             Self::Rights { action } => action.writes(),
             Self::Settings { action } => action.writes(),
             Self::Candidates { action } => action.writes(),
+            Self::Release { action } => action.writes(),
             Self::Overview | Self::Search { .. } | Self::Get { .. } => false,
         }
     }
@@ -199,7 +222,14 @@ impl AssistantMemoryAction {
                 | Self::Rights { .. }
                 | Self::Settings { .. }
                 | Self::Candidates { .. }
+                | Self::Release { .. }
         )
+    }
+
+    /// Only for a peer that acknowledged `assistant.memory.release.v1` too.
+    #[must_use]
+    pub fn requires_release(&self) -> bool {
+        matches!(self, Self::Release { .. })
     }
 
     /// Works on the store of several assistants, not on this device's facts.
@@ -681,6 +711,138 @@ impl AssistantMemoryCandidateAction {
     }
 }
 
+/// The one place that may read a released text.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemoryReleaseProcessor {
+    /// A model that runs on the asking device.
+    OnDevice,
+    /// A model that the device itself calls. Another model, address or route
+    /// is another destination and needs its own approval.
+    Remote {
+        provider: String,
+        model: String,
+        /// `scheme://host[:port]` without path, account or query.
+        origin: String,
+        /// Opaque binding of the exact route on the device.
+        binding: ContentDigest,
+    },
+}
+
+impl AssistantMemoryReleaseProcessor {
+    /// Whether the text goes on from the device to another host.
+    #[must_use]
+    pub fn leaves_device(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::OnDevice => true,
+            Self::Remote {
+                provider,
+                model,
+                origin: address,
+                binding,
+            } => route_id(provider) && route_id(model) && origin(address) && digest_set(binding),
+        }
+    }
+}
+
+/// One exact revision of a fact for one exact destination.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryReleaseOffer {
+    pub space: String,
+    pub fact: String,
+    /// Exact revision of the record.
+    pub expected: u64,
+    pub processor: AssistantMemoryReleaseProcessor,
+}
+
+impl AssistantMemoryReleaseOffer {
+    fn valid(&self) -> bool {
+        name(&self.space)
+            && name(&self.fact)
+            && (1..u64::MAX).contains(&self.expected)
+            && self.processor.valid()
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemoryReleaseAction {
+    List {
+        offset: u16,
+    },
+    /// Exact terms of one release, without any effect.
+    Propose {
+        offer: AssistantMemoryReleaseOffer,
+    },
+    /// Answers with `Changed` or `Conflict`.
+    Approve {
+        offer: AssistantMemoryReleaseOffer,
+        /// True exactly if the text leaves the device again.
+        acknowledged: bool,
+        /// From the proposal of exactly this offer.
+        proof: ContentDigest,
+    },
+    /// Answers with `Changed` or `Conflict`.
+    Withdraw {
+        space: String,
+        fact: String,
+        processor: AssistantMemoryReleaseProcessor,
+        /// Revision of this right.
+        expected: u64,
+    },
+    /// The text for one local turn. Needs the approval of exactly this offer.
+    Take {
+        offer: AssistantMemoryReleaseOffer,
+    },
+}
+
+impl AssistantMemoryReleaseAction {
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        match self {
+            Self::Approve { .. } | Self::Withdraw { .. } => true,
+            Self::List { .. } | Self::Propose { .. } | Self::Take { .. } => false,
+        }
+    }
+
+    fn valid(&self, sharing: Option<NonZeroU64>) -> bool {
+        match self {
+            Self::List { offset } => {
+                usize::from(*offset) < MAX_RELEASE_OFFSET && (*offset == 0 || sharing.is_some())
+            }
+            Self::Propose { offer } | Self::Take { offer } => sharing.is_some() && offer.valid(),
+            Self::Approve {
+                offer,
+                acknowledged,
+                proof,
+            } => {
+                sharing.is_some()
+                    && offer.valid()
+                    && *acknowledged == offer.processor.leaves_device()
+                    && digest_set(proof)
+            }
+            Self::Withdraw {
+                space,
+                fact,
+                processor,
+                expected,
+            } => {
+                sharing.is_some()
+                    && name(space)
+                    && name(fact)
+                    && processor.valid()
+                    && (1..u64::MAX).contains(expected)
+            }
+        }
+    }
+}
+
 /// Neither right implies the other, and neither gives any work right.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -930,6 +1092,7 @@ impl AssistantMemoryAction {
             Rights { action } => action.valid(sharing),
             Settings { action } => action.valid(sharing),
             Candidates { action } => action.valid(sharing),
+            Release { action } => action.valid(sharing),
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -1026,6 +1189,10 @@ pub enum AssistantMemoryResult {
     /// Answer to a list of candidates. A change answers as above.
     Candidates {
         result: Box<AssistantMemoryCandidateResult>,
+    },
+    /// Answer to a list, a proposal or one release. Writes answer as above.
+    Release {
+        result: Box<AssistantMemoryReleaseResult>,
     },
 }
 
@@ -1472,6 +1639,138 @@ impl AssistantMemoryGrantResult {
     }
 }
 
+/// A stored release right of the asking device, also one without any effect.
+/// `Active` hands out nothing while the space is offline or not selected on
+/// the device. Only `Take` decides that.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryReleaseRow {
+    /// What the owner approved. The record can have a newer revision by now.
+    pub offer: AssistantMemoryReleaseOffer,
+    /// The fact is an exact, read-only project projection.
+    pub project: bool,
+    /// Revision of this right.
+    pub revision: u64,
+    /// None lasts until the owner withdraws it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    pub state: AssistantMemoryGrantState,
+}
+
+impl AssistantMemoryReleaseRow {
+    fn valid(&self, now: Timestamp) -> bool {
+        use AssistantMemoryGrantState as State;
+        self.offer.valid()
+            && self.revision != 0
+            && match self.state {
+                State::Active => self.expires_at.is_none_or(|end| end > now),
+                State::Expired => self.expires_at.is_some_and(|end| end <= now),
+                State::Ended => true,
+                // The host knows no model of the device.
+                State::ModelChanged => false,
+            }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemoryReleaseResult {
+    List {
+        /// Whether this device may approve a release at all.
+        can_release: bool,
+        rows: Vec<AssistantMemoryReleaseRow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<u16>,
+    },
+    Proposal {
+        offer: AssistantMemoryReleaseOffer,
+        /// The fact is an exact, read-only project projection.
+        project: bool,
+        /// The space is marked for release of single records to devices.
+        shared: bool,
+        /// Effective end. None lasts until the owner withdraws the right.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<Timestamp>,
+        /// Revision of the right that this one would replace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<u64>,
+        proof: ContentDigest,
+    },
+    /// For exactly one turn. The device keeps it nowhere and asks again for
+    /// the next one.
+    Released {
+        row: AssistantMemoryRow,
+        /// Revision of the right that released it.
+        grant_revision: u64,
+        text: String,
+        expires_at: Timestamp,
+    },
+}
+
+impl AssistantMemoryReleaseResult {
+    fn valid(&self, action: &AssistantMemoryReleaseAction, now: Timestamp) -> bool {
+        use AssistantMemoryReleaseAction as A;
+        use AssistantMemoryReleaseResult as R;
+        match (action, self) {
+            (
+                A::List { offset },
+                R::List {
+                    rows, next_offset, ..
+                },
+            ) => {
+                let mut targets = BTreeSet::new();
+                let next = usize::from(*offset).saturating_add(rows.len());
+                rows.len() <= ASSISTANT_MEMORY_PAGE
+                    && rows.iter().all(|row| {
+                        let offer = &row.offer;
+                        row.valid(now)
+                            && targets.insert((&offer.space, &offer.fact, &offer.processor))
+                    })
+                    && next_offset.is_none_or(|cursor| {
+                        rows.len() == ASSISTANT_MEMORY_PAGE
+                            && usize::from(cursor) == next
+                            && next < MAX_RELEASE_OFFSET
+                    })
+            }
+            (
+                A::Propose { offer: requested },
+                R::Proposal {
+                    offer,
+                    expires_at,
+                    replaces,
+                    proof,
+                    ..
+                },
+            ) => {
+                offer == requested
+                    && expires_at.is_none_or(|end| end > now)
+                    && *replaces != Some(0)
+                    && digest_set(proof)
+            }
+            (
+                A::Take { offer },
+                R::Released {
+                    row,
+                    grant_revision,
+                    text,
+                    expires_at,
+                },
+            ) => {
+                let longest = jiff::SignedDuration::from_secs(ASSISTANT_MEMORY_RELEASE_SECONDS);
+                row.valid(now)
+                    && row.space == offer.space
+                    && row.fact == offer.fact
+                    && row.revision == offer.expected
+                    && *grant_revision > row.read_revision
+                    && body(text)
+                    && *expires_at > now
+                    && expires_at.duration_since(now) <= longest
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssistantMemorySourceKind {
@@ -1783,6 +2082,23 @@ fn route_id(value: &str) -> bool {
     !value.trim().is_empty() && text_safe(value, MAX_ROUTE_ID, false)
 }
 
+/// `scheme://host[:port]` in lower case and nothing else. It is compared
+/// byte by byte and never rewritten.
+fn origin(value: &str) -> bool {
+    value.len() <= MAX_ORIGIN
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_graphic() && !c.is_ascii_uppercase())
+        && value
+            .strip_prefix("https://")
+            .or_else(|| value.strip_prefix("http://"))
+            .is_some_and(|host| {
+                !host.is_empty()
+                    && !host.starts_with(':')
+                    && !host.contains(['/', '\\', '?', '#', '@'])
+            })
+}
+
 /// Provider and model together, exactly where a processor belongs.
 fn processor(named: bool, provider: Option<&str>, model: Option<&str>) -> bool {
     if named {
@@ -1943,6 +2259,8 @@ impl AssistantMemoryReply {
                     &request.action,
                     AssistantMemoryAction::Rights {
                         action: AssistantMemoryGrantAction::Approve { .. }
+                    } | AssistantMemoryAction::Release {
+                        action: AssistantMemoryReleaseAction::Approve { .. }
                     }
                 )
             || match &self.result {
@@ -1959,6 +2277,11 @@ impl AssistantMemoryReply {
                     row.can_save && !self.access.save || row.project && !self.access.view
                 }),
                 AssistantMemoryResult::Record { row, .. } => row.can_save && !self.access.save,
+                AssistantMemoryResult::Release { result } => matches!(
+                    result.as_ref(),
+                    AssistantMemoryReleaseResult::Released { row, .. }
+                        if row.can_save && !self.access.save
+                ),
                 AssistantMemoryResult::Profile { profile } => {
                     profile.can_change && !self.access.select
                         || !self.access.view
@@ -2071,6 +2394,10 @@ impl AssistantMemoryResult {
             (A::Candidates { action }, R::Candidates { result }) => result.valid(action, now),
             (A::Candidates { action }, R::Changed { revision, .. }) => {
                 action.expected().and_then(|old| old.checked_add(1)) == Some(*revision)
+            }
+            (A::Release { action }, R::Release { result }) => result.valid(action, now),
+            (A::Release { action }, R::Changed { revision, .. }) => {
+                action.writes() && *revision != 0
             }
             (action, R::Conflict { current_revision }) => {
                 action.writes() && *current_revision != Some(0)
@@ -3465,5 +3792,324 @@ mod tests {
             }
         }));
         Ok(())
+    }
+
+    type Release = AssistantMemoryReleaseAction;
+    type Destination = AssistantMemoryReleaseProcessor;
+    type Released = AssistantMemoryReleaseResult;
+
+    fn release(action: Release) -> AssistantMemoryAction {
+        AssistantMemoryAction::Release { action }
+    }
+
+    fn remote(origin: &str) -> Destination {
+        Destination::Remote {
+            provider: "cloud".into(),
+            model: "large".into(),
+            origin: origin.into(),
+            binding: ContentDigest::of(b"route"),
+        }
+    }
+
+    fn wanted(processor: Destination) -> AssistantMemoryReleaseOffer {
+        AssistantMemoryReleaseOffer {
+            space: "ideas".into(),
+            fact: "painting".into(),
+            expected: 2,
+            processor,
+        }
+    }
+
+    fn ended(processor: Destination, expected: u64) -> Release {
+        Release::Withdraw {
+            space: "ideas".into(),
+            fact: "painting".into(),
+            processor,
+            expected,
+        }
+    }
+
+    fn confirmed_release(processor: Destination, acknowledged: bool) -> Release {
+        Release::Approve {
+            offer: wanted(processor),
+            acknowledged,
+            proof: ContentDigest::of(b"proof"),
+        }
+    }
+
+    fn handed_over(now: Timestamp, seconds: i64) -> TestResultOf<Released> {
+        Ok(Released::Released {
+            row: AssistantMemoryRow {
+                space: "ideas".into(),
+                fact: "painting".into(),
+                project: false,
+                revision: 2,
+                updated: now,
+                can_save: false,
+                read_revision: 4,
+                inference_revision: None,
+                outreach_revision: None,
+                inference: false,
+                outreach: false,
+            },
+            grant_revision: 5,
+            text: "Blue".into(),
+            expires_at: now.checked_add(jiff::SignedDuration::from_secs(seconds))?,
+        })
+    }
+
+    fn release_answer(result: Released, action: Release, now: Timestamp) -> bool {
+        AssistantMemoryResult::Release {
+            result: Box::new(result),
+        }
+        .validate(&release(action), now)
+        .is_ok()
+    }
+
+    #[test]
+    fn a_release_has_its_own_extension_and_older_actions_keep_their_bytes() -> TestResult {
+        let take = Release::Take {
+            offer: wanted(Destination::OnDevice),
+        };
+        assert_eq!(
+            serde_json::to_string(&release(take.clone()))?,
+            r#"{"kind":"release","action":{"kind":"take","offer":{"space":"ideas","fact":"painting","expected":2,"processor":{"kind":"on_device"}}}}"#
+        );
+        let sharing = NonZeroU64::new(1);
+        let origin = "https://api.example.org";
+        for (action, writes, first) in [
+            (Release::List { offset: 0 }, false, true),
+            (Release::List { offset: 16 }, false, false),
+            (
+                Release::Propose {
+                    offer: wanted(remote(origin)),
+                },
+                false,
+                false,
+            ),
+            (confirmed_release(remote(origin), true), true, false),
+            (ended(Destination::OnDevice, 5), true, false),
+            (take, false, false),
+        ] {
+            let action = release(action);
+            let encoded = serde_json::to_string(&action)?;
+            assert!(serde_json::from_str::<AssistantMemoryAction>(&encoded)? == action);
+            assert!(action.requires_release() && action.requires_spaces_v2());
+            assert!(!action.manages_shared());
+            assert_eq!(action.writes(), writes);
+            assert!(action.validate(sharing).is_ok());
+            assert_eq!(action.validate(None).is_ok(), first);
+        }
+        assert!(
+            release(Release::List { offset: 1024 })
+                .validate(sharing)
+                .is_err()
+        );
+        for older in [
+            AssistantMemoryAction::Overview,
+            rights(Rights::List { offset: 0 }),
+        ] {
+            assert!(!older.requires_release());
+        }
+        assert_eq!(
+            serde_json::to_string(&rights(Rights::Withdraw {
+                space: "ideas".into(),
+                fact: Some("painting".into()),
+                right: GrantRight::Read,
+                expected: 4,
+            }))?,
+            r#"{"kind":"rights","action":{"kind":"withdraw","space":"ideas","fact":"painting","right":"read","expected":4}}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_names_one_plain_destination_and_its_consequence() {
+        for origin in [
+            "https://api.example.org",
+            "http://10.0.0.2:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(remote(origin).valid() && remote(origin).leaves_device());
+        }
+        for origin in [
+            "",
+            "https://",
+            "https://:443",
+            "https://api.example.org/",
+            "https://api.example.org/v1",
+            "https://user@api.example.org",
+            "https://api.example.org?key=1",
+            "https://api.example.org#part",
+            "https://api.example.org\\v1",
+            "https://API.example.org",
+            "HTTPS://api.example.org",
+            "ftp://api.example.org",
+            "api.example.org",
+            "https://api.example.org ",
+        ] {
+            assert!(!remote(origin).valid(), "{origin}");
+        }
+        assert!(!remote(&format!("https://{}", "a".repeat(MAX_ORIGIN))).valid());
+        let mut unbound = remote("https://api.example.org");
+        if let Destination::Remote { binding, .. } = &mut unbound {
+            *binding = empty_digest();
+        }
+        assert!(!unbound.valid());
+
+        let valid = |action: Release| release(action).validate(NonZeroU64::new(1)).is_ok();
+        for processor in [Destination::OnDevice, remote("https://api.example.org")] {
+            let leaves = processor.leaves_device();
+            assert!(valid(confirmed_release(processor.clone(), leaves)));
+            assert!(!valid(confirmed_release(processor, !leaves)));
+        }
+        assert!(!valid(ended(Destination::OnDevice, 0)));
+        let mut unversioned = wanted(Destination::OnDevice);
+        unversioned.expected = 0;
+        assert!(!valid(Release::Take { offer: unversioned }));
+    }
+
+    #[test]
+    fn a_released_text_belongs_to_one_revision_and_ends_soon() -> TestResult {
+        let now = Timestamp::now();
+        let take = |change: &dyn Fn(&mut AssistantMemoryReleaseOffer)| {
+            let mut offer = wanted(Destination::OnDevice);
+            change(&mut offer);
+            Release::Take { offer }
+        };
+        let longest = ASSISTANT_MEMORY_RELEASE_SECONDS;
+        assert!(release_answer(
+            handed_over(now, longest)?,
+            take(&|_| {}),
+            now
+        ));
+        for seconds in [0, longest + 1] {
+            assert!(!release_answer(
+                handed_over(now, seconds)?,
+                take(&|_| {}),
+                now
+            ));
+        }
+        for other in [
+            take(&|offer| offer.expected = 3),
+            take(&|offer| offer.fact = "music".into()),
+            take(&|offer| offer.space = "work".into()),
+            Release::Propose {
+                offer: wanted(Destination::OnDevice),
+            },
+            Release::List { offset: 0 },
+        ] {
+            assert!(!release_answer(handed_over(now, 60)?, other, now));
+        }
+        // The read right alone never released it.
+        let mut read_only = handed_over(now, 60)?;
+        if let Released::Released { grant_revision, .. } = &mut read_only {
+            *grant_revision = 4;
+        }
+        assert!(!release_answer(read_only, take(&|_| {}), now));
+        let shown = AssistantMemoryResult::Release {
+            result: Box::new(handed_over(now, 60)?),
+        };
+        let get = AssistantMemoryAction::Get {
+            space: "ideas".into(),
+            fact: "painting".into(),
+        };
+        assert!(shown.validate(&get, now).is_err());
+        let changed = AssistantMemoryResult::Changed {
+            revision: 5,
+            replay: false,
+        };
+        let answered = |action| changed.validate(&release(action), now).is_ok();
+        assert!(answered(confirmed_release(Destination::OnDevice, false)));
+        assert!(!answered(take(&|_| {})));
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_list_and_proposal_are_exact_unique_and_dated() {
+        let now = Timestamp::now();
+        let row = |processor| AssistantMemoryReleaseRow {
+            offer: wanted(processor),
+            project: false,
+            revision: 5,
+            expires_at: None,
+            state: AssistantMemoryGrantState::Active,
+        };
+        let origin = "https://api.example.org";
+        let listed = |rows, next_offset| {
+            let list = Released::List {
+                can_release: true,
+                rows,
+                next_offset,
+            };
+            release_answer(list, Release::List { offset: 0 }, now)
+        };
+        assert!(listed(Vec::new(), None));
+        assert!(listed(
+            vec![row(Destination::OnDevice), row(remote(origin))],
+            None
+        ));
+        assert!(!listed(
+            vec![row(remote(origin)), row(remote(origin))],
+            None
+        ));
+        assert!(!listed(vec![row(Destination::OnDevice)], Some(1)));
+        for (state, end, valid) in [
+            (AssistantMemoryGrantState::Active, Some(now), false),
+            (AssistantMemoryGrantState::Expired, Some(now), true),
+            (AssistantMemoryGrantState::Expired, None, false),
+            (AssistantMemoryGrantState::Ended, None, true),
+            (AssistantMemoryGrantState::ModelChanged, None, false),
+        ] {
+            let mut row = row(Destination::OnDevice);
+            (row.state, row.expires_at) = (state, end);
+            assert_eq!(listed(vec![row], None), valid);
+        }
+
+        let proposal = |processor, expires_at, replaces| Released::Proposal {
+            offer: wanted(processor),
+            project: false,
+            shared: false,
+            expires_at,
+            replaces,
+            proof: ContentDigest::of(b"proof"),
+        };
+        let asked = || Release::Propose {
+            offer: wanted(remote(origin)),
+        };
+        let fits = |result| release_answer(result, asked(), now);
+        assert!(fits(proposal(remote(origin), None, Some(3))));
+        assert!(!fits(proposal(Destination::OnDevice, None, None)));
+        assert!(!fits(proposal(
+            remote("https://api.example.net"),
+            None,
+            None
+        )));
+        assert!(!fits(proposal(remote(origin), Some(now), None)));
+        assert!(!fits(proposal(remote(origin), None, Some(0))));
+    }
+
+    #[test]
+    fn a_release_needs_the_view_right_and_a_withdrawal_the_revoke_right() {
+        let none = AssistantMemoryAccess::default();
+        let view = AssistantMemoryAccess { view: true, ..none };
+        let revoke = AssistantMemoryAccess {
+            revoke: true,
+            ..none
+        };
+        let offer = || wanted(Destination::OnDevice);
+        for (action, viewed, revoked) in [
+            (Release::List { offset: 0 }, true, true),
+            (Release::Propose { offer: offer() }, true, false),
+            (confirmed_release(Destination::OnDevice, false), true, false),
+            (Release::Take { offer: offer() }, true, false),
+            (ended(Destination::OnDevice, 5), false, true),
+        ] {
+            let listing = matches!(action, Release::List { .. });
+            let action = release(action);
+            assert_eq!(none.admits(&action), listing);
+            assert_eq!(view.admits(&action), viewed);
+            assert_eq!(revoke.admits(&action), revoked);
+        }
     }
 }

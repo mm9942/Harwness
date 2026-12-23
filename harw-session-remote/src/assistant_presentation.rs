@@ -408,17 +408,24 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
             legacy_features = Some(&features[..1]);
             ClientCaps::OBSERVE
         }
-        [base, extra]
+        [base, extra, release]
             if base == harw_protocol::channel::ASSISTANT_MEMORY_FEATURE
-                && extra == harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE =>
+                && extra == harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE
+                && release == harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_FEATURE =>
         {
-            let minor = harw_protocol::channel::ASSISTANT_MEMORY_SPACES_MINOR;
+            let minor = harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_MINOR;
+            let exact = match ack.features.len() {
+                0 | 1 => None,
+                2 => Some(harw_protocol::channel::ASSISTANT_MEMORY_SPACES_MINOR),
+                _ => Some(minor),
+            };
             if !(1..=minor).contains(&ack.wire_minor)
-                || (ack.features.len() > 1 && ack.wire_minor != minor)
+                || exact.is_some_and(|exact| exact != ack.wire_minor)
             {
                 return false;
             }
             legacy_features = Some(&features[..1]);
+            without_observations = Some(&features[..2]);
             crate::assistant_conversation::SUBMIT_CAPS
         }
         [feature]

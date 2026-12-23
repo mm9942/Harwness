@@ -132,7 +132,9 @@ fn admit(mode: Mode, action: &Action) -> Result<(), &'static str> {
         scope.destination.is_none()
             && match scope.right {
                 Right::Read | Right::Write => true,
-                Right::Inference | Right::Outreach | Right::Derive => false,
+                Right::Inference | Right::Outreach | Right::Derive | Right::DeviceInference => {
+                    false
+                }
             }
     };
     let allowed = match action {

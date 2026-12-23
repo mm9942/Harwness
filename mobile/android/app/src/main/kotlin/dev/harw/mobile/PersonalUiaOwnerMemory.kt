@@ -27,6 +27,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import uniffi.harw_mobile_ffi.MobileMemoryAccess
 import uniffi.harw_mobile_ffi.MobileMemoryGrantRight as GrantRight
 import uniffi.harw_mobile_ffi.MobileMemoryGrantRow
@@ -36,6 +37,8 @@ import uniffi.harw_mobile_ffi.MobileMemoryLearning as Learning
 import uniffi.harw_mobile_ffi.MobileMemoryPick
 import uniffi.harw_mobile_ffi.MobileMemoryPickStatus
 import uniffi.harw_mobile_ffi.MobileMemoryPicks
+import uniffi.harw_mobile_ffi.MobileMemoryReleaseProcessor as Processor
+import uniffi.harw_mobile_ffi.MobileMemoryReleases
 import uniffi.harw_mobile_ffi.MobileMemoryRight as Right
 import uniffi.harw_mobile_ffi.MobileMemoryRow
 import uniffi.harw_mobile_ffi.MobileMemorySettingsRow
@@ -503,6 +506,18 @@ private fun MemoryDetails(
             }) { Text(withdraw) }
         }
     }
+    // An entry of a project is not on the page with the rights, so its use here is allowed from the entry.
+    if (row.project && access.release && access.view) {
+        HorizontalDivider()
+        Text(stringResource(R.string.device_memory_release_right), style = MaterialTheme.typography.titleSmall)
+        // This page does not say whether the server lets this device approve it.
+        Text(stringResource(R.string.device_memory_release_server_decides), style = MaterialTheme.typography.bodySmall)
+        val processors = rememberPhoneProcessors()
+        PhoneReleaseOptions(processors, emptyList(), actions) { processor ->
+            actions.load(Command.PreviewMemoryGrant(index, GrantRight.DEVICE_INFERENCE, null, null, processor))
+        }
+        PhoneReleaseHint(processors)
+    }
     if (!row.project && access.forget) {
         val forget = stringResource(R.string.memory_forget_confirm)
         OutlinedButton(enabled = actions.canChange, onClick = {
@@ -754,6 +769,7 @@ private fun grantRightLabel(right: GrantRight) = when (right) {
     GrantRight.INFERENCE -> R.string.memory_inference
     GrantRight.OUTREACH -> R.string.memory_outreach
     GrantRight.WRITE -> R.string.shared_memory_write
+    GrantRight.DEVICE_INFERENCE -> R.string.device_memory_release_right
 }
 
 private fun grantStateLabel(state: GrantState) = when (state) {
@@ -775,6 +791,80 @@ private fun grantTarget(space: String, fact: String?) = if (fact == null) space 
 @Composable
 private fun grantEnd(expiresAt: String?) = if (expiresAt == null) stringResource(R.string.shared_memory_no_end)
     else stringResource(R.string.shared_memory_expires, personalUiaTimestamp(expiresAt))
+
+@Composable
+private fun processorName(processor: Processor): String = when (processor) {
+    is Processor.OnDevice -> stringResource(R.string.device_memory_release_on_phone)
+    is Processor.Remote ->
+        stringResource(R.string.device_memory_remote, processor.provider, processor.model, processor.origin)
+}
+
+/** The models of the chats on this phone. An API model is one of them only after its approval in a chat. */
+@Composable
+private fun rememberPhoneProcessors(): List<Processor> {
+    var found by remember { mutableStateOf(listOf<Processor>(Processor.OnDevice)) }
+    LaunchedEffect(Unit) {
+        val approvals = try {
+            DeviceMemoryNative.use { it.approvals() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Without the list only the models on this phone are offered.
+            return@LaunchedEffect
+        }
+        found = listOf<Processor>(Processor.OnDevice) +
+            approvals.map { Processor.Remote(it.provider, it.model, it.origin, it.destination) }
+    }
+    return found
+}
+
+/** Every button only asks the server for a preview for exactly one model. */
+@Composable
+private fun PhoneReleaseOptions(
+    processors: List<Processor>, held: List<Processor>, actions: OwnerActions, preview: (Processor) -> Unit,
+) {
+    processors.filterNot { it in held }.forEach { processor ->
+        OutlinedButton(enabled = actions.canChange, onClick = { preview(processor) }) {
+            Text(stringResource(R.string.device_memory_release_allow, processorName(processor)))
+        }
+    }
+}
+
+/** Once per page, not once per entry. */
+@Composable
+private fun PhoneReleaseHint(processors: List<Processor>) {
+    if (processors.none { it is Processor.Remote }) {
+        Text(stringResource(R.string.device_memory_release_approve_first), style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+/** Every use in chats on this phone that the owner allowed, also an ended one. */
+@Composable
+private fun PhoneReleases(releases: MobileMemoryReleases, revoke: Boolean, actions: OwnerActions) {
+    HorizontalDivider()
+    Text(stringResource(R.string.device_memory_release_right), style = MaterialTheme.typography.titleMedium)
+    if (!releases.loaded) {
+        Text(stringResource(R.string.device_memory_release_unknown))
+        return
+    }
+    if (releases.rows.isEmpty()) Text(stringResource(R.string.uia_memory_grant_none))
+    val withdraw = stringResource(R.string.memory_withdraw, stringResource(R.string.device_memory_release_right))
+    releases.rows.forEachIndexed { position, row ->
+        val summary = listOf(
+            stringResource(R.string.uia_notes_revision, grantTarget(row.space, row.fact), row.entryRevision.toString()),
+            processorName(row.processor),
+            stringResource(R.string.shared_memory_state, stringResource(grantStateLabel(row.state)), row.revision.toString()),
+            grantEnd(row.expiresAt),
+        ).joinToString("\n")
+        HorizontalDivider()
+        Text(summary)
+        if (revoke) OutlinedButton(enabled = actions.canChange, onClick = {
+            actions.review(
+                Command.WithdrawMemoryGrant(position.toUInt(), GrantRight.DEVICE_INFERENCE), "$withdraw\n$summary",
+            )
+        }) { Text(withdraw) }
+    }
+}
 
 @Composable
 private fun heldRight(held: MobileMemoryHeldRight): String {
@@ -860,7 +950,10 @@ internal fun MemoryGrantsView(result: Outcome.MemoryGrants, actions: OwnerAction
             stringResource(R.string.uia_memory_grant_waiting, personalUiaTimestamp(row.validUntil)),
         ).joinToString("\n"))
     }
-    if (result.rows.isEmpty()) Text(stringResource(R.string.memory_empty))
+    val releases = result.releases
+    val processors = if (releases?.canRelease == true) rememberPhoneProcessors() else emptyList()
+    if (releases?.canRelease == true && result.rows.any { it.fact != null }) PhoneReleaseHint(processors)
+    if (result.rows.isEmpty() && releases?.rows.isNullOrEmpty()) Text(stringResource(R.string.memory_empty))
     result.rows.forEachIndexed { position, row ->
         val index = position.toUInt()
         val name = grantTarget(row.space, row.fact)
@@ -888,12 +981,24 @@ internal fun MemoryGrantsView(result: Outcome.MemoryGrants, actions: OwnerAction
                 actions.load(Command.PreviewMemoryGrant(index, right, null, null))
             }) { Text(label) }
         }
+        if (releases?.canRelease == true && row.fact != null) {
+            val held = releases.rows.filter {
+                it.state == GrantState.ACTIVE && it.space == row.space && it.fact == row.fact &&
+                    it.entryRevision == row.revision
+            }.map { it.processor }
+            Text(stringResource(R.string.device_memory_release_right))
+            PhoneReleaseOptions(processors, held, actions) { processor ->
+                actions.load(Command.PreviewMemoryGrant(index, GrantRight.DEVICE_INFERENCE, null, null, processor))
+            }
+        }
         if (result.devices.isNotEmpty() && grantableRights(row).isNotEmpty()) {
             TextButton(enabled = actions.canChange, onClick = { proposing = position }) {
                 Text(stringResource(R.string.uia_memory_grant_other_device))
             }
         }
     }
+    // An earlier page already showed the whole list.
+    if (releases != null && !releases.continued) PhoneReleases(releases, result.access.revoke, actions)
     if (result.more) TextButton(onClick = { actions.load(Command.Next) }) {
         Text(stringResource(R.string.uia_notes_next_page))
     }
@@ -907,7 +1012,9 @@ internal fun MemoryGrantPreview(result: Outcome.MemoryGrantPreview, actions: Own
     val provider = result.provider
     val model = result.model
     val replaced = result.replaces
-    val discloses = result.right.disclosesText()
+    val processor = result.processor
+    val release = result.right == GrantRight.DEVICE_INFERENCE
+    val discloses = result.right.disclosesText() || processor is Processor.Remote
     val lines = mutableListOf(
         grantTarget(result.space, result.fact),
         stringResource(grantRightLabel(result.right)),
@@ -919,6 +1026,13 @@ internal fun MemoryGrantPreview(result: Outcome.MemoryGrantPreview, actions: Own
     if (discloses && provider != null && model != null) {
         lines.add(stringResource(R.string.uia_memory_grant_inference_effect, provider, model))
     }
+    when (processor) {
+        null -> Unit
+        is Processor.OnDevice -> lines.add(stringResource(R.string.device_memory_release_effect_phone))
+        is Processor.Remote -> lines.add(stringResource(
+            R.string.device_memory_release_effect_remote, processor.provider, processor.model, processor.origin,
+        ))
+    }
     if (result.right == GrantRight.OUTREACH) lines.add(stringResource(R.string.uia_memory_grant_outreach_effect))
     if (device != null) lines.add(stringResource(R.string.uia_memory_grant_proposal))
     if (replaced != null) {
@@ -929,7 +1043,7 @@ internal fun MemoryGrantPreview(result: Outcome.MemoryGrantPreview, actions: Own
     Text(stringResource(R.string.uia_memory_grant_title), style = MaterialTheme.typography.titleMedium)
     Text(summary)
     // Without the model the owner cannot know where the text goes.
-    val complete = !discloses || (provider != null && model != null)
+    val complete = if (release) processor != null else !discloses || (provider != null && model != null)
     if (discloses && complete) Row(
         Modifier.fillMaxWidth()
             .toggleable(agreed, enabled = actions.canChange, role = Role.Checkbox) { agreed = it }

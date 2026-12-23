@@ -21,14 +21,14 @@ fn permitting(f: &Fixture, spaces: &[&str]) -> TestResult<Action> {
 }
 
 /// A device with an endless grant that may give itself rights on `a`.
-fn permitted() -> TestResult<Fixture> {
+pub(super) fn permitted() -> TestResult<Fixture> {
     let f = prepared(Fixture::until_revoked(Mode::Hosted)?)?;
     let shared = f.change("rights", permitting(&f, &["a"])?, None)?;
     assert_eq!(shared["details"]["disclosure_grants"], true);
     Ok(f)
 }
 
-fn sharing(f: &Fixture) -> TestResult<NonZeroU64> {
+pub(super) fn sharing(f: &Fixture) -> TestResult<NonZeroU64> {
     let slot = f.context(true).identity.slot()?;
     let state = f.state()?;
     Ok(state.clients.get(&slot).ok_or("enrollment")?.revision)

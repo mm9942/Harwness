@@ -25,6 +25,10 @@ impl AssistantPresentationClient {
     /// current conversation uses. `Select` pins it and takes the revision of
     /// the pin, not the one of the device's selection. It never adds a right.
     ///
+    /// `Release` actions need `assistant.memory.release.v1` on top. They let one
+    /// model of this device use one exact revision of one fact. Without the
+    /// server's acknowledgement they are refused locally and never sent.
+    ///
     /// # Errors
     /// Refuses older peers, stale epochs, changed grants and foreign selections.
     /// Without the server's acknowledgement of the extension, `Shared` and

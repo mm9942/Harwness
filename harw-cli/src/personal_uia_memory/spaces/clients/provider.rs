@@ -215,6 +215,9 @@ pub(super) fn review(
     if let Request::Rights { action } = &request.action {
         return enrollment.review_rights(context, until, request, action, store, state, recheck);
     }
+    if let Request::Release { action } = &request.action {
+        return enrollment.review_release(context, until, request, action, store, state, recheck);
+    }
     let partial = enrollment.narrow_projects(&state, context, &request.action)
         || enrollment.hides_selection(&state, context, &request.action);
     if enrollment.spaces.is_empty() && enrollment.projects.is_empty() {

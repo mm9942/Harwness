@@ -11,7 +11,7 @@ use super::*;
 
 const TEXT: &str = "The project color is cobalt.";
 
-fn project_fixture() -> TestResult<(Fixture, PathBuf)> {
+pub(super) fn project_fixture() -> TestResult<(Fixture, PathBuf)> {
     #[derive(Parser)]
     struct Mount {
         #[command(flatten)]
@@ -67,7 +67,7 @@ fn project_fixture() -> TestResult<(Fixture, PathBuf)> {
     Ok((f, repo))
 }
 
-fn share(f: &Fixture, mixed: bool) -> TestResult<Action> {
+pub(super) fn share(f: &Fixture, mixed: bool) -> TestResult<Action> {
     let spaces: &[&str] = if mixed { &["a"] } else { &[] };
     let mut action = policy(f, spaces, true, mixed)?;
     let Action::Clients(Command::Share {
@@ -80,7 +80,7 @@ fn share(f: &Fixture, mixed: bool) -> TestResult<Action> {
     Ok(action)
 }
 
-fn project_get() -> Request {
+pub(super) fn project_get() -> Request {
     Request::Get {
         space: "repo".into(),
         fact: "label".into(),

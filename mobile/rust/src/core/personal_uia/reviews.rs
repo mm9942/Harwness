@@ -6,6 +6,8 @@ use super::PersonalUiaReader;
 use super::{MobilePersonalUiaSettingsStatus as Status, MobilePersonalUiaVisit};
 #[cfg(feature = "onion")]
 use harw_protocol::uia::AssistantMemoryRow;
+#[cfg(all(feature = "onion", feature = "local-host"))]
+use harw_protocol::uia::DefinitionRef;
 #[cfg(feature = "onion")]
 use harwness_sdk::{AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS};
 use std::sync::Arc;
@@ -143,12 +145,16 @@ pub enum MobilePersonalUiaOwnerCommand {
         device: Option<u32>,
         /// None lasts until withdrawn. Only another device can have an end.
         days: Option<u16>,
+        /// Exactly for `DeviceInference`, which only this device can get.
+        #[uniffi(default = None)]
+        processor: Option<MobileMemoryReleaseProcessor>,
     },
     /// Approves exactly the shown preview.
     ConfirmMemoryGrant {
         /// Whether the owner agreed that the text goes to the shown model.
         acknowledged: bool,
     },
+    /// For `DeviceInference` the position is that of the shown releases.
     WithdrawMemoryGrant {
         index: u32,
         right: MobileMemoryGrantRight,
@@ -547,6 +553,10 @@ pub struct MobileMemoryAccess {
     /// This device can see and change the settings of the private spaces.
     #[uniffi(default = false)]
     pub settings: bool,
+    /// This exact connection acknowledged the use of one entry by a model on
+    /// this phone.
+    #[uniffi(default = false)]
+    pub release: bool,
 }
 
 /// How new entries reach a private space.
@@ -607,6 +617,22 @@ pub enum MobileMemoryGrantRight {
     Inference,
     Outreach,
     Write,
+    /// Use in the chats that run on this device, by one processor.
+    DeviceInference,
+}
+
+/// Where a chat on this phone processes a released entry.
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryReleaseProcessor {
+    OnDevice,
+    Remote {
+        provider: String,
+        model: String,
+        /// `scheme://host[:port]`.
+        origin: String,
+        /// Opaque binding of the exact model and destination.
+        binding: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -627,6 +653,34 @@ pub struct MobileMemoryHeldRight {
     pub expires_at: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
+}
+
+/// Use of one entry by one processor of the chats on this device.
+#[derive(Clone, uniffi::Record)]
+pub struct MobileMemoryReleaseRow {
+    pub space: String,
+    pub fact: String,
+    /// The approved revision. The entry can have a newer one by now.
+    pub entry_revision: u64,
+    pub project: bool,
+    pub processor: MobileMemoryReleaseProcessor,
+    /// Revision of this right.
+    pub revision: u64,
+    /// None lasts until the owner withdraws it.
+    pub expires_at: Option<String>,
+    pub state: MobileMemoryGrantState,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileMemoryReleases {
+    /// False if the server did not answer. The rows are then unknown.
+    pub loaded: bool,
+    /// Whether this device may approve such a use at all.
+    pub can_release: bool,
+    pub rows: Vec<MobileMemoryReleaseRow>,
+    /// The earlier pages listed every row, so none here means nothing.
+    #[uniffi(default = false)]
+    pub continued: bool,
 }
 
 /// A space with its write right, or one entry with the other rights.
@@ -938,6 +992,9 @@ pub enum MobilePersonalUiaOwnerResult {
         devices: Vec<String>,
         proposals: Vec<MobileMemoryGrantProposal>,
         more: bool,
+        /// None if the server does not offer the use in chats on this phone.
+        #[uniffi(default = None)]
+        releases: Option<MobileMemoryReleases>,
     },
     MemoryGrantPreview {
         space: String,
@@ -952,6 +1009,9 @@ pub enum MobilePersonalUiaOwnerResult {
         shared: bool,
         /// Revision of the right that this one would replace.
         replaces: Option<u64>,
+        /// Only for `DeviceInference`.
+        #[uniffi(default = None)]
+        processor: Option<MobileMemoryReleaseProcessor>,
     },
     MemorySettings {
         access: MobileMemoryAccess,
@@ -983,6 +1043,11 @@ pub struct MobilePersonalUiaOwnerReview {
     reader: Weak<PersonalUiaReader>,
     #[cfg(feature = "onion")]
     page: Mutex<Option<network::Authority>>,
+    /// For the release of one entry, which outlives this visit.
+    #[cfg(all(feature = "onion", feature = "local-host"))]
+    definition: DefinitionRef,
+    #[cfg(all(feature = "onion", feature = "local-host"))]
+    config_revision: NonZeroU64,
 }
 
 #[derive(uniffi::Record)]

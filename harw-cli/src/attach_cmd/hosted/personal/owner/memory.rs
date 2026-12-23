@@ -34,7 +34,7 @@ const INSPECT: Fact = Fact::Profile {
 
 fn target_scope(action: &Fact) -> Scope<'_> {
     match action {
-        // Every change of the last five also names an exact revision or
+        // Every change of the last six also names an exact revision or
         // preview proof.
         Fact::Overview
         | Fact::Search { .. }
@@ -42,7 +42,8 @@ fn target_scope(action: &Fact) -> Scope<'_> {
         | Fact::Profile { .. }
         | Fact::Rights { .. }
         | Fact::Settings { .. }
-        | Fact::Candidates { .. } => Scope::Memory,
+        | Fact::Candidates { .. }
+        | Fact::Release { .. } => Scope::Memory,
         Fact::Get { space, fact } => Scope::MemoryGet(space, fact),
         Fact::Save {
             space, expected: 0, ..

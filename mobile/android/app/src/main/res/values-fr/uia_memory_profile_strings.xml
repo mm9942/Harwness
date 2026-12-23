@@ -76,7 +76,7 @@
     <string name="uia_memory_profile_local_choice">Sur ce téléphone</string>
     <string name="uia_memory_profile_local_choice_detail">Souvenirs de ce téléphone, seulement ceux que vous joignez à un message.</string>
     <string name="uia_memory_profile_local_none_detail">Cette conversation n’utilise aucun souvenir. Vous ne pouvez pas en joindre.</string>
-    <string name="uia_memory_profile_local_no_server">Les souvenirs d’un serveur ne sont pas utilisables dans les conversations sur ce téléphone.</string>
+    <string name="uia_memory_profile_local_no_server">Un souvenir de votre serveur n’est utilisé que si vous le joignez à un message.</string>
     <string name="uia_memory_profile_local_runs">La conversation s’exécute sur ce téléphone.</string>
     <string name="uia_memory_profile_local_model">Modèle sur ce téléphone : %1$s</string>
     <string name="uia_memory_profile_local_model_remote">Modèle : %1$s / %2$s, %3$s</string>

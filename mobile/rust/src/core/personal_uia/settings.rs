@@ -260,7 +260,7 @@ macro_rules! reviewed_exchange {
         $reply
     };
     (@reply $reply:ty, $shared:ident) => {
-        ($reply, bool)
+        ($reply, harw_session_remote::AssistantMemoryExtensions)
     };
     (@value $reply:ident) => {
         $reply
@@ -432,7 +432,7 @@ reviewed_exchange!(
     harw_protocol::uia::AssistantMemoryReply,
     connect_assistant_memory,
     memory,
-    shared_spaces
+    extensions
 );
 #[cfg(feature = "onion")]
 reviewed_exchange!(

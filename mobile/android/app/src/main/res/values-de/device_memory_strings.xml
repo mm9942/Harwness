@@ -84,4 +84,22 @@
     <string name="device_memory_transfer_done">Auf dieses Handy kopiert.</string>
     <string name="device_memory_transfer_ended">Diese Prüfung ist beendet. Lade den Eintrag neu.</string>
     <string name="device_memory_origin">Kopiert aus Server-Gedächtnis %1$s/%2$s, Version %3$s</string>
+    <string name="device_memory_source">%1$s: %2$s (Version %3$s, %4$s)</string>
+    <string name="device_memory_source_unavailable">Quelle nicht verfügbar. Verbindung, Eintrag oder Recht haben sich geändert, oder dieses Modell ist nicht erlaubt. Nichts wurde gesendet.</string>
+    <string name="device_memory_use_source_unavailable">Angehalten, weil die Server-Erinnerung nicht mehr verfügbar ist: %1$s</string>
+    <string name="device_memory_server_title">Auf deinem Server</string>
+    <string name="device_memory_server_detail">Nur die Suche, die du hier eintippst, wird gesendet, nie der Chat. Ein Eintrag je Nachricht.</string>
+    <string name="device_memory_server_open">Server-Erinnerungen anzeigen</string>
+    <string name="device_memory_server_search">Server-Erinnerungen suchen</string>
+    <string name="device_memory_server_find">Suchen</string>
+    <string name="device_memory_server_choose">Wähle einen Assistenten</string>
+    <string name="device_memory_server_not_offered">Dieser Server bietet seine Erinnerungen nicht für Chats auf diesem Handy an.</string>
+    <string name="device_memory_release_right">Nutzung in Chats auf diesem Handy</string>
+    <string name="device_memory_release_on_phone">Modelle auf diesem Handy</string>
+    <string name="device_memory_release_allow">Erlauben: %1$s</string>
+    <string name="device_memory_release_effect_phone">Der Text geht an ein Modell auf diesem Handy, wenn du den Eintrag für eine Nachricht auswählst. Er wird nicht auf dem Handy gespeichert.</string>
+    <string name="device_memory_release_effect_remote">Der Text geht an %1$s / %2$s unter %3$s, wenn du den Eintrag für eine Nachricht in einem Chat auf diesem Handy auswählst. Was dieser Anbieter erhalten hat, lässt sich nicht zurückholen.</string>
+    <string name="device_memory_release_approve_first">Ein API-Modell erscheint hier, sobald du es in einem Chat auf diesem Handy einmal für Erinnerungen freigegeben hast.</string>
+    <string name="device_memory_release_unknown">Der Server hat diese Liste nicht geliefert. Es ist nicht bekannt, welche Rechte bestehen.</string>
+    <string name="device_memory_release_server_decides">Der Server entscheidet, ob das für diesen Eintrag möglich ist. Du siehst seine Antwort, bevor sich etwas ändert.</string>
 </resources>

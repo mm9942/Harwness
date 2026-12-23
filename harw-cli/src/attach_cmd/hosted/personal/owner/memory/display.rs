@@ -182,11 +182,12 @@ impl Chat {
             ),
             Outcome::Profile { profile } => menu.profile(&mut report, profile, reply.partial)?,
             // The shared view, the rights, the settings and the suggestions
-            // have own reports.
+            // have own reports. A release belongs to a chat on the phone.
             Outcome::Shared { .. }
             | Outcome::Rights { .. }
             | Outcome::Settings { .. }
-            | Outcome::Candidates { .. } => {
+            | Outcome::Candidates { .. }
+            | Outcome::Release { .. } => {
                 return Err(CHANGED.into());
             }
         }

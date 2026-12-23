@@ -61,7 +61,7 @@ impl Proposal {
             Right::Write => "write",
             Right::Inference => "inference",
             Right::Outreach => "outreach",
-            Right::Derive => return Err(unavailable()),
+            Right::Derive | Right::DeviceInference => return Err(unavailable()),
         };
         let mut command = format!(
             "harw uia memory --device {} --instance {} spaces grant --right {right} --space {}",
@@ -117,14 +117,15 @@ fn stored(right: WireRight) -> Right {
     }
 }
 
-/// A transfer into a derived record is no right of this channel.
+/// A transfer into a derived record is no right of this channel. The use by a
+/// model on the device has its own list in `releases`.
 fn shown(right: Right) -> Option<WireRight> {
     match right {
         Right::Read => Some(WireRight::Read),
         Right::Inference => Some(WireRight::Inference),
         Right::Outreach => Some(WireRight::Outreach),
         Right::Write => Some(WireRight::Write),
-        Right::Derive => None,
+        Right::Derive | Right::DeviceInference => None,
     }
 }
 
@@ -142,7 +143,7 @@ fn target(space: &str, fact: Option<&str>, right: WireRight) -> GrantScope {
 }
 
 /// The end of a device grant without a limit is no date.
-fn dated(end: Timestamp) -> Option<Timestamp> {
+pub(super) fn dated(end: Timestamp) -> Option<Timestamp> {
     (end != Timestamp::MAX).then_some(end)
 }
 
@@ -321,7 +322,9 @@ impl Candidate<'_> {
     }
 }
 
-fn standing(
+/// What a stored right is worth now. A disclosure and a release also need the
+/// read right that they were approved with.
+pub(super) fn standing(
     context: &Context<'_>,
     state: &State,
     grant: &Grant,
@@ -349,7 +352,7 @@ fn standing(
     if revision.is_none() || grant.record_revision != revision {
         return Standing::Ended;
     }
-    if !discloses(grant.scope.right) {
+    if !discloses(grant.scope.right) && grant.scope.right != Right::DeviceInference {
         return Standing::Active;
     }
     let reads = GrantScope::record(Right::Read, &selector)
@@ -364,6 +367,11 @@ fn standing(
         });
     if !reads {
         return Standing::Ended;
+    }
+    // Its model runs on the device or is reached from there. The host has no
+    // route for it.
+    if grant.scope.right == Right::DeviceInference {
+        return Standing::Active;
     }
     let approved = grant
         .disclosure
@@ -800,7 +808,7 @@ impl Enrollment {
                             .open_body(context, &selector)
                             .is_ok_and(|text| recall::eligible_for_outreach(&text))
                 }
-                Right::Write | Right::Derive => false,
+                Right::Write | Right::Derive | Right::DeviceInference => false,
             })
             .filter_map(shown)
             .collect()

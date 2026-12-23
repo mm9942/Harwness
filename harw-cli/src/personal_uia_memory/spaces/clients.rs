@@ -4,7 +4,8 @@
 //! Spaces shared between assistants need their own switch in the enrollment.
 //! So does granting rights from the device, which happens only in `grants`.
 //! Learning, retention and review of its spaces are in `settings`, texts that
-//! wait for the owner in `candidates`.
+//! wait for the owner in `candidates`. `releases` lets one model on the device
+//! use one fact.
 
 mod assistants;
 mod candidates;
@@ -13,6 +14,7 @@ mod mutation;
 mod project;
 mod projection;
 mod provider;
+mod releases;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -73,7 +75,8 @@ pub(super) enum Command {
         #[arg(long)]
         #[serde(skip_serializing_if = "model::is_false")]
         manage_shared: bool,
-        /// Rechte dieses Geräts auf die genannten Speicher vom Gerät aus vergeben.
+        /// Rechte dieses Geräts auf die genannten Speicher vom Gerät aus vergeben, auch die
+        /// Nutzung einzelner Fakten durch ein Modell auf dem Gerät.
         #[arg(long)]
         #[serde(skip_serializing_if = "model::is_false")]
         grant: bool,

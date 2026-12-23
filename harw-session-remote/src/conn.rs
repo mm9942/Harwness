@@ -1606,15 +1606,16 @@ where
         params.features.truncate(1);
         params.wire_minor = harw_protocol::endpoint::V2_MINOR;
     }
-    // Memory hosts of v1 refuse a second name too. Offer the shared spaces by minor.
+    // Memory hosts of v1 refuse a second name too. Offer the rest by minor.
     #[cfg(feature = "onion-files")]
-    if matches!(options.features.as_slice(), [base, extra]
+    if matches!(options.features.as_slice(), [base, extra, release]
         if base == harw_protocol::channel::ASSISTANT_MEMORY_FEATURE
-            && extra == harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE)
+            && extra == harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE
+            && release == harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_FEATURE)
         && params.requested_caps == Some(crate::assistant_conversation::SUBMIT_CAPS)
     {
         params.features.truncate(1);
-        params.wire_minor = harw_protocol::channel::ASSISTANT_MEMORY_SPACES_MINOR;
+        params.wire_minor = harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_MINOR;
     }
     connection.hello = connection
         .call::<_, HelloAck>(METHOD_SESSION_HELLO, &params, Effect::None)

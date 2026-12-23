@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 use harw_memory::routing::federation::MAX_SELECTION;
 use harw_protocol::uia::{
-    AssistantInstanceId, AssistantSharedMemoryPurpose, AssistantSharedMemoryRight,
+    AssistantInstanceId, AssistantMemoryReleaseProcessor, AssistantSharedMemoryPurpose,
+    AssistantSharedMemoryRight,
 };
 use harw_secrets::SecretRecord;
 use harw_types::NodeId;
@@ -346,9 +347,32 @@ pub(super) struct Grant {
     /// exact device grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_grant: Option<NonZeroU64>,
+    /// Set exactly for `DeviceInference`: the one model that may use the text.
+    /// An older binary refuses a store that has one, so it never ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<AssistantMemoryReleaseProcessor>,
 }
 
 impl Grant {
+    /// A release belongs to one record and read right of one device grant, and
+    /// its scope names exactly the stored processor.
+    fn valid_release(&self, namespace: &Namespace) -> bool {
+        match (&self.release, self.scope.right) {
+            (Some(processor), Right::DeviceInference) => {
+                namespace.mode == Mode::Hosted
+                    && !namespace.shared
+                    && processor.valid()
+                    && self.record_revision.is_some()
+                    && self.read_revision.is_some_and(|read| read < self.revision)
+                    && self.device_grant.is_some()
+                    && GrantScope::release_destination(processor)
+                        .is_ok_and(|name| self.scope.destination.as_ref() == Some(&name))
+            }
+            (Some(_), _) | (None, Right::DeviceInference) => false,
+            (None, _) => true,
+        }
+    }
+
     pub(super) fn has_device_grant(&self, context: &Context<'_>) -> bool {
         self.device_grant.is_none_or(|revision| {
             context
@@ -462,18 +486,39 @@ impl GrantScope {
         }
     }
 
+    /// Use of one record by exactly this model on the device.
+    pub(super) fn release(
+        selector: &RecordSelector,
+        processor: &AssistantMemoryReleaseProcessor,
+    ) -> Result<Self, HostError> {
+        Ok(Self {
+            destination: Some(Self::release_destination(processor)?),
+            ..Self::record(Right::DeviceInference, selector)
+        })
+    }
+
+    fn release_destination(
+        processor: &AssistantMemoryReleaseProcessor,
+    ) -> Result<String, HostError> {
+        Ok(digest(&("uia-memory-release-processor/v1", processor))?.to_string())
+    }
+
     pub(super) fn key(&self, identity: &Identity) -> Result<String, HostError> {
+        let destination = match (self.right, self.destination.as_deref()) {
+            (Right::Derive, Some(name)) => name != self.space && valid_fact_name(name),
+            (Right::DeviceInference, Some(name)) => name
+                .parse::<ContentDigest>()
+                .is_ok_and(|parsed| parsed.to_string() == name),
+            (Right::Derive | Right::DeviceInference, None) => false,
+            (_, name) => name.is_none(),
+        };
         if !valid_fact_name(&self.space)
             || (self.right == Right::Write) != self.fact.is_none()
             || self
                 .fact
                 .as_deref()
                 .is_some_and(|fact| !valid_fact_name(fact))
-            || (self.right == Right::Derive) != self.destination.is_some()
-            || self
-                .destination
-                .as_deref()
-                .is_some_and(|d| d == self.space || !valid_fact_name(d))
+            || !destination
         {
             return Err(unavailable());
         }
@@ -693,6 +738,7 @@ impl State {
                     .is_ok_and(|expected| key == &expected)
                     && grant.revision.get() <= self.revision
                     && (grant.device_grant.is_none() || namespace.mode == Mode::Hosted)
+                    && grant.valid_release(namespace)
             })
             && if namespace.shared {
                 self.valid_shared()
@@ -918,12 +964,16 @@ impl State {
                                 .is_none_or(|fact| fact == &selected.fact)
                     })
                     .map(|g| {
-                        with_term(
+                        let mut row = with_term(
                             json!({"right":g.scope.right, "revision":g.revision,
                         "destination":g.scope.destination, "expired":context.now >= g.expires_at,
                         "device_grant_revision":g.device_grant}),
                             Some(g.expires_at),
-                        )
+                        );
+                        if let Some(processor) = &g.release {
+                            row["processor"] = json!(processor);
+                        }
+                        row
                     })
                     .collect();
                 let origins = record.value.as_ref().map(|v| {

@@ -76,7 +76,7 @@
     <string name="uia_memory_profile_local_choice">En este teléfono</string>
     <string name="uia_memory_profile_local_choice_detail">Recuerdos de este teléfono, solo los que adjuntas a un mensaje.</string>
     <string name="uia_memory_profile_local_none_detail">Este chat no usa recuerdos. No puedes adjuntar ninguno.</string>
-    <string name="uia_memory_profile_local_no_server">Los recuerdos de un servidor no se pueden usar en chats de este teléfono.</string>
+    <string name="uia_memory_profile_local_no_server">Un recuerdo de tu servidor solo se usa cuando lo adjuntas a un mensaje.</string>
     <string name="uia_memory_profile_local_runs">El chat se ejecuta en este teléfono.</string>
     <string name="uia_memory_profile_local_model">Modelo en este teléfono: %1$s</string>
     <string name="uia_memory_profile_local_model_remote">Modelo: %1$s / %2$s, %3$s</string>

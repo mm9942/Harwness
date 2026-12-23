@@ -84,4 +84,22 @@
     <string name="device_memory_transfer_done">Copié sur ce téléphone.</string>
     <string name="device_memory_transfer_ended">Cette vérification est terminée. Rechargez l\'entrée.</string>
     <string name="device_memory_origin">Copié depuis la mémoire du serveur %1$s/%2$s, révision %3$s</string>
+    <string name="device_memory_source">%1$s : %2$s (révision %3$s, %4$s)</string>
+    <string name="device_memory_source_unavailable">Source indisponible. La connexion, l\'entrée ou son droit a changé, ou ce modèle n\'est pas autorisé. Rien n\'a été envoyé.</string>
+    <string name="device_memory_use_source_unavailable">Arrêté, car le souvenir du serveur n\'est plus disponible : %1$s</string>
+    <string name="device_memory_server_title">Sur votre serveur</string>
+    <string name="device_memory_server_detail">Seule la recherche saisie ici est envoyée, jamais la conversation. Une entrée par message.</string>
+    <string name="device_memory_server_open">Afficher les souvenirs du serveur</string>
+    <string name="device_memory_server_search">Rechercher dans les souvenirs du serveur</string>
+    <string name="device_memory_server_find">Rechercher</string>
+    <string name="device_memory_server_choose">Choisissez un assistant</string>
+    <string name="device_memory_server_not_offered">Ce serveur ne propose pas ses souvenirs pour les conversations de ce téléphone.</string>
+    <string name="device_memory_release_right">Utilisation dans les conversations de ce téléphone</string>
+    <string name="device_memory_release_on_phone">Modèles de ce téléphone</string>
+    <string name="device_memory_release_allow">Autoriser : %1$s</string>
+    <string name="device_memory_release_effect_phone">Le texte est transmis à un modèle de ce téléphone quand vous choisissez cette entrée pour un message. Il n\'est pas enregistré sur le téléphone.</string>
+    <string name="device_memory_release_effect_remote">Le texte est transmis à %1$s / %2$s à l\'adresse %3$s quand vous choisissez cette entrée pour un message dans une conversation de ce téléphone. Ce que ce fournisseur a reçu ne peut pas être repris.</string>
+    <string name="device_memory_release_approve_first">Un modèle d\'API apparaît ici une fois que vous l\'avez autorisé pour des souvenirs dans une conversation de ce téléphone.</string>
+    <string name="device_memory_release_unknown">Le serveur n\'a pas renvoyé cette liste. Les droits existants ne sont pas connus.</string>
+    <string name="device_memory_release_server_decides">Le serveur décide si cela est possible pour cette entrée. Vous voyez sa réponse avant tout changement.</string>
 </resources>

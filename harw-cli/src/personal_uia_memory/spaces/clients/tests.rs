@@ -6,6 +6,7 @@ mod candidates;
 mod conversation;
 mod grants;
 mod projects;
+mod releases;
 mod settings;
 
 use std::{cell::Cell, error::Error};

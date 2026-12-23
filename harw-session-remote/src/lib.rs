@@ -55,12 +55,12 @@ pub use assistant_review::{
     AssistantChatSettingsConnection, AssistantContactConnection, AssistantCooperationConnection,
     AssistantDefenseConnection, AssistantDevicesConnection, AssistantIntentsConnection,
     AssistantLearningConnection, AssistantLearningControlConnection, AssistantMemoryConnection,
-    AssistantNotebook2Connection, AssistantNoticesConnection, AssistantOutreachConnection,
-    AssistantPersonaEditorConnection, AssistantPlanningConnection, AssistantPolicyConnection,
-    AssistantProjectConnection, AssistantProvisioningConnection, AssistantResultDecisionConnection,
-    AssistantSchedulingConnection, AssistantSessionControlConnection, AssistantThreadsConnection,
-    AssistantTopicsConnection, AssistantWatchesConnection, AssistantWorkControlConnection,
-    AssistantWorkListConnection,
+    AssistantMemoryExtensions, AssistantNotebook2Connection, AssistantNoticesConnection,
+    AssistantOutreachConnection, AssistantPersonaEditorConnection, AssistantPlanningConnection,
+    AssistantPolicyConnection, AssistantProjectConnection, AssistantProvisioningConnection,
+    AssistantResultDecisionConnection, AssistantSchedulingConnection,
+    AssistantSessionControlConnection, AssistantThreadsConnection, AssistantTopicsConnection,
+    AssistantWatchesConnection, AssistantWorkControlConnection, AssistantWorkListConnection,
 };
 #[cfg(feature = "onion-files")]
 mod assistant_lifecycle;

@@ -6,14 +6,18 @@ use super::super::{
     MobileMemoryHeldRight, MobileMemoryLearning, MobileMemoryPickStatus as PickStatus,
     MobileMemoryPreset, MobileMemoryProcessor, MobileMemoryProfile,
     MobileMemoryProfileChoice as Choice, MobileMemoryProfileScope as Scope,
-    MobileMemoryProfileSource, MobileMemoryRetention, MobileMemoryRight as Right,
-    MobileMemoryRow as Row, MobileMemorySettingsRow, MobileMemorySource as Source,
-    MobileMemorySourceKind, MobileMemorySourceResidence, MobileMemoryTranscriptResidence,
-    MobileSharedMemoryGrant, MobileSharedMemoryPurpose as SharedUse, MobileSharedMemoryRecipient,
-    MobileSharedMemoryRecord, MobileSharedMemoryRight as SharedRight, MobileSharedMemorySpace,
+    MobileMemoryProfileSource, MobileMemoryReleaseProcessor as ReleaseProcessor,
+    MobileMemoryReleaseRow, MobileMemoryReleases, MobileMemoryRetention,
+    MobileMemoryRight as Right, MobileMemoryRow as Row, MobileMemorySettingsRow,
+    MobileMemorySource as Source, MobileMemorySourceKind, MobileMemorySourceResidence,
+    MobileMemoryTranscriptResidence, MobileSharedMemoryGrant,
+    MobileSharedMemoryPurpose as SharedUse, MobileSharedMemoryRecipient, MobileSharedMemoryRecord,
+    MobileSharedMemoryRight as SharedRight, MobileSharedMemorySpace,
     MobileSharedMemoryState as SharedState, Pick,
 };
-use super::{Authority, Binding, Command, Projection, Status, View, valid_interval};
+use super::{
+    Authority, Binding, Command, MobilePersonalUiaVisit, Projection, Status, View, valid_interval,
+};
 #[cfg(feature = "local-host")]
 use crate::device_memory::{
     DeviceMemoryStore, MobileDeviceMemoryError, MobileDeviceMemoryOrigin, MobileDeviceMemoryRow,
@@ -26,7 +30,10 @@ use harw_protocol::uia::{
     AssistantMemoryGrantRight as WireDeviceRight, AssistantMemoryGrantRow,
     AssistantMemoryGrantState, AssistantMemoryHeldRight, AssistantMemoryLearning,
     AssistantMemoryNarrowing as Narrowing, AssistantMemoryPreset, AssistantMemoryProcessor,
-    AssistantMemoryProfileAction as Profile, AssistantMemoryProfileView, AssistantMemoryReply,
+    AssistantMemoryProfileAction as Profile, AssistantMemoryProfileView,
+    AssistantMemoryReleaseAction as Release, AssistantMemoryReleaseOffer as ReleaseOffer,
+    AssistantMemoryReleaseProcessor as WireProcessor, AssistantMemoryReleaseResult as Releases,
+    AssistantMemoryReleaseRow, AssistantMemoryReply, AssistantMemoryRequest,
     AssistantMemoryResult as Outcome, AssistantMemoryRetention, AssistantMemoryRight as Grant,
     AssistantMemoryRow, AssistantMemorySettingsAction as Settings,
     AssistantMemorySettingsResult as SettingsOutcome, AssistantMemorySettingsRow,
@@ -37,6 +44,7 @@ use harw_protocol::uia::{
     AssistantSharedMemoryResult as SharedOutcome, AssistantSharedMemoryRight as WireRight,
     AssistantSharedMemorySpace, AssistantSharedMemoryState as State, AssistantTranscriptResidence,
 };
+use harw_session_remote::AssistantMemoryExtensions as Extensions;
 use harw_types::DeviceId;
 use jiff::{SignedDuration, Timestamp};
 #[cfg(feature = "local-host")]
@@ -89,16 +97,20 @@ pub(super) enum Bound {
         write: Option<String>,
         can_change: bool,
     },
-    /// One page of rights. Android names positions of rows and devices.
+    /// One page of rights and of releases to the chats on this device. Android
+    /// names positions of rows, devices and releases.
     Grants {
         access: Access,
         rows: Vec<AssistantMemoryGrantRow>,
         devices: Vec<DeviceId>,
         next: Option<u16>,
         checked: Timestamp,
+        releases: Vec<AssistantMemoryReleaseRow>,
+        next_releases: Option<u16>,
+        can_release: bool,
     },
     /// The approval with the exact offer and proof of the host's proposal.
-    GrantReview(Box<Rights>),
+    GrantReview(Box<Action>),
     /// Android names a position of a space. Its name, the current settings
     /// and their revision come from the host's reply.
     Settings {
@@ -107,6 +119,14 @@ pub(super) enum Bound {
     },
     /// The change with the exact terms and proof of the host's preview.
     SettingsReview(Box<Settings>),
+}
+
+/// Where the next page of both lists of rights starts. None is at its end.
+pub(super) struct RightsPage {
+    rights: Option<u16>,
+    releases: Option<u16>,
+    /// What an earlier page said, for a page without releases of its own.
+    can_release: bool,
 }
 
 /// Limits for a pin that never gives the conversation more than it uses now.
@@ -222,17 +242,70 @@ fn grant_end(checked: Timestamp, days: Option<u16>) -> Result<Option<Timestamp>,
     .transpose()
 }
 
-fn rights_action(bound: Bound, command: Command) -> Result<Rights, Status> {
+/// Exact terms of the use of one entry by one processor of this device.
+fn propose_release(
+    space: String,
+    fact: String,
+    expected: u64,
+    processor: ReleaseProcessor,
+) -> Result<Action, Status> {
+    Ok(Action::Release {
+        action: Release::Propose {
+            offer: ReleaseOffer {
+                space,
+                fact,
+                expected,
+                processor: processor.try_into()?,
+            },
+        },
+    })
+}
+
+fn rights_action(bound: Bound, command: Command) -> Result<Action, Status> {
     match (bound, command) {
-        (Bound::Grants { .. } | Bound::GrantReview(_), Command::MemoryGrants) => {
-            Ok(Rights::List { offset: 0 })
+        (
+            Bound::Grants { rows, .. },
+            Command::PreviewMemoryGrant {
+                index,
+                right: DeviceRight::DeviceInference,
+                // Only this device knows the processors of its own chats.
+                device: None,
+                days: None,
+                processor: Some(processor),
+            },
+        ) => {
+            let row = rows
+                .into_iter()
+                .nth(index as usize)
+                .ok_or(Status::RefreshRequired)?;
+            let (Some(fact), Some(revision)) = (row.fact, row.revision) else {
+                return Err(Status::Denied);
+            };
+            propose_release(row.space, fact, revision, processor)
         }
         (
             Bound::Grants {
-                next: Some(offset), ..
+                access, releases, ..
             },
-            Command::Next,
-        ) => Ok(Rights::List { offset }),
+            Command::WithdrawMemoryGrant {
+                index,
+                right: DeviceRight::DeviceInference,
+            },
+        ) if access.revoke => {
+            // Also for an expired or ended one. Its own revision counts.
+            let row = releases
+                .into_iter()
+                .nth(index as usize)
+                .ok_or(Status::RefreshRequired)?;
+            Ok(Action::Release {
+                action: Release::Withdraw {
+                    space: row.offer.space,
+                    fact: row.offer.fact,
+                    processor: row.offer.processor,
+                    expected: row.revision,
+                },
+            })
+        }
         (
             Bound::Grants {
                 rows,
@@ -245,13 +318,14 @@ fn rights_action(bound: Bound, command: Command) -> Result<Rights, Status> {
                 right,
                 device,
                 days,
+                processor: None,
             },
         ) => {
             let row = rows
                 .into_iter()
                 .nth(index as usize)
                 .ok_or(Status::RefreshRequired)?;
-            let right = WireDeviceRight::from(right);
+            let right = wire_right(right).ok_or(Status::Denied)?;
             let device = device
                 .map(|index| {
                     devices
@@ -270,13 +344,15 @@ fn rights_action(bound: Bound, command: Command) -> Result<Rights, Status> {
             {
                 return Err(Status::Denied);
             }
-            Ok(Rights::Propose {
-                offer: Offer {
-                    space: row.space,
-                    fact: row.fact,
-                    right,
-                    device,
-                    expires_at: grant_end(checked, days)?,
+            Ok(Action::Rights {
+                action: Rights::Propose {
+                    offer: Offer {
+                        space: row.space,
+                        fact: row.fact,
+                        right,
+                        device,
+                        expires_at: grant_end(checked, days)?,
+                    },
                 },
             })
         }
@@ -288,17 +364,19 @@ fn rights_action(bound: Bound, command: Command) -> Result<Rights, Status> {
                 .into_iter()
                 .nth(index as usize)
                 .ok_or(Status::RefreshRequired)?;
-            let right = WireDeviceRight::from(right);
+            let right = wire_right(right).ok_or(Status::Denied)?;
             let held = row
                 .held
                 .iter()
                 .find(|held| held.right == right)
                 .ok_or(Status::RefreshRequired)?;
-            Ok(Rights::Withdraw {
-                expected: held.revision,
-                space: row.space,
-                fact: row.fact,
-                right,
+            Ok(Action::Rights {
+                action: Rights::Withdraw {
+                    expected: held.revision,
+                    space: row.space,
+                    fact: row.fact,
+                    right,
+                },
             })
         }
         (
@@ -306,20 +384,23 @@ fn rights_action(bound: Bound, command: Command) -> Result<Rights, Status> {
             Command::ConfirmMemoryGrant {
                 acknowledged: agreed,
             },
-        ) => match *approval {
+        ) => {
             // The owner sees the consequence and agrees to it, or nothing
             // is sent.
-            Rights::Approve {
-                offer,
-                acknowledged,
-                proof,
-            } if agreed == acknowledged => Ok(Rights::Approve {
-                offer,
-                acknowledged,
-                proof,
-            }),
-            _ => Err(Status::Denied),
-        },
+            let shown = match approval.as_ref() {
+                Action::Rights {
+                    action: Rights::Approve { acknowledged, .. },
+                }
+                | Action::Release {
+                    action: Release::Approve { acknowledged, .. },
+                } => Some(*acknowledged),
+                _ => None,
+            };
+            if shown != Some(agreed) {
+                return Err(Status::Denied);
+            }
+            Ok(*approval)
+        }
         _ => Err(Status::Denied),
     }
 }
@@ -433,6 +514,35 @@ fn shared_action(bound: Bound, command: Command) -> Result<Shared, Status> {
 }
 
 impl Bound {
+    /// The rights open and continue with two lists, which are two requests.
+    pub(super) fn rights_page(&self, command: &Command) -> Option<RightsPage> {
+        match (self, command) {
+            (Self::Sources { access, .. }, Command::MemoryGrants) if !access.share => None,
+            (
+                Self::Sources { .. } | Self::Grants { .. } | Self::GrantReview(_),
+                Command::MemoryGrants,
+            ) => Some(RightsPage {
+                rights: Some(0),
+                releases: Some(0),
+                can_release: false,
+            }),
+            (
+                Self::Grants {
+                    next,
+                    next_releases,
+                    can_release,
+                    ..
+                },
+                Command::Next,
+            ) if next.is_some() || next_releases.is_some() => Some(RightsPage {
+                rights: *next,
+                releases: *next_releases,
+                can_release: *can_release,
+            }),
+            _ => None,
+        }
+    }
+
     pub(super) fn action(self, command: Command) -> Result<Action, Status> {
         match (self, command) {
             (Self::Sources { .. }, Command::Search { query }) => {
@@ -516,6 +626,17 @@ impl Bound {
                         })
                     }
                     Command::Revoke { index, right } if access.revoke => revoke(row(index)?, right),
+                    // Also for an entry of a project, which has no other right.
+                    Command::PreviewMemoryGrant {
+                        index,
+                        right: DeviceRight::DeviceInference,
+                        device: None,
+                        days: None,
+                        processor: Some(processor),
+                    } if access.share && access.view => {
+                        let row = row(index)?;
+                        propose_release(row.space, row.fact, row.revision, processor)
+                    }
                     _ => Err(Status::Denied),
                 }
             }
@@ -524,13 +645,8 @@ impl Bound {
                     action: Profile::Inspect,
                 })
             }
-            (Self::Sources { access, .. }, Command::MemoryGrants) if access.share => {
-                Ok(Action::Rights {
-                    action: Rights::List { offset: 0 },
-                })
-            }
             (bound @ (Self::Grants { .. } | Self::GrantReview(_)), command) => {
-                rights_action(bound, command).map(|action| Action::Rights { action })
+                rights_action(bound, command)
             }
             (Self::Sources { access, .. }, Command::MemorySettings) if access.settings => {
                 Ok(Action::Settings {
@@ -666,13 +782,69 @@ impl MobilePersonalUiaOwnerReview {
     }
 }
 
-impl From<DeviceRight> for WireDeviceRight {
-    fn from(right: DeviceRight) -> Self {
-        match right {
-            DeviceRight::Read => Self::Read,
-            DeviceRight::Inference => Self::Inference,
-            DeviceRight::Outreach => Self::Outreach,
-            DeviceRight::Write => Self::Write,
+/// The use in chats on this device has its own requests.
+fn wire_right(right: DeviceRight) -> Option<WireDeviceRight> {
+    match right {
+        DeviceRight::Read => Some(WireDeviceRight::Read),
+        DeviceRight::Inference => Some(WireDeviceRight::Inference),
+        DeviceRight::Outreach => Some(WireDeviceRight::Outreach),
+        DeviceRight::Write => Some(WireDeviceRight::Write),
+        DeviceRight::DeviceInference => None,
+    }
+}
+
+impl TryFrom<ReleaseProcessor> for WireProcessor {
+    type Error = Status;
+
+    fn try_from(processor: ReleaseProcessor) -> Result<Self, Status> {
+        let processor = match processor {
+            ReleaseProcessor::OnDevice => Self::OnDevice,
+            ReleaseProcessor::Remote {
+                provider,
+                model,
+                origin,
+                binding,
+            } => Self::Remote {
+                provider,
+                model,
+                origin,
+                binding: binding.parse().map_err(|_| Status::Denied)?,
+            },
+        };
+        processor.valid().then_some(processor).ok_or(Status::Denied)
+    }
+}
+
+impl From<WireProcessor> for ReleaseProcessor {
+    fn from(processor: WireProcessor) -> Self {
+        match processor {
+            WireProcessor::OnDevice => Self::OnDevice,
+            WireProcessor::Remote {
+                provider,
+                model,
+                origin,
+                binding,
+            } => Self::Remote {
+                provider,
+                model,
+                origin,
+                binding: binding.to_string(),
+            },
+        }
+    }
+}
+
+impl From<&AssistantMemoryReleaseRow> for MobileMemoryReleaseRow {
+    fn from(row: &AssistantMemoryReleaseRow) -> Self {
+        Self {
+            space: row.offer.space.clone(),
+            fact: row.offer.fact.clone(),
+            entry_revision: row.offer.expected,
+            project: row.project,
+            processor: row.offer.processor.clone().into(),
+            revision: row.revision,
+            expires_at: row.expires_at.map(|end| end.to_string()),
+            state: row.state.into(),
         }
     }
 }
@@ -1029,6 +1201,7 @@ fn project_rights(result: RightsOutcome, access: Access, checked: Timestamp) -> 
                     .collect(),
                 proposals: proposals.into_iter().filter_map(shown_proposal).collect(),
                 more: next_offset.is_some(),
+                releases: None,
             };
             let next = Bound::Grants {
                 access,
@@ -1036,6 +1209,9 @@ fn project_rights(result: RightsOutcome, access: Access, checked: Timestamp) -> 
                 devices,
                 next: next_offset,
                 checked,
+                releases: Vec::new(),
+                next_releases: None,
+                can_release: false,
             };
             (view, next)
         }
@@ -1062,14 +1238,217 @@ fn project_rights(result: RightsOutcome, access: Access, checked: Timestamp) -> 
                 model,
                 shared,
                 replaces,
+                processor: None,
             };
-            let next = Bound::GrantReview(Box::new(Rights::Approve {
-                acknowledged: offer.right.discloses(),
-                offer,
-                proof,
+            let next = Bound::GrantReview(Box::new(Action::Rights {
+                action: Rights::Approve {
+                    acknowledged: offer.right.discloses(),
+                    offer,
+                    proof,
+                },
             }));
             (view, next)
         }
+    }
+}
+
+fn project_releases(
+    result: Releases,
+    access: Access,
+    checked: Timestamp,
+) -> Result<(View, Bound), Status> {
+    match result {
+        Releases::List {
+            can_release,
+            rows,
+            next_offset,
+        } => {
+            let view = View::MemoryGrants {
+                access,
+                can_grant: can_release,
+                rows: Vec::new(),
+                devices: Vec::new(),
+                proposals: Vec::new(),
+                more: next_offset.is_some(),
+                releases: Some(MobileMemoryReleases {
+                    loaded: true,
+                    can_release,
+                    rows: rows.iter().map(Into::into).collect(),
+                    continued: false,
+                }),
+            };
+            let next = Bound::Grants {
+                access,
+                rows: Vec::new(),
+                devices: Vec::new(),
+                next: None,
+                checked,
+                releases: rows,
+                next_releases: next_offset,
+                can_release,
+            };
+            Ok((view, next))
+        }
+        Releases::Proposal {
+            offer,
+            shared,
+            expires_at,
+            replaces,
+            proof,
+            ..
+        } => {
+            let view = View::MemoryGrantPreview {
+                space: offer.space.clone(),
+                fact: Some(offer.fact.clone()),
+                right: DeviceRight::DeviceInference,
+                device: None,
+                expires_at: expires_at.map(|end| end.to_string()),
+                provider: None,
+                model: None,
+                shared,
+                replaces,
+                processor: Some(offer.processor.clone().into()),
+            };
+            let next = Bound::GrantReview(Box::new(Action::Release {
+                action: Release::Approve {
+                    acknowledged: offer.processor.leaves_device(),
+                    offer,
+                    proof,
+                },
+            }));
+            Ok((view, next))
+        }
+        // An owner page never asks for the text and never shows it.
+        Releases::Released { .. } => Err(Status::Unavailable),
+    }
+}
+
+/// Adds the first or next releases to a page of the other rights.
+fn with_releases(mut page: Projection, releases: Result<Projection, Status>) -> Projection {
+    if let (
+        View::MemoryGrants {
+            releases: shown,
+            more,
+            ..
+        },
+        Some(Binding::Memory(Bound::Grants {
+            releases: bound,
+            next_releases,
+            can_release,
+            ..
+        })),
+    ) = (&mut page.result, &mut page.next)
+    {
+        match releases {
+            Ok(Projection {
+                lifetime,
+                result:
+                    View::MemoryGrants {
+                        releases: Some(found),
+                        more: follows,
+                        ..
+                    },
+                next:
+                    Some(Binding::Memory(Bound::Grants {
+                        releases: rows,
+                        next_releases: next,
+                        ..
+                    })),
+                ..
+            }) => {
+                *can_release = found.can_release;
+                *shown = Some(found);
+                *more |= follows;
+                *bound = rows;
+                *next_releases = next;
+                page.lifetime = page.lifetime.min(lifetime);
+            }
+            // The server does not have this function.
+            Err(Status::Denied) => {}
+            _ => {
+                *shown = Some(MobileMemoryReleases {
+                    loaded: false,
+                    can_release: false,
+                    rows: Vec::new(),
+                    continued: false,
+                });
+            }
+        }
+    }
+    page
+}
+
+/// A further page after the last release. The owner can still approve one.
+fn without_more_releases(mut page: Projection, allowed: bool) -> Projection {
+    if let (
+        View::MemoryGrants { releases, .. },
+        Some(Binding::Memory(Bound::Grants { can_release, .. })),
+    ) = (&mut page.result, &mut page.next)
+        && allowed
+    {
+        *releases = Some(MobileMemoryReleases {
+            loaded: true,
+            can_release: true,
+            rows: Vec::new(),
+            continued: true,
+        });
+        *can_release = true;
+    }
+    page
+}
+
+impl MobilePersonalUiaVisit {
+    async fn rights_list(
+        &self,
+        grant_revision: NonZeroU64,
+        sharing_revision: Option<NonZeroU64>,
+        until: Option<Instant>,
+        action: Action,
+    ) -> Result<Projection, Status> {
+        let request = AssistantMemoryRequest {
+            instance: self.reader.expected.clone(),
+            definition: self.definition.clone(),
+            config_revision: self.config_revision,
+            grant_revision,
+            sharing_revision,
+            action,
+        };
+        request.validate().map_err(|_| Status::Denied)?;
+        let (reply, known) = self.exchange_memory(request, (false, until)).await?;
+        project(reply, None, known)
+    }
+
+    /// The releases are an extension of their own. Their failure never hides
+    /// the other rights.
+    pub(super) async fn memory_rights(
+        &self,
+        page: RightsPage,
+        grant_revision: NonZeroU64,
+        sharing_revision: Option<NonZeroU64>,
+        until: Option<Instant>,
+    ) -> Result<Projection, Status> {
+        let releases = |offset| Action::Release {
+            action: Release::List { offset },
+        };
+        let Some(offset) = page.rights else {
+            let offset = page.releases.ok_or(Status::RefreshRequired)?;
+            return self
+                .rights_list(grant_revision, sharing_revision, until, releases(offset))
+                .await;
+        };
+        let action = Action::Rights {
+            action: Rights::List { offset },
+        };
+        let rights = self
+            .rights_list(grant_revision, sharing_revision, until, action)
+            .await?;
+        let Some(offset) = page.releases else {
+            return Ok(without_more_releases(rights, page.can_release));
+        };
+        let found = self
+            .rights_list(rights.grant, rights.sharing, until, releases(offset))
+            .await;
+        Ok(with_releases(rights, found))
     }
 }
 
@@ -1199,13 +1578,13 @@ impl From<AssistantMemoryRow> for Row {
     }
 }
 
-/// `share` is true only if this exact visit negotiated the shared memory
-/// extension. It is never inferred from another right or a failed request.
+/// `known` is what this exact visit negotiated. It is never inferred from another right or a failed request.
 pub(super) fn project(
     reply: AssistantMemoryReply,
     query: Option<String>,
-    share: bool,
+    known: Extensions,
 ) -> Result<Projection, Status> {
+    let share = known.spaces;
     let mut access = Access {
         view: reply.access.view,
         save: reply.access.save,
@@ -1213,6 +1592,7 @@ pub(super) fn project(
         select: reply.access.select,
         revoke: reply.access.revoke,
         share,
+        release: known.release,
         // Before `select` is narrowed to what this overview can replace.
         settings: share && reply.access.select,
     };
@@ -1311,10 +1691,15 @@ pub(super) fn project(
             let (view, next) = project_settings(*result, access);
             (view, Some(Binding::Memory(next)))
         }
+        Outcome::Release { result } if known.release => {
+            let (view, next) = project_releases(*result, access, reply.checked_at)?;
+            (view, Some(Binding::Memory(next)))
+        }
         Outcome::Shared { .. }
         | Outcome::Profile { .. }
         | Outcome::Rights { .. }
         | Outcome::Settings { .. }
+        | Outcome::Release { .. }
         | Outcome::Candidates { .. } => {
             return Err(Status::Unavailable);
         }
@@ -1333,6 +1718,13 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn known(all: bool) -> Extensions {
+        Extensions {
+            spaces: all,
+            release: all,
+        }
+    }
+
     fn metadata() -> Bound {
         Bound::Rows {
             access: Access {
@@ -1342,6 +1734,7 @@ mod tests {
                 select: false,
                 revoke: true,
                 share: false,
+                release: false,
                 settings: false,
             },
             rows: vec![AssistantMemoryRow {
@@ -1598,6 +1991,7 @@ mod tests {
                 select: true,
                 revoke: true,
                 share,
+                release: share,
                 settings: share,
             },
             revision: 1,
@@ -1846,6 +2240,7 @@ mod tests {
             select: true,
             revoke: true,
             share,
+            release: share,
             settings: share,
         }
     }
@@ -1931,14 +2326,16 @@ mod tests {
             }))
         };
         assert!(matches!(
-            project(reply()?, None, false),
+            project(reply()?, None, known(false)),
             Err(Status::Unavailable)
         ));
-        assert!(project(reply()?, None, true).is_ok_and(|page| matches!(
-            page.result,
-            View::MemoryProfile { profile, .. }
-                if profile.scope == Scope::FollowsDevice && !profile.pinned
-        )));
+        assert!(
+            project(reply()?, None, known(true)).is_ok_and(|page| matches!(
+                page.result,
+                View::MemoryProfile { profile, .. }
+                    if profile.scope == Scope::FollowsDevice && !profile.pinned
+            ))
+        );
         Ok(())
     }
 
@@ -2048,6 +2445,26 @@ mod tests {
             right,
             device,
             days,
+            processor: None,
+        }
+    }
+
+    fn release_to(index: u32, processor: Option<ReleaseProcessor>) -> Command {
+        Command::PreviewMemoryGrant {
+            index,
+            right: DeviceRight::DeviceInference,
+            device: None,
+            days: None,
+            processor,
+        }
+    }
+
+    fn remote(origin: &str) -> ReleaseProcessor {
+        ReleaseProcessor::Remote {
+            provider: "provider".into(),
+            model: "small".into(),
+            origin: origin.into(),
+            binding: "ab".repeat(32),
         }
     }
 
@@ -2055,12 +2472,13 @@ mod tests {
     fn rights_open_only_after_the_negotiated_overview() {
         assert!(sources(false).action(Command::MemoryGrants).is_err());
         assert!(metadata().action(Command::MemoryGrants).is_err());
-        assert!(matches!(
-            sources(true).action(Command::MemoryGrants),
-            Ok(Action::Rights {
-                action: Rights::List { offset: 0 }
-            })
-        ));
+        assert!(sources(false).rights_page(&Command::MemoryGrants).is_none());
+        assert!(metadata().rights_page(&Command::MemoryGrants).is_none());
+        assert!(
+            sources(true)
+                .rights_page(&Command::MemoryGrants)
+                .is_some_and(|page| page.rights == Some(0) && page.releases == Some(0))
+        );
         for bound in [sources(true), metadata()] {
             let confirm = Command::ConfirmMemoryGrant { acknowledged: true };
             assert!(bound.action(confirm).is_err());
@@ -2158,6 +2576,232 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_use_on_this_phone_names_one_entry_and_one_processor() -> TestResult {
+        let now = Timestamp::now();
+        let ask = |command| -> Result<Result<Action, Status>, harw_types::InvalidId> {
+            Ok(rights(now)?.1.action(command))
+        };
+        let origin = "https://api.example";
+        for processor in [ReleaseProcessor::OnDevice, remote(origin)] {
+            assert!(matches!(
+                ask(release_to(0, Some(processor.clone())))?,
+                Ok(Action::Release { action: Release::Propose { offer } })
+                    if offer.space == "house"
+                        && offer.fact == "heating"
+                        && offer.expected == 2
+                        && ReleaseProcessor::from(offer.processor.clone()) == processor
+            ));
+        }
+        assert!(ask(release_to(0, None))? == Err(Status::Denied));
+        assert!(ask(release_to(0, Some(remote("api.example"))))? == Err(Status::Denied));
+        assert!(
+            ask(release_to(1, Some(ReleaseProcessor::OnDevice)))? == Err(Status::RefreshRequired)
+        );
+        // Only this device gets it, without an end, and no other right has it.
+        for (right, device, days) in [
+            (DeviceRight::DeviceInference, Some(0), None),
+            (DeviceRight::DeviceInference, None, Some(7)),
+            (DeviceRight::Inference, None, None),
+        ] {
+            let refused = Command::PreviewMemoryGrant {
+                index: 0,
+                right,
+                device,
+                days,
+                processor: Some(ReleaseProcessor::OnDevice),
+            };
+            assert!(ask(refused)? == Err(Status::Denied));
+        }
+        let mut space = rights(now)?.1;
+        if let Bound::Grants { rows, .. } = &mut space {
+            rows[0].fact = None;
+            rows[0].revision = None;
+        }
+        let command = release_to(0, Some(ReleaseProcessor::OnDevice));
+        assert!(space.action(command) == Err(Status::Denied));
+        // A listed entry of a project can get it too, on a page with texts.
+        let listed = |allowed| {
+            let mut bound = metadata();
+            if let Bound::Rows { access, rows, .. } = &mut bound {
+                access.view = allowed;
+                access.share = allowed;
+                rows[0].project = true;
+            }
+            bound.action(release_to(0, Some(ReleaseProcessor::OnDevice)))
+        };
+        assert!(matches!(
+            listed(true),
+            Ok(Action::Release { action: Release::Propose { offer } }) if offer.expected == 4
+        ));
+        assert!(listed(false) == Err(Status::Denied));
+        Ok(())
+    }
+
+    fn released_to(revision: u64, processor: WireProcessor) -> AssistantMemoryReleaseRow {
+        AssistantMemoryReleaseRow {
+            offer: ReleaseOffer {
+                space: "house".into(),
+                fact: "heating".into(),
+                expected: 2,
+                processor,
+            },
+            project: false,
+            revision,
+            expires_at: None,
+            state: AssistantMemoryGrantState::Ended,
+        }
+    }
+
+    fn releases(access: Access) -> Result<(View, Bound), Status> {
+        let list = Releases::List {
+            can_release: true,
+            rows: vec![
+                released_to(7, WireProcessor::OnDevice),
+                released_to(9, remote("https://api.example").try_into()?),
+            ],
+            next_offset: None,
+        };
+        project_releases(list, access, Timestamp::now())
+    }
+
+    #[test]
+    fn a_withdrawal_names_the_processor_and_revision_of_its_own_row() {
+        let withdraw = |index| Command::WithdrawMemoryGrant {
+            index,
+            right: DeviceRight::DeviceInference,
+        };
+        let ask = |access, index| -> Result<Action, Status> {
+            releases(access)?.1.action(withdraw(index))
+        };
+        assert!(matches!(
+            ask(full_access(true), 1),
+            Ok(Action::Release {
+                action: Release::Withdraw {
+                    processor: WireProcessor::Remote { .. },
+                    expected: 9,
+                    ..
+                }
+            })
+        ));
+        assert!(ask(full_access(true), 2) == Err(Status::RefreshRequired));
+        let viewer = Access {
+            revoke: false,
+            ..full_access(true)
+        };
+        assert!(ask(viewer, 0) == Err(Status::Denied));
+    }
+
+    #[test]
+    fn a_use_on_this_phone_is_confirmed_exactly_as_shown() -> TestResult {
+        let proof = harw_types::ContentDigest::of(b"proof");
+        let api: WireProcessor = remote("https://api.example")
+            .try_into()
+            .map_err(|_| "invalid processor")?;
+        for (processor, leaves) in [(WireProcessor::OnDevice, false), (api, true)] {
+            let offer = released_to(1, processor).offer;
+            let page = || {
+                let proposal = Releases::Proposal {
+                    offer: offer.clone(),
+                    project: false,
+                    shared: false,
+                    expires_at: None,
+                    replaces: None,
+                    proof,
+                };
+                project_releases(proposal, full_access(true), Timestamp::now())
+                    .map_err(|_| "no preview")
+            };
+            assert!(matches!(
+                page()?.0,
+                View::MemoryGrantPreview {
+                    right: DeviceRight::DeviceInference,
+                    processor: Some(_),
+                    model: None,
+                    ..
+                }
+            ));
+            let confirm = |acknowledged| Command::ConfirmMemoryGrant { acknowledged };
+            assert!(page()?.1.action(confirm(!leaves)) == Err(Status::Denied));
+            let expected = Action::Release {
+                action: Release::Approve {
+                    offer: offer.clone(),
+                    acknowledged: leaves,
+                    proof,
+                },
+            };
+            assert!(page()?.1.action(confirm(leaves)) == Ok(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_owner_page_never_takes_a_released_text() {
+        let released = Releases::Released {
+            row: AssistantMemoryRow {
+                space: "house".into(),
+                fact: "heating".into(),
+                project: false,
+                revision: 2,
+                updated: Timestamp::UNIX_EPOCH,
+                can_save: false,
+                read_revision: 1,
+                inference_revision: None,
+                outreach_revision: None,
+                inference: false,
+                outreach: false,
+            },
+            grant_revision: 3,
+            text: "Boiler in the cellar".into(),
+            expires_at: Timestamp::now(),
+        };
+        assert!(matches!(
+            project_releases(released, full_access(true), Timestamp::now()),
+            Err(Status::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn a_failed_list_of_releases_is_unknown_and_never_empty() -> TestResult {
+        let page = || -> Result<Projection, harw_types::InvalidId> {
+            let (result, next) = rights(Timestamp::now())?;
+            Ok(Projection {
+                grant: NonZeroU64::MIN,
+                sharing: Some(NonZeroU64::MIN),
+                lifetime: 5,
+                result,
+                next: Some(Binding::Memory(next)),
+            })
+        };
+        let shown = |view| match view {
+            View::MemoryGrants { rows, releases, .. } => (rows.len(), releases),
+            _ => (0, None),
+        };
+        let lost = with_releases(page()?, Err(Status::Unavailable));
+        assert!(matches!(shown(lost.result), (1, Some(found)) if !found.loaded));
+        let without = with_releases(page()?, Err(Status::Denied));
+        assert!(matches!(shown(without.result), (1, None)));
+        let (result, next) = releases(full_access(true)).map_err(|_| "no list")?;
+        let found = Projection {
+            grant: NonZeroU64::MIN,
+            sharing: Some(NonZeroU64::MIN),
+            lifetime: 3,
+            result,
+            next: Some(Binding::Memory(next)),
+        };
+        let both = with_releases(page()?, Ok(found));
+        assert_eq!(both.lifetime, 3);
+        assert!(matches!(shown(both.result), (1, Some(found))
+            if found.loaded && found.can_release && found.rows.len() == 2 && !found.continued));
+        // A later page of the other rights is no empty list of releases.
+        let later = without_more_releases(page()?, true);
+        assert!(matches!(shown(later.result), (1, Some(found))
+            if found.continued && found.can_release && found.rows.is_empty()));
+        let denied = without_more_releases(page()?, false);
+        assert!(matches!(shown(denied.result), (1, None)));
+        Ok(())
+    }
+
     /// One space that keeps its entries for 90 days.
     fn tuned(access: Access) -> (View, Bound) {
         let list = SettingsOutcome::List {
@@ -2239,10 +2883,12 @@ mod tests {
             }))
         };
         for share in [true, false] {
-            assert!(project(reply()?, None, share).is_ok_and(|page| matches!(
-                page.result,
-                View::Sources { access, .. } if !access.select && access.settings == share
-            )));
+            assert!(
+                project(reply()?, None, known(share)).is_ok_and(|page| matches!(
+                    page.result,
+                    View::Sources { access, .. } if !access.select && access.settings == share
+                ))
+            );
         }
         Ok(())
     }

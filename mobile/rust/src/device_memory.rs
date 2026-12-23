@@ -5,7 +5,9 @@
 //! one message, and an API model only after the user approved exactly that
 //! model and destination. Nothing here is captured, synchronised, offered to a
 //! listener or callable by a model. A copy leaves for a server or arrives from
-//! one only through the owner's reviewed transfer of exactly one memory.
+//! one only through the owner's reviewed transfer of exactly one memory. A
+//! message can also use one server memory that the host released for exactly
+//! its model; that text is never stored here.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -14,9 +16,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{home::AppHome, secrets::PlatformKeystore};
 
+mod hosted;
 mod store;
 pub(crate) mod turn;
 
+#[cfg(feature = "onion")]
+pub(crate) use hosted::HostedFact;
+pub use hosted::HostedFactTicket;
 use store::Store;
 
 const MAX_SEARCH_BYTES: usize = 256;
@@ -99,11 +105,23 @@ pub struct MobileDeviceMemoryApproval {
     pub approved_at_ms: i64,
 }
 
+/// The server entry that one message used. No `Debug`: it holds names.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDeviceMemorySource {
+    pub assistant: String,
+    pub space: String,
+    pub fact: String,
+    pub updated: String,
+}
+
 /// A memory used by one message. No `Debug`: the name is part of its text.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobileDeviceMemoryUse {
     pub name: String,
     pub revision: u64,
+    /// Set for a memory that the server released for this message.
+    #[uniffi(default = None)]
+    pub source: Option<MobileDeviceMemorySource>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -114,6 +132,8 @@ pub enum MobileDeviceMemoryTurnState {
     Sent,
     /// The destination had changed; the texts were not handed over.
     Refused,
+    /// The server memory is gone. The message goes no further without it.
+    SourceUnavailable,
 }
 
 /// The memories of the last message that used any.
@@ -142,6 +162,8 @@ pub enum MobileDeviceMemoryError {
     Storage,
     #[error("the reviewed entry is no longer current")]
     NotReviewed,
+    #[error("the server memory is not available")]
+    SourceUnavailable,
 }
 
 type MemoryResult<T> = Result<T, MobileDeviceMemoryError>;
@@ -161,6 +183,37 @@ impl DeviceMemoryStore {
     fn session_destination(&self, session_id: &str) -> MemoryResult<turn::Resolved> {
         let selection = turn::session_selection(&self.home, session_id)?;
         turn::destination(&self.home, selection.as_ref())
+    }
+
+    /// The destination of the session, if it is still the one the owner saw.
+    fn shown_destination(
+        &self,
+        session_id: &str,
+        approved_destination: &str,
+    ) -> MemoryResult<turn::Resolved> {
+        let resolved = self.session_destination(session_id)?;
+        if resolved.digest != approved_destination {
+            return Err(MobileDeviceMemoryError::DestinationDenied);
+        }
+        Ok(resolved)
+    }
+
+    /// The processor that a server memory is released for. It has to be allowed
+    /// for this chat before the host is asked for the text.
+    #[cfg(any(test, feature = "onion"))]
+    pub(crate) fn release_target(
+        &self,
+        session_id: &str,
+        approved_destination: &str,
+    ) -> MemoryResult<turn::Resolved> {
+        let resolved = self.shown_destination(session_id, approved_destination)?;
+        let allowed = crate::uia::chat_uses_memory(&self.home, session_id)
+            .map_err(|_| MobileDeviceMemoryError::Storage)?
+            && (resolved.on_device || self.store().approved(&resolved.digest)?);
+        if !allowed {
+            return Err(MobileDeviceMemoryError::DestinationDenied);
+        }
+        Ok(resolved)
     }
 
     /// Adds the stored approval, which is the only thing that can grant one.
@@ -351,12 +404,42 @@ impl DeviceMemoryStore {
         // Held until the slot is armed, so a revocation or a forget cannot
         // slip between the check and the slot.
         let store = self.store();
-        turn::select(&store, &session_id, &message, &selectors, &resolved)
+        turn::select(&store, &session_id, &message, &selectors, &resolved, None)
+    }
+
+    /// The same together with the one released server memory of `ticket`. The
+    /// ticket is spent, whatever comes after that.
+    pub fn select_with_hosted(
+        &self,
+        session_id: String,
+        message: String,
+        selectors: Vec<MobileDeviceMemorySelector>,
+        ticket: Arc<HostedFactTicket>,
+        approved_destination: String,
+    ) -> Result<MobileDeviceMemoryTurn, MobileDeviceMemoryError> {
+        if message.trim().is_empty() {
+            return Err(MobileDeviceMemoryError::Invalid);
+        }
+        let resolved = self.shown_destination(&session_id, &approved_destination)?;
+        // Before the store lock: this also asks the other connection.
+        let fact = ticket
+            .take()
+            .filter(|fact| fact.usable(&resolved.digest))
+            .ok_or(MobileDeviceMemoryError::SourceUnavailable)?;
+        let store = self.store();
+        turn::select(
+            &store,
+            &session_id,
+            &message,
+            &selectors,
+            &resolved,
+            Some(fact),
+        )
     }
 
     /// Drops picked memories that no message has used. Memory only.
     pub fn clear_turn(&self, session_id: String) {
-        turn::clear(&session_id);
+        turn::release(&session_id);
     }
 
     /// Names and revisions of the last message that used memories.

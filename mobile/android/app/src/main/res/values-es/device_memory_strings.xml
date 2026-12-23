@@ -84,4 +84,22 @@
     <string name="device_memory_transfer_done">Copiado a este teléfono.</string>
     <string name="device_memory_transfer_ended">Esta revisión ha terminado. Vuelve a cargar la entrada.</string>
     <string name="device_memory_origin">Copiado de la memoria del servidor %1$s/%2$s, revisión %3$s</string>
+    <string name="device_memory_source">%1$s: %2$s (revisión %3$s, %4$s)</string>
+    <string name="device_memory_source_unavailable">Fuente no disponible. La conexión, la entrada o su permiso cambió, o este modelo no está permitido. No se envió nada.</string>
+    <string name="device_memory_use_source_unavailable">Detenido porque el recuerdo del servidor ya no está disponible: %1$s</string>
+    <string name="device_memory_server_title">En tu servidor</string>
+    <string name="device_memory_server_detail">Solo se envía la búsqueda que escribes aquí, nunca el chat. Una entrada por mensaje.</string>
+    <string name="device_memory_server_open">Mostrar recuerdos del servidor</string>
+    <string name="device_memory_server_search">Buscar recuerdos del servidor</string>
+    <string name="device_memory_server_find">Buscar</string>
+    <string name="device_memory_server_choose">Elige un asistente</string>
+    <string name="device_memory_server_not_offered">Este servidor no ofrece sus recuerdos para los chats de este teléfono.</string>
+    <string name="device_memory_release_right">Uso en chats de este teléfono</string>
+    <string name="device_memory_release_on_phone">Modelos de este teléfono</string>
+    <string name="device_memory_release_allow">Permitir: %1$s</string>
+    <string name="device_memory_release_effect_phone">El texto llega a un modelo de este teléfono cuando eliges esta entrada para un mensaje. No se guarda en el teléfono.</string>
+    <string name="device_memory_release_effect_remote">El texto llega a %1$s / %2$s en %3$s cuando eliges esta entrada para un mensaje en un chat de este teléfono. Lo que este proveedor haya recibido no se puede recuperar.</string>
+    <string name="device_memory_release_approve_first">Un modelo de API aparece aquí cuando lo hayas autorizado una vez para recuerdos en un chat de este teléfono.</string>
+    <string name="device_memory_release_unknown">El servidor no devolvió esta lista. No se sabe qué permisos existen.</string>
+    <string name="device_memory_release_server_decides">El servidor decide si esto es posible para esta entrada. Verás su respuesta antes de que cambie algo.</string>
 </resources>

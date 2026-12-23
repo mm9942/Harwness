@@ -154,7 +154,8 @@ pub use core::personal_uia::{
     MobileMemoryGrantRow, MobileMemoryGrantState, MobileMemoryHeldRight, MobileMemoryLearning,
     MobileMemoryMessage, MobileMemoryPick, MobileMemoryPickStatus, MobileMemoryPicks,
     MobileMemoryPreset, MobileMemoryProcessor, MobileMemoryProfile, MobileMemoryProfileChoice,
-    MobileMemoryProfileScope, MobileMemoryProfileSource, MobileMemoryRetention, MobileMemoryRight,
+    MobileMemoryProfileScope, MobileMemoryProfileSource, MobileMemoryReleaseProcessor,
+    MobileMemoryReleaseRow, MobileMemoryReleases, MobileMemoryRetention, MobileMemoryRight,
     MobileMemoryRow, MobileMemorySettingsRow, MobileMemorySource, MobileMemorySourceKind,
     MobileMemorySourceResidence, MobileMemoryTranscriptResidence, MobileOpenWork,
     MobileOpenWorkState, MobileOutreachChange, MobileOutreachContact, MobilePersonaAge,
@@ -338,10 +339,10 @@ pub use device::{
 };
 #[cfg(feature = "local-host")]
 pub use device_memory::{
-    DeviceMemoryStore, MobileDeviceMemoryApproval, MobileDeviceMemoryDestination,
+    DeviceMemoryStore, HostedFactTicket, MobileDeviceMemoryApproval, MobileDeviceMemoryDestination,
     MobileDeviceMemoryError, MobileDeviceMemoryOrigin, MobileDeviceMemoryRow,
-    MobileDeviceMemorySelector, MobileDeviceMemorySpace, MobileDeviceMemoryTurn,
-    MobileDeviceMemoryTurnState, MobileDeviceMemoryUse,
+    MobileDeviceMemorySelector, MobileDeviceMemorySource, MobileDeviceMemorySpace,
+    MobileDeviceMemoryTurn, MobileDeviceMemoryTurnState, MobileDeviceMemoryUse,
 };
 pub use device_tools::{device_tools_enabled, set_device_tools_enabled};
 pub use dod::{

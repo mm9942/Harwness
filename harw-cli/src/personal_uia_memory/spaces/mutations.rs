@@ -8,8 +8,10 @@ use std::{
 };
 
 use harw_knowledge::workbench::assistant::link::Standing;
-use harw_memory::{learning_gate::looks_like_instruction, routing::federation::MAX_SELECTION};
-use harw_protocol::uia::AssistantSensitivity;
+use harw_memory::{
+    FactScope, learning_gate::looks_like_instruction, routing::federation::MAX_SELECTION,
+};
+use harw_protocol::uia::{AssistantMemoryReleaseProcessor, AssistantSensitivity};
 use harw_secrets::SecretRecord;
 
 use super::super::{
@@ -250,6 +252,11 @@ impl State {
                 allow_canonical_readership,
                 allow_background,
             } => {
+                if scope.right == Right::DeviceInference {
+                    return Err(HostError::Denied(
+                        "Diese Freigabe erteilt nur das Gerät selbst, für genau ein Modell.".into(),
+                    ));
+                }
                 let key = scope.key(&context.identity)?;
                 if !self.grants.contains_key(&key) && self.grants.len() >= model::MAX_GRANTS {
                     return Err(unavailable());
@@ -421,6 +428,7 @@ impl State {
             read_revision: None,
             disclosure: None,
             device_grant,
+            release: None,
         };
         if scope.right == Right::Write {
             return Ok(grant);
@@ -500,6 +508,48 @@ impl State {
         }
         grant.disclosure = Some(approved);
         Ok(grant)
+    }
+
+    /// The exact grant for one model on the asking device with its key, without
+    /// any effect. It ends with the read right below it, if that ends first.
+    pub(super) fn review_release(
+        &self,
+        context: &Context<'_>,
+        selector: &RecordSelector,
+        processor: &AssistantMemoryReleaseProcessor,
+        revision: NonZeroU64,
+    ) -> Result<(String, Grant), HostError> {
+        if self.namespace.mode != Mode::Hosted || self.namespace.shared || !processor.valid() {
+            return Err(unavailable());
+        }
+        let (device_grant, end) = context.device_grant.ok_or(HostError::Revoked)?;
+        let scope = GrantScope::release(selector, processor)?;
+        let key = scope.key(&context.identity)?;
+        if !self.grants.contains_key(&key) && self.grants.len() >= model::MAX_GRANTS {
+            return Err(unavailable());
+        }
+        if let Some(root) = &self.online(&selector.space)?.external
+            && (root.scope() != FactScope::Project || !root.owned_by(context))
+        {
+            return Err(unavailable());
+        }
+        let (record, value, read, until) = self.granted_read(context, selector)?;
+        let expires_at = end.min(until);
+        if !value.origins.is_empty() || expires_at <= context.now {
+            return Err(unavailable());
+        }
+        let grant = Grant {
+            identity: context.identity.clone(),
+            scope,
+            revision,
+            expires_at,
+            record_revision: Some(record.revision),
+            read_revision: Some(read.revision),
+            disclosure: None,
+            device_grant: Some(device_grant),
+            release: Some(processor.clone()),
+        };
+        Ok((key, grant))
     }
 
     fn prepare_write(

@@ -76,7 +76,7 @@
     <string name="uia_memory_profile_local_choice">Auf diesem Handy</string>
     <string name="uia_memory_profile_local_choice_detail">Erinnerungen dieses Handys, nur solche, die du einer Nachricht beifügst.</string>
     <string name="uia_memory_profile_local_none_detail">Dieser Chat nutzt keine Erinnerungen. Du kannst keine beifügen.</string>
-    <string name="uia_memory_profile_local_no_server">Erinnerungen eines Servers sind in Chats auf diesem Handy nicht nutzbar.</string>
+    <string name="uia_memory_profile_local_no_server">Eine Erinnerung deines Servers wird nur genutzt, wenn du sie einer Nachricht beifügst.</string>
     <string name="uia_memory_profile_local_runs">Der Chat läuft auf diesem Handy.</string>
     <string name="uia_memory_profile_local_model">Modell auf diesem Handy: %1$s</string>
     <string name="uia_memory_profile_local_model_remote">Modell: %1$s / %2$s, %3$s</string>

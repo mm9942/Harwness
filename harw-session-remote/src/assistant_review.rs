@@ -34,7 +34,7 @@ use crate::{
 };
 
 macro_rules! review_connection {
-    ($name:ident, $kind:ident, $op:ident, $request:ty, $reply:ty $(, $feature:ident, $extended:ident)?) => {
+    ($name:ident, $kind:ident, $op:ident, $request:ty, $reply:ty $(, $feature:ident, $extended:ident)*) => {
         /// An authenticated visit for one explicitly reviewed personal operation.
         pub struct $name {
             epoch: u64,
@@ -51,7 +51,7 @@ macro_rules! review_connection {
                 options.requested_caps = Some(crate::assistant_conversation::SUBMIT_CAPS);
                 $(options
                     .features
-                    .push(harw_protocol::channel::$feature.to_owned());)?
+                    .push(harw_protocol::channel::$feature.to_owned());)*
                 options
             }
 
@@ -96,7 +96,7 @@ macro_rules! review_connection {
                             "assistant memory extension unavailable".into(),
                         ));
                     }
-                )?
+                )*
                 let reply: $reply = channel
                     .call_assistant(
                         &request.instance,
@@ -129,8 +129,19 @@ review_connection!(
     AssistantMemoryRequest,
     AssistantMemoryReply,
     ASSISTANT_MEMORY_SPACES_FEATURE,
-    requires_spaces_v2
+    requires_spaces_v2,
+    ASSISTANT_MEMORY_RELEASE_FEATURE,
+    requires_release
 );
+
+/// What the host of one memory visit acknowledged beyond the first version.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AssistantMemoryExtensions {
+    /// Shared spaces and the profile of a conversation.
+    pub spaces: bool,
+    /// Use of one fact by a model on this device.
+    pub release: bool,
+}
 
 impl AssistantMemoryConnection {
     /// Whether this exact connection acknowledged the shared spaces and with
@@ -138,11 +149,25 @@ impl AssistantMemoryConnection {
     /// a used visit reports false.
     #[must_use]
     pub fn shared_spaces(&self) -> bool {
-        self.channel.lock().is_ok_and(|channel| {
-            channel.as_ref().is_some_and(|channel| {
-                channel.has_feature(harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE)
-            })
-        })
+        self.extensions().spaces
+    }
+
+    /// Everything this exact connection acknowledged. Read it before the single
+    /// request, a used visit reports nothing.
+    #[must_use]
+    pub fn extensions(&self) -> AssistantMemoryExtensions {
+        let Ok(channel) = self.channel.lock() else {
+            return AssistantMemoryExtensions::default();
+        };
+        let knows = |feature| {
+            channel
+                .as_ref()
+                .is_some_and(|channel| channel.has_feature(feature))
+        };
+        AssistantMemoryExtensions {
+            spaces: knows(harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE),
+            release: knows(harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_FEATURE),
+        }
     }
 }
 
@@ -334,7 +359,8 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use harw_protocol::{
         channel::{
-            ASSISTANT_MEMORY_FEATURE, ASSISTANT_MEMORY_SPACES_FEATURE,
+            ASSISTANT_MEMORY_FEATURE, ASSISTANT_MEMORY_RELEASE_FEATURE,
+            ASSISTANT_MEMORY_RELEASE_MINOR, ASSISTANT_MEMORY_SPACES_FEATURE,
             ASSISTANT_MEMORY_SPACES_MINOR,
         },
         methods::{METHOD_ASSISTANT_MEMORY, METHOD_SESSION_HELLO},
@@ -426,7 +452,7 @@ mod tests {
             let hello: HelloParams = serde_json::from_value(req.params)?;
             // An old host sees its own single name. Only the minor differs.
             assert_eq!(hello.features, [ASSISTANT_MEMORY_FEATURE]);
-            assert_eq!(hello.wire_minor, ASSISTANT_MEMORY_SPACES_MINOR);
+            assert_eq!(hello.wire_minor, ASSISTANT_MEMORY_RELEASE_MINOR);
             assert_eq!(hello.requested_caps, Some(SUBMIT_CAPS));
             server
                 .send(encode_response(&ok_response(req.id, json!(granted)))?)
@@ -459,6 +485,13 @@ mod tests {
         let minor = ASSISTANT_MEMORY_SPACES_MINOR;
         let offered = AssistantMemoryConnection::connect_options();
         assert!(negotiated(&memory_ack(minor, &[base, extra]), &offered));
+        assert!(negotiated(
+            &memory_ack(
+                ASSISTANT_MEMORY_RELEASE_MINOR,
+                &[base, extra, ASSISTANT_MEMORY_RELEASE_FEATURE]
+            ),
+            &offered
+        ));
         // A host without the extension stays a valid v1 visit.
         for minor in [1, SESSION_WIRE_MINOR, minor] {
             assert!(negotiated(&memory_ack(minor, &[base]), &offered));
@@ -468,7 +501,8 @@ mod tests {
             memory_ack(minor, &[extra, base]),
             memory_ack(minor, &[extra]),
             memory_ack(minor + 1, &[base, extra]),
-            memory_ack(minor + 1, &[base]),
+            memory_ack(minor + 2, &[base]),
+            memory_ack(minor, &[base, extra, ASSISTANT_MEMORY_RELEASE_FEATURE]),
             memory_ack(0, &[base]),
         ] {
             assert!(!negotiated(&refused, &offered));
@@ -547,6 +581,38 @@ mod tests {
         });
         sent?;
         assert!(result? == expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_release_is_never_sent_to_a_host_that_only_shares_spaces() -> TestResult {
+        let cancel = ConnectCancellation::new();
+        let limits = AssistantMemoryConnection::connect_options().limits;
+        let granted = memory_ack(
+            ASSISTANT_MEMORY_SPACES_MINOR,
+            &[ASSISTANT_MEMORY_FEATURE, ASSISTANT_MEMORY_SPACES_FEATURE],
+        );
+        let (mut server, connection) = memory_visit(&granted, &cancel).await?;
+        assert_eq!(
+            connection.extensions(),
+            AssistantMemoryExtensions {
+                spaces: true,
+                release: false
+            }
+        );
+        let list = AssistantMemoryAction::Release {
+            action: harw_protocol::uia::AssistantMemoryReleaseAction::List { offset: 0 },
+        };
+        assert!(matches!(
+            connection.memory(memory_request(list)?, &cancel).await,
+            Err(PortError::Denied(_))
+        ));
+        let drained = async {
+            while let Some(Ok(frame)) = server.next().await {
+                assert!(!matches!(decode(frame, &limits), Ok(Inbound::Request(_))));
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), drained).await?;
         Ok(())
     }
 
@@ -720,6 +786,7 @@ mod tests {
             let mut names = vec![kind.feature()];
             if *kind == AssistantReview::Memory {
                 names.push(ASSISTANT_MEMORY_SPACES_FEATURE);
+                names.push(ASSISTANT_MEMORY_RELEASE_FEATURE);
             }
             assert_eq!(offered.features, names);
             assert_eq!(offered.requested_caps, Some(SUBMIT_CAPS));

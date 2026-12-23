@@ -189,6 +189,16 @@ without this list.
 Project facts, profile mounts, derived facts and local, private or remote
 stores cannot be granted this way.
 
+With the same `--grant` switch and `--view`, the owner can also let one model
+of a chat on the phone use one fact. Each approval covers one exact revision
+and one destination: a model on the phone, or one provider, model and address.
+It lasts until you withdraw it or the read right ends. Read access alone never
+allows this use. The rules above do not apply here: pinned project facts can
+be released too, except from projects with their own memory. The host hands out
+the text for one message and for at most two minutes. It cannot take back text
+that was already delivered. Client and host must both support
+`assistant.memory.release.v1`.
+
 ## Share memory between your assistants
 
 Several of your own assistants on the same host can use one shared space. It

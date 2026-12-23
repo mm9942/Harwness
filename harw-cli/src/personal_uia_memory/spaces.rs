@@ -245,6 +245,8 @@ enum Right {
     Inference,
     Outreach,
     Derive,
+    /// Nutzung durch genau ein Modell auf dem Gerät. Erteilt nur das Gerät selbst.
+    DeviceInference,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args, Serialize, Deserialize)]
@@ -257,7 +259,8 @@ struct GrantScope {
     /// Für alle Rechte außer dem Schreibrecht erforderlich.
     #[arg(long)]
     fact: Option<String>,
-    /// Ausschließlich für Ableitungen in diesen exakt benannten Speicher.
+    /// Für Ableitungen der exakt benannte Zielspeicher. Beim Widerruf einer Nutzung auf dem Gerät
+    /// die Kennung des Modells aus inspect.
     #[arg(long)]
     destination: Option<String>,
 }

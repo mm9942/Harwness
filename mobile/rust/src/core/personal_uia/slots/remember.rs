@@ -998,6 +998,7 @@ impl MobilePersonalUiaVisit {
         self.reader
             .exchange_memory(request, operation, lane)
             .await
+            .map(|(reply, known)| (reply, known.spaces))
             .map_err(|status| refused(status, writing))
     }
 

@@ -112,6 +112,10 @@ pub const ASSISTANT_MEMORY_SPACES_MINOR: u32 = 6;
 /// Shared memory of several assistants of one owner, and the memory profile of
 /// the current conversation.
 pub const ASSISTANT_MEMORY_SPACES_FEATURE: &str = "assistant.memory.spaces.v2";
+/// Use of one fact by one model of the asking device, on the same carrier. Only
+/// an acknowledgement with this minor and all three ordered features admits it.
+pub const ASSISTANT_MEMORY_RELEASE_MINOR: u32 = 7;
+pub const ASSISTANT_MEMORY_RELEASE_FEATURE: &str = "assistant.memory.release.v1";
 pub const ASSISTANT_PLANNING_FEATURE: &str = "assistant.planning.v1";
 pub const ASSISTANT_OUTREACH_FEATURE: &str = "assistant.outreach.v1";
 pub const ASSISTANT_SCHEDULING_FEATURE: &str = "assistant.scheduling.v1";
