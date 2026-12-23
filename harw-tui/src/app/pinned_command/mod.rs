@@ -669,7 +669,7 @@ async fn work(
     shared: &Shared,
     alias: &str,
     profile: Option<&str>,
-    language: crate::i18n::UiLanguage,
+    language: harw_config::UiLanguage,
 ) -> Result<(), String> {
     let source = factory.select(alias).await?;
     let label = source_label(&*source, alias)?;
@@ -779,7 +779,7 @@ async fn lookup(
     alias: &str,
     receipt: &OperatorCommandReceipt,
     operation: Lookup,
-    language: crate::i18n::UiLanguage,
+    language: harw_config::UiLanguage,
 ) -> Result<String, String> {
     let source = factory.select(alias).await?;
     let label = source_label(&*source, alias)?;
@@ -823,7 +823,7 @@ fn check_report(
 }
 
 fn status_report(
-    language: crate::i18n::UiLanguage,
+    language: harw_config::UiLanguage,
     label: &str,
     status: &OperatorCommandStatus,
 ) -> String {

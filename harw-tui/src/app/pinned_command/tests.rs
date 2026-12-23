@@ -257,7 +257,14 @@ async fn rejects_repointed_alias_and_same_node_with_changed_pin_before_connect()
         };
         for operation in [Lookup::Status, Lookup::Cancel] {
             assert_eq!(
-                lookup(&factory, "lab", &saved, operation).await,
+                lookup(
+                    &factory,
+                    "lab",
+                    &saved,
+                    operation,
+                    harw_config::UiLanguage::English,
+                )
+                .await,
                 Err(OperatorCommandError::ForeignSource.to_string()),
             );
         }

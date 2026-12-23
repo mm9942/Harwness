@@ -7,6 +7,8 @@
 //! runtime crates wired in by a future TUI renderer.
 
 #![forbid(unsafe_code)]
+// The futures of the onion client are deeply nested.
+#![recursion_limit = "256"]
 
 pub(crate) mod agent_monitor;
 pub(crate) mod agent_tree;
