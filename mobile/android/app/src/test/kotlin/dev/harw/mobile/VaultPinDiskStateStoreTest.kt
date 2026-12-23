@@ -166,7 +166,10 @@ class VaultPinDiskStateStoreTest {
             Path.of(location.toURI()).toString()
         }
         val peer = ProcessBuilder(javaExe, "-cp", peerClasspath, peerClass.name, lock.toString())
-            .redirectErrorStream(true).start()
+            .redirectErrorStream(true)
+            // Java reports these options as its own first line.
+            .apply { environment().keys.removeAll(setOf("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")) }
+            .start()
         try {
             val readiness = CompletableFuture.supplyAsync { peer.inputStream.bufferedReader().readLine() }
             assertEquals("ready", readiness.get(5, TimeUnit.SECONDS))

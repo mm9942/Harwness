@@ -104,6 +104,7 @@ class LocalizedResourcesTest {
             "chat_image_send_choose_model", "chat_image_send_open_settings", "chat_image_send_anyway",
             "chat_image_send_progress", "chat_image_send_memory_limit", "chat_image_send_rejected",
             "chat_image_send_restore", "chat_image_send_show_more",
+            "chat_tool_images_rejected",
         )
         for (folder in listOf("values", "values-de", "values-es", "values-fr")) {
             val file = File("src/main/res/$folder/chat_image_send_strings.xml")
