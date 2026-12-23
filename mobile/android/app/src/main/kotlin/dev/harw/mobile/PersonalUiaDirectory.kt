@@ -332,7 +332,7 @@ internal fun CloudPersonalUiaDirectory(
     if (source != null) {
         LaunchedEffect(rows) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                rows.show({ connection.cloudUiaRows(source)?.let { listOf(it) } }, { it.close() })
+                rows.show({ connection.cloudUiaRows(source, forOpening = true)?.let { listOf(it) } }, { it.close() })
             }
         }
     }

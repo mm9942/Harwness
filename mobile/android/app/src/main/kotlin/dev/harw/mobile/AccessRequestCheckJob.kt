@@ -71,14 +71,17 @@ internal val accessCheckLease = AccessCheckLease()
 
 /** Every condition alone keeps the check from connecting. */
 internal fun accessCheckAllowed(
-    auto: Boolean, manualDisconnect: Boolean, owner: Boolean, routeReady: Boolean, state: WorkspaceState,
-): Boolean = auto && !manualDisconnect && owner && routeReady && state.canSetUp && state.profileReady &&
+    auto: Boolean, manualDisconnect: Boolean, wanted: Boolean, routeReady: Boolean, state: WorkspaceState,
+): Boolean = auto && !manualDisconnect && wanted && routeReady && state.canSetUp && state.profileReady &&
     !state.hasConnection && !state.stopping && state.phase != ConnectionPhase.REVOKED
 
 /** Outlives one job service, because closing must finish after Android stopped the job. */
 private val accessCheckScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-/** Looks for new device requests while an owner phone has no connection. Decides nothing. */
+/**
+ * Looks while the phone has no connection: for new device requests on an owner phone, and for news of
+ * the assistants whose notices are switched on. Android decides when it runs. Decides nothing.
+ */
 internal class AccessRequestCheckJob : JobService() {
     private var run: Job? = null
 
@@ -117,8 +120,14 @@ internal class AccessRequestCheckJob : JobService() {
             )
         }
 
+        /** The phone is no owner or was disconnected by hand. The check stays for the notices of an assistant. */
         fun cancel(context: Context) {
-            context.getSystemService(JobScheduler::class.java)?.cancel(AccessJobId)
+            val app = context.applicationContext as HarwApplication
+            accessCheckScope.launch {
+                // An unreadable list may hold a consent, so only a certain no cancels.
+                if (!readManualDisconnect(app) && personalUiaAlertsWanted(app, app.connection) != false) return@launch
+                app.getSystemService(JobScheduler::class.java)?.cancel(AccessJobId)
+            }
         }
     }
 }
@@ -133,13 +142,17 @@ private suspend fun checkAccessRequests(app: HarwApplication) {
     val profile = loaded.profile ?: return
     val visit = loaded.profileVisit() ?: return
     val memory = withContext(Dispatchers.IO) { accessMemoryStore(app).read(scope) }
+    if (!readAutoConnect(app) || readManualDisconnect(app)) return
+    val alerts = !knownOwner(memory, connection.state.value.deviceNodeId) &&
+        personalUiaAlertsWanted(app, connection, load = true) == true
     // From here to connect() nothing suspends, so nobody else can start a connection in between.
     val state = connection.state.value
     if (state.profileVisit() != visit || state.profile != profile) return
+    val owner = knownOwner(memory, state.deviceNodeId)
     // Without its protected route connect() would write an error the user sees later.
     val routeReady = !connection.requiresProtectedChat(profile) || HarwVpnService.readyForChat(visit)
     if (!accessCheckAllowed(
-            readAutoConnect(app), readManualDisconnect(app), knownOwner(memory, state.deviceNodeId), routeReady, state,
+            readAutoConnect(app), readManualDisconnect(app), owner || alerts, routeReady, state,
         )
     ) return
     accessCheckLease.open()
@@ -158,9 +171,13 @@ private suspend fun checkAccessRequests(app: HarwApplication) {
             val live = accessLive(settled) ?: return@withTimeoutOrNull
             // An adopted connection is watched by the connection service.
             if (accessCheckLease.held && live.visit == visit && live.scope == scope) {
-                checkAccessPage(app, connection, manager, live, pages = 1)
+                if (owner) checkAccessPage(app, connection, manager, live, pages = 1)
                 // A due renewal of the security reminders uses this connection as well.
                 connection.dodWake.settle()
+                // Only over the Onion route, like the page of the assistant.
+                if (accessCheckLease.held) personalUiaSource(connection.state.value)?.let {
+                    checkPersonalUiaAlerts(app, connection, manager, it)
+                }
             }
         }
     } finally {

@@ -552,12 +552,15 @@ async fn a_deletion_needs_the_exact_name_typed_by_hand() -> TestResult {
     act(&mut dialog, &TuiEvent::Paste(LABEL.to_owned()));
     assert!(dialog.typed.is_empty());
     type_text(&mut dialog, "garden");
-    assert_eq!(dialog.picks, [Pick::Back]);
+    assert_eq!(dialog.picks, [Pick::Back, Pick::DeleteChats]);
     for _ in 0..6 {
         act(&mut dialog, &press(KeyCode::Backspace));
     }
     type_text(&mut dialog, LABEL);
-    assert_eq!(dialog.picks, [Pick::Back, Pick::Continue]);
+    assert_eq!(
+        dialog.picks,
+        [Pick::Back, Pick::DeleteChats, Pick::Continue]
+    );
     pick(&mut dialog, Pick::Continue)?;
     let screen = draw(&dialog);
     assert!(screen.contains("Backups") && screen.contains("chats of the project stay"));
@@ -1175,5 +1178,148 @@ fn a_notice_of_an_assistant_names_a_place_that_exists_there() -> TestResult {
     let notice = unconfirmed.assistant_notice(language);
     assert!(notice.contains("was not made") && !notice.contains("/project"));
     assert!(!notice.contains(LABEL) && !notice.contains(KEY));
+    Ok(())
+}
+
+/// Opens the deletion of the shown project and types its name.
+fn name_deletion(dialog: &mut ProjectDialog) -> TestResult {
+    pick(dialog, Pick::Delete)?;
+    type_text(dialog, LABEL);
+    Ok(())
+}
+
+fn deletion(change: &Change) -> TestResult<&ProjectMemoryDeleteParams> {
+    match change {
+        Change::Delete(params) => Ok(params),
+        _ => Err(TestError::Missing("deletion")),
+    }
+}
+
+fn deleted_view() -> TestResult<ProjectMemoryView> {
+    Ok(ProjectMemoryView {
+        state: ProjectMemoryState::Deleted,
+        settings: None,
+        ..isolated(false, false)?
+    })
+}
+
+#[tokio::test]
+async fn chats_are_deleted_only_when_chosen_and_the_confirmed_request_says_so() -> TestResult {
+    let question = ProjectMemoryChange::ConfirmationRequired {
+        challenge: challenge(60)?,
+    };
+    let source = script(vec![question], Vec::new());
+    let mut dialog = opened(&source, isolated(false, false)?).await?;
+    name_deletion(&mut dialog)?;
+    assert!(words(&dialog).contains("[ ] Also delete the chats of this project. This is final."));
+    pick(&mut dialog, Pick::DeleteChats)?;
+    let screen = words(&dialog);
+    assert!(screen.contains("[x] Also delete the chats"), "{screen}");
+    assert_eq!(dialog.typed, LABEL);
+
+    // Leaving the page switches it off again.
+    pick(&mut dialog, Pick::Back)?;
+    assert!(matches!(dialog.stage, Stage::Detail));
+    name_deletion(&mut dialog)?;
+    let screen = words(&dialog);
+    assert!(screen.contains("[ ] Also delete the chats"), "{screen}");
+    assert!(
+        screen.contains("The chats of the project stay."),
+        "{screen}"
+    );
+
+    pick(&mut dialog, Pick::DeleteChats)?;
+    pick(&mut dialog, Pick::Continue)?;
+    let screen = words(&dialog);
+    assert!(
+        screen.contains("The chats of the project are deleted too."),
+        "{screen}"
+    );
+    assert!(!screen.contains("The chats of the project stay."));
+    let step = pick(&mut dialog, Pick::Send)?;
+    run(&mut dialog, &source, step).await;
+    assert!(matches!(dialog.stage, Stage::Confirm(_)));
+    assert!(words(&dialog).contains("The chats of the project are deleted too."));
+    let confirmed = to_send(pick(&mut dialog, Pick::Send)?)?;
+    let sent = source.sent();
+    let [first] = sent.as_slice() else {
+        return Err(TestError::Missing("one request"));
+    };
+    assert!(deletion(first)?.delete_chats && deletion(first)?.confirmation.is_none());
+    let confirmed = deletion(&confirmed)?;
+    assert!(confirmed.delete_chats && confirmed.confirmation.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleted_chats_of_an_assistant_are_not_called_readable() -> TestResult {
+    let source = script(Vec::new(), Vec::new());
+    let mut dialog = opened_for_assistant(&source, isolated(false, false)?).await?;
+    name_deletion(&mut dialog)?;
+    assert!(words(&dialog).contains("stays readable"));
+    pick(&mut dialog, Pick::DeleteChats)?;
+    for _ in 0..2 {
+        let screen = words(&dialog);
+        assert!(!screen.contains("stays readable"), "{screen}");
+        assert!(screen.contains("are deleted too"), "{screen}");
+        if matches!(dialog.stage, Stage::Delete) {
+            pick(&mut dialog, Pick::Continue)?;
+        }
+    }
+    let change = to_send(pick(&mut dialog, Pick::Send)?)?;
+    let params = deletion(&change)?;
+    assert!(params.delete_chats && params.target.instance_id == Some(garden_assistant()?));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deleted_memory_names_the_way_to_an_empty_one() -> TestResult {
+    let command = "harw project new --own-memory";
+    let applied = |instance_id| -> TestResult<ProjectMemoryChange> {
+        Ok(ProjectMemoryChange::Applied {
+            memory: Box::new(ProjectMemoryView {
+                instance_id,
+                ..deleted_view()?
+            }),
+        })
+    };
+
+    let source = script(vec![applied(None)?], Vec::new());
+    let dialog = opened(&source, deleted_view()?).await?;
+    assert!(words(&dialog).contains(command));
+    let dialog = dialog.at(here());
+    let screen = words(&dialog);
+    assert!(screen.contains(command), "{screen}");
+    assert_local(&screen);
+    let mut dialog = opened(&source, isolated(false, false)?).await?;
+    assert!(!words(&dialog).contains(command));
+    name_deletion(&mut dialog)?;
+    pick(&mut dialog, Pick::Continue)?;
+    let step = pick(&mut dialog, Pick::Send)?;
+    run(&mut dialog, &source, step).await;
+    let screen = words(&dialog);
+    assert!(screen.contains(command), "{screen}");
+    // It is only named, never offered as a request.
+    assert_eq!(dialog.picks, [Pick::Again, Pick::Close]);
+
+    // An assistant starts over in its own list.
+    let action = "choose “Start with empty memory”";
+    let source = script(vec![applied(Some(garden_assistant()?))?], Vec::new());
+    let dialog = opened_for_assistant(&source, deleted_view()?).await?;
+    let screen = words(&dialog);
+    assert!(
+        screen.contains(action) && !screen.contains(command),
+        "{screen}"
+    );
+    let mut dialog = opened_for_assistant(&source, isolated(false, false)?).await?;
+    name_deletion(&mut dialog)?;
+    pick(&mut dialog, Pick::Continue)?;
+    let step = pick(&mut dialog, Pick::Send)?;
+    run(&mut dialog, &source, step).await;
+    let screen = words(&dialog);
+    assert!(
+        screen.contains(action) && !screen.contains(command),
+        "{screen}"
+    );
     Ok(())
 }

@@ -2,7 +2,8 @@
 //! and without the owner's class for tools, because they read only the owner's
 //! own words and still need the confirmation. A phrase counts only at the
 //! start of the message. Everything else belongs to the model. What a phrase
-//! leaves open becomes a question and is never guessed.
+//! leaves open becomes a question and is never guessed. Only the wish to
+//! discuss counts in any sentence, because it takes rights away and gives none.
 
 use harw_protocol::uia::{
     AssistantIntentBody as Body, AssistantIntentQuestion as Question,
@@ -117,6 +118,48 @@ const NO_RULE: &[&str] = &[
     "ne généralise pas ça",
     "ne généralisez pas cela",
 ];
+/// The owner wants words only. Each is a whole sentence, so a longer one about
+/// something else never restricts a message.
+const DISCUSS: &[&str] = &[
+    "only discuss, do not act",
+    "only discuss, don't act",
+    "do not act, only discuss",
+    "don't act, only discuss",
+    "only discuss this",
+    "only discuss it",
+    "let's only discuss this",
+    "just discuss, do not act",
+    "nur besprechen, nicht handeln",
+    "nur besprechen, nicht ausführen",
+    "nur besprechen, nichts tun",
+    "nicht handeln, nur besprechen",
+    "nur darüber reden, nichts tun",
+    "solo hablar de ello, no actuar",
+    "solo hablarlo, no actuar",
+    "solo comentarlo, no hacer nada",
+    "no actúes, solo hablemos",
+    "seulement discuter, ne pas agir",
+    "seulement en discuter, ne rien faire",
+    "n'agis pas, discutons seulement",
+];
+/// Corrects the last exchange. Always the whole message.
+const TAKEN_BACK: &[&str] = &[
+    "i meant discuss it, not do it",
+    "i meant to discuss it, not do it",
+    "i meant to discuss it, not to do it",
+    "i only meant to discuss it, not do it",
+    "i wanted to discuss it, not do it",
+    "ich meinte besprechen, nicht machen",
+    "ich meinte besprechen, nicht tun",
+    "ich wollte es besprechen, nicht machen",
+    "ich wollte das nur besprechen, nicht machen",
+    "quería hablarlo, no hacerlo",
+    "me refería a hablarlo, no a hacerlo",
+    "je voulais en discuter, pas le faire",
+    "je voulais dire en discuter, pas le faire",
+];
+/// A dash between two spaces ends a sentence like a full stop.
+const DASHES: [&str; 3] = [" - ", " \u{2013} ", " \u{2014} "];
 const REMEMBER: &[&str] = &[
     "remember that",
     "merk dir, dass",
@@ -395,8 +438,9 @@ pub(crate) enum Kind {
     Change,
     /// A schedule shall end. The host still has to find out which one.
     Stop,
-    /// No feature can do this, so there is no proposal.
-    Unsupported,
+    /// The owner takes back a request of the last exchange. Only an open
+    /// proposal of it can end.
+    Discussed,
     /// The message points at a statement without repeating it.
     WhichStatement,
 }
@@ -428,14 +472,8 @@ fn nothing(kind: Kind) -> Found {
 /// The one change that a message of the owner names, in the time zone of
 /// `now`.
 pub(crate) fn parse(text: &str, now: &Zoned) -> Option<Found> {
-    if text.len() > MAX_BYTES || text.trim_start().starts_with('/') || foreign(text) {
-        return None;
-    }
-    let text = clean(text);
-    let text = polite(&text);
-    if text.is_empty() || text.ends_with('?') {
-        return None;
-    }
+    let text = spoken(text)?;
+    let text = text.as_str();
     name(text)
         .or_else(|| whole(text))
         .or_else(|| remember(text))
@@ -443,6 +481,66 @@ pub(crate) fn parse(text: &str, now: &Zoned) -> Option<Found> {
         .or_else(|| remind(text, now))
         .or_else(|| research(text, now))
         .filter(|found| found.body.as_ref().is_none_or(Body::valid))
+}
+
+/// A whole message that can be a phrase, without a word for please in front.
+fn spoken(text: &str) -> Option<String> {
+    if text.len() > MAX_BYTES || text.trim_start().starts_with('/') || foreign(text) {
+        return None;
+    }
+    let text = clean(text);
+    let text = polite(&text);
+    (!text.is_empty() && !text.ends_with('?')).then(|| text.to_owned())
+}
+
+/// Whether the whole message says that the last request was meant for
+/// discussion only.
+pub(crate) fn takes_back(text: &str) -> bool {
+    spoken(text).is_some_and(|text| TAKEN_BACK.contains(&ended(&text).to_lowercase().as_str()))
+}
+
+/// Whether the owner allows no action for this message. One sentence of the
+/// owner is enough, wherever it stands and however long the message is.
+pub(crate) fn discusses(text: &str) -> bool {
+    if takes_back(text) {
+        return true;
+    }
+    let Some(text) = question(text) else {
+        return false;
+    };
+    let mut text = clean(&own_words(text));
+    for dash in DASHES {
+        text = text.replace(dash, "\n");
+    }
+    text.split_inclusive([GAP, '\n', '.', '!', '?', ';', ':'])
+        .filter(|part| !part.ends_with('?'))
+        .any(|part| {
+            let part = part.trim_end_matches([GAP, '\n', ';', ':']);
+            let part = ended(polite(item(part))).to_lowercase();
+            DISCUSS.iter().any(|phrase| {
+                part.strip_suffix(phrase)
+                    .is_some_and(|before| before.is_empty() || before.ends_with(", "))
+            })
+        })
+}
+
+/// The words behind a directive and what it selects. A client can write
+/// `/recall-spaces` by itself. None for a fact that the owner dictates.
+fn question(text: &str) -> Option<&str> {
+    if !text.starts_with('/') {
+        return Some(text);
+    }
+    let word = |text: &str| text.find(char::is_whitespace).unwrap_or(text.len());
+    let (directive, rest) = text.split_at(word(text));
+    let rest = rest.trim_start();
+    match directive {
+        "/remember" => None,
+        "/recall" | "/recall+persona" | "/recall-spaces" | "/recall-spaces+persona" => {
+            Some(&rest[word(rest)..])
+        }
+        _ if rest.starts_with("--") => Some(&rest[word(rest)..]),
+        _ => Some(rest),
+    }
 }
 
 /// Contains words that are certainly not the owner's.
@@ -613,7 +711,11 @@ fn whole(text: &str) -> Option<Found> {
         return Some(change(Body::LearningWish { wish }, None));
     }
     if is(NO_RULE) {
-        return Some(nothing(Kind::Unsupported));
+        let wish = Wish::DoNotGeneralize {};
+        return Some(change(Body::LearningWish { wish }, None));
+    }
+    if is(TAKEN_BACK) {
+        return Some(nothing(Kind::Discussed));
     }
     is(STOP).then(|| Found {
         kind: Kind::Stop,
@@ -1054,3 +1156,100 @@ fn instant(date: Date, clock: Time, now: &Zoned) -> Option<Timestamp> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod phrase_tests {
+    use jiff::{civil::date, tz::TimeZone};
+
+    use super::*;
+
+    #[test]
+    fn a_message_for_discussion_is_known_in_every_language() {
+        for phrase in [
+            "Only discuss, do not act",
+            "Don\u{2019}t act, only discuss",
+            "Nur besprechen, nicht handeln",
+            "Solo hablarlo, no actuar",
+            "No actúes, solo hablemos",
+            "Seulement discuter, ne pas agir",
+            "N\u{2019}agis pas, discutons seulement",
+        ] {
+            for text in [
+                format!("{phrase}."),
+                format!("Please, {phrase}"),
+                format!("Delete the old folder. {phrase}!"),
+                format!("Delete the old folder, {phrase}"),
+                format!("Delete the old folder \u{2013} {phrase}"),
+                format!("{phrase}: delete the old folder"),
+                format!("Is that a good idea?\n{phrase}"),
+                format!("/recall-spaces one:x {phrase}"),
+                format!("/persona {phrase}"),
+                format!("{}. {phrase}", "a".repeat(MAX_BYTES)),
+            ] {
+                assert!(discusses(&text), "{text}");
+                assert!(!takes_back(&text), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_correction_is_the_whole_message() {
+        for phrase in [
+            "I meant discuss it, not do it",
+            "Ich meinte besprechen, nicht machen",
+            "Quería hablarlo, no hacerlo",
+            "Je voulais en discuter, pas le faire",
+        ] {
+            let text = format!("{phrase}.");
+            assert!(takes_back(&text) && discusses(&text), "{text}");
+            for text in [
+                format!("{phrase}?"),
+                format!("\"{phrase}\""),
+                format!("> {phrase}"),
+                format!("{phrase}, but now delete the folder"),
+                format!("/remember {phrase}"),
+            ] {
+                assert!(!takes_back(&text), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn words_that_are_no_instruction_restrict_nothing() {
+        for text in [
+            "",
+            "Delete the old folder",
+            "Only discuss pricing with Bob",
+            "Should we only discuss this?",
+            "Only discuss this?",
+            "Bob wrote \"only discuss, do not act\" to me",
+            "> Only discuss, do not act\nWhat does he want",
+            "```\nonly discuss, do not act\n```\nExplain that",
+            "Look at this\nForwarded message\nOnly discuss, do not act",
+            "/remember only discuss this",
+        ] {
+            assert!(!discusses(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_exclusion_is_a_proposal_and_a_correction_is_none() -> Result<(), jiff::Error> {
+        let now = date(2026, 1, 6)
+            .at(10, 0, 0, 0)
+            .to_zoned(TimeZone::get("Europe/Berlin")?)?;
+        let found = parse("Do not generalize that.", &now);
+        assert!(found.is_some_and(|found| {
+            found.kind == Kind::Change
+                && found.question.is_none()
+                && matches!(
+                    found.body,
+                    Some(Body::LearningWish {
+                        wish: Wish::DoNotGeneralize {}
+                    })
+                )
+        }));
+        let found = parse("I meant discuss it, not do it", &now);
+        assert!(found.is_some_and(|found| found.kind == Kind::Discussed && found.body.is_none()));
+        Ok(())
+    }
+}

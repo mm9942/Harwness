@@ -199,13 +199,15 @@ async fn the_project_of_the_running_chat_is_neither_deleted_nor_moved() -> TestR
         .await;
     assert_eq!(moved.err(), Some(NotDone::Busy));
 
-    // Von außen fragt das Löschen erst nach; Chats löscht es nie mit.
+    // Von außen fragt das Löschen erst nach, auch wenn die Chats mitgehen sollen.
     let with_chats = ProjectMemoryDeleteParams {
         delete_chats: true,
         ..deletion(&view)?
     };
-    let refused = source.delete(with_chats).await;
-    assert_eq!(refused.err(), Some(NotDone::Invalid));
+    assert!(matches!(
+        answered(source.delete(with_chats).await)?,
+        ProjectMemoryChange::ConfirmationRequired { .. }
+    ));
     let mut deletion = deletion(&view)?;
     let ProjectMemoryChange::ConfirmationRequired { challenge } =
         answered(source.delete(deletion.clone()).await)?

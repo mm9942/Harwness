@@ -290,7 +290,10 @@ enum Outcome {
         /// Only with an isolated memory.
         project: Option<ProjectId>,
     },
-    Applied,
+    Applied {
+        /// The memory is gone. Going on needs a new, empty one.
+        deleted: bool,
+    },
     Refused {
         reason: ProjectCreateRefusal,
         existing: Option<String>,
@@ -346,7 +349,10 @@ impl Sent {
             | Reply::Changed(ProjectMemoryChange::Unknown) => Outcome::Unknown,
             // The view is read again: a separate folder answers with the
             // revision of another project.
-            Reply::Changed(ProjectMemoryChange::Applied { .. }) => Outcome::Applied,
+            Reply::Changed(ProjectMemoryChange::Applied { memory }) => Outcome::Applied {
+                deleted: matches!(&self.change, Change::Delete(_))
+                    && memory.state == ProjectMemoryState::Deleted,
+            },
             Reply::Changed(ProjectMemoryChange::Conflict { .. }) => Outcome::Conflict,
             Reply::Changed(ProjectMemoryChange::Unavailable) => Outcome::Unavailable,
         };
@@ -625,6 +631,8 @@ enum Pick {
     Released,
     Source(usize),
     Decide(ProjectFolderDecision),
+    /// Deletes the chats together with the memory.
+    DeleteChats,
     Continue,
     /// Sends the change on the screen.
     Send,
@@ -645,6 +653,8 @@ pub(crate) struct ProjectDialog {
     settings: Option<SettingsDraft>,
     /// The project name as typed for the deletion.
     typed: String,
+    /// Off until the owner also wants to delete the chats.
+    delete_chats: bool,
     /// The change of the preview. It leaves this place when it is sent.
     change: Option<Change>,
     /// What the change does, as the preview and the confirmation show it.
@@ -696,6 +706,7 @@ impl ProjectDialog {
             create: CreateDraft::default(),
             settings: None,
             typed: String::new(),
+            delete_chats: false,
             change: None,
             effect: Vec::new(),
             again: None,
@@ -867,6 +878,7 @@ impl ProjectDialog {
         self.detail = None;
         self.settings = None;
         self.typed.clear();
+        self.delete_chats = false;
         self.effect.clear();
         self.change = None;
         let again = self.again.take().unwrap_or(Read::List { cursor: None });
@@ -993,6 +1005,7 @@ impl ProjectDialog {
             Stage::Settings | Stage::Relink | Stage::Delete => {
                 self.settings = None;
                 self.typed.clear();
+                self.delete_chats = false;
                 Stage::Detail
             }
             Stage::Preview => match self.change.take() {
@@ -1070,6 +1083,7 @@ impl ProjectDialog {
             Pick::Relink => self.enter(Stage::Relink),
             Pick::Delete => {
                 self.typed.clear();
+                self.delete_chats = false;
                 self.enter(Stage::Delete)
             }
             Pick::Memory(_)
@@ -1077,7 +1091,8 @@ impl ProjectDialog {
             | Pick::UnknownOrigin
             | Pick::ReadProjects
             | Pick::Released
-            | Pick::Source(_) => self.toggle(pick),
+            | Pick::Source(_)
+            | Pick::DeleteChats => self.toggle(pick),
             Pick::Decide(decision) => self.preview_relink(decision),
             Pick::Continue => match self.stage {
                 Stage::Create => self.preview_create(),
@@ -1110,6 +1125,7 @@ impl ProjectDialog {
         self.note = None;
         match self.stage {
             Stage::Create => self.create.toggle(pick),
+            Stage::Delete if pick == Pick::DeleteChats => self.delete_chats = !self.delete_chats,
             Stage::Settings => {
                 let (Some(draft), Some(detail)) = (&mut self.settings, &self.detail) else {
                     return Step::Ignored;
@@ -1204,7 +1220,7 @@ impl ProjectDialog {
             part_id,
             expected_revision: view.revision,
             name: self.typed.clone(),
-            delete_chats: false,
+            delete_chats: self.delete_chats,
             confirmation: None,
         });
         self.preview(change, Note::Invalid)

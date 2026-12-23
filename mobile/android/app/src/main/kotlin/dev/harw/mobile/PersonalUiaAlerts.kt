@@ -10,12 +10,13 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAlert
-import uniffi.harw_mobile_ffi.MobilePersonalUiaNoticeAlert
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 
 internal const val OpenPersonalUiaAction = "dev.harw.mobile.OPEN_PERSONAL_UIA_ALERT"
@@ -24,13 +25,24 @@ private const val Tag = "personal-uia-alert"
 private const val NotificationId = 1041
 private const val NoticeTag = "personal-uia-notice-alert"
 private const val NoticeNotificationId = 1045
+private const val AlertRoundMs = 60_000L
+
+/** Every tap link begins like this. The rest is random. */
+internal const val PersonalUiaAlertLink = "harw-alert://personal/"
 
 /** The link of a notice. A chat link has the key Unit, so neither replaces the other. */
 private object NoticeAlert
 
 internal val personalUiaAlertLinks = AlertNavigation<Any, PersonalUiaAlertVisit>("personal", 2)
 
-private fun String.isAlertDigest() = length == 64 && all { it in '0'..'9' || it in 'a'..'f' }
+/** The notification that belongs to the live binding of this process. Main thread only. */
+private var livePersonalUiaAlertTag: String? = null
+
+internal fun String.isAlertDigest() = length == 64 && all { it in '0'..'9' || it in 'a'..'f' }
+
+/** Also true for a link of an earlier process. HarwConnection.openSavedPersonalUiaAlert resolves that one. */
+internal fun isPersonalUiaAlertLink(link: String?): Boolean =
+    link != null && link.length <= 128 && link.startsWith(PersonalUiaAlertLink)
 
 /** No name, avatar, draft, user prompt or transcript is retained by this observer. */
 internal class PersonalUiaAlertWatch(
@@ -60,36 +72,9 @@ internal data class PersonalUiaAlertVisit(
     }
 }
 
-/** What one watch has seen of the notices. Opening the app or marking a notice
- * as read must not alert for one that was already there. */
-internal class PersonalUiaNoticeBaseline {
-    private var scope: String? = null
-    private var newest = Long.MIN_VALUE
-    private var event: String? = null
-
-    /** The event to show. The first answer of a scope only sets the baseline.
-     * Later only a newer notice counts: once the newest one is read, the
-     * answer names an older unread notice. */
-    fun observe(reply: MobilePersonalUiaNoticeAlert): String? {
-        val current = reply.scopeDigest?.takeIf { it.isAlertDigest() } ?: return null
-        val found = reply.eventDigest?.takeIf { it.isAlertDigest() }
-        val millis = reply.eventMillis
-        if (current != scope) {
-            scope = current
-            newest = millis ?: Long.MIN_VALUE
-            event = null
-        } else if (found == null || millis == null) {
-            event = null
-        } else if (found != event) {
-            event = found.takeIf { millis > newest }
-            newest = maxOf(newest, millis)
-        }
-        return event
-    }
-}
-
-/** Explicit consent lasts at most one authenticated selection and connection.
- * Even returning to the same selection later must not revive an old link. */
+/** The live binding of the selected assistant, which allows opening the exact message.
+ * It lasts for one authenticated selection and connection and is no consent: that one is
+ * saved in PersonalUiaAlertChoices. Returning to the same selection never revives an old link. */
 internal class PersonalUiaAlertConsent {
     private val mutable = MutableStateFlow<PersonalUiaAlertWatch?>(null)
     val enabled = mutable.asStateFlow()
@@ -100,14 +85,16 @@ internal class PersonalUiaAlertConsent {
     var latestNotice: PersonalUiaAlertVisit? = null
         private set
 
+    /** An event equal to [baseline] is not reported. Null reports the event of [reply] itself. */
     fun start(
         source: PersonalUiaSource, slot: Any, reply: MobilePersonalUiaAlert, started: Long, now: Long,
+        baseline: String? = reply.eventDigest,
     ): Boolean {
         val scope = reply.scopeDigest ?: return false
         if (reply.status != Status.READY || !scope.isAlertDigest() || reply.eventDigest?.isAlertDigest() == false) return false
         if (remainingPersonalUiaGrant(started, reply.validForMillis, now) <= 0L) return false
         return mutable.compareAndSet(
-            null, PersonalUiaAlertWatch(source, slot, scope, reply.eventDigest, started, reply.validForMillis),
+            null, PersonalUiaAlertWatch(source, slot, scope, baseline, started, reply.validForMillis),
         )
     }
 
@@ -132,7 +119,7 @@ internal class PersonalUiaAlertConsent {
         }
     }
 
-    /** `event` comes from the baseline of this watch. None withdraws the shown one. */
+    /** `event` is a new one according to the saved progress. None withdraws the shown one. */
     fun reconcileNotice(watch: PersonalUiaAlertWatch, event: String?): PersonalUiaAlertVisit? {
         if (enabled.value !== watch || event == null) {
             clearNotice(watch)
@@ -185,142 +172,122 @@ internal fun personalUiaNotificationsAvailable(manager: NotificationManager) =
         it != NotificationManager.IMPORTANCE_NONE
     } == true
 
+internal fun issuePersonalUiaAlertLink(visit: PersonalUiaAlertVisit): String =
+    personalUiaAlertLinks.issue(if (visit.notices) NoticeAlert else Unit, visit)
+
+internal fun withdrawPersonalUiaAlertLink(notices: Boolean) =
+    personalUiaAlertLinks.withdraw(if (notices) NoticeAlert else Unit)
+
+internal fun livePersonalUiaAlertPosted(tag: String) {
+    livePersonalUiaAlertTag = tag
+}
+
+/** Forgets the live notification unless it has this [tag]. It stays in the status bar. */
+internal fun keepLivePersonalUiaAlert(tag: String?) {
+    if (livePersonalUiaAlertTag != tag) livePersonalUiaAlertTag = null
+}
+
+/** Cancels only the live notification of this process. One of an earlier process or of the
+ * periodic check stays: it was not read yet and is not shown again. */
 internal fun cancelPersonalUiaAlert(manager: NotificationManager) {
     personalUiaAlertLinks.withdraw(Unit)
-    manager.cancel(Tag, NotificationId)
+    livePersonalUiaAlertTag?.let { manager.cancel(it, NotificationId) }
+    livePersonalUiaAlertTag = null
 }
 
-private fun cancelPersonalUiaNoticeAlert(manager: NotificationManager) {
-    personalUiaAlertLinks.withdraw(NoticeAlert)
-    manager.cancel(NoticeTag, NoticeNotificationId)
+/** One slot per assistant and kind. A digest, because the status bar service sees the tag. */
+internal fun personalUiaAlertTag(profileId: String, instanceId: String, notices: Boolean): String =
+    (if (notices) NoticeTag else Tag) + ":" + sha256Hex("$profileId\n$instanceId".encodeToByteArray())
+
+/** The notifications of one assistant. */
+internal fun cancelPersonalUiaAlerts(manager: NotificationManager, profileId: String, instanceId: String) {
+    cancelPersonalUiaAlerts(manager, profileId, instanceId, notices = false)
+    cancelPersonalUiaAlerts(manager, profileId, instanceId, notices = true)
 }
 
-private fun postPersonalUiaAlert(context: Context, manager: NotificationManager, visit: PersonalUiaAlertVisit) {
-    val notices = visit.notices
+internal fun cancelPersonalUiaAlerts(
+    manager: NotificationManager, profileId: String, instanceId: String, notices: Boolean,
+) {
+    val tag = personalUiaAlertTag(profileId, instanceId, notices)
+    if (livePersonalUiaAlertTag == tag) livePersonalUiaAlertTag = null
+    manager.cancel(tag, if (notices) NoticeNotificationId else NotificationId)
+}
+
+/** All of them, also those of an earlier process or version. */
+internal fun withdrawPersonalUiaAlerts(manager: NotificationManager) {
+    withdrawPersonalUiaAlertLink(notices = false)
+    withdrawPersonalUiaAlertLink(notices = true)
+    livePersonalUiaAlertTag = null
+    runCatching {
+        for (item in manager.activeNotifications) {
+            val tag = item.tag ?: continue
+            val prefix = when (item.id) {
+                NotificationId -> Tag
+                NoticeNotificationId -> NoticeTag
+                else -> continue
+            }
+            if (tag == prefix || tag.startsWith("$prefix:")) manager.cancel(tag, item.id)
+        }
+    }
+}
+
+/** Neither a name nor a text, and hidden on the lock screen. False means that posting failed. */
+internal fun postPersonalUiaAlert(
+    context: Context, manager: NotificationManager, tag: String, link: String, notices: Boolean,
+): Boolean = try {
+    val display = context.harwDisplayContext()
     val id = if (notices) NoticeNotificationId else NotificationId
     val tap = PendingIntent.getActivity(
         context, id,
         Intent(context, MainActivity::class.java)
             .setAction(OpenPersonalUiaAction)
-            .setData(Uri.parse(personalUiaAlertLinks.issue(if (notices) NoticeAlert else Unit, visit)))
+            .setData(Uri.parse(link))
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT,
     )
     val notice = NotificationCompat.Builder(context, Channel)
         .setSmallIcon(R.drawable.ic_harw_notification)
-        .setContentTitle(context.getString(if (notices) R.string.uia_notices_alert_title else R.string.uia_alert_title))
-        .setContentText(context.getString(if (notices) R.string.uia_notices_alert_text else R.string.uia_alert_text))
+        .setContentTitle(display.getString(if (notices) R.string.uia_notices_alert_title else R.string.uia_alert_title))
+        .setContentText(display.getString(if (notices) R.string.uia_notices_alert_text else R.string.uia_alert_text))
         .setContentIntent(tap)
         .setAutoCancel(true)
         .setCategory(NotificationCompat.CATEGORY_MESSAGE)
         .setVisibility(NotificationCompat.VISIBILITY_SECRET)
-        .setTimeoutAfter(visit.watch.remaining().coerceIn(1L, 120_000L))
         .build()
-    manager.notify(if (notices) NoticeTag else Tag, id, notice)
+    manager.notify(tag, id, notice)
+    true
+} catch (_: Exception) {
+    false
 }
 
-/** Submits each event of one kind at most once per watch. */
-private class PersonalUiaAlertSubmission(
-    private val context: Context, private val connection: HarwConnection, private val manager: NotificationManager,
-) {
-    private var attempted: String? = null
-
-    /** False means that posting failed. The caller withdraws the alert. */
-    suspend fun submit(visit: PersonalUiaAlertVisit): Boolean {
-        if (attempted == visit.event) return true
-        if (connection.personalUiaAlertSubmitted(visit, record = false) != false ||
-            !visit.current(connection) || !personalUiaNotificationsAvailable(manager)
-        ) return true
-        try {
-            postPersonalUiaAlert(context.harwDisplayContext(), manager, visit)
-            attempted = visit.event
-            // A submission receipt is distinct from display, opening and reading.
-            connection.personalUiaAlertSubmitted(visit, record = true)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            return false
-        }
-        return true
-    }
-}
-
-/** The notices of one watch. A refusal ends only these checks: the chat read
- * alone decides about the selection. */
-private class PersonalUiaNoticeWatch(
-    context: Context, private val connection: HarwConnection, private val manager: NotificationManager,
-    private val watch: PersonalUiaAlertWatch,
-) {
-    private val baseline = PersonalUiaNoticeBaseline()
-    private val submission = PersonalUiaAlertSubmission(context, connection, manager)
-    private var stopped = false
-
-    suspend fun check() {
-        if (stopped || !watch.current(connection) || !personalUiaNotificationsAvailable(manager)) return
-        val observation = try {
-            withTimeoutOrNull(watch.remaining()) { connection.readPersonalUiaNoticeAlert(watch) }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
-        }
-        if (!watch.current(connection)) return
-        stopped = observation != null && observation.status !in setOf(Status.READY, Status.BUSY, Status.UNAVAILABLE)
-        val event = observation?.takeIf { it.status == Status.READY && it.validForMillis > 0uL }
-            ?.let(baseline::observe)
-        val consent = connection.personalUiaAlerts
-        val previous = consent.latestNotice
-        val visit = consent.reconcileNotice(watch, event)
-        if (previous !== visit) cancelPersonalUiaNoticeAlert(manager)
-        if (visit != null && !submission.submit(visit)) {
-            stopped = true
-            consent.clearNotice(watch)
-            cancelPersonalUiaNoticeAlert(manager)
-        }
-    }
-}
-
-/** The existing connection service owns a single low-rate observer. A poll
- * never restores an enrollment, selects an assistant or advances read state. */
+/** The existing connection service owns a single low-rate observer. It starts again with every
+ * connection for the saved consents and never selects an assistant or advances read state.
+ * AccessRequestCheckJob looks while no connection is open. */
 internal suspend fun observePersonalUiaAlerts(
     context: Context, connection: HarwConnection, manager: NotificationManager,
 ) {
-    val consent = connection.personalUiaAlerts
-    // A killed process leaves its notification behind, but never its link.
-    cancelPersonalUiaNoticeAlert(manager)
-    consent.enabled.collectLatest { watch ->
-        if (watch == null) return@collectLatest
-        val submission = PersonalUiaAlertSubmission(context, connection, manager)
-        val notices = PersonalUiaNoticeWatch(context, connection, manager, watch)
-        try {
-            notices.check()
-            while (watch.current(connection) && personalUiaNotificationsAvailable(manager)) {
-                delay(watch.remaining().coerceAtMost(60_000L))
-                if (!watch.current(connection) || !personalUiaNotificationsAvailable(manager)) break
-                val observation = try {
-                    withTimeoutOrNull(watch.remaining()) { connection.readPersonalUiaAlert(watch) }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    null
+    combine(connection.state.map(::personalUiaSource), personalUiaAlertChanges) { source, changes -> source to changes }
+        .distinctUntilChanged()
+        .collectLatest { (source, _) ->
+            if (source == null) return@collectLatest
+            try {
+                while (true) {
+                    try {
+                        val choices = PersonalUiaAlertChoices.of(context, connection.state.value)?.list()
+                        if (choices != null && choices.isEmpty()) return@collectLatest
+                        AccessRequestCheckJob.schedule(context)
+                        checkPersonalUiaAlerts(context, connection, manager, source)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // The next round tries again.
+                    }
+                    delay(AlertRoundMs)
                 }
-                if (!watch.current(connection)) break
-                val previous = consent.latest
-                if (observation?.status in setOf(Status.DENIED, Status.REVOKED, Status.REFRESH_REQUIRED) ||
-                    observation?.status == Status.READY && observation.scopeDigest != watch.scope
-                ) {
-                    connection.retirePersonalUiaProjection(watch.slot)
-                    break
-                }
-                val visit = consent.reconcile(watch, observation)
-                if (previous !== visit) cancelPersonalUiaAlert(manager)
-                if (visit != null && !submission.submit(visit)) break
-                notices.check()
+            } finally {
+                // What is shown stays and opens through its saved link.
+                connection.personalUiaAlerts.stop()
+                keepLivePersonalUiaAlert(null)
             }
-        } finally {
-            consent.stop(watch)
-            cancelPersonalUiaAlert(manager)
-            cancelPersonalUiaNoticeAlert(manager)
         }
-    }
 }

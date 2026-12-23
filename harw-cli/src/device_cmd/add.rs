@@ -63,10 +63,12 @@ pub(super) fn run(
         };
         let enrollment = input(gate, file)?;
         let done = add(gate, &enrollment)?;
-        let profile = public_key(&config, &node)
-            .and_then(|key| ServerIdentity::of_gateway(home, &config, &node, &key).ok())
+        let key = public_key(&config, &node);
+        let profile = key
+            .as_deref()
+            .and_then(|key| ServerIdentity::of_gateway(home, &config, &node, key).ok())
             .and_then(|server| server.profile_json(dir, &config.harness.admin.tenant).ok());
-        show_profile(gate, profile.as_deref());
+        show_profile(gate, profile.as_deref(), key.as_deref());
         gate.screen.say(&done);
         Ok(())
     })
@@ -606,7 +608,7 @@ fn add_owner(
 
 // ── The server profile ──────────────────────────────────────────────────
 
-fn show_profile(gate: &Gate<'_>, profile: Option<&str>) {
+fn show_profile(gate: &Gate<'_>, profile: Option<&str>, key: Option<&[u8]>) {
     let words = gate.words;
     let Some(profile) = profile else {
         gate.screen.say(&words.text(
@@ -620,7 +622,22 @@ fn show_profile(gate: &Gate<'_>, profile: Option<&str>) {
         "Server profile for the new device:",
     ));
     gate.screen.say(profile);
-    let Some(image) = code::profile_code(profile).and_then(|text| qr_image(&text)) else {
+    if let Some(key) = key {
+        gate.screen.say(&words.with(
+            "device_access.add_server_key",
+            "Key code of this server: {value}",
+            &[("value", &enroll::fingerprint(key))],
+        ));
+    }
+    let text = code::profile_code(profile);
+    if let Some(text) = &text {
+        gate.screen.say(&words.text(
+            "device_access.add_profile_code",
+            "Code of this server, to paste on a computer that runs harw device join:",
+        ));
+        gate.screen.say(text);
+    }
+    let Some(image) = text.and_then(|text| qr_image(&text)) else {
         gate.screen.say(&words.text(
             "device_access.add_profile_no_qr",
             "The server profile does not fit into a QR code. Use the text instead.",

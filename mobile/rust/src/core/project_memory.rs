@@ -9,8 +9,8 @@
 //!
 //! Without an assistant ID a call is for the host's own assistant, with one for
 //! the own memory of that hosted assistant. An answer for a locked folder covers
-//! the whole project and names no assistant. Deleting chats together with a
-//! memory is not offered.
+//! the whole project and names no assistant. Chats are deleted together with a
+//! memory only when the app asks for it.
 
 use std::fmt;
 use std::future::Future;
@@ -645,6 +645,14 @@ impl MemoryChange {
         self
     }
 
+    /// Also deletes the chats of the project. Only a deletion can say so.
+    fn with_chats(mut self, delete_chats: bool) -> Self {
+        if let Self::Delete(params) = &mut self {
+            params.delete_chats = delete_chats;
+        }
+        self
+    }
+
     /// The same request with the host's token.
     fn confirmed(mut self, token: wire::ProjectConfirmation) -> Self {
         let confirmation = match &mut self {
@@ -748,8 +756,9 @@ impl MobileCore {
         self.change_project_memory_once(link, MemoryChange::Relink(params))
     }
 
-    /// Deletes the project's own memory. Its chats stay.
-    #[uniffi::method(default(instance_id = None))]
+    /// Deletes the project's own memory. Its chats stay unless `delete_chats`
+    /// is set; deleted chats cannot be restored.
+    #[uniffi::method(default(instance_id = None, delete_chats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn project_memory_delete_on_link(
         &self,
@@ -760,11 +769,14 @@ impl MobileCore {
         name: String,
         expected_link: String,
         instance_id: Option<String>,
+        delete_chats: bool,
     ) -> Result<MobileProjectMemoryOutcome, MobileError> {
         let link = self.project_memory_link(&expected_link)?;
         let instance_id = assistant(instance_id)?;
         let params = delete_params(project_key, &project_id, &part_id, expected_revision, name)?;
-        let change = MemoryChange::Delete(params).for_assistant(instance_id);
+        let change = MemoryChange::Delete(params)
+            .for_assistant(instance_id)
+            .with_chats(delete_chats);
         self.change_project_memory_once(link, change)
     }
 
@@ -952,6 +964,40 @@ mod assistant_tests {
             let confirmed = hosted.confirmed(token.clone());
             assert_eq!(named(&confirmed), Some("assistant-1"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn chats_are_deleted_only_on_request_and_the_request_stays() -> TestResult {
+        let chats = |change: &MemoryChange| matches!(change, MemoryChange::Delete(params) if params.delete_chats);
+        assert!(!chats(&delete()?));
+        assert!(!chats(&delete()?.with_chats(false)));
+        let token = wire::ProjectConfirmation::parse(&"c".repeat(64))?;
+        for instance_id in [None, Some("assistant-1".to_owned())] {
+            let asked = delete()?
+                .for_assistant(assistant(instance_id.clone())?)
+                .with_chats(true);
+            assert!(chats(&asked));
+            let confirmed = asked.confirmed(token.clone());
+            assert!(chats(&confirmed));
+            assert_eq!(named(&confirmed), instance_id.as_deref());
+        }
+
+        // The other changes have no such choice.
+        let (MemoryChange::Update(plain), MemoryChange::Update(asked)) =
+            (update()?, update()?.with_chats(true))
+        else {
+            return Err("settings change missing".into());
+        };
+        assert!(plain == asked);
+        let params = relink_params(
+            "key".into(),
+            &project_id(),
+            3,
+            MobileProjectFolderDecision::Moved,
+        )?;
+        let change = MemoryChange::Relink(params.clone()).with_chats(true);
+        assert!(matches!(change, MemoryChange::Relink(same) if same == params));
         Ok(())
     }
 

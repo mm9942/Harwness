@@ -77,6 +77,12 @@
 //! Projektgedächtnis gesperrt oder nicht verfügbar, schlägt jedes Subcommand
 //! fehl (siehe [`crate::project_memory`]).
 //!
+//! # Freigegebene Anteile anderer Projekte
+//! `recall` liest sie nur, wenn die Laufzeit einen [`ReleasedDelivery`] in den
+//! Kontext legt: vor dem ersten Treffer hält er fest, ab wann das Gespräch
+//! fremdes Wissen enthält, und die Unterhaltung wird in der Quelle als Leserin
+//! verzeichnet. Ohne ihn bleibt es bei einem Hinweis.
+//!
 //! # Nebenläufigkeit
 //! Die Op selbst ist zustandslos; das v2-Backend
 //! (`Arc<dyn harw_memory::Memory>`) wird aus [`OpContext::service`] aufgelöst,
@@ -106,9 +112,10 @@ use harw_macros::operation;
 use harw_memory::consolidation::Deadline;
 use harw_memory::{
     Fact, FactScope, FactStore, FactType, FileMemoryStore, Memory, MemoryError, MemoryResult,
-    Origin, slugify,
+    Origin, PartId, PartState, ProjectId, ProjectPartStore, slugify,
 };
 use harw_operations::{OpContext, OpError, OpOutput};
+use harw_registry_defaults::memory_tools::ReleasedDelivery;
 
 use crate::knowledge_args::{FlagSpec, KnowledgeArgs};
 use crate::knowledge_common::{
@@ -123,8 +130,9 @@ use crate::project_memory::{self, MemoryScope, knowledge_origin_of, refuse_isola
 /// WARM-Suche des v2-Backends).
 const RECALL_LIMIT: usize = 8;
 
-/// Obergrenze aller Treffer, die ein isoliertes Projekt bei `recall` aus dem
-/// gemeinsamen Gedächtnis und anderen Projekten zusammen zeigt.
+/// Obergrenze aller Treffer von außerhalb des Projekts, die `recall` zusammen
+/// zeigt: freigegebene Anteile und bei einem isolierten Projekt auch das
+/// gemeinsame Gedächtnis und andere Projekte.
 const FOREIGN_RECALL_LIMIT: usize = 8;
 
 /// Obergrenze der `description`-Länge (Unicode-Zeichen) bei `record`, bevor
@@ -598,7 +606,11 @@ fn render_fact_recall(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpEr
     if let Some(memory) = memory.filter(MemoryScope::is_isolated) {
         return render_isolated_recall(ctx, memory, &keywords);
     }
-    let notice = memory.and_then(released_notice).unwrap_or_default();
+    let released = match memory {
+        Some(memory) => released_recall(ctx, memory, &keywords, FOREIGN_RECALL_LIMIT),
+        None => ReleasedHits::default(),
+    };
+    let notice = released.notice.as_str();
     let mut hits: Vec<(FactScope, Fact)> = Vec::new();
 
     if let Some(root) = optional_project_root(ctx)?
@@ -615,15 +627,22 @@ fn render_fact_recall(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpEr
         hits.extend(found.into_iter().map(|fact| (FactScope::Global, fact)));
     }
 
-    if hits.is_empty() {
+    if let Some(memory) = memory.filter(|_| !released.facts.is_empty()) {
+        memory.check_current()?;
+    }
+    let count = hits.len() + released.facts.len();
+    if count == 0 {
         return Ok(OpOutput::from(join_notice(
             format!("Keine Treffer für: {}", tail.join(" ")),
             notice,
         )));
     }
-    let mut buf = format!("{} Treffer:\n", hits.len());
+    let mut buf = format!("{count} Treffer:\n");
     for (scope, fact) in &hits {
         push_hit(&mut buf, &scope.to_string(), fact);
+    }
+    for fact in &released.facts {
+        push_hit(&mut buf, RELEASED_SOURCE, fact);
     }
     buf.push_str(notice);
     Ok(OpOutput::from(buf))
@@ -647,13 +666,129 @@ fn join_notice(text: String, notice: &str) -> String {
     }
 }
 
-/// Hinweis, falls das Projekt freigegebene Quellen hat: `recall` liest sie
-/// nicht, weil diese Unterhaltung dafür erst als Leser verzeichnet sein müsste.
-fn released_notice(memory: MemoryScope<'_>) -> Option<&'static str> {
-    let context = &memory.home().memory;
-    let has_sources =
-        !context.reads().sources.is_empty() || !context.unavailable_sources().is_empty();
-    has_sources.then_some("Hinweis: freigegebene Projektquellen sind hier nicht enthalten.\n")
+/// Herkunft eines Treffers aus dem freigegebenen Anteil eines anderen Projekts.
+const RELEASED_SOURCE: &str = "freigegebenes Projekt";
+
+/// Was `recall` aus freigegebenen Anteilen anderer Projekte zeigt.
+#[derive(Default)]
+struct ReleasedHits {
+    facts: Vec<Fact>,
+    /// Hinweiszeilen, jede mit Zeilenende; nennen keine Quelle.
+    notice: String,
+}
+
+/// Durchsucht die freigegebenen Anteile, höchstens `room` Treffer.
+///
+/// # Beschreibung
+/// Vor dem ersten Treffer einer Quelle steht [`ReleasedDelivery::admit`], dann
+/// der Leser-Eintrag; scheitert eines davon, zählt sie als nicht verfügbar. Ohne
+/// den Dienst wird nichts gelesen und kein Leser verzeichnet.
+///
+/// Der Aufrufer prüft danach mit [`MemoryScope::check_current`], bevor er die
+/// Treffer zeigt.
+fn released_recall(
+    ctx: &OpContext,
+    memory: MemoryScope<'_>,
+    keywords: &[&str],
+    room: usize,
+) -> ReleasedHits {
+    let home = memory.home();
+    let sources = &home.memory.reads().sources;
+    let mut unavailable = home.memory.unavailable_sources().len();
+    let mut hits = ReleasedHits::default();
+    if sources.is_empty() && unavailable == 0 {
+        return hits;
+    }
+    let Some(delivery) = ctx.service::<Arc<dyn ReleasedDelivery>>() else {
+        hits.notice =
+            "Hinweis: freigegebene Projektquellen sind hier nicht enthalten.\n".to_owned();
+        return hits;
+    };
+    let parts = ProjectPartStore::new(harw_home::project_parts_dir(&home.profile_dir));
+    let own = home
+        .memory
+        .project()
+        .and_then(|project| ProjectId::parse(project.as_str()).ok());
+    let mut cut = false;
+    for source in sources {
+        let found = own.as_ref().and_then(|own| {
+            let part = PartId::parse(source.part.as_str()).ok()?;
+            let own_area = (!memory.is_isolated()).then_some(own);
+            let facts = search_released(&parts, &part, source, own_area, keywords)?;
+            Some((own, part, facts))
+        });
+        let Some((own, part, facts)) = found else {
+            unavailable += 1;
+            continue;
+        };
+        if facts.is_empty() {
+            continue;
+        }
+        let left = room.saturating_sub(hits.facts.len());
+        if left == 0 {
+            cut = true;
+            break;
+        }
+        let session = ctx.session_id().as_str();
+        if delivery.admit(session, source).is_err()
+            || parts.record_reader(&part, session, own).is_err()
+        {
+            unavailable += 1;
+            continue;
+        }
+        cut |= facts.len() > left;
+        hits.facts.extend(facts.into_iter().take(left));
+    }
+    if cut {
+        hits.notice.push_str(&cut_notice());
+    }
+    if unavailable > 0 {
+        hits.notice.push_str(&format!(
+            "Hinweis: nicht verfügbare freigegebene Projektquellen: {unavailable}.\n"
+        ));
+    }
+    hits
+}
+
+/// Fakten des Anteils und, mit `reading`, die des Leserbereichs, den dieses
+/// Projekt dort schon hat. `None`, wenn die Quelle nicht lesbar ist.
+fn search_released(
+    parts: &ProjectPartStore,
+    part: &PartId,
+    source: &harw_home::ReleasedSource,
+    reading: Option<&ProjectId>,
+    keywords: &[&str],
+) -> Option<Vec<Fact>> {
+    let record = parts.load(part).ok()??;
+    if record.state() != PartState::Active
+        || record.project().as_str() != source.project.as_str()
+        || source.root != parts.part_dir(part)
+    {
+        return None;
+    }
+    let search = |root: &Path| {
+        search_foreign(&root.join("memories"), FactScope::Project, keywords, |_| {
+            true
+        })
+        .ok()
+    };
+    let mut found = search(&source.root)?;
+    if let Some(reading) = reading
+        && record
+            .readers()
+            .iter()
+            .any(|reader| reader.project() == reading)
+    {
+        found.extend(search(&parts.reader_area(part, reading).ok()?)?);
+    }
+    Some(found)
+}
+
+fn cut_notice() -> String {
+    format!(
+        "Hinweis: gekürzt, höchstens {FOREIGN_RECALL_LIMIT} Treffer von außerhalb des \
+         Projekts.\n"
+    )
 }
 
 /// Durchsucht eine fremde Fakt-Wurzel, ohne dort etwas anzulegen. Eine
@@ -684,10 +819,11 @@ fn search_foreign(
 ///
 /// # Beschreibung
 /// Zuerst die eigenen Fakten. Danach, nur soweit die Leserechte es erlauben,
-/// belegte Fakten des gemeinsamen Gedächtnisses und die der vertrauten
-/// gewöhnlichen Projekte, zusammen höchstens [`FOREIGN_RECALL_LIMIT`]. Fremde
-/// Wurzeln werden nur gelesen. Zurückgehaltene Einträge kommen in keiner Zahl
-/// und keinem Hinweis vor.
+/// belegte Fakten des gemeinsamen Gedächtnisses, die der vertrauten
+/// gewöhnlichen Projekte und die freigegebener Anteile ([`released_recall`]),
+/// zusammen höchstens [`FOREIGN_RECALL_LIMIT`]. Fremde Fakten werden nur
+/// gelesen. Zurückgehaltene Einträge kommen in keiner Zahl und keinem Hinweis
+/// vor.
 ///
 /// # Errors
 /// - [`OpError::NotAvailable`]: der aufgelöste Kontext gilt nicht mehr.
@@ -745,6 +881,17 @@ fn render_isolated_recall(
     }
     let cut = foreign.len() > FOREIGN_RECALL_LIMIT;
     foreign.truncate(FOREIGN_RECALL_LIMIT);
+    let room = FOREIGN_RECALL_LIMIT - foreign.len();
+    let released = released_recall(ctx, memory, keywords, room);
+    if !released.facts.is_empty() {
+        memory.check_current()?;
+    }
+    foreign.extend(
+        released
+            .facts
+            .into_iter()
+            .map(|fact| (RELEASED_SOURCE.to_owned(), fact)),
+    );
 
     let count = own.len() + foreign.len();
     let mut buf = if count == 0 {
@@ -758,11 +905,8 @@ fn render_isolated_recall(
     for (source, fact) in &foreign {
         push_hit(&mut buf, source, fact);
     }
-    if cut {
-        buf.push_str(&format!(
-            "Hinweis: gekürzt, höchstens {FOREIGN_RECALL_LIMIT} Treffer von außerhalb des \
-             Projekts.\n"
-        ));
+    if cut && !released.notice.contains(&cut_notice()) {
+        buf.push_str(&cut_notice());
     }
     if !unreadable.is_empty() {
         buf.push_str(&format!(
@@ -770,9 +914,7 @@ fn render_isolated_recall(
             unreadable.join(", ")
         ));
     }
-    if let Some(notice) = released_notice(memory) {
-        buf.push_str(notice);
-    }
+    buf.push_str(&released.notice);
     Ok(OpOutput::from(buf))
 }
 
@@ -2233,6 +2375,128 @@ mod project_scope_tests {
                 .map_err(ctx("recall"))?
                 .text;
             assert_eq!(text.contains("Projekt meadow"), granted, "{text}");
+        }
+        Ok(())
+    }
+
+    /// Zählt bei jeder Zulassung, wie viele Leser die Quelle schon hatte.
+    struct CountingDelivery {
+        parts: ProjectPartStore,
+        allow: bool,
+        readers_seen: std::sync::Mutex<Vec<usize>>,
+    }
+
+    impl ReleasedDelivery for CountingDelivery {
+        fn admit(&self, _session: &str, source: &harw_home::ReleasedSource) -> Result<(), String> {
+            let part = PartId::parse(source.part.as_str()).map_err(|error| error.to_string())?;
+            let record = self.parts.load(&part).map_err(|error| error.to_string())?;
+            self.readers_seen
+                .lock()
+                .map_err(|error| error.to_string())?
+                .push(record.map_or(0, |record| record.readers().len()));
+            if self.allow {
+                Ok(())
+            } else {
+                Err("not recorded".to_owned())
+            }
+        }
+    }
+
+    #[test]
+    fn recall_reads_a_released_project_only_with_the_delivery_service() -> TestResult {
+        use harw_home::project_registry::{
+            PolicyChange, register_ordinary, select_source, update_policy,
+        };
+
+        // Kein Dienst, ein ablehnender und ein zulassender.
+        for allow in [None, Some(false), Some(true)] {
+            let source = IsolatedProject::new(Reads::default())?;
+            let principal =
+                harw_home::UiaPrincipal::profile_root("default").map_err(ctx("principal"))?;
+            let change = PolicyChange {
+                released: Some(true),
+                ..PolicyChange::default()
+            };
+            update_policy(
+                &source.home,
+                &source.record.id,
+                &principal,
+                source.record.revision,
+                change,
+            )
+            .map_err(ctx("release"))?;
+            let part = source.part()?;
+            source
+                .parts()
+                .create(&part, &source.project()?)
+                .map_err(ctx("create part"))?;
+            let memories = source.layout()?.root.join("memories");
+            write(&memories, FactScope::Project, "beet", None)?;
+
+            let folder = source
+                .folder
+                .parent()
+                .ok_or(TestError::Missing("work folder"))?
+                .join("shop");
+            fs::create_dir_all(&folder).map_err(ctx("create shop"))?;
+            let shop = register_ordinary(&source.home, &folder, "shop").map_err(ctx("register"))?;
+            select_source(
+                &source.home,
+                &shop.id,
+                &principal,
+                shop.revision,
+                &source.record.id,
+            )
+            .map_err(ctx("select source"))?;
+            let project = harw_home::ProjectRoot {
+                trust_key: folder.clone(),
+                root: folder,
+                kind: harw_home::ProjectKind::Directory,
+            };
+            let context =
+                harw_home::ResolvedHomeContext::new(&source.home, "default".to_owned(), project)
+                    .map_err(ctx("bind ordinary project"))?;
+
+            let mut services = ServiceMap::new();
+            services.insert(Arc::new(context));
+            let delivery = allow.map(|allow| {
+                Arc::new(CountingDelivery {
+                    parts: source.parts(),
+                    allow,
+                    readers_seen: std::sync::Mutex::new(Vec::new()),
+                })
+            });
+            if let Some(delivery) = &delivery {
+                let service: Arc<dyn ReleasedDelivery> = delivery.clone();
+                services.insert(service);
+            }
+            let op = crate::knowledge_test_support::op_context(services)?;
+            let text = run(&op, &["recall", "Gartenregel"])
+                .map_err(ctx("recall"))?
+                .text;
+
+            assert!(!text.contains(part.as_str()), "{text}");
+            assert_eq!(text.contains("beet"), allow == Some(true), "{text}");
+            let expected = match allow {
+                None => "sind hier nicht enthalten",
+                Some(false) => "nicht verfügbare freigegebene Projektquellen: 1.",
+                Some(true) => "[freigegebenes Projekt] beet",
+            };
+            assert!(text.contains(expected), "{text}");
+            if let Some(delivery) = &delivery {
+                let seen = delivery
+                    .readers_seen
+                    .lock()
+                    .map_err(ctx("readers seen"))?
+                    .clone();
+                assert_eq!(seen, [0], "admitted before the reader is recorded");
+            }
+            let readers = source
+                .parts()
+                .load(&part)
+                .map_err(ctx("load part"))?
+                .map_or(0, |record| record.readers().len());
+            assert_eq!(readers, usize::from(allow == Some(true)));
         }
         Ok(())
     }

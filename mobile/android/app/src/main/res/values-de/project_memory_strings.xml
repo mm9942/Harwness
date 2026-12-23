@@ -96,4 +96,15 @@
     <string name="project_memory_delete">Dieses Gedächtnis löschen</string>
     <string name="project_memory_delete_text">Das eigene Gedächtnis dieses Projekts wird gelöscht. Seine Chats bleiben. Das Projekt wechselt nicht zurück zum normalen Gedächtnis. Kopien in Sicherungen oder bei Modellanbietern werden nicht gelöscht.</string>
     <string name="project_memory_delete_name">Gib den genauen Projektnamen ein: %1$s</string>
+    <string name="project_memory_reads_unknown">Leserechte unbekannt</string>
+    <string name="project_memory_reads_own">Liest: nur dieses Projekt</string>
+    <string name="project_memory_reads_general">Liest: allgemeines Gedächtnis</string>
+    <string name="project_memory_reads_projects">Liest: andere Projekte</string>
+    <string name="project_memory_reads_both">Liest: allgemeines Gedächtnis und andere Projekte</string>
+    <string name="project_memory_restart">Um mit einem neuen, leeren Gedächtnis weiterzumachen, führe diesen Befehl im Projektordner auf dem Server aus: %1$s</string>
+    <string name="project_memory_restart_assistant">Um mit einem neuen, leeren Gedächtnis weiterzumachen, wähle in der Projektliste „%1$s“.</string>
+    <string name="project_memory_restart_phone">Dieses Projekt kann auf diesem Handy kein neues Gedächtnis bekommen. Lege ein neues Projekt an, um weiterzumachen.</string>
+    <string name="project_memory_delete_chats">Auch die Chats dieses Projekts löschen</string>
+    <string name="project_memory_delete_chats_final">Das ist endgültig. Gelöschte Chats lassen sich nicht wiederherstellen.</string>
+    <string name="project_memory_delete_text_chats">Das eigene Gedächtnis dieses Projekts und seine Chats werden gelöscht. Das ist endgültig. Das Projekt wechselt nicht zurück zum normalen Gedächtnis. Kopien in Sicherungen oder bei Modellanbietern werden nicht gelöscht.</string>
 </resources>

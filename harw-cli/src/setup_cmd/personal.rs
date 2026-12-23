@@ -33,7 +33,8 @@ mod hosted {
         },
     };
 
-    const UNAVAILABLE: &str = "Aktive UIA, aktuelle Owner-Mitgliedschaft, Sendefreigabe und Geräteschlüssel lokal prüfen.";
+    // The two commands are `MODEL_COMMAND` and `GRANT_COMMAND` of the graph.
+    const UNAVAILABLE: &str = "Aktive UIA, aktuelle Owner-Mitgliedschaft, Sendefreigabe und Geräteschlüssel lokal prüfen. Modell festlegen: harw uia configure-personal-model --device DEVICE --instance INSTANCE --provider-id PROVIDER --model-id MODEL. Sendefreigabe erteilen: harw uia grant-personal --device DEVICE --instance INSTANCE --read-conversation --send-messages. Beide zeigen zuerst eine Vorschau und werden mit --confirm TOKEN bestätigt.";
 
     // The operator sees only an opaque destination fingerprint. Planning
     // inspects local endpoint metadata, never token contents or a live socket.

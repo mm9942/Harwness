@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use clap::ValueEnum;
+use clap::{ValueEnum, builder::PossibleValue};
 use harw_types::ContentDigest;
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,14 @@ use super::{
     journal::Phase,
     plan_store::SetupPlan,
 };
+
+/// The two commands that give a device the assistant's conversation. Both show
+/// a preview first and take effect only when repeated with `--confirm TOKEN`.
+pub(super) const MODEL_COMMAND: &str = "harw uia configure-personal-model --device DEVICE --instance INSTANCE --provider-id PROVIDER --model-id MODEL";
+pub(super) const GRANT_COMMAND: &str = "harw uia grant-personal --device DEVICE --instance INSTANCE --read-conversation --send-messages";
+/// Connects this computer to a server without a plan of its own.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(super) const JOIN_COMMAND: &str = "harw device join";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +33,39 @@ pub enum Topology {
     PersonalAssistant,
     /// Persönliche UIA, die auch ein eigenes, bereits eingetragenes Gerät erreicht.
     PersonalAssistantWithDevices,
+}
+
+/// What `harw setup start` can begin. A client of an existing server needs no
+/// plan, so this never becomes part of a stored one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartTarget {
+    Plan(Topology),
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    ExistingServer,
+}
+
+impl ValueEnum for StartTarget {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[
+            Self::Plan(Topology::ThisComputer),
+            Self::Plan(Topology::ThisComputerWithGateway),
+            Self::Plan(Topology::PersonalAssistant),
+            Self::Plan(Topology::PersonalAssistantWithDevices),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            Self::ExistingServer,
+        ]
+    }
+
+    fn to_possible_value(&self) -> Option<PossibleValue> {
+        match self {
+            Self::Plan(topology) => topology.to_possible_value(),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            Self::ExistingServer => Some(
+                PossibleValue::new("existing-server")
+                    .help("Mit einem vorhandenen Server verbinden, ohne Plan für diesen Rechner"),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Serialize, Deserialize)]
@@ -203,7 +244,11 @@ impl Topology {
                 (
                     EnrollDevice,
                     &[Bootstrap],
-                    "harw admin serve",
+                    if cfg!(all(target_os = "linux", feature = "onion")) {
+                        "harw device requests"
+                    } else {
+                        "harw admin serve"
+                    },
                     "--device DEVICE",
                 ),
                 (
@@ -231,7 +276,7 @@ impl Topology {
                 CheckDevice,
                 &[SelectUia, CheckGateway],
                 true,
-                "harw uia provision-personal",
+                "harw uia grant-personal",
                 "--instance INSTANCE --device DEVICE",
             ));
             steps.push(step(
@@ -675,6 +720,51 @@ mod tests {
             revision: 1,
             cancelled: false,
         }
+    }
+
+    #[test]
+    fn a_start_offers_every_plan_and_an_existing_server() -> TestResult {
+        let names = StartTarget::value_variants()
+            .iter()
+            .map(|target| -> TestResult<String> {
+                Ok(target
+                    .to_possible_value()
+                    .ok_or("a hidden start")?
+                    .get_name()
+                    .to_owned())
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        let mut expected = Vec::new();
+        for topology in Topology::value_variants() {
+            let value = topology.to_possible_value().ok_or("a hidden plan")?;
+            assert_eq!(
+                StartTarget::from_str(value.get_name(), false)?,
+                StartTarget::Plan(*topology)
+            );
+            expected.push(value.get_name().to_owned());
+        }
+        assert_eq!(expected.len(), ALL.len());
+        if cfg!(all(target_os = "linux", feature = "onion")) {
+            expected.push("existing-server".to_owned());
+        }
+        assert_eq!(names, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn the_device_plan_names_the_steps_for_grant_and_model() -> TestResult {
+        let steps = Topology::PersonalAssistantWithDevices.steps();
+        let check = steps
+            .iter()
+            .find(|step| step.id == StepId::CheckDevice)
+            .ok_or("no device check")?;
+        assert_eq!(check.native_target, "harw uia grant-personal");
+        assert!(GRANT_COMMAND.starts_with(check.native_target));
+        for command in [MODEL_COMMAND, GRANT_COMMAND] {
+            assert!(command.contains(" --device DEVICE --instance INSTANCE "));
+            assert!(!command.contains("--confirm"));
+        }
+        Ok(())
     }
 
     // Home and profile are ready, everything else has the given state.

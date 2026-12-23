@@ -6,7 +6,8 @@
 //! a queued one, and an interrupted publication is reconciled in any case.
 //!
 //! Optional security messages have their own lane, [`security_tick`], which
-//! needs no opening, calls no model and never touches a mandatory alert.
+//! needs no opening and never touches a mandatory alert. It calls a model only
+//! for an assessment that the owner granted, after every message of the pass.
 
 use std::{
     cell::OnceCell,
@@ -44,7 +45,7 @@ use jiff::Timestamp;
 use zeroize::Zeroizing;
 
 use crate::{
-    personal_uia_defense::{AssignedReader, AssignedSource, Following},
+    personal_uia_defense::{AssignedReader, AssignedSource, Following, Working},
     personal_uia_grant::Target,
     personal_uia_policy::{
         self, Bound, Budget, Decision, Demand, EffectivePolicy, Expiry, Refusal, Usage, Want,
@@ -1088,10 +1089,10 @@ fn complete(kind: OutreachKind, text: String, source: Option<&str>) -> Composed 
     }
 }
 
-/// Report new security incidents to the owner's inbox under a notify duty.
-/// Called on a blocking thread for the currently mounted local instances. It
-/// reads only what the mandatory alerts already have, and none of them waits
-/// for it.
+/// Report new security incidents to the owner's inbox under a notify duty,
+/// then do what the other granted duties of the assignments ask for. Called on
+/// a blocking thread for the currently mounted local instances. It reads only
+/// what the mandatory alerts already have, and none of them waits for it.
 pub(crate) fn security_tick(
     home: &Path,
     host: &SessionHost,
@@ -1181,29 +1182,31 @@ struct Findings<'a> {
 impl Findings<'_> {
     /// This can wait for another process. The caller holds no guard.
     fn page(&self) -> Result<&Snapshot, HostError> {
-        let read = || {
-            crate::dod_session_view::snapshot(
-                self.home,
-                SnapshotRequest {
-                    include_inbox: true,
-                    ..SnapshotRequest::default()
-                },
-                DodReadOptions::default(),
-                Some(self.owner),
-            )
-            .ok()
-            .filter(|page| {
-                page.installed
-                    && page.inbox.is_some()
-                    && page.source == ExportSource::System
-                    && page.findings_state == SourceState::Readable
-            })
-        };
         self.page
-            .get_or_init(read)
+            .get_or_init(|| current_findings(self.home, self.owner))
             .as_ref()
             .ok_or_else(storage::invalid)
     }
+}
+
+/// What the source shows now. None if that is not certain.
+fn current_findings(home: &Path, owner: &DodOwnerHandle) -> Option<Snapshot> {
+    crate::dod_session_view::snapshot(
+        home,
+        SnapshotRequest {
+            include_inbox: true,
+            ..SnapshotRequest::default()
+        },
+        DodReadOptions::default(),
+        Some(owner),
+    )
+    .ok()
+    .filter(|page| {
+        page.installed
+            && page.inbox.is_some()
+            && page.source == ExportSource::System
+            && page.findings_state == SourceState::Readable
+    })
 }
 
 /// One assignment with the notify duty and the device that granted it.
@@ -1247,12 +1250,14 @@ impl SecurityPass<'_> {
         }
     }
 
-    /// Links and checks come last, so that no optional message of this pass
-    /// waits for them. A failure of one part does not stop the other.
+    /// Links, checks and own assessments come last, so that no optional message
+    /// of this pass waits for them. A failure of one part does not stop the
+    /// others.
     fn run(&self) -> Result<(), HostError> {
         let notified = self.notify();
         let followed = self.follow();
-        if deferred(&notified) && deferred(&followed) {
+        let worked = self.work();
+        if deferred(&notified) && deferred(&followed) && deferred(&worked) {
             Ok(())
         } else {
             Err(storage::invalid())
@@ -1284,17 +1289,7 @@ impl SecurityPass<'_> {
         if page.findings.is_empty() {
             return Ok(());
         }
-        let opened = {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(Target::open(
-                &self.source.home,
-                &member.device,
-                Some(instance.key.instance_id.as_str()),
-            ))
-        };
-        let Ok(target) = opened else {
+        let Some(target) = self.open(member)? else {
             return Ok(());
         };
         if !self.host.admits_owner_epoch(instance.coordinator.epoch) {
@@ -1313,6 +1308,58 @@ impl SecurityPass<'_> {
             },
         }
         .run()
+    }
+
+    fn work(&self) -> Result<(), HostError> {
+        let mut failed = false;
+        for (member, grant) in notices::authorized_writers(self.source, self.record)? {
+            if !deferred(&self.work_device(&member, grant.expires_at.as_second())) {
+                failed = true;
+            }
+        }
+        if failed {
+            Err(storage::invalid())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Holds no guard and enters no runtime, because an assessment builds its
+    /// own and waits for a model.
+    fn work_device(&self, member: &VerifiedUserMembership, until: i64) -> Result<(), HostError> {
+        let instance = &self.source.instance;
+        if !Working::wanted(self.remote, &self.reader(member, until), instance)? {
+            return Ok(());
+        }
+        let Some(target) = self.open(member)? else {
+            return Ok(());
+        };
+        if !self.host.admits_owner_epoch(instance.coordinator.epoch) {
+            return Err(HostError::Revoked);
+        }
+        let findings = self.findings;
+        Working {
+            target: Arc::new(target),
+            home: &self.source.home,
+            // The page of this tick can be too old after a check.
+            page: &|| current_findings(findings.home, findings.owner).ok_or_else(storage::invalid),
+        }
+        .run()
+    }
+
+    /// None if this device cannot act here now. The short runtime ends before
+    /// the caller goes on.
+    fn open(&self, member: &VerifiedUserMembership) -> Result<Option<Target>, HostError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(runtime
+            .block_on(Target::open(
+                &self.source.home,
+                &member.device,
+                Some(self.source.instance.key.instance_id.as_str()),
+            ))
+            .ok())
     }
 
     fn reader<'r>(&'r self, member: &'r VerifiedUserMembership, until: i64) -> AssignedReader<'r> {

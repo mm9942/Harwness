@@ -16,8 +16,8 @@ use std::{
 use harw_ops::dod_assignment::{CurrentDodReadGrant, DodFinding, DodReadDuty, valid_rule};
 use harw_protocol::{
     dod::{
-        ApplicationActivity as Activity, ApplicationEvent as Event, ApplicationWindow, FeedCursor,
-        FindingRow, Snapshot, incident::IncidentRecord,
+        self, ApplicationActivity as Activity, ApplicationEvent as Event, ApplicationWindow,
+        FeedCursor, FindingRow, Snapshot, incident::IncidentRecord,
     },
     uia::{AssistantBackgroundMode, AssistantInstanceRef},
 };
@@ -62,10 +62,10 @@ const MARGIN_SECS: i64 = 15;
 const DAY_SECS: i64 = 24 * 60 * 60;
 
 /// Findings read from the export for each of the two duties in one call.
-const VERIFICATIONS: usize = 4;
+pub(super) const VERIFICATIONS: usize = 4;
 /// Bounds how long a finished check waits for a short change of the file.
-const STORE_ATTEMPTS: u32 = 5;
-const STORE_PAUSE: Duration = Duration::from_millis(100);
+pub(super) const STORE_ATTEMPTS: u32 = 5;
+pub(super) const STORE_PAUSE: Duration = Duration::from_millis(100);
 
 /// What the assistant found out about the next step. It takes none itself.
 const RECORDING: &str = "owner_may_approve_one_recording";
@@ -223,22 +223,26 @@ impl CheckEntry {
             })
     }
 
+    fn shown(&self, at: i64) -> dod::AssignedCheckState {
+        use dod::AssignedCheckState as Shown;
+        match self.state {
+            CheckState::Reserved if at < self.until_unix => Shown::Running,
+            CheckState::Reserved | CheckState::Unknown => Shown::OutcomeUnknown,
+            CheckState::Complete => Shown::Complete,
+            CheckState::Partial => Shown::Partial,
+            CheckState::NotAllowed => Shown::NotAllowed,
+            CheckState::Budget => Shown::BudgetUsed,
+            CheckState::Busy => Shown::PermissionBusy,
+            CheckState::Withdrawn => Shown::Withdrawn,
+        }
+    }
+
     fn view(&self, at: i64) -> Value {
-        let state = match self.state {
-            CheckState::Reserved if at < self.until_unix => "running",
-            CheckState::Reserved | CheckState::Unknown => "outcome_unknown",
-            CheckState::Complete => "complete",
-            CheckState::Partial => "partial",
-            CheckState::NotAllowed => "not_allowed",
-            CheckState::Budget => "budget_used",
-            CheckState::Busy => "permission_busy",
-            CheckState::Withdrawn => "withdrawn",
-        };
         json!({
             "id":self.id, "incident":self.incident, "finding_revision":self.finding,
             "permission_revision":self.target.permission,
             "permission_sources":self.target.sources,
-            "started_unix":self.started_unix, "state":state,
+            "started_unix":self.started_unix, "state":self.shown(at),
             "observed_unix":self.observed_unix, "result":self.result,
             "result_not_kept":self.omitted, "automatic_retry":false,
         })
@@ -259,7 +263,8 @@ enum Certainty {
 }
 
 /// The aliases hold only for one start of the gateway. They are needed to
-/// follow a terminal later and are never shown.
+/// follow a terminal later. Only their short form is shown, which the list of
+/// activities uses as well.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LinkEntry {
@@ -310,8 +315,45 @@ impl LinkEntry {
         if self.certainty == Certainty::Uncertain {
             view["cause"] = json!("unconfirmed");
         }
+        if let Some((_, alias)) = self.alias() {
+            view["reference"] = json!(short(alias));
+        }
         view
     }
+
+    /// The chat, terminal or work itself. A device is no such place.
+    fn alias(&self) -> Option<(dod::AssignedLinkKind, ContentDigest)> {
+        use dod::AssignedLinkKind as Kind;
+        match self.activity {
+            Activity::Peer => None,
+            Activity::Session { session } => Some((Kind::Session, session)),
+            Activity::Terminal { terminal, .. } => Some((Kind::Terminal, terminal)),
+            Activity::Work { work, .. } => Some((Kind::Work, work)),
+        }
+    }
+
+    /// `live` is the running start of the gateway. The alias of an earlier one
+    /// cannot be resolved any more.
+    fn assigned(&self, live: NonZeroU64) -> Option<dod::AssignedLink> {
+        let (kind, alias) = self.alias()?;
+        Some(dod::AssignedLink {
+            kind,
+            reference: short(alias),
+            event: self.event,
+            observed_unix: self.observed_unix,
+            certain: self.certainty == Certainty::Exact,
+            incomplete: self.incomplete,
+            current: self.host_epoch == live.get(),
+        })
+    }
+}
+
+fn short(alias: ContentDigest) -> String {
+    alias
+        .to_string()
+        .chars()
+        .take(dod::WORK_REFERENCE_CHARS)
+        .collect()
 }
 
 /// Why a check would go beyond the permission.
@@ -553,9 +595,7 @@ impl Ledger {
 
     fn proposed(&self, record: &IncidentRecord, reason: Beyond) -> bool {
         self.proposals.iter().any(|row| {
-            row.incident == record.id
-                && row.finding == record.facts.finding
-                && row.reason == reason
+            row.incident == record.id && row.finding == record.facts.finding && row.reason == reason
         })
     }
 
@@ -715,7 +755,7 @@ impl Held {
 }
 
 /// The live grant, only while it includes this duty.
-fn duty_grant(a: &Assignment, duty: Duty, at: i64) -> Option<&Grant> {
+pub(super) fn duty_grant(a: &Assignment, duty: Duty, at: i64) -> Option<&Grant> {
     let grant = a.grant.as_ref()?;
     (a.terms.is_some() && a.live(at) && at < grant.expires_unix && grant.has(duty)).then_some(grant)
 }
@@ -730,7 +770,7 @@ fn effective<'l>(ledger: &'l Ledger, a: &Assignment, at: i64) -> Option<&'l Diag
 }
 
 /// Another process can change the assignment while its catalog is held here.
-fn unchanged(locked: &Locked<'_>) -> bool {
+pub(super) fn unchanged(locked: &Locked<'_>) -> bool {
     locked
         .principal
         .slot()
@@ -740,7 +780,7 @@ fn unchanged(locked: &Locked<'_>) -> bool {
 
 /// Cheap first look at a row of the page. It can only exclude one here, the
 /// verified record decides later and must name the same sensor.
-fn covers(a: &Assignment, row: &FindingRow) -> bool {
+pub(super) fn covers(a: &Assignment, row: &FindingRow) -> bool {
     valid_rule(&row.rule)
         && a.covers(&DodFinding {
             rule: &row.rule,
@@ -748,7 +788,7 @@ fn covers(a: &Assignment, row: &FindingRow) -> bool {
         })
 }
 
-fn row_digest(row: &FindingRow) -> Option<ContentDigest> {
+pub(super) fn row_digest(row: &FindingRow) -> Option<ContentDigest> {
     row.record_digest.as_ref()?.parse().ok()
 }
 
@@ -778,8 +818,8 @@ fn verified(
     let Ok(incident) = exact_incident(&occurrence) else {
         return Ok(None);
     };
-    let expires_at = OffsetDateTime::from_unix_timestamp(grant.expires_unix)
-        .map_err(|_| HostError::Revoked)?;
+    let expires_at =
+        OffsetDateTime::from_unix_timestamp(grant.expires_unix).map_err(|_| HostError::Revoked)?;
     let observation = a
         .policy_for(DodReadDuty::Monitor, &row.rule)?
         .read_incident(
@@ -813,14 +853,14 @@ fn verified(
 
 /// Turns a row of the page into its stored incident. It opens the export only
 /// when a row is asked for.
-struct Finder<'a> {
-    snapshot: &'a Snapshot,
-    frame: Option<Frame>,
-    left: usize,
+pub(super) struct Finder<'a> {
+    pub snapshot: &'a Snapshot,
+    pub frame: Option<Frame>,
+    pub left: usize,
 }
 
 impl Finder<'_> {
-    fn incident(
+    pub fn incident(
         &mut self,
         locked: &mut Locked<'_>,
         row: &FindingRow,
@@ -1104,7 +1144,10 @@ fn reserve(
     Ok(None)
 }
 
-fn stored<'r>(records: &'r [IncidentRecord], row: &FindingRow) -> Option<&'r IncidentRecord> {
+pub(super) fn stored<'r>(
+    records: &'r [IncidentRecord],
+    row: &FindingRow,
+) -> Option<&'r IncidentRecord> {
     let digest = row_digest(row)?;
     let position = FeedCursor {
         instance: row.instance.clone()?,
@@ -1341,12 +1384,12 @@ impl Following<'_> {
     /// duty does not stop the others.
     pub(crate) fn run(&self) -> Result<()> {
         // A paused assistant and one with an unreadable policy do nothing.
-        let active = self.target.with_current_work_directory_at_live_epoch(
-            |_, catalog, record, _| {
-                let policy = personal_uia_policy::current(catalog, record);
-                Ok(policy.runs(AssistantBackgroundMode::Observe))
-            },
-        )?;
+        let active =
+            self.target
+                .with_current_work_directory_at_live_epoch(|_, catalog, record, _| {
+                    let policy = personal_uia_policy::current(catalog, record);
+                    Ok(policy.runs(AssistantBackgroundMode::Observe))
+                })?;
         if !active {
             return Ok(());
         }
@@ -1667,5 +1710,117 @@ pub(super) fn attach(view: &mut Value, locked: &Locked<'_>, record: Option<&Inci
     }
 }
 
+/// The same as references for the reader of the assignment, without a result,
+/// a source or an id. A duty that is not granted, an unreadable file and an
+/// empty list stay apart.
+pub(super) fn assigned(
+    locked: &Locked<'_>,
+    record: &IncidentRecord,
+) -> (dod::AssignedLinks, dod::AssignedChecks) {
+    let at = now();
+    let a = locked.current.current(&locked.principal).ok();
+    let granted = |duty| a.is_some_and(|a| duty_grant(a, duty, at).is_some());
+    let (links, checks) = (granted(Duty::Correlate), granted(Duty::Diagnose));
+    let ledger = (links || checks)
+        .then(|| Ledger::read(locked).ok())
+        .flatten();
+    let own = |id: &ContentDigest| *id == record.id || record.absorbed.contains(id);
+    let links = match &ledger {
+        _ if !links => dod::AssignedLinks::NotGranted,
+        None => dod::AssignedLinks::Unreadable,
+        Some(ledger) => {
+            let mut rows: Vec<_> = ledger
+                .links
+                .iter()
+                .rev()
+                .filter(|row| own(&row.incident))
+                .filter_map(|row| row.assigned(locked.live))
+                .collect();
+            let omitted = left_out(rows.len(), dod::MAX_WORK_LINKS);
+            rows.truncate(dod::MAX_WORK_LINKS);
+            if rows.is_empty() {
+                dod::AssignedLinks::NoneObserved
+            } else {
+                dod::AssignedLinks::Linked { rows, omitted }
+            }
+        }
+    };
+    let checks = match &ledger {
+        _ if !checks => dod::AssignedChecks::NotGranted,
+        None => dod::AssignedChecks::Unreadable,
+        Some(ledger) => {
+            let mut rows: Vec<_> = ledger
+                .checks
+                .iter()
+                .filter(|row| own(&row.incident))
+                .map(|row| dod::AssignedCheck {
+                    state: row.shown(at),
+                    started_unix: row.started_unix,
+                    observed_unix: row.observed_unix,
+                    recording_proposed: ledger.proposals.iter().any(|proposal| {
+                        proposal.incident == row.incident
+                            && proposal.finding == row.finding
+                            && proposal.reason == Beyond::RecordingNeeded
+                    }),
+                })
+                .collect();
+            rows.sort_by_key(|row| Reverse(row.started_unix));
+            let omitted = left_out(rows.len(), dod::MAX_WORK_CHECKS);
+            rows.truncate(dod::MAX_WORK_CHECKS);
+            if rows.is_empty() {
+                dod::AssignedChecks::NoneStored
+            } else {
+                dod::AssignedChecks::Stored { rows, omitted }
+            }
+        }
+    };
+    (links, checks)
+}
+
+/// How many of `count` rows a limit leaves out.
+pub(super) fn left_out(count: usize, limit: usize) -> u32 {
+    u32::try_from(count.saturating_sub(limit)).unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_link_names_its_place_shortly_and_only_the_running_gateway_is_current() -> TestResult {
+        let alias = ContentDigest::of(b"terminal");
+        let entry = LinkEntry {
+            incident: ContentDigest::of(b"incident"),
+            record: ContentDigest::of(b"record"),
+            host_epoch: 3,
+            sequence: 1,
+            observed_unix: 50,
+            event: Event::TerminalOpened,
+            activity: Activity::Terminal {
+                terminal: alias,
+                generation: 1,
+            },
+            certainty: Certainty::Exact,
+            incomplete: false,
+            assignment: NonZeroU64::MIN,
+        };
+        let live = |epoch| NonZeroU64::new(epoch).ok_or("epoch");
+        let shown = entry.assigned(live(3)?).ok_or("link")?;
+        assert_eq!(shown.kind, dod::AssignedLinkKind::Terminal);
+        assert_eq!(shown.reference, alias.to_string()[..12]);
+        assert!(shown.certain && shown.current);
+        assert_eq!(entry.view()["reference"], json!(shown.reference));
+        assert!(!entry.assigned(live(4)?).ok_or("link")?.current);
+        let device = LinkEntry {
+            activity: Activity::Peer,
+            ..entry
+        };
+        assert!(device.assigned(live(3)?).is_none());
+        Ok(())
+    }
+}

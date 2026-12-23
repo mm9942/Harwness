@@ -61,6 +61,7 @@ fn detail(sequence: u64) -> AssignedIncidentDetail {
         coverage: Vec::new(),
         containment: None,
         reviews: Vec::new(),
+        work: None,
     }
 }
 

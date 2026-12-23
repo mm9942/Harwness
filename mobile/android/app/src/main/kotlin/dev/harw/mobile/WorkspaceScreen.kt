@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,16 +56,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.MobileHolderKind
 import uniffi.harw_mobile_ffi.MobileLastOrigin
 import uniffi.harw_mobile_ffi.MobileProject
+import uniffi.harw_mobile_ffi.MobileProjectMemoryBadge
 import uniffi.harw_mobile_ffi.MobileReadOnlyReason
 import uniffi.harw_mobile_ffi.MobileSession
 import uniffi.harw_mobile_ffi.MobileSessionRow
 import uniffi.harw_mobile_ffi.MobileShareInfo
 import uniffi.harw_mobile_ffi.MobileShareMode
 import uniffi.harw_mobile_ffi.MobileTier
+
+// The chat of the header is searched in at most this many pages of the session list.
+private const val ChatRowPages = 4
 
 @Composable
 internal fun WorkspaceScreen(
@@ -116,6 +122,7 @@ internal fun WorkspaceScreen(
                     IconButton(onClick = onOpenSettings) { Icon(Icons.Outlined.Settings, stringResource(R.string.directory_settings)) }
                 }
             }
+            if (sessionId != null) ChatProjectLine(state, connection, sessionId, projectView)
             Row(Modifier.fillMaxSize()) {
                 if ((split || sessionId == null) && projectView != null && projectActions != null) {
                     ProjectSessionList(
@@ -181,6 +188,94 @@ internal fun WorkspaceScreen(
             }
         }
     }
+}
+
+/** The project of the open chat. [label] is null when the list does not name it, [memory] without a statement. */
+internal data class ChatProject(val key: String, val label: String?, val memory: MobileProjectMemoryBadge?)
+
+/**
+ * A known [row] decides, also when it names no project; otherwise [windowProject] does. The host states a locked
+ * folder only on the project, so its badge is used where the row has none.
+ */
+internal fun chatProject(row: MobileSessionRow?, windowProject: String?, projects: List<MobileProject>): ChatProject? {
+    val key = (if (row != null) row.projectKey else windowProject)?.takeIf(String::isNotBlank) ?: NoProjectKey
+    if (key == NoProjectKey) return row?.memory?.let { ChatProject(key, null, it) }
+    val project = projects.firstOrNull { it.projectKey == key }
+    return ChatProject(key, project?.displayLabel(), row?.memory ?: project?.memory)
+}
+
+/** The row of [sessionId]: from the open project, else read once per connection and change of a memory state. */
+@Composable
+private fun rememberChatRow(
+    state: WorkspaceState,
+    connection: HarwConnection,
+    sessionId: String,
+    view: ProjectSessionsState?,
+): MobileSessionRow? {
+    val shown = view?.rows?.firstOrNull { it.sessionId == sessionId }
+    val scope = remember(state.local, state.profile, state.profileCatalog, state.deviceNodeId) { sessionHomeScope(state) }
+    val generation = state.generation
+    val badges = remember(state.projects) { state.projects.associate { it.projectKey to it.memory } }
+    // A new chat gets its row only after the host lists it.
+    val listed = state.sessions.any { it.sessionId == sessionId }
+    var row by remember(connection, scope, generation, sessionId) { mutableStateOf<MobileSessionRow?>(null) }
+    LaunchedEffect(connection, scope, generation, sessionId, badges, state.online, listed, shown == null) {
+        if (shown != null || scope == null || generation == null || !state.online) return@LaunchedEffect
+        row = try {
+            connection.findChatRow(scope, generation, sessionId)
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            null
+        }
+    }
+    return shown ?: row
+}
+
+/** Null when the chat was not found or the host names no projects on its rows. */
+private suspend fun HarwConnection.findChatRow(
+    scope: SessionHomeScope,
+    generation: Long,
+    sessionId: String,
+): MobileSessionRow? {
+    var cursor: String? = null
+    repeat(ChatRowPages) {
+        val page = sessionHomePage(scope, generation, cursor) ?: return null
+        if (page.legacy) return null
+        page.sessions.firstOrNull { it.sessionId == sessionId }?.let { return it }
+        val next = page.nextCursor
+        if (next == null || next == cursor) return null
+        cursor = next
+    }
+    return null
+}
+
+/** Project and memory state of the open chat, as far as the host states them. */
+@Composable
+private fun ChatProjectLine(
+    state: WorkspaceState,
+    connection: HarwConnection,
+    sessionId: String,
+    view: ProjectSessionsState?,
+) {
+    val row = rememberChatRow(state, connection, sessionId, view)
+    val project = chatProject(row, view?.projectKey, state.projects) ?: return
+    val context = LocalContext.current
+    val owner = state.projectPreferenceScope()
+    val names = remember(context, owner, state.projects) { owner?.let { readProjectNames(context, it) }.orEmpty() }
+    val name = names[project.key]?.takeUnless(String::isBlank) ?: project.label
+        ?: stringResource(R.string.unified_home_unnamed)
+    val parts = listOf(
+        stringResource(R.string.project_memory_value, stringResource(R.string.directory_project), name),
+    ) + projectMemoryHeaderParts(project.memory).map { stringResource(it) }
+    Text(
+        parts.joinToString(" · "),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable

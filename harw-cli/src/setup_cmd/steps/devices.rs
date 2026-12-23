@@ -1,18 +1,21 @@
 //! Approve one waiting device and issue its membership. Two separate
 //! decisions. Neither restarts the gateway or creates an assistant grant.
+//!
+//! Where the gateway keeps a list of device requests, the approval goes
+//! through that list, like `harw device requests`. A running gateway then takes
+//! the device over without a restart.
 
 use std::fs::File;
 
 use harw_config::ResolvedConfig;
 use harw_types::{ContentDigest, DeviceId};
-use serde_json::json;
+use serde_json::{Value, json};
 
+#[cfg(not(all(target_os = "linux", feature = "onion")))]
+use crate::admin::enroll::approve_for_setup;
 use crate::{
     admin::{
-        enroll::{
-            Pending, ServerIdentity, approve_for_setup, pending_for_setup, setup_binding,
-            setup_server,
-        },
+        enroll::{Pending, ServerIdentity, pending_for_setup, setup_binding, setup_server},
         membership::{MembershipRow, MembershipView, Registry},
     },
     setup_cmd::{
@@ -109,6 +112,46 @@ fn request(site: &Site, root: &File, args: &PlanArgs) -> Result<Request, String>
     })
 }
 
+/// Binds what the approval through the request list depends on, and names it in
+/// the preview. An open request of the same device changes nothing here.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn route(
+    site: &Site,
+    pending: &Pending,
+    before: ContentDigest,
+) -> Result<(ContentDigest, Value), String> {
+    use harw_protocol::device_access::Term;
+
+    let remote = crate::session_serve_remote::remote_state_dir(&site.home)?;
+    let term = requests::prepared(&site.home, &remote, &requests::enrollment(pending)?)?;
+    let mut preview = json!({
+        "gateway_restart_needed":false, "through":"device_requests",
+        "native_command":"harw device requests",
+    });
+    match term {
+        Term::Seconds(seconds) => preview["duration_seconds"] = json!(seconds),
+        Term::UntilRevoked => preview["until_revoked"] = json!(true),
+    }
+    Ok((
+        digest(&("harw.setup.enroll.requests/v1", before, term))?,
+        preview,
+    ))
+}
+
+#[cfg(not(all(target_os = "linux", feature = "onion")))]
+fn route(
+    _site: &Site,
+    _pending: &Pending,
+    before: ContentDigest,
+) -> Result<(ContentDigest, Value), String> {
+    Ok((
+        before,
+        json!({
+            "gateway_restart_needed":true, "native_command":"harw device set-tier",
+        }),
+    ))
+}
+
 pub(in crate::setup_cmd) struct EnrollDeviceStep;
 
 impl StepAdapter for EnrollDeviceStep {
@@ -127,17 +170,31 @@ impl StepAdapter for EnrollDeviceStep {
         let tenant = request.config.harness.admin.tenant.as_str();
         let pending = &request.pending;
         let remaining = i64::try_from(pending.remaining_secs()).map_err(|_| REQUEST)?;
+        let before = digest(&(
+            request.revision,
+            tenant,
+            request.binding,
+            &pending.id,
+            &pending.node_id,
+            key(pending),
+            "observer",
+            false,
+        ))?;
+        let (before, route) = route(site, pending, before)?;
+        let mut preview = json!({
+            "operation":"approve_waiting_device", "device":pending.node_id,
+            "node":pending.node_id, "label":pending.label,
+            "fingerprint":pending.fingerprint(),
+            "request_expires_at_unix":now().saturating_add(remaining),
+            "tier":"observer", "approve":false, "creates_membership":false,
+            "creates_assistant_grant":false, "restarts_gateway":false,
+            "local_authhub_public_key_lookup":true,
+        });
+        if let (Some(preview), Value::Object(route)) = (preview.as_object_mut(), route) {
+            preview.extend(route);
+        }
         Ok(Change {
-            before: digest(&(
-                request.revision,
-                tenant,
-                request.binding,
-                &pending.id,
-                &pending.node_id,
-                key(pending),
-                "observer",
-                false,
-            ))?,
+            before,
             after: Some(enrolled(
                 tenant,
                 &pending.node_id,
@@ -147,16 +204,7 @@ impl StepAdapter for EnrollDeviceStep {
                 false,
             )?),
             satisfied: false,
-            preview: json!({
-                "operation":"approve_waiting_device", "device":pending.node_id,
-                "node":pending.node_id, "label":pending.label,
-                "fingerprint":pending.fingerprint(),
-                "request_expires_at_unix":now().saturating_add(remaining),
-                "tier":"observer", "approve":false, "creates_membership":false,
-                "creates_assistant_grant":false, "gateway_restart_needed":true,
-                "restarts_gateway":false, "local_authhub_public_key_lookup":true,
-                "native_command":"harw device set-tier",
-            }),
+            preview,
         })
     }
 
@@ -271,14 +319,250 @@ async fn approve(
     }
     let remote = crate::session_serve_remote::remote_state_dir(&site.home)?;
     exact(site, args, &receipt.review, deadline)?;
-    approve_for_setup(
-        &site.home,
-        &remote,
-        &server,
-        &request.config.harness.admin.tenant,
-        &request.pending.id,
-        &request.pending.public_key,
-    )
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    {
+        let own_key = data_encoding::HEXLOWER_PERMISSIVE
+            .decode(server.public_key_hex.as_bytes())
+            .ok()
+            .and_then(|key| harw_node_transport::node_key_fingerprint(&key));
+        let enrollment = requests::enrollment(&request.pending)?;
+        super::off_runtime(|| {
+            requests::approve(&site.home, &remote, &enrollment, own_key, deadline, || {
+                exact(site, args, &receipt.review, deadline)
+            })
+        })
+    }
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    {
+        approve_for_setup(
+            &site.home,
+            &remote,
+            &server,
+            &request.config.harness.admin.tenant,
+            &request.pending.id,
+            &request.pending.public_key,
+        )
+    }
+}
+
+/// The one list of device requests, which the running gateway also serves.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod requests {
+    use std::{
+        fs::{File, OpenOptions},
+        io::ErrorKind,
+        os::unix::fs::OpenOptionsExt as _,
+        path::Path,
+        time::Duration,
+    };
+
+    use harw_node_listener::DeviceRegistry;
+    use harw_protocol::device_access::{
+        Approval, Choice, DecidedBy, Enrollment, Kind, MAX_ROWS, Reply, RequestId, Row, State, Term,
+    };
+    use harw_session_host::HostError;
+    use harw_types::{NodeId, PermissionTier};
+
+    use super::{CHANGED, Pending, REQUEST};
+    use crate::{
+        admin::enroll::approval_scan,
+        device_access::{LocalOwner, default_term, take_worker_lock, worker_running},
+        session_listener::PEERS_FILE,
+        session_serve_remote::device_join::apply_waiting_at_start,
+        setup_cmd::flow::now,
+    };
+
+    const LIST: &str =
+        "Die Liste der Geräteanfragen ist nicht nutzbar. Mit harw device requests prüfen.";
+    const DECIDED: &str = "Dieses Gerät ist schon bekannt oder seine Anfrage bereits entschieden. Mit harw device requests und harw device list prüfen.";
+    const OPEN: &str = "Die Freigabe ist noch nicht wirksam. Mit harw device requests prüfen.";
+    const PAUSE: Duration = Duration::from_millis(500);
+
+    pub(super) fn enrollment(pending: &Pending) -> Result<Enrollment, String> {
+        let enrollment = Enrollment {
+            label: pending.label.clone(),
+            node: NodeId::try_from_str(&pending.node_id).map_err(|_| REQUEST)?,
+            public_key_hex: data_encoding::HEXLOWER.encode(&pending.public_key),
+        };
+        enrollment.validate().map_err(|_| REQUEST)?;
+        Ok(enrollment)
+    }
+
+    /// The duration that an approval would give. Refuses a device that is
+    /// known or whose request was decided: such a decision must never look as
+    /// if nothing had happened.
+    pub(super) fn prepared(
+        home: &Path,
+        remote: &Path,
+        enrollment: &Enrollment,
+    ) -> Result<Term, String> {
+        let node = &enrollment.node;
+        let known = approval_scan(&DeviceRegistry::new(remote))
+            .map_err(|_| LIST)?
+            .known()
+            .any(|record| record.node_id == *node || record.device.as_str() == node.as_str());
+        if known || decided(home, node)? {
+            return Err(DECIDED.into());
+        }
+        default_term(remote, PermissionTier::Observer).map_err(|_| LIST.into())
+    }
+
+    fn owner(home: &Path) -> Result<LocalOwner, String> {
+        LocalOwner::open(home, DecidedBy::Local).map_err(|_| LIST.into())
+    }
+
+    fn decided(home: &Path, node: &NodeId) -> Result<bool, String> {
+        let owner = owner(home)?;
+        let limit = u8::try_from(MAX_ROWS).map_err(|_| LIST)?;
+        let mut after = None;
+        loop {
+            let Reply::Page(page) = owner.page(after, limit).map_err(|_| LIST)? else {
+                return Err(LIST.into());
+            };
+            if page.rows.iter().any(|row| {
+                row.kind == Kind::Join
+                    && row.subject.node == *node
+                    && matches!(
+                        row.state,
+                        State::Applying | State::Applied | State::Refused | State::Failed
+                    )
+            }) {
+                return Ok(true);
+            }
+            after = page.more;
+            if after.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Reviewing a request needs a pin file. An empty one gives nobody access.
+    /// An existing file is never touched, nor anything of a running gateway.
+    fn ensure_pins(remote: &Path) -> Result<(), String> {
+        let path = remote.join(PEERS_FILE);
+        match path.symlink_metadata() {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(LIST.into()),
+        }
+        let Some(_worker) = take_worker_lock(remote).map_err(|_| LIST)? else {
+            return Ok(());
+        };
+        // Both guards end here, before the request list takes its own.
+        let _policy = DeviceRegistry::new(remote)
+            .lock_policy_for_write()
+            .map_err(|_| LIST)?;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => file
+                .sync_all()
+                .and_then(|()| File::open(remote)?.sync_all())
+                .map_err(|_| LIST.into()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => Err(LIST.into()),
+        }
+    }
+
+    /// New devices need a running gateway, or its worker lock in its place.
+    /// The lock is held for this one call only.
+    fn call(
+        remote: &Path,
+        call: impl FnOnce() -> Result<Reply, HostError>,
+    ) -> Result<Reply, HostError> {
+        let _worker = take_worker_lock(remote)?;
+        call()
+    }
+
+    fn read(owner: &LocalOwner, id: &RequestId) -> Result<Row, String> {
+        match owner.get(id.clone()) {
+            Ok(Reply::Row { row, .. }) => Ok(row),
+            _ => Err(OPEN.into()),
+        }
+    }
+
+    /// Proposes, reviews and decides exactly once. After the decision only the
+    /// request is read, whatever the answer was. `check` compares the reviewed
+    /// step with the present state again.
+    pub(super) fn approve(
+        home: &Path,
+        remote: &Path,
+        enrollment: &Enrollment,
+        own_key: Option<[u8; 32]>,
+        deadline: i64,
+        check: impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let term = prepared(home, remote, enrollment)?;
+        check()?;
+        ensure_pins(remote)?;
+        let owner = owner(home)?;
+        let proposed = call(remote, || owner.propose(enrollment.clone())).map_err(|_| LIST)?;
+        let Reply::Row { row, .. } = proposed else {
+            return Err(LIST.into());
+        };
+        let key = data_encoding::HEXLOWER
+            .decode(enrollment.public_key_hex.as_bytes())
+            .map_err(|_| REQUEST)?;
+        if row.kind != Kind::Join
+            || row.state != State::Open
+            || row.subject.node != enrollment.node
+            || row.subject.key_code != crate::admin::enroll::fingerprint(&key)
+        {
+            return Err(CHANGED.into());
+        }
+        let choice = Choice::Approve(Approval {
+            term,
+            role: Some(PermissionTier::Observer),
+            approvals: false,
+            assistant: None,
+        });
+        let reviewed = call(remote, || {
+            owner.review(row.id.clone(), row.revision, choice.clone())
+        })
+        .map_err(|_| LIST)?;
+        let Reply::Reviewed {
+            row: shown,
+            review,
+            after,
+            ..
+        } = reviewed
+        else {
+            return Err(LIST.into());
+        };
+        if shown != row || after != choice {
+            return Err(CHANGED.into());
+        }
+        check()?;
+        let sent = call(remote, || {
+            owner.decide(row.id.clone(), row.revision, after, review)
+        });
+        let mut row = match sent {
+            Ok(Reply::Row { row, .. }) => row,
+            _ => read(&owner, &row.id)?,
+        };
+        if row.state == State::Applying && matches!(worker_running(remote), Ok(false)) {
+            // It takes the worker lock itself. Whatever it reports, the request
+            // says how far it came.
+            let _ = apply_waiting_at_start(home, remote, own_key);
+            row = read(&owner, &row.id)?;
+        }
+        while row.state == State::Applying
+            && now() < deadline
+            && matches!(worker_running(remote), Ok(true))
+        {
+            std::thread::sleep(PAUSE);
+            // An unreadable list says nothing about the request.
+            row = read(&owner, &row.id).unwrap_or(row);
+        }
+        if row.state == State::Applied {
+            Ok(())
+        } else {
+            Err(OPEN.into())
+        }
+    }
 }
 
 pub(in crate::setup_cmd) struct DeviceMembershipStep;
@@ -415,4 +699,162 @@ fn issue(site: &Site, args: &PlanArgs, receipt: &Receipt, deadline: i64) -> Resu
     registry
         .issue_for_setup(&site.home, &device, &view, user)
         .map(|_| ())
+}
+
+#[cfg(all(test, target_os = "linux", feature = "onion"))]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use harw_node_listener::DeviceRegistry;
+    use harw_node_transport::{ML_DSA_65_PUBLIC_KEY_LEN, node_key_fingerprint};
+    use harw_protocol::device_access::{DecidedBy, Enrollment, Kind, Reply, Row, State};
+    use harw_types::{NodeId, PermissionTier};
+
+    use super::{now, requests};
+    use crate::{
+        device_access::{LocalOwner, take_worker_lock},
+        session_listener::PEERS_FILE,
+        session_serve::private_dir,
+        session_serve_remote::remote_state_dir,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    const GATEWAY: [u8; ML_DSA_65_PUBLIC_KEY_LEN] = [9; ML_DSA_65_PUBLIC_KEY_LEN];
+    const PHONE: [u8; ML_DSA_65_PUBLIC_KEY_LEN] = [7; ML_DSA_65_PUBLIC_KEY_LEN];
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        home: PathBuf,
+        remote: PathBuf,
+        phone: Enrollment,
+    }
+
+    impl Fixture {
+        fn new() -> TestResult<Self> {
+            let temp = tempfile::tempdir()?;
+            let home = temp.path().canonicalize()?.join("home");
+            private_dir(&home)?;
+            private(
+                &home.join("config.toml"),
+                "[session_listener]\nnode_id = \"gateway\"\n[admin]\ntenant = \"tenant\"\n",
+            )?;
+            let remote = remote_state_dir(&home)?;
+            private_dir(&remote)?;
+            let hash = blake3::hash(&PHONE).to_hex();
+            let id = hash.as_str().get(..32).ok_or("node ID")?;
+            Ok(Self {
+                _temp: temp,
+                home,
+                remote,
+                phone: Enrollment {
+                    label: "Phone".to_owned(),
+                    node: NodeId::try_from_str(format!("phone-{id}"))?,
+                    public_key_hex: data_encoding::HEXLOWER.encode(&PHONE),
+                },
+            })
+        }
+
+        fn approve(&self, deadline: i64, check: Result<(), String>) -> Result<(), String> {
+            let key = node_key_fingerprint(&GATEWAY);
+            requests::approve(&self.home, &self.remote, &self.phone, key, deadline, || {
+                check.clone()
+            })
+        }
+
+        fn joins(&self) -> TestResult<Vec<Row>> {
+            let owner = LocalOwner::open(&self.home, DecidedBy::Local)?;
+            let Reply::Page(page) = owner.page(None, 20)? else {
+                return Err("page".into());
+            };
+            Ok(page
+                .rows
+                .into_iter()
+                .filter(|row| row.kind == Kind::Join)
+                .collect())
+        }
+    }
+
+    fn private(path: &Path, text: &str) -> TestResult {
+        let options = harw_fsutil::AtomicWriteOptions::private();
+        harw_fsutil::write_atomic(path, text.as_bytes(), options)?;
+        Ok(())
+    }
+
+    fn registered(remote: &Path) -> TestResult<usize> {
+        Ok(DeviceRegistry::new(remote).scan()?.records.len())
+    }
+
+    #[test]
+    fn an_open_request_changes_nothing_and_is_approved_once() -> TestResult {
+        let f = Fixture::new()?;
+        private(&f.remote.join(PEERS_FILE), "")?;
+        let term = requests::prepared(&f.home, &f.remote, &f.phone)?;
+        // The same device already asked, for example with its code.
+        {
+            let _gateway = take_worker_lock(&f.remote)?.ok_or("worker lock")?;
+            LocalOwner::open(&f.home, DecidedBy::Local)?.propose(f.phone.clone())?;
+        }
+        assert_eq!(f.joins()?.len(), 1);
+        assert_eq!(requests::prepared(&f.home, &f.remote, &f.phone)?, term);
+
+        // A changed step ends before any decision.
+        assert!(f.approve(now() + 60, Err("changed".to_owned())).is_err());
+        assert_eq!(f.joins()?.first().map(|row| row.state), Some(State::Open));
+        assert_eq!(registered(&f.remote)?, 0);
+
+        // No gateway runs, so the approval takes effect here.
+        f.approve(now() + 60, Ok(()))?;
+        assert_eq!(f.joins()?.len(), 1);
+        assert_eq!(
+            f.joins()?.first().map(|row| row.state),
+            Some(State::Applied)
+        );
+        let scan = DeviceRegistry::new(&f.remote).scan()?;
+        let [record] = scan.records.as_slice() else {
+            return Err("one device".into());
+        };
+        assert_eq!(record.node_id, f.phone.node);
+        assert_eq!(record.tier, PermissionTier::Observer);
+        assert!(!record.approve_optin && !record.revoked);
+        assert!(requests::prepared(&f.home, &f.remote, &f.phone).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_device_needs_no_earlier_request() -> TestResult {
+        let f = Fixture::new()?;
+        f.approve(now() + 60, Ok(()))?;
+        assert_eq!(registered(&f.remote)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_gateway_applies_it_and_a_decision_is_never_repeated() -> TestResult {
+        let f = Fixture::new()?;
+        // A review needs the pin file that every running gateway has.
+        private(&f.remote.join(PEERS_FILE), "")?;
+        // The held lock stands for a gateway that has not applied it yet.
+        let _gateway = take_worker_lock(&f.remote)?.ok_or("worker lock")?;
+        assert!(f.approve(now() + 1, Ok(())).is_err());
+        let rows = f.joins()?;
+        assert_eq!(rows.first().map(|row| row.state), Some(State::Applying));
+        assert_eq!(registered(&f.remote)?, 0);
+
+        // The decided request now makes the step differ from its review.
+        assert!(requests::prepared(&f.home, &f.remote, &f.phone).is_err());
+        assert!(f.approve(now() + 60, Ok(())).is_err());
+        assert_eq!(f.joins()?, rows);
+        Ok(())
+    }
+
+    #[test]
+    fn the_enrollment_no_longer_asks_for_a_restart() {
+        use crate::setup_cmd::flow::Evidence;
+
+        assert_eq!(
+            Evidence::DeviceEnrolled.next(),
+            "issue_membership_separately"
+        );
+    }
 }

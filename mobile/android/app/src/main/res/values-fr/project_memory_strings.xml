@@ -96,4 +96,15 @@
     <string name="project_memory_delete">Supprimer cette mémoire</string>
     <string name="project_memory_delete_text">La mémoire propre de ce projet est supprimée. Ses chats restent. Le projet ne revient pas à la mémoire normale. Les copies dans les sauvegardes ou chez les fournisseurs de modèles ne sont pas supprimées.</string>
     <string name="project_memory_delete_name">Saisissez le nom exact du projet : %1$s</string>
+    <string name="project_memory_reads_unknown">Droits de lecture inconnus</string>
+    <string name="project_memory_reads_own">Lit : seulement ce projet</string>
+    <string name="project_memory_reads_general">Lit : mémoire générale</string>
+    <string name="project_memory_reads_projects">Lit : autres projets</string>
+    <string name="project_memory_reads_both">Lit : mémoire générale et autres projets</string>
+    <string name="project_memory_restart">Pour continuer avec une mémoire neuve et vide, exécutez cette commande dans le dossier du projet sur le serveur : %1$s</string>
+    <string name="project_memory_restart_assistant">Pour continuer avec une mémoire neuve et vide, choisissez « %1$s » dans la liste des projets.</string>
+    <string name="project_memory_restart_phone">Ce projet ne peut pas recevoir une nouvelle mémoire sur ce téléphone. Créez un nouveau projet pour continuer.</string>
+    <string name="project_memory_delete_chats">Supprimer aussi les chats de ce projet</string>
+    <string name="project_memory_delete_chats_final">C’est définitif. Les chats supprimés ne peuvent pas être restaurés.</string>
+    <string name="project_memory_delete_text_chats">La mémoire propre de ce projet et ses chats sont supprimés. C’est définitif. Le projet ne revient pas à la mémoire normale. Les copies dans les sauvegardes ou chez les fournisseurs de modèles ne sont pas supprimées.</string>
 </resources>

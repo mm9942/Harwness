@@ -97,13 +97,14 @@ impl Work {
         let Some(target) = self.target().map(Arc::new) else {
             return Reply::refused(FAILED);
         };
-        let id = request_id(&self.message.id, &project, &objective);
+        let thread = self.message.thread.as_ref().map(|thread| thread.as_str());
+        let id = request_id(&self.message.id, thread, &project, &objective);
         let admitted = personal_uia_tasks::admit(
             &target,
             &MessageSource {
                 message: self.message.id.clone(),
                 digest: self.message.digest,
-                thread: None,
+                thread: thread.map(str::to_owned),
             },
             &TaskSpec {
                 objective,
@@ -210,9 +211,14 @@ fn place(projects: Vec<WorkStart>, name: &str) -> Option<PathBuf> {
 }
 
 /// The same work for the same message has one ID, so it exists only once,
-/// also after a restart.
-fn request_id(message: &ItemId, project: &str, objective: &str) -> String {
-    let start = json!(["harw.chat.work/v1", message, project, objective]).to_string();
+/// also after a restart. Message IDs repeat between conversations, so a named
+/// one is part of the ID.
+fn request_id(message: &ItemId, thread: Option<&str>, project: &str, objective: &str) -> String {
+    let start = match thread {
+        None => json!(["harw.chat.work/v1", message, project, objective]),
+        Some(thread) => json!(["harw.chat.work/v2", message, thread, project, objective]),
+    }
+    .to_string();
     format!("chat-{}", ContentDigest::of(start.as_bytes()))
 }
 
@@ -279,12 +285,20 @@ mod tests {
     #[test]
     fn a_request_is_stable_for_one_message_and_objective() {
         let (one, two) = (ItemId::new(), ItemId::new());
-        let first = request_id(&one, "site", "Build");
-        assert_eq!(first, request_id(&one, "site", "Build"));
+        let first = request_id(&one, None, "site", "Build");
+        assert_eq!(first, request_id(&one, None, "site", "Build"));
+        // An earlier version already stored this one.
+        let stored = json!(["harw.chat.work/v1", one, "site", "Build"]).to_string();
+        let stored = ContentDigest::of(stored.as_bytes());
+        assert_eq!(first, format!("chat-{stored}"));
+        let named = request_id(&one, Some("holiday"), "site", "Build");
+        assert_eq!(named, request_id(&one, Some("holiday"), "site", "Build"));
+        assert_ne!(named, request_id(&one, Some("work"), "site", "Build"));
         for other in [
-            request_id(&two, "site", "Build"),
-            request_id(&one, "app", "Build"),
-            request_id(&one, "site", "Test"),
+            request_id(&two, None, "site", "Build"),
+            request_id(&one, None, "app", "Build"),
+            request_id(&one, None, "site", "Test"),
+            named,
         ] {
             assert_ne!(first, other);
         }

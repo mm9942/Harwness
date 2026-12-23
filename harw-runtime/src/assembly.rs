@@ -1553,6 +1553,8 @@ pub struct RuntimeAssemblyBuilder {
     )>,
     deployment_profile: Option<crate::deployment::DeploymentProfile>,
     embedded_transport: Option<crate::deployment::TransportProfile>,
+    /// Siehe [`Self::released_sources`].
+    released_sources: bool,
     model: Option<ModelSource>,
     stores: Option<RuntimeStores>,
     /// Job-Speicher allein für den Kind-Ausführer
@@ -1713,6 +1715,21 @@ impl RuntimeAssemblyBuilder {
         dispatch: Option<crate::deployment::network::RemoteChildDispatch>,
     ) -> Self {
         self.remote_child_dispatch = dispatch;
+        self
+    }
+
+    /// Erlaubt einem gehosteten Projektchat, freigegebene Anteile anderer
+    /// Projekte zu lesen. TUI und One-Shot dürfen das ohne diese Angabe.
+    ///
+    /// # Beschreibung
+    /// Nur für Hosts, die den Turn mit [`RuntimeAssembly::model`] und
+    /// [`RuntimeAssembly::state_store`] ausführen: beide sorgen dafür, dass der
+    /// Chat nach dem Ende einer Freigabe ohne deren Inhalte weitergeht. Ohne die
+    /// Angabe sieht ein gehosteter Chat keine solchen Quellen, und einer, der
+    /// schon daraus gelesen hat, wird nicht geöffnet.
+    #[must_use]
+    pub fn released_sources(mut self, on: bool) -> Self {
+        self.released_sources = on;
         self
     }
 
@@ -2068,6 +2085,7 @@ impl RuntimeAssemblyBuilder {
             personal_driver,
             deployment_profile,
             embedded_transport,
+            released_sources,
             model,
             stores,
             agent_job_store,
@@ -2695,6 +2713,7 @@ impl RuntimeAssemblyBuilder {
         } else {
             root_session_binding(&sessions_root, &root_session_id)
         };
+        let known_session = !matches!(session_binding, harw_home::SessionBinding::New);
         let home_context = Arc::new(open_assembly_home(
             &harw_home::MemoryRequest {
                 home,
@@ -2716,6 +2735,41 @@ impl RuntimeAssemblyBuilder {
                 &root_session_id,
             )?;
         }
+        // Freigegebene Anteile anderer Projekte bekommt nur ein Einstieg, dessen
+        // Turns durch das Modell und den Verlaufsspeicher dieser Montage laufen;
+        // dort ist festgehalten, ab wann der Chat sie kennt. Jeder andere öffnet
+        // einen Chat nicht, der schon daraus gelesen hat.
+        let released_entry = !isolated_context
+            && spec.embedded.is_none()
+            && spec.child_backend.is_none()
+            && embedded_transport.is_none()
+            && personal_work.is_none()
+            && (matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
+                || (released_sources && spec.entry == EntryKind::SessionHost));
+        let released_reads = if released_entry {
+            crate::project_memory::ReleasedReads::open(
+                &home_context,
+                &sessions_root,
+                &root_session_id,
+            )?
+        } else {
+            let part = home_context.memory.part_layout().map(|layout| layout.root);
+            if !isolated_context
+                && known_session
+                && crate::project_memory::has_released_reads(
+                    &home_context.profile_dir,
+                    part.as_deref(),
+                    &root_session_id,
+                )?
+            {
+                return Err(RuntimeError::Config {
+                    detail: "this chat contains released knowledge of another project and \
+                             cannot be opened here"
+                        .to_owned(),
+                });
+            }
+            None
+        };
         let home_project = home_context.project_home.clone();
         let isolated_project =
             home_context.memory.state() == harw_home::ProjectMemoryState::Isolated;
@@ -2736,6 +2790,15 @@ impl RuntimeAssemblyBuilder {
         let agent_job_store = agent_job_store.and_then(own_ledger);
         let stores = RuntimeStores {
             job_store: stores.job_store.and_then(own_ledger),
+            // Vor Diensten, Spawner und Werkzeugen, damit alle denselben
+            // Speicher sehen; ohne Quellen bleibt es der des Aufrufers.
+            state_store: match &released_reads {
+                Some(reads) => Arc::new(crate::project_memory::ReleasedHistoryStore::new(
+                    stores.state_store,
+                    Arc::clone(reads),
+                )),
+                None => stores.state_store,
+            },
             ..stores
         };
 
@@ -2823,22 +2886,36 @@ impl RuntimeAssemblyBuilder {
         });
 
         // Genau ein `ToolMemory` je Montage, in die Provider geklont: seine
-        // Grenzen je Turn gelten für alle Werkzeuge zusammen. Freigegebene Teile
-        // anderer Projekte bleiben ausgeblendet, solange Erfassung, Diary und
-        // Übergabe daraus Gelesenes nicht getrennt ablegen können.
-        let tool_memory = (!isolated_context).then(|| {
+        // Grenzen je Turn gelten für alle Werkzeuge zusammen. Freigegebene
+        // Anteile anderer Projekte sieht nur die Wurzel, und nur mit
+        // `released_reads`, das jede erste Auslieferung vorher festhält.
+        let memory_for = |context: harw_home::ProjectMemoryContext| {
             harw_registry_defaults::memory_tools::ToolMemory::new(
-                home_context.memory.narrowed(&harw_home::ReadGrant {
-                    sources: Vec::new(),
-                    ..home_context.memory.reads().clone()
-                }),
+                context,
                 &home_context.home,
                 &home_context.profile_dir,
             )
             .with_shared_knowledge(Arc::new(harw_knowledge::KnowledgeStore::new(
                 &harw_home::knowledge_dir(&home_context.profile_dir),
             )))
+        };
+        let without_released = || {
+            home_context.memory.narrowed(&harw_home::ReadGrant {
+                sources: Vec::new(),
+                ..home_context.memory.reads().clone()
+            })
+        };
+        let tool_memory = (!isolated_context).then(|| match &released_reads {
+            Some(reads) => memory_for(home_context.memory.clone())
+                .with_released_delivery(Arc::clone(reads)
+                    as Arc<dyn harw_registry_defaults::memory_tools::ReleasedDelivery>),
+            None => memory_for(without_released()),
         });
+        // Kinder lesen nie selbst aus freigegebenen Anteilen.
+        let child_tool_memory = match &released_reads {
+            Some(_) => (!isolated_context).then(|| memory_for(without_released())),
+            None => tool_memory.clone(),
+        };
         // Die Kind-Decke ist die *tatsächliche* Aktivierung der Root-Session:
         // `new_root_session` wendet `agent_ir` an, bei aktiver UIA
         // `SessionActivation::default()` samt ihrer `transfer_to_*`-Verbote
@@ -3009,8 +3086,13 @@ impl RuntimeAssemblyBuilder {
                 let typed_identity = uia_persona
                     .as_ref()
                     .is_some_and(|persona| persona.replaces_identity_text());
-                let fragments = fragments.into_iter().filter(|(part, _)| {
-                    !typed_identity || *part != harw_config::PersonalizationPart::Identity
+                // USER.md ist allgemeines Wissen über den Nutzer; ohne das
+                // Recht darauf bekommt ein isoliertes Projekt es nicht.
+                let without_user = isolated_project && !home_context.memory.reads().general;
+                let fragments = fragments.into_iter().filter(|(part, _)| match part {
+                    harw_config::PersonalizationPart::Identity => !typed_identity,
+                    harw_config::PersonalizationPart::Personality => true,
+                    harw_config::PersonalizationPart::User => !without_user,
                 });
                 named_context.extend(fragments.map(|(part, body)| {
                     let source = match part {
@@ -3395,7 +3477,8 @@ impl RuntimeAssemblyBuilder {
                 harw_registry_defaults::agent_definition_tools::UiaSelfDocumentToolProvider::new(
                     agent_dir,
                     AgentRoleId::UserInterface,
-                ),
+                )
+                .with_project_memory(tool_memory.clone()),
             ));
         }
         if let Some(persona) = uia_persona {
@@ -3630,7 +3713,10 @@ impl RuntimeAssemblyBuilder {
             // Modellstelle (Pin über Provider-Id + Modell).
             if let Some(backend) = crate::auto_classifier::ModelClassifierBackend::from_config(
                 &config,
-                Arc::clone(&default_tree_model),
+                crate::project_memory::ReleasedModelGate::wrap(
+                    Arc::clone(&default_tree_model),
+                    released_reads.as_ref(),
+                ),
                 root_model_id.as_deref(),
             ) {
                 auto.install_backend(Arc::new(backend));
@@ -3760,7 +3846,8 @@ impl RuntimeAssemblyBuilder {
                 skill_roots: trust_report.layers.clone(),
                 // Plan Teil D: lesende Wissenswerkzeuge der Kinder.
                 knowledge: child_knowledge,
-                tool_memory: tool_memory.clone(),
+                tool_memory: child_tool_memory,
+                released_reads: released_reads.clone(),
                 // Derselbe Root-Space wie `RuntimeServices::with_home_context`
                 // in Schritt 11 (Matrix-Speicher des Game Masters).
                 home_context: Arc::clone(&home_context),
@@ -3936,7 +4023,8 @@ impl RuntimeAssemblyBuilder {
         if let Some(capture) = memory_capture.as_ref() {
             lifecycle_hooks.push(Arc::new(
                 crate::memory_wiring::MemoryConsolidationHook::new(Arc::clone(capture))
-                    .with_home_context(Arc::clone(&home_context)),
+                    .with_home_context(Arc::clone(&home_context))
+                    .with_released_reads(released_reads.clone()),
             ) as Arc<dyn SessionLifecycleHook>);
         }
 
@@ -3995,6 +4083,11 @@ impl RuntimeAssemblyBuilder {
         }
         .with_home_context(Arc::clone(&home_context))
         .with_agent_events(Arc::new(agent_events.clone()));
+        let services = match &released_reads {
+            Some(reads) => services.with_released_delivery(Arc::clone(reads)
+                as Arc<dyn harw_registry_defaults::memory_tools::ReleasedDelivery>),
+            None => services,
+        };
         // Live-Modellwechsel: `/model switch` & Co. bauen darüber einen
         // Provider-Client neu bzw. übernehmen die Rollenwahl.
         // Plan R9, Teil F: `/jobs` und die Jobs-Gruppe der TUI (Slash-Fläche).
@@ -4756,7 +4849,8 @@ impl RuntimeAssemblyBuilder {
             scoped_tool_model,
             operations,
             services,
-            model,
+            model: crate::project_memory::ReleasedModelGate::wrap(model, released_reads.as_ref()),
+            released_reads,
             stores,
             agent_job_ledger,
             spawner,
@@ -7971,6 +8065,11 @@ fn open_assembly_home(
 /// Transkript oder Lease entsteht; alles andere reicht sie an `inner` weiter.
 ///
 /// # Beschreibung
+/// Kann die Wurzel aus freigegebenen Anteilen anderer Projekte lesen
+/// ([`Self::with_released_reads`]), gilt ihr Kind als Leser derselben Quellen:
+/// es wird dort vor dem Start verzeichnet, bekommt nur Modellantworten, solange
+/// sie freigegeben sind, und schreibt keine Zusammenfassungen.
+///
 /// [`ChildRegistryFactory::announce_child_session`] kann keinen Fehler melden.
 /// Ein gescheitertes Binden bleibt deshalb in `refusal` stehen, und der direkt
 /// folgende Bau der Registry verweigert das Kind. Der Kern ruft beides
@@ -7982,6 +8081,7 @@ struct PartBoundChildFactory {
     sessions_root: PathBuf,
     /// Grund, aus dem das zuletzt angekündigte Kind nicht gebunden ist.
     refusal: Mutex<Option<String>>,
+    released_reads: Option<Arc<crate::project_memory::ReleasedReads>>,
 }
 
 impl PartBoundChildFactory {
@@ -7995,7 +8095,20 @@ impl PartBoundChildFactory {
             home_context,
             sessions_root,
             refusal: Mutex::new(None),
+            released_reads: None,
         }
+    }
+
+    fn with_released_reads(
+        mut self,
+        reads: Option<Arc<crate::project_memory::ReleasedReads>>,
+    ) -> Self {
+        self.released_reads = reads;
+        self
+    }
+
+    fn gated(&self, model: Arc<dyn ModelProvider>) -> Arc<dyn ModelProvider> {
+        crate::project_memory::ReleasedModelGate::wrap(model, self.released_reads.as_ref())
     }
 
     /// Fehler, wenn das zuletzt angekündigte Kind nicht gebunden ist.
@@ -8016,7 +8129,16 @@ impl ChildRegistryFactory for PartBoundChildFactory {
         role: &str,
         child: &SessionId,
     ) -> harw_core::ChildSessionObservers {
-        self.inner.child_session_observers(role, child)
+        let mut observers = self.inner.child_session_observers(role, child);
+        if let Some(reads) = &self.released_reads {
+            observers.compaction = observers
+                .compaction
+                .map(|inner| unless_reader_compaction(inner, reads));
+            observers.tool_outcome = observers
+                .tool_outcome
+                .map(|inner| unless_reader_outcomes(inner, reads));
+        }
+        observers
     }
 
     fn child_session_released(&self, role: &str, child: &SessionId) {
@@ -8027,7 +8149,8 @@ impl ChildRegistryFactory for PartBoundChildFactory {
         let refused =
             crate::project_memory::bind_new_session(&self.home_context, &self.sessions_root, child)
                 .err()
-                .map(|error| error.to_string());
+                .map(|error| error.to_string())
+                .or_else(|| self.released_reads.as_ref()?.announce_child(child).err());
         // Eine vergiftete Sperre verweigert in `take_refusal`.
         if let Ok(mut refusal) = self.refusal.lock() {
             *refusal = refused;
@@ -8093,7 +8216,7 @@ impl ChildRegistryFactory for PartBoundChildFactory {
         &self,
         role: &str,
     ) -> Result<Arc<dyn ModelProvider>, harw_extension_api::AgentSpawnError> {
-        self.inner.model_for(role)
+        self.inner.model_for(role).map(|model| self.gated(model))
     }
 
     fn model_for_task(
@@ -8101,7 +8224,9 @@ impl ChildRegistryFactory for PartBoundChildFactory {
         role: &str,
         complexity: Option<harw_core::TaskComplexity>,
     ) -> Result<Arc<dyn ModelProvider>, harw_extension_api::AgentSpawnError> {
-        self.inner.model_for_task(role, complexity)
+        self.inner
+            .model_for_task(role, complexity)
+            .map(|model| self.gated(model))
     }
 
     fn pinned_model_for_task(
@@ -8162,7 +8287,9 @@ impl ChildRegistryFactory for PartBoundChildFactory {
         &self,
         request: harw_core::child_controller::ChildModelRequest<'_>,
     ) -> Result<Arc<dyn ModelProvider>, harw_extension_api::AgentSpawnError> {
-        self.inner.model_for_request(request)
+        self.inner
+            .model_for_request(request)
+            .map(|model| self.gated(model))
     }
 
     fn pinned_model_for_request(
@@ -8206,6 +8333,28 @@ impl ChildRegistryFactory for PartBoundChildFactory {
     fn executable_agent_ir(&self, role: &str) -> Option<&ExecutableAgentIr> {
         self.inner.executable_agent_ir(role)
     }
+}
+
+/// `inner`, solange der Chat nichts Freigegebenes gelesen hat.
+fn unless_reader_compaction(
+    inner: Arc<dyn harw_core::compaction::CompactionObserver>,
+    reads: &Arc<crate::project_memory::ReleasedReads>,
+) -> Arc<dyn harw_core::compaction::CompactionObserver> {
+    Arc::new(crate::project_memory::UnlessReader::new(
+        inner,
+        Arc::clone(reads),
+    ))
+}
+
+/// `inner`, solange der Chat nichts Freigegebenes gelesen hat.
+fn unless_reader_outcomes(
+    inner: Arc<dyn harw_core::capture::ToolOutcomeObserver>,
+    reads: &Arc<crate::project_memory::ReleasedReads>,
+) -> Arc<dyn harw_core::capture::ToolOutcomeObserver> {
+    Arc::new(crate::project_memory::UnlessReader::new(
+        inner,
+        Arc::clone(reads),
+    ))
 }
 
 /// Die Eingaben, aus denen [`build_spawner`] den Spawner baut.
@@ -8325,10 +8474,14 @@ struct SpawnerInputs<'a> {
     /// [`RuntimeChildRegistryFactory::with_knowledge`] an `factory` **und**
     /// `uia_worker_factory`. `None` → kein Kind bekommt sie.
     knowledge: Option<crate::children::ChildKnowledgeSource>,
-    /// Das Projektgedächtnis der Wurzelwerkzeuge; reicht über
+    /// Das Projektgedächtnis der Kinderwerkzeuge; reicht über
     /// [`RuntimeChildRegistryFactory::with_project_memory`] an `factory`
     /// **und** `uia_worker_factory`.
+    /// Immer ohne freigegebene Anteile anderer Projekte.
     tool_memory: Option<harw_registry_defaults::memory_tools::ToolMemory>,
+    /// Was die Wurzel aus solchen Anteilen gelesen hat; reicht über
+    /// [`PartBoundChildFactory::with_released_reads`] an beide Fabriken.
+    released_reads: Option<Arc<crate::project_memory::ReleasedReads>>,
     /// Der gebundene Root-Space der Sitzung — dieselbe Instanz, die die
     /// Montage an [`crate::RuntimeServices::with_home_context`] übergibt.
     /// Reicht über [`RuntimeChildRegistryFactory::with_home_context`] an
@@ -8404,6 +8557,7 @@ fn build_spawner(
         skill_roots,
         knowledge,
         tool_memory,
+        released_reads,
         home_context,
         sessions_root,
         root_definition,
@@ -8556,21 +8710,26 @@ fn build_spawner(
         // Runde 5, Teil C: Diary der Kind-Agenten.
         .with_child_diary(child_diary),
     );
-    // Nur die Kinder eines isolierten Projekts werden gebunden; sonst bleiben
-    // die Fabriken unverändert.
-    let (factory, uia_worker_factory) =
-        if home_context.memory.state() == harw_home::ProjectMemoryState::Isolated {
-            let bound = |inner| -> Arc<dyn ChildRegistryFactory> {
-                Arc::new(PartBoundChildFactory::new(
+    // Nur die Kinder eines isolierten Projekts und die eines möglichen Lesers
+    // freigegebener Anteile werden gebunden; sonst bleiben die Fabriken
+    // unverändert.
+    let (factory, uia_worker_factory) = if released_reads.is_some()
+        || home_context.memory.state() == harw_home::ProjectMemoryState::Isolated
+    {
+        let bound = |inner| -> Arc<dyn ChildRegistryFactory> {
+            Arc::new(
+                PartBoundChildFactory::new(
                     inner,
                     Arc::clone(&home_context),
                     sessions_root.to_path_buf(),
-                ))
-            };
-            (bound(factory), bound(uia_worker_factory))
-        } else {
-            (factory, uia_worker_factory)
+                )
+                .with_released_reads(released_reads.clone()),
+            )
         };
+        (bound(factory), bound(uia_worker_factory))
+    } else {
+        (factory, uia_worker_factory)
+    };
 
     let model_id = config.harness.default_model.as_deref().unwrap_or_default();
     let manager = Arc::new(std::sync::Mutex::new(
@@ -8844,6 +9003,9 @@ pub struct RuntimeAssembly {
     /// ([`install_operation_model_tools`]).
     services: Arc<RuntimeServices>,
     model: Arc<dyn ModelProvider>,
+    /// Was die Wurzelsitzung aus freigegebenen Anteilen anderer Projekte
+    /// gelesen hat; `None`, wenn es nichts zu beobachten gibt.
+    released_reads: Option<Arc<crate::project_memory::ReleasedReads>>,
     stores: RuntimeStores,
     /// Siehe [`Self::agent_job_ledger`].
     agent_job_ledger: Option<Arc<JobStore>>,
@@ -8981,6 +9143,7 @@ impl RuntimeAssembly {
             personal_driver: None,
             deployment_profile: None,
             embedded_transport: None,
+            released_sources: false,
             model: None,
             stores: None,
             agent_job_store: None,
@@ -9015,6 +9178,17 @@ impl RuntimeAssembly {
     #[must_use]
     pub const fn home_context(&self) -> &Arc<harw_home::ResolvedHomeContext> {
         &self.home_context
+    }
+
+    /// Name des Projekts, in dessen Leserbereich die Wurzelsitzung lernt.
+    ///
+    /// # Rückgabe
+    /// `None`, solange sie nichts Freigegebenes gelesen hat, und auch dann, wenn
+    /// sie nirgends lernt: in einem isolierten Projekt, mit mehreren Quellen oder
+    /// nach dem Ende der Freigabe.
+    #[must_use]
+    pub fn learned_in(&self) -> Option<String> {
+        self.released_reads.as_ref()?.learned_in()
     }
 
     /// Das Profil, aus dem **alle** Rechte dieses Laufs folgen.
@@ -9863,9 +10037,13 @@ impl RuntimeAssembly {
                     let handoff: Arc<dyn harw_core::compaction::CompactionObserver> = Arc::new(
                         crate::handoff::HandoffWriter::for_context(Arc::clone(&self.home_context)),
                     );
-                    Some(match &self.diary_recorder {
+                    let writers = match &self.diary_recorder {
                         Some(recorder) => recorder.compaction_observer(Some(handoff)),
                         None => handoff,
+                    };
+                    Some(match &self.released_reads {
+                        Some(reads) => unless_reader_compaction(writers, reads),
+                        None => writers,
                     })
                 })
                 .with_tool_outcome_observer({
@@ -9879,13 +10057,27 @@ impl RuntimeAssembly {
                             crate::memory_wiring::MemoryCaptureObserver::new(capture)
                                 .with_home_context(Arc::clone(&self.home_context))
                                 .with_feedback(feedback)
-                                .with_digest(digest),
+                                .with_digest(digest)
+                                .with_released_reads(self.released_reads.clone()),
                         )
                             as Arc<dyn harw_core::capture::ToolOutcomeObserver>
                     });
-                    match &self.diary_recorder {
-                        Some(recorder) => Some(recorder.tool_outcome_observer(memory)),
-                        None => memory,
+                    match (&self.diary_recorder, &self.released_reads) {
+                        // Die Erfassung leitet selbst um, das Diary schweigt.
+                        (Some(recorder), Some(reads)) => {
+                            let diary =
+                                unless_reader_outcomes(recorder.tool_outcome_observer(None), reads);
+                            Some(match memory {
+                                Some(first) => Arc::new(crate::project_memory::BothOutcomes {
+                                    first,
+                                    second: diary,
+                                })
+                                    as Arc<dyn harw_core::capture::ToolOutcomeObserver>,
+                                None => diary,
+                            })
+                        }
+                        (Some(recorder), None) => Some(recorder.tool_outcome_observer(memory)),
+                        (None, _) => memory,
                     }
                 })
                 .with_context_ledger(self.context_ledger.clone())
@@ -15390,6 +15582,118 @@ mod tests {
         Ok(())
     }
 
+    /// USER.md ist allgemeines Wissen: ein isoliertes Projekt sieht es nur mit
+    /// dem Recht darauf, Identität und Ton der UIA immer.
+    #[test]
+    fn an_isolated_project_reads_user_md_only_with_general_memory() -> TestResult {
+        for (isolated, general, with_user) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+        ] {
+            let world = World::new()?;
+            write_fixture_uia(&world.home)?;
+            let agent_dir = world.profile_dir().join("agents/fixture-uia");
+            for (name, text) in [
+                ("identity.md", "IDENTITY-MARKER"),
+                ("Personality.md", "TONE-MARKER"),
+                ("USER.md", "USER-MARKER"),
+            ] {
+                std::fs::write(agent_dir.join(name), text)?;
+            }
+            let folder = world.folder("garden")?;
+            if isolated {
+                let record = world.isolate(&folder, Reads::default())?;
+                if general {
+                    let uia = harw_home::UiaPrincipal::local_definition(
+                        "default",
+                        "harwness.agent.fixture-uia@1",
+                    )
+                    .map_err(ctx("principal"))?;
+                    harw_home::project_registry::update_policy(
+                        &world.home,
+                        &record.id,
+                        &uia,
+                        record.revision,
+                        harw_home::project_registry::PolicyChange {
+                            read_general: Some(true),
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(ctx("allow general memory"))?;
+                }
+            }
+            let (events, _receiver) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+            let assembly = builder_at(EntryKind::Tui, &world.home, &folder)
+                .session_events(events)
+                .build()?;
+            assert_eq!(
+                assembly.home_context.memory.state() == harw_home::ProjectMemoryState::Isolated,
+                isolated
+            );
+            let context = registry_model_context(&assembly)?.join("\n");
+            assert!(context.contains("IDENTITY-MARKER"), "{context}");
+            assert!(context.contains("TONE-MARKER"), "{context}");
+            assert_eq!(context.contains("USER-MARKER"), with_user, "{context}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_local_chat_reads_released_sources() -> TestResult {
+        let world = World::new()?;
+        write_fixture_uia(&world.home)?;
+        let uia =
+            harw_home::UiaPrincipal::local_definition("default", "harwness.agent.fixture-uia@1")
+                .map_err(ctx("principal"))?;
+        let source = world.released("garden", &uia)?;
+        let shop = world.reader("shop", &uia, &[&source])?;
+        let plain = world.folder("plain")?;
+        let session = SessionId::from_str("chat");
+        let open = |entry: EntryKind,
+                    folder: &Path|
+         -> TestResult<(RuntimeAssembly, Arc<dyn StateStore>)> {
+            let store: Arc<dyn StateStore> = Arc::new(harw_core::InMemoryStateStore::new());
+            let (events, _receiver) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+            let assembly = builder_at(entry, &world.home, folder)
+                .stores(RuntimeStores {
+                    state_store: Arc::clone(&store),
+                    job_store: None,
+                    approval_store: None,
+                })
+                .session_events(events)
+                .root_session_id(session.clone())
+                .build()?;
+            Ok((assembly, store))
+        };
+
+        for (entry, folder) in [(EntryKind::Tui, &plain), (EntryKind::LocalEcho, &shop)] {
+            let (assembly, store) = open(entry, folder)?;
+            assert!(assembly.released_reads.is_none());
+            assert!(Arc::ptr_eq(assembly.state_store(), &store));
+        }
+        let (assembly, store) = open(EntryKind::Tui, &shop)?;
+        assert!(!Arc::ptr_eq(assembly.state_store(), &store));
+        assert!(assembly.learned_in().is_none());
+        let reads = assembly
+            .released_reads
+            .as_ref()
+            .ok_or(TestError::Missing("released reads"))?;
+        world.start_chat(&session)?;
+        World::admit_all(reads)?;
+        assert_eq!(assembly.learned_in().as_deref(), Some("Garden"));
+
+        let Err(error) = open(EntryKind::LocalEcho, &shop) else {
+            return Err(TestError::Missing("refusal of a reader"));
+        };
+        assert!(
+            error.to_string().contains("cannot be opened here"),
+            "{error}"
+        );
+        assert!(open(EntryKind::Tui, &shop)?.0.released_reads.is_some());
+        Ok(())
+    }
+
     #[test]
     fn an_isolated_project_refuses_foreign_plan_services() -> TestResult {
         let world = World::new()?;
@@ -15670,6 +15974,53 @@ mod tests {
         fn executable_agent_ir(&self, _role: &str) -> Option<&ExecutableAgentIr> {
             Some(&self.ir)
         }
+    }
+
+    #[test]
+    fn a_child_of_a_reader_is_recorded_or_refused() -> TestResult {
+        let world = World::new()?;
+        let principal = World::principal()?;
+        let source = world.released("garden", &principal)?;
+        let folder = world.reader("shop", &principal, &[&source])?;
+        let chat = SessionId::from_str("chat");
+        world.start_chat(&chat)?;
+        let reads = world.reads(&folder, &chat)?;
+        World::admit_all(&reads)?;
+
+        let role = role_names::EXPLORER;
+        let (_, definitions) = builtin()?;
+        let factory = PartBoundChildFactory::new(
+            Arc::new(AnnouncedFactory {
+                ir: definitions
+                    .get(role)
+                    .ok_or(TestError::Missing("explorer"))?
+                    .clone(),
+                announced: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            world.open(&folder)?,
+            world.sessions(),
+        )
+        .with_released_reads(Some(reads));
+        let input = harw_extension_api::SpawnInput {
+            parent_session_id: chat,
+            handoff_call_id: harw_types::ToolCallId::new(),
+            instructions: None,
+            context: serde_json::json!({"task": "look around"}),
+            ceiling: None,
+        };
+        let child = SessionId::new();
+        factory.announce_child_session(role, &child);
+        assert!(factory.build_registry(role, &input, None).is_ok());
+        assert!(crate::project_memory::has_released_reads(
+            &world.profile_dir(),
+            None,
+            &child
+        )?);
+
+        std::fs::remove_dir_all(harw_home::project_parts_dir(&world.profile_dir()))?;
+        factory.announce_child_session(role, &SessionId::new());
+        assert!(factory.build_registry(role, &input, None).is_err());
+        Ok(())
     }
 
     #[test]

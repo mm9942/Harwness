@@ -1000,7 +1000,11 @@ impl ProfileIndex for FsProfileIndex {
     fn session_badge(&self, id: &SessionId) -> Result<Option<ProjectMemoryBadge>, HostError> {
         Ok(match session_part(&self.sessions_root, id) {
             Ok(Some(part)) => self.own_project(&part).map(|project| project.badge),
-            _ => None,
+            Ok(None) => self
+                .memory
+                .as_ref()
+                .and_then(|scope| scope.reader_badge(id)),
+            Err(_) => None,
         })
     }
 
@@ -1016,11 +1020,17 @@ impl ProfileIndex for FsProfileIndex {
         bound.then_some(()).ok_or_else(denied)
     }
 
+    /// Ein Chat mit freigegebenem Wissen eines anderen Projekts wird nicht abgezweigt: seine
+    /// Kopie wäre dort nicht als Leserin verzeichnet.
     fn bind_fork(&self, source: &SessionId, new: &SessionId) -> Result<(), HostError> {
-        let part = match session_part(&self.sessions_root, source) {
-            Ok(None) => return Ok(()),
-            Ok(Some(part)) => part,
-            Err(_) => return Err(denied()),
+        let part = session_part(&self.sessions_root, source).map_err(|_| denied())?;
+        if let Some(scope) = &self.memory
+            && scope.has_released_reads(part.as_ref(), source)
+        {
+            return Err(denied());
+        }
+        let Some(part) = part else {
+            return Ok(());
         };
         let folder = self.part_workdir(source, &part).ok_or_else(denied)?;
         let bound = self
@@ -1259,6 +1269,31 @@ impl ProjectScope {
             settings: self.settings(record, state),
             learned_in: None,
         }
+    }
+
+    /// Kennung eines gewöhnlichen Chats, dessen neues Wissen einem anderen Projekt gehört.
+    fn reader_badge(&self, id: &SessionId) -> Option<ProjectMemoryBadge> {
+        let found = harw_runtime::project_memory::released_reader(&self.home, &self.part_base, id)?;
+        let key = found.source.project_key();
+        Some(ProjectMemoryBadge {
+            state: ProjectMemoryState::Ordinary,
+            project_id: wire_project(&found.reading.id),
+            part_id: None,
+            settings: None,
+            learned_in: Some(ProjectMemoryName {
+                label: wire_label(&found.source.name, &key),
+                project_key: key,
+            }),
+        })
+    }
+
+    /// Ob ein Chat freigegebenes Wissen eines anderen Projekts enthält; `part` ist sein
+    /// eigener Teil. Was sich nicht prüfen lässt, zählt als ja.
+    fn has_released_reads(&self, part: Option<&SessionPart>, id: &SessionId) -> bool {
+        let root =
+            part.map(|part| harw_home::project_parts_dir(&self.part_base).join(part.as_str()));
+        harw_runtime::project_memory::has_released_reads(&self.part_base, root.as_deref(), id)
+            .unwrap_or(true)
     }
 
     /// Schalter nur dort, wo der Host sie bestätigen kann.
@@ -4932,6 +4967,62 @@ mod tests {
 
         shared.index.bind_fork(&source, &copy)?;
         assert!(session_part(&shared.sessions, &copy)? == session_part(&shared.sessions, &source)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reader_of_a_released_project_is_named_and_not_forked() -> TestResult {
+        let shared = Shared::new()?;
+        let notes = shared.world.folder("projects/notes")?;
+        let chat = shared.session(&notes, "sess-reader")?;
+        let mut record = register_ordinary(&shared.world.home, &notes, "Notes")?;
+        let principal = UiaPrincipal::profile_root("default")?;
+        let parts = ProjectPartStore::new(harw_home::project_parts_dir(
+            &shared.world.home.join("profiles/default"),
+        ));
+        let reading = harw_memory::ProjectId::parse(record.id.as_str())?;
+        let index = &shared.index;
+        assert!(index.session_badge(&chat)?.is_none());
+        index.bind_fork(&chat, &SessionId::from_str("sess-copy"))?;
+
+        for (name, named) in [("Garden", true), ("Cellar", false)] {
+            let view = shared.isolated(name)?;
+            applied(shared.update(&view, release(true), None, true)?)?;
+            let RegistryState::Present(registry) = ProjectRegistry::load(&shared.world.home)?
+            else {
+                return Err("registry missing".into());
+            };
+            let source = registry
+                .records()
+                .iter()
+                .find(|source| source.project_key() == view.project_key)
+                .ok_or("source missing")?;
+            record = select_source(
+                &shared.world.home,
+                &record.id,
+                &principal,
+                record.revision,
+                &source.id,
+            )?;
+            let part = harw_memory::PartId::parse(source.part_id(&principal).as_str())?;
+            parts.create(&part, &harw_memory::ProjectId::parse(source.id.as_str())?)?;
+            parts.record_reader(&part, chat.as_str(), &reading)?;
+
+            // Zwei Quellen haben keinen gemeinsamen Ort für Gelerntes.
+            let badge = index.session_badge(&chat)?;
+            assert_eq!(badge.is_some(), named);
+            if let Some(badge) = badge {
+                assert_eq!(badge.state, ProjectMemoryState::Ordinary);
+                assert!(badge.part_id.is_none() && badge.settings.is_none());
+                let learned = badge.learned_in.ok_or("learned_in missing")?;
+                assert_eq!(learned.label, name);
+                assert_eq!(learned.project_key, view.project_key);
+            }
+            assert!(matches!(
+                index.bind_fork(&chat, &SessionId::from_str("sess-copy")),
+                Err(HostError::Denied(_))
+            ));
+        }
         Ok(())
     }
 

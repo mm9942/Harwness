@@ -15,8 +15,7 @@ use harw_protocol::dod::{
 };
 use harw_runtime::dod_watch::{
     IncidentError, IncidentFacts, IncidentOwner, OwnedIncident, append_candidate, hand_over,
-    record_containment,
-    read_incident, read_incidents, record_incident,
+    read_incident, read_incidents, record_containment, record_incident,
 };
 use harw_session_host::HostError;
 use harw_types::{
@@ -176,7 +175,10 @@ fn inventory_complete(expected: Option<&[String]>, sensors: &[SensorRow]) -> boo
             && names.iter().all(|name| {
                 sensors.iter().any(|sensor| {
                     sensor.id == *name
-                        && matches!(sensor.state, SensorState::Bound | SensorState::NotPresent)
+                        && (matches!(sensor.state, SensorState::Bound | SensorState::NotPresent)
+                            || (sensor.state == SensorState::Unknown
+                                && sensor.detail.as_ref().and_then(|detail| detail.configured)
+                                    == Some(false)))
                 })
             })
     })

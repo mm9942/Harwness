@@ -19,7 +19,10 @@ use crate::cli::SetupAction;
 
 use super::{
     bootstrap,
-    graph::{self, Observation, Observations, PlanState, Progress, Recorded, StepState},
+    graph::{
+        self, GRANT_COMMAND, MODEL_COMMAND, Observation, Observations, PlanState, Progress,
+        Recorded, StartTarget, StepState,
+    },
     journal::{Journal, Phase, Receipt},
     local::{CHANGED, Identity, STORAGE, Site, digest, private},
     personal,
@@ -325,6 +328,10 @@ impl Evidence {
             Self::SetupNoteSaved => "review_in_scoped_notebook",
             Self::Uncertain => "verify_original_receipt_before_new_admission",
             Self::OnionIdentityReady => "publication_not_tested_start_gateway",
+            // The running gateway takes over a request that was approved.
+            Self::DeviceEnrolled if cfg!(all(target_os = "linux", feature = "onion")) => {
+                "issue_membership_separately"
+            }
             Self::DeviceEnrolled => "restart_gateway_then_issue_membership_separately",
             Self::MembershipIssued => "no_assistant_grant_created",
             Self::AssistantProvisioned => "grant_device_access_separately",
@@ -1363,10 +1370,20 @@ pub(super) async fn run(home: &Path, action: SetupAction) -> Result<Value, Strin
                 "observed_at_unix":now(),"live_provider_checked":false,"live_gateway_checked":false}),
             )
         }
-        SetupAction::Start { topology } => {
+        SetupAction::Start {
+            topology: Some(StartTarget::Plan(topology)),
+        } => {
             plan_store::start(&site, topology)?;
             report(&site)
         }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        SetupAction::Start {
+            topology: Some(StartTarget::ExistingServer),
+        } => Ok(json!({
+            "version":1, "state":"existing_server", "command":graph::JOIN_COMMAND,
+            "plan_created":false, "writes":false,
+        })),
+        SetupAction::Start { topology: None } => Ok(start_choices()),
         SetupAction::Progress { .. } => report(&site),
         SetupAction::Next => next(&site),
         SetupAction::Skip { step } => {
@@ -1545,6 +1562,24 @@ fn admit(site: &Site, plan: &SetupPlan, args: &PlanArgs, holds_lock: bool) -> Re
     Ok(())
 }
 
+/// Every way to begin, each with its own command. Nothing is started.
+fn start_choices() -> Value {
+    let choices: Vec<Value> = StartTarget::value_variants()
+        .iter()
+        .filter_map(|target| {
+            let value = target.to_possible_value()?;
+            let name = value.get_name();
+            let command = match target {
+                StartTarget::Plan(_) => format!("harw setup start --topology {name}"),
+                #[cfg(all(target_os = "linux", feature = "onion"))]
+                StartTarget::ExistingServer => graph::JOIN_COMMAND.to_owned(),
+            };
+            Some(json!({"topology":name, "command":command}))
+        })
+        .collect();
+    json!({"version":1, "state":"choose_start", "writes":false, "choices":choices})
+}
+
 /// One suggestion for the operator. The confirmation of an unsettled step
 /// is repeated here only, because a lost terminal would otherwise strand it.
 fn next(site: &Site) -> Result<Value, String> {
@@ -1593,10 +1628,32 @@ fn next(site: &Site) -> Result<Value, String> {
         (PlanState::Complete, None) => ("setup_complete", None),
         (PlanState::Active, None) => ("none", None),
     };
-    Ok(json!({
+    let mut result = json!({
         "version":1, "state":progress.state, "step":step, "action":action,
         "command":command, "confirm":confirm,
-    }))
+    });
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    {
+        if action == "start_plan" {
+            result["existing_server_command"] = json!(graph::JOIN_COMMAND);
+        }
+    }
+    // The device check only reads. The model and the send grant that it needs
+    // come from these two commands.
+    let check = graph::StepId::CheckDevice;
+    let missing = match step {
+        Some(step) => step.id == check,
+        None => {
+            progress.state == PlanState::Active
+                && progress.step(check).is_some_and(|step| {
+                    !matches!(step.state, StepState::Verified | StepState::Skipped)
+                })
+        }
+    };
+    if missing {
+        result["commands"] = json!([MODEL_COMMAND, GRANT_COMMAND]);
+    }
+    Ok(result)
 }
 
 // Identifiers appear as placeholders. The plan does not know them.
@@ -1831,7 +1888,7 @@ fn project(site: &Site, args: &PlanArgs, receipt: &Receipt, replay: bool) -> Res
         (Phase::Verified, true) => "verified",
         (Phase::Blocked, true) => "blocked",
     };
-    Ok(json!({
+    let mut result = json!({
         "version":1, "state":state, "goal":receipt.review.goal, "receipt_id":receipt.review.id()?,
         "target":site.scope, "observed_at_unix":receipt.observed, "evidence":receipt.evidence,
         "verified_at_endpoint":matches!(args.goal, Goal::CheckProvider | Goal::CheckGateway | Goal::CheckDevice)
@@ -1840,7 +1897,11 @@ fn project(site: &Site, args: &PlanArgs, receipt: &Receipt, replay: bool) -> Res
         "replayed":replay, "already_satisfied":receipt.review.satisfied,
         "endpoint_repeated":false, "historical_probe":replay && live_effect,
         "next":if state=="drift" {"review_current_state_and_replan"} else {receipt.evidence.next()},
-    }))
+    });
+    if state != "drift" && receipt.evidence == Evidence::AssistantProvisioned {
+        result["commands"] = json!([MODEL_COMMAND, GRANT_COMMAND]);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

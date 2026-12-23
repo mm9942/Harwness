@@ -163,6 +163,19 @@ fn chat_grant<'s>(
     (at < grant.expires_unix && a.live(at) && grant.has(Duty::ChatEvidence)).then_some((a, grant))
 }
 
+/// The pinned assignment of one visit, only to read what is stored beside it.
+fn reading<'d>(
+    directory: &'d File,
+    state: &State,
+    principal: &Principal,
+    live: NonZeroU64,
+) -> Result<Locked<'d>> {
+    let (name, rule) = (principal.slot()?, principal.rule.clone());
+    let mut locked = Locked::at(directory, principal.clone(), state.clone(), name, rule);
+    locked.live = live;
+    Ok(locked)
+}
+
 /// The live grant, only while it includes optional messages.
 fn notify_grant(a: &Assignment, at: i64) -> Option<&Grant> {
     let grant = a.grant.as_ref()?;
@@ -399,18 +412,16 @@ impl AssignedSource {
         }
     }
 
-    /// Reads the stored recommendation and never writes, proposes or hands
-    /// over anything.
+    /// Reads what is stored and never writes, proposes or hands over anything.
     fn detail(
         &self,
-        directory: &File,
-        state: &State,
-        principal: &Principal,
+        locked: &Locked<'_>,
         rule: &str,
         evidence: &Evidence,
         details: &AssignedDetails,
     ) -> Result<dod::AssignedIncidentDetail> {
-        let assignment = state.current(principal)?;
+        let state = &locked.current;
+        let assignment = state.current(&locked.principal)?;
         let context = DetailContext {
             assignment,
             grant: assignment.grant.as_ref().ok_or(HostError::Revoked)?,
@@ -421,15 +432,13 @@ impl AssignedSource {
             at: now(),
         };
         let as_of = self.frame.snapshot.as_of_unix;
-        context.detail(as_of, evidence.contradicting(&self.frame)?, || {
-            let read = || {
-                let name = principal.slot().ok()?;
-                let rule = assignment.principal.rule.clone();
-                let locked = Locked::at(directory, principal.clone(), state.clone(), name, rule);
-                assessment::recorded(&locked).ok()
-            };
-            details.records.get_or_init(read).as_deref()
-        })
+        let read = || assessment::recorded(locked).ok();
+        let records = || details.records.get_or_init(read).as_deref();
+        let mut detail = context.detail(as_of, evidence.contradicting(&self.frame)?, records)?;
+        // An invalid part would cost every detail of the reply.
+        let work = context.work(locked, records());
+        detail.work = work.valid().then(|| Box::new(work));
+        Ok(detail)
     }
 
     pub(crate) fn project(
@@ -495,9 +504,8 @@ impl AssignedSource {
             let source = source_digest(&principal, reader.epoch, &self.installation)?;
             if grant.orient
                 && let Some(details) = details.as_deref_mut()
-                && let Ok(detail) = self.detail(
-                    directory, &pin.state, &principal, &row.rule, &evidence, details,
-                )
+                && let Ok(detail) = reading(directory, &pin.state, &principal, reader.epoch)
+                    .and_then(|locked| self.detail(&locked, &row.rule, &evidence, details))
             {
                 details.rows.push(detail);
             }
@@ -1334,6 +1342,18 @@ fn candidate_view(record: &IncidentRecord, entry: &CandidateEntry, own: &str, at
     })
 }
 
+/// The references of one kind in an incident, newest first.
+fn named(record: Option<&IncidentRecord>, source: EvidenceSource) -> Vec<EvidenceRef> {
+    let mut rows: Vec<_> = record
+        .into_iter()
+        .flat_map(|record| &record.evidence)
+        .filter(|row| row.source == source)
+        .cloned()
+        .collect();
+    rows.sort_by_key(|row| Reverse(row.observed_unix));
+    rows
+}
+
 /// Everything besides the incident store that one detail depends on.
 struct DetailContext<'a> {
     assignment: &'a Assignment,
@@ -1405,7 +1425,192 @@ impl DetailContext<'_> {
             coverage: evidence.uncertainty(),
             containment,
             reviews,
+            work: None,
         })
+    }
+
+    /// What this assistant has stored about the incident of this finding, each
+    /// part under its own duty. None as `records` is an unreadable store.
+    fn work(&self, locked: &Locked<'_>, records: Option<&[IncidentRecord]>) -> dod::AssignedWork {
+        let evidence = self.evidence;
+        let record = records.map(|records| {
+            records.iter().find(|record| {
+                record
+                    .occurrence(&evidence.position, evidence.record)
+                    .is_some()
+            })
+        });
+        let (links, checks) = match record {
+            Some(Some(record)) => delegation::assigned(locked, record),
+            _ => self.unlinked(record.is_some()),
+        };
+        dod::AssignedWork {
+            assessment: self.assessment(record),
+            links,
+            checks,
+            evidence: self.preserved(record),
+            analysis: self.analysis(record),
+            recovery: self.recovery(locked, record),
+        }
+    }
+
+    /// Without an incident there is no entry, without its store nobody knows.
+    fn unlinked(&self, readable: bool) -> (dod::AssignedLinks, dod::AssignedChecks) {
+        let links = if !self.grant.has(Duty::Correlate) {
+            dod::AssignedLinks::NotGranted
+        } else if readable {
+            dod::AssignedLinks::NoneObserved
+        } else {
+            dod::AssignedLinks::Unreadable
+        };
+        let checks = if !self.grant.has(Duty::Diagnose) {
+            dod::AssignedChecks::NotGranted
+        } else if readable {
+            dod::AssignedChecks::NoneStored
+        } else {
+            dod::AssignedChecks::Unreadable
+        };
+        (links, checks)
+    }
+
+    /// The newest answer to this assistant on a rule of its assignment.
+    fn assessment(&self, record: Option<Option<&IncidentRecord>>) -> dod::AssignedAssessmentState {
+        use dod::AssignedAssessmentState::{NoneStored, NotGranted, Stored, Unreadable};
+        if !self.grant.orient {
+            return NotGranted;
+        }
+        let Some(record) = record else {
+            return Unreadable;
+        };
+        let own = self.assignment.principal.assistant.key.instance_id.as_str();
+        let newest = record.and_then(|record| {
+            record
+                .assessments
+                .iter()
+                .filter(|row| row.assistant == own)
+                .map(|row| (row, record.occurrence(&row.position, row.record_digest)))
+                .filter(|(_, found)| {
+                    found.is_none_or(|found| self.assignment.covers_rule(&found.rule))
+                })
+                .max_by_key(|(row, _)| row.created_unix)
+                .map(|(row, found)| (row, found.is_some(), record.facts))
+        });
+        match newest {
+            None => NoneStored,
+            // Its finding is no longer stored, so its rule is not known.
+            Some((_, false, _)) => Unreadable,
+            Some((row, true, facts)) => {
+                let mut result = row.result.clone();
+                if !self.answers {
+                    // Even the existence of an answer is withheld.
+                    let shown = |source: &EvidenceSource| *source != EvidenceSource::OperatorAnswer;
+                    for hypothesis in &mut result.hypotheses {
+                        hypothesis.supporting.retain(shown);
+                        hypothesis.contradicting.retain(shown);
+                    }
+                    result.counterevidence.retain(shown);
+                }
+                Stored(Box::new(dod::AssignedAssessment {
+                    result,
+                    model: row.processor.model.clone(),
+                    created_unix: row.created_unix,
+                    stale: row.bound != facts,
+                }))
+            }
+        }
+    }
+
+    /// The incident names its snapshots, so the sealed store stays closed.
+    fn preserved(&self, record: Option<Option<&IncidentRecord>>) -> dod::AssignedPreserved {
+        use dod::AssignedPreserved::{NoneStored, NotGranted, Stored, Unreadable};
+        if !self.grant.has(Duty::Custody) {
+            return NotGranted;
+        }
+        let Some(record) = record else {
+            return Unreadable;
+        };
+        let mut rows = named(record, EvidenceSource::PreservedSnapshot);
+        let omitted = delegation::left_out(rows.len(), dod::MAX_WORK_EVIDENCE);
+        rows.truncate(dod::MAX_WORK_EVIDENCE);
+        if rows.is_empty() {
+            NoneStored
+        } else {
+            Stored { rows, omitted }
+        }
+    }
+
+    /// The one analysis of the assignment, only if it was for this finding.
+    /// Its job, attempt and plan stay here.
+    fn analysis(&self, record: Option<Option<&IncidentRecord>>) -> dod::AssignedAnalysis {
+        use dod::AssignedAnalysis::{
+            Finished, NoneStored, NotGranted, Reserved, Submitted, Unreadable,
+        };
+        if !self.grant.analyze {
+            return NotGranted;
+        }
+        let reference = record.and_then(|record| {
+            named(record, EvidenceSource::IsolatedAnalysis)
+                .into_iter()
+                .next()
+        });
+        let execution = json!(self.assignment.execution);
+        if execution["record"] != json!(self.evidence.record) {
+            return match (record, reference) {
+                (None, _) => Unreadable,
+                (Some(_), None) => NoneStored,
+                (Some(_), reference) => Finished {
+                    succeeded: None,
+                    reference,
+                },
+            };
+        }
+        let status = &execution["status"];
+        match status["state"].as_str() {
+            Some("reserved") => Reserved,
+            Some("submitted") => Submitted,
+            // Without a checked report there is no result, however it ended.
+            Some("finished") => Finished {
+                succeeded: Some(
+                    status["lifecycle"] == "succeeded" && !status["report_digest"].is_null(),
+                ),
+                reference,
+            },
+            _ => Unreadable,
+        }
+    }
+
+    fn recovery(
+        &self,
+        locked: &Locked<'_>,
+        record: Option<Option<&IncidentRecord>>,
+    ) -> dod::AssignedRecovery {
+        use dod::AssignedRecovery::{NoPlan, NotGranted, Planned, Recovered, Reopened, Unreadable};
+        if !self.grant.recover {
+            return NotGranted;
+        }
+        let record = match record {
+            None => return Unreadable,
+            Some(None) => return NoPlan,
+            Some(Some(record)) => record,
+        };
+        let view = recovery::view(locked, Some(record));
+        let plan = || {
+            let steps = view["steps"].as_array()?;
+            let done = steps.iter().filter(|step| step["state"] == "done").count();
+            Some(dod::AssignedPlan {
+                revision: view["revision"].as_u64()?,
+                steps: u32::try_from(steps.len()).ok()?,
+                done: u32::try_from(done).ok()?,
+                blockers: u32::try_from(view["blockers"].as_array()?.len()).ok()?,
+            })
+        };
+        match view["state"].as_str() {
+            Some("no_plan") => NoPlan,
+            Some("planned") => plan().map_or(Unreadable, Planned),
+            Some("recovered") => plan().map_or(Unreadable, Recovered),
+            Some("reopened") => plan().map_or(Unreadable, Reopened),
+            _ => Unreadable,
+        }
     }
 
     /// The newest proposal of this assistant for exactly this occurrence.
@@ -2014,6 +2219,255 @@ mod tests {
             dod::AssignedCandidateState::Stored(candidate) => Ok(candidate),
             _ => Err("candidate".into()),
         }
+    }
+
+    /// `grouped()` with everything that the work of a detail can show.
+    fn worked() -> TestResult<IncidentRecord> {
+        let mut record = grouped()?;
+        let own = evidence();
+        let answer = json!({
+            "assessment": "inconclusive",
+            "hypotheses": [{
+                "kind": "harmful_activity", "supporting": ["finding_record"],
+                "contradicting": ["operator_answer"],
+            }],
+            "counterevidence": ["operator_answer"], "uncertainty": [], "next_questions": [],
+        });
+        for (assistant, created_unix, position, digest) in [
+            ("assistant-a", 61, json!(own.position), own.record),
+            ("assistant-b", 62, json!(own.position), own.record),
+            (
+                "assistant-a",
+                63,
+                json!({"instance": EPOCH, "sequence": 3}),
+                ContentDigest::of(b"foreign record"),
+            ),
+        ] {
+            record.assessments.push(serde_json::from_value(json!({
+                "assistant": assistant, "position": position, "record_digest": digest,
+                "bound": record.facts, "processor": processor(),
+                "input_digest": ContentDigest::of(b"input"),
+                "output_digest": ContentDigest::of(b"output"),
+                "usage": {"reserved_tokens": 1000}, "result": answer,
+                "created_unix": created_unix,
+            }))?);
+        }
+        record.evidence = vec![
+            reference(EvidenceSource::PreservedSnapshot),
+            reference(EvidenceSource::FindingRecord),
+        ];
+        Ok(record)
+    }
+
+    /// The work part of one detail under exactly these duties.
+    fn work(
+        duties: &[Duty],
+        records: Option<&[IncidentRecord]>,
+        answers: bool,
+    ) -> TestResult<dod::AssignedWork> {
+        let temp = tempfile::tempdir()?;
+        let directory = File::open(temp.path())?;
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let state = chatting(&directory, &principal, duties, Some(processor()))?;
+        let locked = reading(&directory, &state, &principal, NonZeroU64::MIN)?;
+        let a = state.current(&principal)?;
+        let context = DetailContext {
+            assignment: a,
+            grant: a.grant.as_ref().ok_or("grant")?,
+            preferences: &Default::default(),
+            rule: "exec",
+            evidence: &evidence(),
+            answers,
+            at: 70,
+        };
+        Ok(context.work(&locked, records))
+    }
+
+    #[test]
+    fn each_part_of_the_work_follows_its_own_duty() -> TestResult {
+        use dod::{
+            AssignedAnalysis as Analysis, AssignedAssessmentState as Assessment,
+            AssignedChecks as Checks, AssignedLinks as Links, AssignedPreserved as Preserved,
+            AssignedRecovery as Recovery,
+        };
+        const ALL: [Duty; 6] = [
+            Duty::Orient,
+            Duty::Correlate,
+            Duty::Diagnose,
+            Duty::Custody,
+            Duty::Analyze,
+            Duty::Recover,
+        ];
+        let records = [worked()?];
+        let bare = work(&[Duty::Recommend], Some(&records), true)?;
+        assert_eq!(
+            bare,
+            dod::AssignedWork {
+                assessment: Assessment::NotGranted,
+                links: Links::NotGranted,
+                checks: Checks::NotGranted,
+                evidence: Preserved::NotGranted,
+                analysis: Analysis::NotGranted,
+                recovery: Recovery::NotGranted,
+            }
+        );
+        // An unreadable store is not an empty one.
+        let unread = work(&ALL, None, true)?;
+        assert_eq!(
+            unread,
+            dod::AssignedWork {
+                assessment: Assessment::Unreadable,
+                links: Links::Unreadable,
+                checks: Checks::Unreadable,
+                evidence: Preserved::Unreadable,
+                analysis: Analysis::Unreadable,
+                recovery: Recovery::Unreadable,
+            }
+        );
+        let empty = work(&ALL, Some(&[]), true)?;
+        assert_eq!(
+            empty,
+            dod::AssignedWork {
+                assessment: Assessment::NoneStored,
+                links: Links::NoneObserved,
+                checks: Checks::NoneStored,
+                evidence: Preserved::NoneStored,
+                analysis: Analysis::NoneStored,
+                recovery: Recovery::NoPlan,
+            }
+        );
+        let full = work(&ALL, Some(&records), true)?;
+        assert!(matches!(&full.assessment, Assessment::Stored(_)));
+        assert_eq!(full.links, Links::NoneObserved);
+        assert_eq!(
+            full.evidence,
+            Preserved::Stored {
+                rows: vec![reference(EvidenceSource::PreservedSnapshot)],
+                omitted: 0,
+            }
+        );
+        for one in [bare, unread, empty, full] {
+            assert!(one.valid());
+            let text = serde_json::to_string(&one)?;
+            assert_eq!(serde_json::from_str::<dod::AssignedWork>(&text)?, one);
+            for key in ["ticket", "finding_id", "owner_epoch", "target", "boot"] {
+                assert!(!text.contains(&format!("\"{key}\"")), "{key}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_assessment_is_only_the_own_one_and_names_no_withheld_answer() -> TestResult {
+        let mut records = [worked()?];
+        let shown = |records: &[IncidentRecord], answers| -> TestResult<_> {
+            match work(&[Duty::Orient], Some(records), answers)?.assessment {
+                dod::AssignedAssessmentState::Stored(stored) => Ok(*stored),
+                _ => Err("assessment".into()),
+            }
+        };
+        let full = shown(&records, true)?;
+        // Neither that of another assistant nor one on a rule outside.
+        assert_eq!((full.created_unix, full.stale), (61, false));
+        assert_eq!(full.model, "model");
+        assert_eq!(
+            full.result.counterevidence,
+            [EvidenceSource::OperatorAnswer]
+        );
+        let withheld = shown(&records, false)?;
+        assert!(!serde_json::to_string(&withheld)?.contains("operator_answer"));
+
+        records[0].facts.finding += 1;
+        assert!(shown(&records, true)?.stale);
+        // Without its finding nobody knows which rule it was about.
+        records[0].assessments.truncate(1);
+        records[0].assessments[0].record_digest = ContentDigest::of(b"dropped");
+        let gone = work(&[Duty::Orient], Some(&records), true)?;
+        assert_eq!(gone.assessment, dod::AssignedAssessmentState::Unreadable);
+        Ok(())
+    }
+
+    #[test]
+    fn work_outside_its_bounds_is_not_valid() -> TestResult {
+        let fine = work(&[Duty::Orient, Duty::Correlate], Some(&[worked()?]), true)?;
+        let link = dod::AssignedLink {
+            kind: dod::AssignedLinkKind::Terminal,
+            reference: "0123456789ab".into(),
+            event: dod::ApplicationEvent::TerminalOpened,
+            observed_unix: 50,
+            certain: true,
+            incomplete: false,
+            current: true,
+        };
+        let linked = |rows: Vec<dod::AssignedLink>| dod::AssignedWork {
+            links: dod::AssignedLinks::Linked { rows, omitted: 0 },
+            ..fine.clone()
+        };
+        assert!(linked(vec![link.clone(); dod::MAX_WORK_LINKS]).valid());
+        assert!(!linked(vec![link.clone(); dod::MAX_WORK_LINKS + 1]).valid());
+        assert!(!linked(Vec::new()).valid());
+        for reference in ["", "0123456789a", "0123456789AB", "0123456789abc"] {
+            let mut link = link.clone();
+            link.reference = reference.into();
+            assert!(!linked(vec![link]).valid(), "{reference}");
+        }
+        let mut other = fine.clone();
+        other.recovery = dod::AssignedRecovery::Planned(dod::AssignedPlan {
+            revision: 1,
+            steps: 1,
+            done: 2,
+            blockers: 0,
+        });
+        assert!(!other.valid());
+        let mut other = fine;
+        if let dod::AssignedAssessmentState::Stored(stored) = &mut other.assessment {
+            stored.model = "a\nb".into();
+        }
+        assert!(!other.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn an_analysis_is_shown_only_for_its_own_finding() -> TestResult {
+        use dod::AssignedAnalysis::{Finished, NoneStored, Submitted};
+        let own = evidence();
+        let shown = |record: ContentDigest, status: Value| -> TestResult<_> {
+            let mut a = assignment(&[Duty::Analyze])?;
+            a.execution = Some(serde_json::from_value(json!({
+                "plan": ContentDigest::of(b"plan"), "record": record, "grant": 1,
+                "status": status,
+            }))?);
+            let context = DetailContext {
+                assignment: &a,
+                grant: a.grant.as_ref().ok_or("grant")?,
+                preferences: &Default::default(),
+                rule: "exec",
+                evidence: &own,
+                answers: true,
+                at: 70,
+            };
+            Ok(context.analysis(Some(None)))
+        };
+        let submitted = json!({"state": "submitted", "job": "job", "attempt": "attempt"});
+        let finished = |report: Option<ContentDigest>| {
+            json!({
+                "state": "finished", "job": "job", "attempt": "attempt",
+                "lifecycle": "succeeded", "sandbox": null, "report_digest": report,
+            })
+        };
+        assert_eq!(shown(own.record, submitted.clone())?, Submitted);
+        let other = ContentDigest::of(b"another record");
+        assert_eq!(shown(other, submitted)?, NoneStored);
+        for report in [None, Some(ContentDigest::of(b"report"))] {
+            assert_eq!(
+                shown(own.record, finished(report))?,
+                Finished {
+                    succeeded: Some(report.is_some()),
+                    reference: None,
+                }
+            );
+        }
+        Ok(())
     }
 
     #[test]

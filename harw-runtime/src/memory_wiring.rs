@@ -29,6 +29,12 @@
 //! Schreiben wird er erneut geprüft; passt er nicht mehr, schreibt niemand.
 //! Die älteren Funktionen ohne Kontext bedienen nur gewöhnliche Projekte.
 //!
+//! # Freigegebene Quellen
+//! Hat der Chat aus dem freigegebenen Anteil eines anderen Projekts gelesen
+//! ([`ReleasedReads::is_reader`]), gehen Werkzeugergebnisse nur noch in seinen
+//! Leserbereich dort; ohne Leserbereich wird nichts erfasst. Rückmeldungen und
+//! Digests entfallen in beiden Fällen.
+//!
 //! # Nebenläufigkeit
 //! Beide Beobachter-Typen sind `Send + Sync` (sie halten nur ein geteiltes
 //! `Arc<ProjectMemoryCapture>`, keine eigene innere Veränderlichkeit).
@@ -67,8 +73,8 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::assembly::SessionLifecycleHook;
 use crate::project_memory::{
-    self, SharedFactReader, fact_label, ledger_matches, loggable, may_create, may_write,
-    write_origin,
+    self, ReleasedReads, SharedFactReader, fact_label, ledger_matches, loggable, may_create,
+    may_write, write_origin,
 };
 
 /// Ob die Erfassungsfläche `capture` jetzt schreiben darf.
@@ -105,6 +111,8 @@ pub struct MemoryCaptureObserver {
     digest: Option<harw_memory::llm_extract::DigestWriter>,
     /// Aufgelöster Gedächtniskontext; vor jedem Schreiben erneut geprüft.
     home_context: Option<Arc<ResolvedHomeContext>>,
+    /// Was der Chat aus freigegebenen Quellen gelesen hat.
+    released: Option<Arc<ReleasedReads>>,
 }
 
 impl MemoryCaptureObserver {
@@ -125,7 +133,20 @@ impl MemoryCaptureObserver {
             feedback: None,
             digest: None,
             home_context: None,
+            released: None,
         }
+    }
+
+    /// Lenkt die Erfassung um, sobald der Chat aus einer freigegebenen Quelle
+    /// gelesen hat.
+    #[must_use]
+    pub fn with_released_reads(mut self, reads: Option<Arc<ReleasedReads>>) -> Self {
+        self.released = reads;
+        self
+    }
+
+    fn reader(&self) -> Option<&ReleasedReads> {
+        self.released.as_deref().filter(|reads| reads.is_reader())
     }
 
     /// Bindet den Gedächtniskontext der Sitzung. Danach schreibt der Beobachter
@@ -171,10 +192,22 @@ impl ToolOutcomeObserver for MemoryCaptureObserver {
     /// Wird synchron aus dem Turn-Loop-Pfad heraus aufgerufen; muss billig
     /// bleiben und darf nicht blockieren.
     fn on_tool_outcome(&self, session_id: &SessionId, outcome: &ToolOutcome<'_>) {
+        let is_error = matches!(outcome.status, ToolOutcomeStatus::Error);
+        if let Some(reads) = self.reader() {
+            if let Some(area) = reads.area_capture() {
+                area.record_tool_outcome(
+                    session_id.as_str(),
+                    outcome.tool_name,
+                    outcome.arguments,
+                    is_error,
+                    outcome.output_text,
+                );
+            }
+            return;
+        }
         if !may_capture(self.home_context.as_deref(), &self.capture, "capture") {
             return;
         }
-        let is_error = matches!(outcome.status, ToolOutcomeStatus::Error);
         if let Some(feedback) = &self.feedback {
             feedback.on_tool_outcome(session_id.as_str(), is_error);
         }
@@ -189,7 +222,9 @@ impl ToolOutcomeObserver for MemoryCaptureObserver {
 
     /// Meldet eine Nutzernachricht an den Rückmeldungs-Tracker (Korrekturen).
     fn on_user_message(&self, session_id: &SessionId, text: &str) {
-        if !may_capture(self.home_context.as_deref(), &self.capture, "digest") {
+        if self.reader().is_some()
+            || !may_capture(self.home_context.as_deref(), &self.capture, "digest")
+        {
             return;
         }
         if let Some(feedback) = &self.feedback {
@@ -206,7 +241,9 @@ impl ToolOutcomeObserver for MemoryCaptureObserver {
 
     /// Meldet eine Assistentenantwort an den Rückmeldungs-Tracker (Nutzung).
     fn on_assistant_message(&self, session_id: &SessionId, text: &str) {
-        if !may_capture(self.home_context.as_deref(), &self.capture, "digest") {
+        if self.reader().is_some()
+            || !may_capture(self.home_context.as_deref(), &self.capture, "digest")
+        {
             return;
         }
         if let Some(feedback) = &self.feedback {
@@ -241,6 +278,8 @@ pub struct MemoryConsolidationHook {
     capture: Arc<ProjectMemoryCapture>,
     /// Aufgelöster Gedächtniskontext; vor dem Schreiben erneut geprüft.
     home_context: Option<Arc<ResolvedHomeContext>>,
+    /// Was der Chat aus freigegebenen Quellen gelesen hat.
+    released: Option<Arc<ReleasedReads>>,
 }
 
 impl MemoryConsolidationHook {
@@ -259,7 +298,15 @@ impl MemoryConsolidationHook {
         Self {
             capture,
             home_context: None,
+            released: None,
         }
+    }
+
+    /// Schließt zusätzlich den Leserbereich ab, in dem der Chat gelernt hat.
+    #[must_use]
+    pub fn with_released_reads(mut self, reads: Option<Arc<ReleasedReads>>) -> Self {
+        self.released = reads;
+        self
     }
 
     /// Bindet den Gedächtniskontext der Sitzung. Danach läuft die
@@ -270,41 +317,20 @@ impl MemoryConsolidationHook {
         self.home_context = Some(context);
         self
     }
-}
 
-impl SessionLifecycleHook for MemoryConsolidationHook {
-    /// Schließt die Erfassung dieser Sitzung ab und konsolidiert das
-    /// Projektgedächtnis synchron.
-    ///
-    /// # Beschreibung
-    /// Ruft zuerst [`ProjectMemoryCapture::flush_session`] (schreibt den in
-    /// dieser Sitzung gesammelten Zustand in den episodischen Puffer), dann
-    /// [`consolidate_project_memories`] auf derselben Projekt-Wurzel. Beide
-    /// Schritte sind reine Dateioperationen; ein interner
-    /// `ConsolidationLock`-Konflikt (eine andere Sitzung konsolidiert
-    /// gerade) wird von `consolidate_project_memories` selbst nur mit
-    /// `tracing::debug!` übersprungen, nie propagiert — kein Ergebnis dieser
-    /// Methode hängt davon ab.
-    ///
-    /// Mit gebundenem Kontext ([`Self::with_home_context`]) geschieht nichts
-    /// davon, wenn er nicht mehr gilt.
-    ///
-    /// # Argumente
-    /// - `id` (`&SessionId`): die beendete Sitzung (Wurzel oder Kind).
-    ///
-    /// # Fehler
-    /// Kein propagierter Fehler: ein Fehlschlag der Konsolidierung wird nur
-    /// mit `tracing::warn!` gemeldet, das Ende der Sitzung bleibt davon
-    /// unberührt.
-    fn on_session_closed(&self, id: &SessionId) {
-        let context = self.home_context.as_deref();
-        if !may_capture(context, &self.capture, "consolidation") {
-            return;
-        }
-        self.capture.flush_session(id.as_str());
+    /// Flush und Konsolidierung einer Erfassungsfläche. Der Aufrufer hat
+    /// geprüft, dass dorthin geschrieben werden darf; `shown` macht aus einem
+    /// Fehler den Text für das Protokoll.
+    fn close(
+        &self,
+        id: &SessionId,
+        capture: &ProjectMemoryCapture,
+        shown: impl Fn(&dyn std::fmt::Display) -> String,
+    ) {
+        capture.flush_session(id.as_str());
 
-        let root = self.capture.memories_root();
-        let result = match context {
+        let root = capture.memories_root();
+        let result = match self.home_context.as_deref() {
             Some(bound) => consolidate_memories_with_origin(
                 root,
                 FactScope::Project,
@@ -312,8 +338,8 @@ impl SessionLifecycleHook for MemoryConsolidationHook {
                 DECAY_MAX_UNUSED_DAYS,
                 fact_label(&write_origin(bound)),
             )
-            .map_err(|error| loggable(context, &error)),
-            None => consolidate_project_memories(root).map_err(|error| error.to_string()),
+            .map_err(|error| shown(&error)),
+            None => consolidate_project_memories(root).map_err(|error| shown(&error)),
         };
         match result {
             Ok(report) => {
@@ -333,6 +359,50 @@ impl SessionLifecycleHook for MemoryConsolidationHook {
                     "memory.consolidation.failed"
                 );
             }
+        }
+    }
+}
+
+impl SessionLifecycleHook for MemoryConsolidationHook {
+    /// Schließt die Erfassung dieser Sitzung ab und konsolidiert das
+    /// Projektgedächtnis synchron.
+    ///
+    /// # Beschreibung
+    /// Ruft zuerst [`ProjectMemoryCapture::flush_session`] (schreibt den in
+    /// dieser Sitzung gesammelten Zustand in den episodischen Puffer), dann
+    /// [`consolidate_project_memories`] auf derselben Projekt-Wurzel. Beide
+    /// Schritte sind reine Dateioperationen; ein interner
+    /// `ConsolidationLock`-Konflikt (eine andere Sitzung konsolidiert
+    /// gerade) wird von `consolidate_project_memories` selbst nur mit
+    /// `tracing::debug!` übersprungen, nie propagiert — kein Ergebnis dieser
+    /// Methode hängt davon ab.
+    ///
+    /// Mit gebundenem Kontext ([`Self::with_home_context`]) geschieht nichts
+    /// davon, wenn er nicht mehr gilt. Hat der Chat aus einer freigegebenen
+    /// Quelle gelernt, wird danach sein Leserbereich ebenso abgeschlossen.
+    ///
+    /// # Argumente
+    /// - `id` (`&SessionId`): die beendete Sitzung (Wurzel oder Kind).
+    ///
+    /// # Fehler
+    /// Kein propagierter Fehler: ein Fehlschlag der Konsolidierung wird nur
+    /// mit `tracing::warn!` gemeldet, das Ende der Sitzung bleibt davon
+    /// unberührt.
+    fn on_session_closed(&self, id: &SessionId) {
+        let context = self.home_context.as_deref();
+        if may_capture(context, &self.capture, "consolidation") {
+            self.close(id, &self.capture, |error| loggable(context, error));
+        }
+        if let Some(area) = self
+            .released
+            .as_ref()
+            .filter(|reads| reads.is_reader())
+            .and_then(|reads| reads.area_capture())
+        {
+            // Der Fehlertext könnte den Pfad des fremden Anteils nennen.
+            self.close(id, &area, |_| {
+                "details withheld for a released project".to_owned()
+            });
         }
     }
 }
@@ -1142,6 +1212,72 @@ mod sweep_tests {
             .ok_or("sweep thread must start")?;
         handle.join().map_err(|_| "sweep thread panicked")?;
         assert_eq!(own.list(&JobListQuery::default())?.jobs.len(), 1);
+        Ok(())
+    }
+
+    fn failed_call(observer: &MemoryCaptureObserver, session: &SessionId, text: &str) {
+        observer.on_tool_outcome(
+            session,
+            &ToolOutcome {
+                tool_name: "shell",
+                arguments: &serde_json::json!({ "command": text }),
+                status: ToolOutcomeStatus::Error,
+                output_text: text,
+            },
+        );
+    }
+
+    #[test]
+    fn a_reader_learns_into_the_area_of_its_source_only() -> TestResult {
+        for two in [false, true] {
+            let world = World::new()?;
+            let principal = World::principal()?;
+            let first = world.released("garden", &principal)?;
+            let second = world.released("cellar", &principal)?;
+            let mut sources = vec![&first];
+            if two {
+                sources.push(&second);
+            }
+            let folder = world.reader("shop", &principal, &sources)?;
+            let session = SessionId::from_str("sess-1");
+            world.start_chat(&session)?;
+            let reads = world.reads(&folder, &session)?;
+
+            let context = world.open(&folder)?;
+            let memories = context.project_home.memories_dir();
+            let capture = capture(&memories)?;
+            let observer = MemoryCaptureObserver::new(Arc::clone(&capture))
+                .with_digest(Some(DigestWriter::new(&memories)))
+                .with_home_context(Arc::clone(&context))
+                .with_released_reads(Some(Arc::clone(&reads)));
+            let hook = MemoryConsolidationHook::new(capture)
+                .with_home_context(context)
+                .with_released_reads(Some(Arc::clone(&reads)));
+            let mentions = |root: &Path, text: &str| -> TestResult<bool> {
+                Ok(files(root)?
+                    .iter()
+                    .any(|(_, content)| String::from_utf8_lossy(content).contains(text)))
+            };
+
+            failed_call(&observer, &session, "beforehand");
+            World::admit_all(&reads)?;
+            failed_call(&observer, &session, "afterwards");
+            observer.on_user_message(&session, "Nutze immer nextest");
+            assert!(pending_sessions(&memories).is_empty());
+            let area = reads.learning_area();
+            assert_eq!(area.is_none(), two);
+
+            hook.on_session_closed(&session);
+            assert!(mentions(&memories, "beforehand")?);
+            assert!(!mentions(&memories, "afterwards")?);
+            if let Some(area) = area {
+                assert!(mentions(&area, "afterwards")?);
+                assert!(!mentions(&area, "beforehand")?);
+            } else {
+                let parts = harw_home::project_parts_dir(&world.profile_dir());
+                assert!(!mentions(&parts, "afterwards")?);
+            }
+        }
         Ok(())
     }
 }

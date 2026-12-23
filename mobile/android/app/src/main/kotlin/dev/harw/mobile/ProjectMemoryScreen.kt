@@ -76,6 +76,9 @@ private const val MaxNameBytes = 256
 private const val ProjectPages = 10
 private const val ProjectPageRows = 200u
 
+/** Starts a new, empty memory after a deletion. The host has no request for it. */
+private const val RestartCommand = "harw project new --own-memory"
+
 /** The host refuses a longer selection. */
 internal const val ProjectSourceLimit = 16
 
@@ -277,6 +280,8 @@ internal sealed interface ProjectMemoryChange {
         val projectId: String,
         val partId: String,
         val name: String,
+        /** Off unless the owner also chose the chats. */
+        val deleteChats: Boolean = false,
     ) : ProjectMemoryChange {
         override val action get() = ProjectMemoryAction.Delete
     }
@@ -449,8 +454,16 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
     var instance by mutableStateOf<String?>(null)
         private set
 
+    /** The open page belongs to the host on this phone. */
+    var local by mutableStateOf(false)
+        private set
+
     /** Null until the owner wants to delete. */
     var deleteName by mutableStateOf<String?>(null)
+        private set
+
+    /** Off until the owner also chooses the chats. Belongs to [deleteName]. */
+    var deleteChats by mutableStateOf(false)
         private set
 
     /** The connection the open page may use; null while there is none. */
@@ -556,6 +569,7 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
         page = target
         visit = on
         owner = on.owner
+        local = on.local
         instance = assistant
     }
 
@@ -597,8 +611,10 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
         sources = ProjectSourcesRead.Loading
         edit = null
         deleteName = null
+        deleteChats = false
         visit = null
         owner = null
+        local = false
         instance = null
     }
 
@@ -615,7 +631,13 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
     }
 
     fun writeDeleteName(name: String?) {
-        if (stage == ProjectMemoryStage.Edit) deleteName = name
+        if (stage != ProjectMemoryStage.Edit) return
+        deleteName = name
+        if (name == null) deleteChats = false
+    }
+
+    fun writeDeleteChats(on: Boolean) {
+        if (stage == ProjectMemoryStage.Edit && deleteName != null) deleteChats = on
     }
 
     fun readAgain(connection: HarwConnection) {
@@ -633,6 +655,7 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
         loaded = ProjectMemoryRead.Loading
         edit = null
         deleteName = null
+        deleteChats = false
         reading?.cancel()
         reading = viewModelScope.launch {
             connection.overviewCall(on) { core, link -> core.readProjectMemory(target, link, assistant) }
@@ -653,6 +676,7 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
         loaded = ProjectMemoryRead.Loaded(view)
         edit = projectMemoryDraft(view)
         deleteName = null
+        deleteChats = false
     }
 
     private suspend fun readSources(connection: HarwConnection, on: OverviewVisit, view: MobileProjectMemory) {
@@ -695,7 +719,7 @@ internal class ProjectMemoryModel(private val savedState: SavedStateHandle) : Vi
         val id = view.projectId ?: return
         val part = view.partId ?: return
         if (view.state == MobileProjectMemoryState.ISOLATED && deleteName == view.label) {
-            review(ProjectMemoryChange.Delete(view, id, part, view.label))
+            review(ProjectMemoryChange.Delete(view, id, part, view.label, deleteChats))
         }
     }
 
@@ -849,6 +873,7 @@ private fun MobileCore.sendProjectChange(
         )
         is ProjectMemoryChange.Delete -> projectMemoryDeleteOnLink(
             change.view.projectKey, change.projectId, change.partId, change.view.revision, change.name, link, assistant,
+            change.deleteChats,
         )
     }
 
@@ -870,6 +895,31 @@ internal fun projectMemoryBadgeText(badge: MobileProjectMemoryBadge?): String? =
     MobileProjectMemoryState.UNAVAILABLE -> stringResource(R.string.project_memory_badge_unavailable)
     MobileProjectMemoryState.UNKNOWN -> stringResource(R.string.project_memory_badge_unknown)
 }
+
+/** What the header of a chat says about the memory. Empty without a statement and for normal memory. */
+internal fun projectMemoryHeaderParts(badge: MobileProjectMemoryBadge?): List<Int> = when (badge?.state) {
+    null, MobileProjectMemoryState.ORDINARY -> emptyList()
+    MobileProjectMemoryState.ISOLATED -> listOf(R.string.project_memory_isolated, readsText(badge?.settings))
+    MobileProjectMemoryState.LOCKED -> listOf(R.string.project_memory_badge_locked)
+    MobileProjectMemoryState.DELETING -> listOf(R.string.project_memory_badge_deleting)
+    MobileProjectMemoryState.DELETED -> listOf(R.string.project_memory_badge_deleted)
+    MobileProjectMemoryState.UNAVAILABLE -> listOf(R.string.project_memory_badge_unavailable)
+    MobileProjectMemoryState.UNKNOWN -> listOf(R.string.project_memory_badge_unknown)
+}
+
+/** Missing settings are not the same as no rights. */
+@StringRes
+private fun readsText(settings: MobileProjectMemorySettings?): Int = when {
+    settings == null -> R.string.project_memory_reads_unknown
+    settings.readGeneral && settings.readProjects -> R.string.project_memory_reads_both
+    settings.readGeneral -> R.string.project_memory_reads_general
+    settings.readProjects -> R.string.project_memory_reads_projects
+    else -> R.string.project_memory_reads_own
+}
+
+@StringRes
+private fun deleteText(chats: Boolean): Int =
+    if (chats) R.string.project_memory_delete_text_chats else R.string.project_memory_delete_text
 
 @StringRes
 private fun createRefusalText(reason: MobileProjectCreateRefusal): Int = when (reason) {
@@ -1122,7 +1172,11 @@ private fun LazyListScope.projectSettings(model: ProjectMemoryModel, connection:
                 }
                 MobileProjectMemoryState.LOCKED -> lockedChoices(model, view)
                 MobileProjectMemoryState.DELETING -> stateOnly(model, connection, R.string.project_memory_deleting_text)
-                MobileProjectMemoryState.DELETED -> stateOnly(model, connection, R.string.project_memory_deleted_text)
+                MobileProjectMemoryState.DELETED -> {
+                    item { StatusMessage(stringResource(R.string.project_memory_deleted_text)) }
+                    item { RestartNote(assistant = model.instance != null, local = model.local) }
+                    readAgain(model, connection)
+                }
                 MobileProjectMemoryState.UNAVAILABLE ->
                     stateOnly(model, connection, R.string.project_memory_unavailable_text)
                 MobileProjectMemoryState.UNKNOWN -> stateOnly(model, connection, R.string.project_memory_unknown_text)
@@ -1135,6 +1189,18 @@ private fun LazyListScope.stateOnly(model: ProjectMemoryModel, connection: HarwC
     item { StatusMessage(stringResource(text)) }
     readAgain(model, connection)
 }
+
+/** Only names the way to a new, empty memory; this page has no request for it. */
+@Composable
+private fun RestartNote(assistant: Boolean, local: Boolean) = Note(
+    when {
+        assistant -> stringResource(
+            R.string.project_memory_restart_assistant, stringResource(R.string.uia_projects_start_empty),
+        )
+        local -> stringResource(R.string.project_memory_restart_phone)
+        else -> stringResource(R.string.project_memory_restart, RestartCommand)
+    },
+)
 
 private fun LazyListScope.readAgain(model: ProjectMemoryModel, connection: HarwConnection) {
     item {
@@ -1187,8 +1253,8 @@ private fun LazyListScope.isolatedSettings(
     }
     saveButton(model)
     item { Heading(R.string.project_memory_delete_title) }
-    item { Note(R.string.project_memory_delete_text) }
-    if (assistant) item { Note(R.string.uia_projects_delete_chat) }
+    item { Note(deleteText(model.deleteChats)) }
+    if (assistant && !model.deleteChats) item { Note(R.string.uia_projects_delete_chat) }
     val typed = model.deleteName
     if (typed == null) {
         item {
@@ -1206,6 +1272,12 @@ private fun LazyListScope.isolatedSettings(
                 label = { Text(stringResource(R.string.directory_project_name)) },
                 supportingText = { Text(stringResource(R.string.project_memory_delete_name, view.label)) },
             )
+        }
+        item {
+            SwitchLine(
+                stringResource(R.string.project_memory_delete_chats), model.deleteChats,
+                stringResource(R.string.project_memory_delete_chats_final),
+            ) { model.writeDeleteChats(it) }
         }
         item {
             Actions {
@@ -1310,8 +1382,8 @@ private fun LazyListScope.changeEffect(change: ProjectMemoryChange, assistant: B
         }
         is ProjectMemoryChange.Delete -> {
             item { ValueLine(R.string.directory_project, change.view.label) }
-            item { StatusMessage(stringResource(R.string.project_memory_delete_text), error = true) }
-            if (assistant) item { Note(R.string.uia_projects_delete_chat) }
+            item { StatusMessage(stringResource(deleteText(change.deleteChats)), error = true) }
+            if (assistant && !change.deleteChats) item { Note(R.string.uia_projects_delete_chat) }
         }
     }
 }

@@ -30,9 +30,17 @@
 //! switch. Every check asks one [`Seat`], so both of them and a pass follow
 //! the same rules. A change of a device is reviewed first, and its switch
 //! waits as soon as the device loses that right.
+//!
+//! The second part of this file serves the opposite direction: a proposal of
+//! the conversation which the owner confirmed on a device. It becomes a
+//! reflection, an overview or a topic research of the same calendar engine, or
+//! a plan of the released project. Each needs a right that the local command
+//! gave this device, and each is reviewed first and stored at most once. The
+//! device can also end such an entry of its own.
 
 use std::{
     fs::File,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -40,21 +48,32 @@ use std::{
 
 use harw_config::UiLanguage;
 use harw_home::ProjectMemoryState;
+use harw_knowledge::workbench::{
+    assistant::{Author, NoteRef},
+    topic::TopicState,
+};
 use harw_memory::{facts::redact, learning_gate::looks_like_instruction};
 use harw_ops::workbench::{
-    agenda::{Binding, Entry, WakeSource},
+    agenda::{
+        Action as Task, Binding, Control, Entry, MAX_REMINDER_BYTES, Notification,
+        Plan as Schedule, Question as About, Recurrence, RecurrenceEnd, RecurrenceRule, WakeSource,
+    },
     watch::Watch,
 };
 use harw_protocol::uia::{
-    ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_WATCH_DECISIONS_SHOWN, AssistantBackgroundMode,
-    AssistantCapability, AssistantInstanceKey, AssistantInstanceRef, AssistantIntentBody,
-    AssistantModelChoice, AssistantNoticeKind, AssistantNoticeSource, AssistantWatchDecisionKind,
-    AssistantWatchDecisionLimits, AssistantWatchDecisionMissing, AssistantWatchDecisionOutcome,
-    AssistantWatchDecisionRow, AssistantWatchDecisionsAction, AssistantWatchDecisionsChange,
-    AssistantWatchDecisionsResult, AssistantWatchDecisionsStatus, AssistantWatchDecisionsSwitch,
-    AssistantWatchDecisionsTerms, AssistantWatchDecisionsWait, AssistantWatchSource,
-    AssistantWatchStatus, personal_author_item_id,
+    ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_WATCH_DECISIONS_SHOWN,
+    AssistantAutomationTiming as Timing, AssistantBackgroundMode, AssistantCapability,
+    AssistantInstanceKey, AssistantInstanceRef, AssistantIntentBlock, AssistantIntentBody,
+    AssistantIntentTarget, AssistantIntentTargetKind, AssistantModelChoice, AssistantNoticeKind,
+    AssistantNoticeSource, AssistantRecurrence, AssistantRecurrenceEnd, AssistantRecurrenceRule,
+    AssistantWatchDecisionKind, AssistantWatchDecisionLimits, AssistantWatchDecisionMissing,
+    AssistantWatchDecisionOutcome, AssistantWatchDecisionRow, AssistantWatchDecisionsAction,
+    AssistantWatchDecisionsChange, AssistantWatchDecisionsResult, AssistantWatchDecisionsStatus,
+    AssistantWatchDecisionsSwitch, AssistantWatchDecisionsTerms, AssistantWatchDecisionsWait,
+    AssistantWatchSource, AssistantWatchStatus, AssistantWeekday as Weekday,
+    personal_author_item_id,
 };
+use harw_registry_defaults::research_web::researcher_search;
 use harw_session_host::{
     HostError, SessionHost,
     membership::VerifiedUserMembership,
@@ -76,11 +95,12 @@ use super::super::{
     Mount, Owner, Session, authorized_owner,
     calendar::quiet_hours,
     commands::confirmed,
-    denied, digest,
-    setup::Source,
+    denied, digest, planning, scheduling,
+    setup::{Opened, Source},
+    standing_approval,
     store::State,
     unavailable,
-    watches::{Seal, folder, shown},
+    watches::{REVISION, Seal, folder, shown},
 };
 use super::{
     ATTEMPTS, Found, Item, Period, TOKENS, WALL, composer, fit,
@@ -93,6 +113,7 @@ use super::{
 use crate::{
     personal_uia_budget::{CheckBudget, Permit, reserve_wake},
     personal_uia_grant::Target,
+    personal_uia_intents::label,
     personal_uia_outreach::notices,
     personal_uia_policy::{self, Bound, Budget, Decision, Demand, Reservation, Usage, Want},
     personal_uia_provision::{STORE, open_private},
@@ -1381,6 +1402,559 @@ fn proposed(journal: &Journal, source: &ItemId, digest: ContentDigest, objective
         })
 }
 
+/// Dates of one repeated reflection, overview or topic research, as in the
+/// calendar engine.
+const MAX_DATES: usize = 64;
+/// Days counted from Monday, like the numbers of the engine.
+const WEEK: [Weekday; 7] = [
+    Weekday::Monday,
+    Weekday::Tuesday,
+    Weekday::Wednesday,
+    Weekday::Thursday,
+    Weekday::Friday,
+    Weekday::Saturday,
+    Weekday::Sunday,
+];
+
+/// What the owner reviews and the stored revision, which is zero before the
+/// confirmation. Otherwise why there is nothing to confirm. Without a reason
+/// the target is not as the proposal says.
+type Answer = Result<Result<(ContentDigest, u64), Option<AssistantIntentBlock>>, HostError>;
+
+/// An error from before the first write. After a confirmation it is a certain
+/// refusal, so the proposal does not end as an unknown outcome.
+fn unwritten(confirmed: bool, error: HostError) -> Answer {
+    if confirmed { Ok(Err(None)) } else { Err(error) }
+}
+
+/// The local release of this device for the calendar of the assistant.
+fn release<'a>(
+    state: &'a State,
+    binding: &Binding,
+    record: &PersonalUiaRecord,
+) -> Option<&'a scheduling::Grant> {
+    state
+        .scheduling
+        .iter()
+        .find(|grant| &grant.binding == binding && grant.covers(record.config_revision))
+}
+
+/// The rights for a reflection or an overview, and for a topic research. The
+/// last one also sends queries out, so it needs both releases.
+fn rights(grant: &scheduling::Grant) -> (bool, bool) {
+    let thinks = grant.automation_thinking;
+    (thinks, thinks && grant.automation_research)
+}
+
+/// Reviews the end of one reflection, overview or topic research that this
+/// device created. The rules are those of the scheduling contract, which has no
+/// word for these kinds. What runs or still has a notice is left to the local
+/// command.
+fn ending(
+    state: &State,
+    grant: &scheduling::Grant,
+    scope: ContentDigest,
+    id: &WorkId,
+    now: Timestamp,
+    until: Timestamp,
+) -> Result<Result<ContentDigest, Option<AssistantIntentBlock>>, HostError> {
+    let Some(entry) = state.agenda.find(id).filter(|entry| {
+        entry.binding == grant.binding
+            && grant.reminders.contains(id)
+            && (entry.plan.thinks() || entry.plan.surveys())
+            && entry.status.active()
+    }) else {
+        return Ok(Err(None));
+    };
+    if entry.reservation.is_some()
+        || entry
+            .runs
+            .iter()
+            .any(|run| run.inbox == Notification::Pending)
+    {
+        return Err(HostError::Busy("Dieser Termin läuft gerade.".into()));
+    }
+    if now >= entry.plan.expires_at
+        || entry.plan.expires_at > until
+        || entry.approval != standing_approval(scope, &grant.binding, &entry.plan)?
+        || !entry.source_live(&state.notes)
+    {
+        return Ok(Err(Some(AssistantIntentBlock::NotEnrolled)));
+    }
+    digest(&(
+        "harw.personal-uia.intent.end-thought/v1",
+        &grant.binding,
+        grant.revision,
+        id,
+        entry.approval,
+        entry.revision,
+    ))
+    .map(Ok)
+}
+
+/// The topic exactly as the proposal names it.
+fn open_topic(state: &State, target: &AssistantIntentTarget) -> Option<WorkId> {
+    let id = WorkId::try_from_str(&target.id).ok()?;
+    let topic = state.notes.topics().get(&id)?;
+    (topic.state != TopicState::Closed && target.revision == Some(topic.revision)).then_some(id)
+}
+
+/// The note of a confirmed proposal, if it still holds exactly the confirmed
+/// words of the owner and nothing else uses it.
+fn confirmed_note(state: &State, note: &str, revision: u64, text: &str) -> Option<NoteRef> {
+    let note = state.notes.get(&WorkId::try_from_str(note).ok()?)?;
+    if !matches!(note.current.author, Author::Owner)
+        || state.agenda.linked(&note.id).next().is_some()
+    {
+        return None;
+    }
+    let source = note.source().filter(|source| source.revision == revision)?;
+    let content = state.notes.resolve(&source)?;
+    (content.text == text
+        && content.title.is_none()
+        && content.tags.is_empty()
+        && content.checklist.is_empty())
+    .then_some(source)
+}
+
+fn engine_rule(wire: &AssistantRecurrence) -> Option<Recurrence> {
+    // The engine moves no exact date.
+    if wire.jitter_seconds != 0 {
+        return None;
+    }
+    Some(Recurrence {
+        rule: match &wire.rule {
+            AssistantRecurrenceRule::Daily {} => RecurrenceRule::Daily {},
+            AssistantRecurrenceRule::Weekdays { days } => RecurrenceRule::Weekly {
+                weekdays: (1_u8..)
+                    .zip(WEEK)
+                    .filter(|(_, day)| days.contains(day))
+                    .map(|(number, _)| number)
+                    .collect(),
+            },
+            AssistantRecurrenceRule::MonthDay { day } => RecurrenceRule::Monthly { day: *day },
+        },
+        wall_time: time(wire.wall_minute)?,
+        timezone: wire.time_zone.clone(),
+        end: match wire.end {
+            AssistantRecurrenceEnd::Until { date } => RecurrenceEnd::Until { date },
+            AssistantRecurrenceEnd::Count { runs } => RecurrenceEnd::Count { runs },
+        },
+        jitter_seconds: 0,
+    })
+}
+
+/// The first date, its zone and the repetition. None if the engine could not
+/// keep every date.
+fn dates(timing: &Timing, now: Timestamp) -> Option<(Timestamp, String, Option<Recurrence>)> {
+    let end = timing.expires_at();
+    match timing {
+        Timing::Once {
+            due_at, time_zone, ..
+        } if *due_at > now && *due_at < end => Some((*due_at, time_zone.clone(), None)),
+        Timing::Calendar {
+            recurrence,
+            starts_at,
+            ..
+        } => {
+            let rule = engine_rule(recurrence)?;
+            let later = now.checked_add(SignedDuration::from_nanos(1)).ok()?;
+            let first = rule.first((*starts_at).max(later)).ok()?;
+            let planned = rule.occurrences(first).ok()?;
+            if planned.len() > MAX_DATES || planned.last().is_none_or(|last| *last >= end) {
+                return None;
+            }
+            Some((first, rule.timezone.clone(), Some(rule)))
+        }
+        _ => None,
+    }
+}
+
+/// The release of this device for new plans of one project.
+fn new_plans<'a>(
+    state: &'a State,
+    binding: &Binding,
+    record: &PersonalUiaRecord,
+    epoch: NonZeroU64,
+) -> Option<&'a planning::Grant> {
+    state.planning.iter().find(|grant| {
+        &grant.binding == binding
+            && grant.writable
+            && grant.new_plans
+            && grant.epoch == epoch
+            && grant.config_revision == record.config_revision
+    })
+}
+
+/// What a confirmed proposal of the conversation may reach. The caller can
+/// hold the shared guard of the catalogue, so nothing here asks for it. The
+/// notebook is only opened for the time of one call.
+impl Source {
+    /// Whether this device may let the assistant think again or write
+    /// overviews, and whether it may start a topic research.
+    pub(crate) fn thinks(
+        &self,
+        member: &VerifiedUserMembership,
+        record: &PersonalUiaRecord,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+    ) -> Result<(bool, bool), HostError> {
+        let Opened {
+            session, binding, ..
+        } = self.open(record, member, revision, expires_at)?;
+        Ok(release(&session.state, &binding, record).map_or((false, false), rights))
+    }
+
+    /// The one host that gets the queries of a topic research.
+    fn search_host(&self) -> Option<String> {
+        let profile = harw_home::profile_dir(&self.home, &self.profile).ok()?;
+        let config = harw_config::discover_config(&[self.home.clone(), profile]).ok()?;
+        researcher_search(&config).ok().map(|search| search.host)
+    }
+
+    /// Reviews one reflection, overview or topic research. With the reviewed
+    /// digest and the stored note it is entered once, and the owner's note
+    /// supplies its text. The model, the search service, the topic, the dates
+    /// and the release are part of the review.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn think(
+        &self,
+        member: &VerifiedUserMembership,
+        record: &PersonalUiaRecord,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        id: &str,
+        body: &AssistantIntentBody,
+        timing: &Timing,
+        confirmed: Option<(ContentDigest, &str, u64)>,
+        attached: &dyn Fn() -> bool,
+    ) -> Answer {
+        use AssistantIntentBlock::{NotEnrolled, NotSupported};
+        let Opened {
+            mut session,
+            snapshot,
+            binding,
+            scope,
+        } = match self.open(record, member, revision, expires_at) {
+            Ok(opened) => opened,
+            Err(error) => return unwritten(confirmed.is_some(), error),
+        };
+        if !attached() {
+            return unwritten(confirmed.is_some(), HostError::Revoked);
+        }
+        let Some(grant) = release(&session.state, &binding, record) else {
+            return Ok(Err(Some(NotEnrolled)));
+        };
+        let (thinks, surveys) = rights(grant);
+        let released = grant.revision;
+        let (text, allowed) = match body {
+            AssistantIntentBody::Reflect { text, .. }
+            | AssistantIntentBody::Briefing { text, .. } => (text, thinks),
+            AssistantIntentBody::Survey { text, .. } => (text, surveys),
+            _ => return Ok(Err(Some(NotSupported))),
+        };
+        if !allowed {
+            return Ok(Err(Some(NotEnrolled)));
+        }
+        if text.trim().is_empty() || text.len() > MAX_REMINDER_BYTES || redact(text) != *text {
+            return Ok(Err(Some(NotSupported)));
+        }
+        let Ok(processor) = route(&self.home, &self.profile, record) else {
+            return Ok(Err(Some(NotSupported)));
+        };
+        let mut studied = None;
+        let action = match body {
+            AssistantIntentBody::Briefing { .. } => Task::Briefing { processor },
+            AssistantIntentBody::Survey { target, .. } => {
+                let Some(target) = target else {
+                    return Ok(Err(Some(NotSupported)));
+                };
+                let Some(topic) = open_topic(&session.state, target) else {
+                    return Ok(Err(None));
+                };
+                let Some(search_host) = self.search_host() else {
+                    return Ok(Err(Some(NotSupported)));
+                };
+                studied = target.revision;
+                Task::Survey {
+                    topic,
+                    search_host,
+                    processor,
+                    only_changes: false,
+                    records: Vec::new(),
+                }
+            }
+            _ => Task::Reflect {
+                about: About::Note {},
+                memories: Vec::new(),
+                processor,
+            },
+        };
+        let now = Timestamp::now();
+        let Some((due_at, timezone, recurrence)) = dates(timing, now) else {
+            return Ok(Err(Some(NotSupported)));
+        };
+        // An overview without a repetition is no overview.
+        if matches!(action, Task::Briefing { .. }) && recurrence.is_none() {
+            return Ok(Err(Some(NotSupported)));
+        }
+        let seen = digest(&(
+            "harw.personal-uia.intent.think/v1",
+            &binding,
+            released,
+            id,
+            &action,
+            studied,
+            timing,
+            text,
+        ))?;
+        let work = WorkId::try_from_str(id).map_err(|_| HostError::Revoked)?;
+        if session.state.agenda.find(&work).is_some() {
+            return Ok(Err(None));
+        }
+        session.state.make_room(1, now);
+        if session.state.crowded(1) {
+            let full = HostError::Busy("Der Kalender dieses Notizbuchs ist voll.".into());
+            return unwritten(confirmed.is_some(), full);
+        }
+        let Some((reviewed, note, noted)) = confirmed else {
+            return Ok(Ok((seen, 0)));
+        };
+        if reviewed != seen {
+            return Ok(Err(None));
+        }
+        let Some(source) = confirmed_note(&session.state, note, noted, text) else {
+            return Ok(Err(None));
+        };
+        let plan = Schedule {
+            id: work.clone(),
+            source,
+            action,
+            due_at,
+            timezone,
+            expires_at: timing.expires_at(),
+            recurrence,
+            quiet_hours: None,
+        };
+        let approval = standing_approval(scope, &binding, &plan)?;
+        let state = &mut session.state;
+        match state.agenda.register(
+            plan,
+            &state.notes,
+            binding.clone(),
+            approval,
+            now,
+            expires_at,
+        ) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Err(None)),
+            // The reason can name private text, and nothing was stored.
+            Err(_) => return Ok(Err(Some(NotSupported))),
+        }
+        // The schedule ends with the release that allowed it.
+        state
+            .scheduling
+            .iter_mut()
+            .find(|grant| grant.binding == binding)
+            .ok_or(HostError::Revoked)?
+            .reminders
+            .push(work);
+        session.save_guarded(expires_at, None, || {
+            self.current().is_ok() && snapshot.confirm(&self.directory).is_ok() && attached()
+        })?;
+        Ok(Ok((seen, 1)))
+    }
+
+    /// Reviews the end of a reflection, an overview or a topic research that
+    /// this device created. With the reviewed digest it ends once.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn end_thought(
+        &self,
+        member: &VerifiedUserMembership,
+        record: &PersonalUiaRecord,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        id: &str,
+        confirmed: Option<ContentDigest>,
+        attached: &dyn Fn() -> bool,
+    ) -> Answer {
+        let Opened {
+            mut session,
+            snapshot,
+            binding,
+            scope,
+        } = match self.open(record, member, revision, expires_at) {
+            Ok(opened) => opened,
+            Err(error) => return unwritten(confirmed.is_some(), error),
+        };
+        if !attached() {
+            return unwritten(confirmed.is_some(), HostError::Revoked);
+        }
+        let Some(grant) = release(&session.state, &binding, record) else {
+            return Ok(Err(Some(AssistantIntentBlock::NotEnrolled)));
+        };
+        let Ok(work) = WorkId::try_from_str(id) else {
+            return Ok(Err(None));
+        };
+        let now = Timestamp::now();
+        let seen = match ending(&session.state, grant, scope, &work, now, expires_at) {
+            Ok(Ok(seen)) => seen,
+            Ok(Err(reason)) => return Ok(Err(reason)),
+            Err(error) => return unwritten(confirmed.is_some(), error),
+        };
+        let Some(reviewed) = confirmed else {
+            return Ok(Ok((seen, 0)));
+        };
+        if reviewed != seen {
+            return Ok(Err(None));
+        }
+        let agenda = &mut session.state.agenda;
+        let Some(entry) = agenda.find_mut(&work) else {
+            return Ok(Err(None));
+        };
+        if entry.control(entry.revision, Control::Cancel, now).is_err() {
+            return Ok(Err(None));
+        }
+        let ended = entry.revision;
+        agenda.settle_surveys();
+        session.save_guarded(expires_at, None, || {
+            self.current().is_ok() && snapshot.confirm(&self.directory).is_ok() && attached()
+        })?;
+        Ok(Ok((seen, ended)))
+    }
+
+    /// The topics that a topic research may be about.
+    pub(crate) fn open_topics(
+        &self,
+        member: &VerifiedUserMembership,
+        record: &PersonalUiaRecord,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+    ) -> Result<Vec<AssistantIntentTarget>, HostError> {
+        let Opened {
+            session, binding, ..
+        } = self.open(record, member, revision, expires_at)?;
+        if !release(&session.state, &binding, record).is_some_and(|grant| rights(grant).1) {
+            return Err(HostError::Revoked);
+        }
+        Ok(session
+            .state
+            .notes
+            .topics()
+            .iter()
+            .filter(|topic| topic.state != TopicState::Closed)
+            .map(|topic| AssistantIntentTarget {
+                kind: AssistantIntentTargetKind::Topic,
+                id: topic.id.as_str().to_owned(),
+                revision: Some(topic.revision),
+                label: label(&topic.title, topic.id.as_str()),
+            })
+            .collect())
+    }
+
+    /// The watches of this device that still run, with what each one follows.
+    /// The label is the ID until the caller knows a title.
+    pub(crate) fn own_watches(
+        &self,
+        member: &VerifiedUserMembership,
+        record: &PersonalUiaRecord,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+    ) -> Result<Vec<(AssistantWatchSource, AssistantIntentTarget)>, HostError> {
+        let Opened {
+            session, binding, ..
+        } = self.open(record, member, revision, expires_at)?;
+        if !release(&session.state, &binding, record).is_some_and(|grant| grant.watches) {
+            return Err(HostError::Revoked);
+        }
+        Ok(watched(&session.state, &binding, Timestamp::now()))
+    }
+
+    /// Whether this device may create a plan in its released project.
+    pub(crate) fn plans(
+        &self,
+        member: &VerifiedUserMembership,
+        record: &PersonalUiaRecord,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+    ) -> Result<bool, HostError> {
+        let Opened {
+            session, binding, ..
+        } = self.open(record, member, revision, expires_at)?;
+        let epoch = self.instance.coordinator.epoch;
+        Ok(new_plans(&session.state, &binding, record, epoch).is_some())
+    }
+
+    /// Reviews one new plan, and creates it with the reviewed digest. It is
+    /// only proposed there, so nothing runs before its own approval.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_plan(
+        &self,
+        member: &VerifiedUserMembership,
+        record: &PersonalUiaRecord,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        id: &str,
+        objective: &str,
+        confirmed: Option<ContentDigest>,
+        attached: &dyn Fn() -> bool,
+    ) -> Answer {
+        let Opened {
+            session,
+            snapshot,
+            binding,
+            ..
+        } = match self.open(record, member, revision, expires_at) {
+            Ok(opened) => opened,
+            Err(error) => return unwritten(confirmed.is_some(), error),
+        };
+        let live =
+            || self.current().is_ok() && snapshot.confirm(&self.directory).is_ok() && attached();
+        let epoch = self.instance.coordinator.epoch;
+        let Some(grant) = new_plans(&session.state, &binding, record, epoch) else {
+            return Ok(Err(Some(AssistantIntentBlock::NotEnrolled)));
+        };
+        let created = grant.create_plan(
+            &self.home,
+            &self.profile,
+            &record.instance.scope.tenant,
+            id,
+            objective,
+            confirmed,
+            &live,
+        )?;
+        Ok(created.ok_or(None))
+    }
+}
+
+fn watched(
+    state: &State,
+    binding: &Binding,
+    now: Timestamp,
+) -> Vec<(AssistantWatchSource, AssistantIntentTarget)> {
+    state
+        .watches
+        .iter()
+        .filter(|watch| {
+            &watch.binding == binding
+                && !matches!(
+                    watch.status_at(now),
+                    AssistantWatchStatus::Expired | AssistantWatchStatus::Finished
+                )
+        })
+        .map(|watch| {
+            let id = watch.id.as_str();
+            let target = AssistantIntentTarget {
+                kind: AssistantIntentTargetKind::Watch,
+                id: id.to_owned(),
+                revision: Some(REVISION),
+                label: label(id, id),
+            };
+            (watch.source.clone(), target)
+        })
+        .collect()
+}
+
 #[derive(Debug, clap::Args)]
 pub(in crate::personal_uia_workbench) struct Args {
     #[command(subcommand)]
@@ -1949,13 +2523,15 @@ impl Source {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, num::NonZeroU64, os::unix::fs::PermissionsExt as _};
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    use harw_knowledge::workbench::{
+        assistant::{NoteChange, NoteContent},
+        topic::{TopicChange, TopicContent},
+    };
 
     use harw_ops::workbench::{
-        agenda::{
-            Action, Notification, Observation, Plan, Question, Reservation as Reserved, Run,
-            Status, Wake,
-        },
+        agenda::{Action, Observation, Plan, Question, Reservation as Reserved, Run, Status, Wake},
         watch::{Event, Notice},
     };
     use harw_protocol::uia::{
@@ -2290,6 +2866,267 @@ mod tests {
         Ok(root)
     }
 
+    fn weekly(end: AssistantRecurrenceEnd, expires_at: i64) -> Timing {
+        Timing::Calendar {
+            recurrence: AssistantRecurrence {
+                time_zone: "UTC".into(),
+                rule: AssistantRecurrenceRule::Weekdays {
+                    days: vec![Weekday::Friday, Weekday::Monday],
+                },
+                wall_minute: 8 * 60 + 30,
+                end,
+                jitter_seconds: 0,
+            },
+            starts_at: at(0),
+            expires_at: at(expires_at),
+        }
+    }
+
+    #[test]
+    fn only_dates_that_the_engine_keeps_are_accepted() -> TestResult {
+        const DAY: i64 = 24 * 60 * 60;
+        let once = |due: i64| Timing::Once {
+            due_at: at(due),
+            time_zone: "UTC".into(),
+            expires_at: at(DAY),
+        };
+        let (due, zone, rule) = dates(&once(60), at(0)).ok_or("one date")?;
+        assert!(due == at(60) && zone == "UTC" && rule.is_none());
+        for due in [0, DAY] {
+            assert!(dates(&once(due), at(0)).is_none());
+        }
+        let hourly = Timing::Interval {
+            first_due: at(60),
+            time_zone: "UTC".into(),
+            seconds: 3600,
+            max_runs: 3,
+            expires_at: at(DAY),
+        };
+        assert!(dates(&hourly, at(0)).is_none());
+
+        // The first day of 1970 was a Thursday.
+        let count = |runs| AssistantRecurrenceEnd::Count { runs };
+        let (due, _, rule) = dates(&weekly(count(3), 30 * DAY), at(0)).ok_or("a rule")?;
+        assert_eq!(due, at(DAY + 8 * 3600 + 1800));
+        let rule = rule.ok_or("no repetition")?;
+        assert_eq!(
+            rule.rule,
+            RecurrenceRule::Weekly {
+                weekdays: vec![1, 5]
+            }
+        );
+        // One run is no repetition, and none may lie behind the end.
+        for (runs, end) in [(1, 30), (65, 366), (3, 5)] {
+            assert!(dates(&weekly(count(runs), end * DAY), at(0)).is_none());
+        }
+        let mut late = weekly(count(3), 30 * DAY);
+        if let Timing::Calendar { recurrence, .. } = &mut late {
+            recurrence.jitter_seconds = 60;
+        }
+        assert!(dates(&late, at(0)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn thinking_has_a_right_of_its_own_and_research_needs_both() -> TestResult {
+        let mut desk = Desk::new()?;
+        for (thinking, research, expected) in [
+            (false, false, (false, false)),
+            (false, true, (false, false)),
+            (true, false, (true, false)),
+            (true, true, (true, true)),
+        ] {
+            let grant = desk.state.scheduling.first_mut().ok_or("grant")?;
+            grant.automation_thinking = thinking;
+            grant.automation_research = research;
+            let grant = release(&desk.state, &desk.binding, &desk.record).ok_or("release")?;
+            assert_eq!(rights(grant), expected);
+        }
+        let mut other = desk.binding.clone();
+        other.enrollment += 1;
+        assert!(release(&desk.state, &other, &desk.record).is_none());
+        // A later release covers no earlier assistant.
+        let grant = desk.state.scheduling.first_mut().ok_or("grant")?;
+        grant.config_revision = NonZeroU64::new(2).ok_or("revision")?;
+        assert!(release(&desk.state, &desk.binding, &desk.record).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_error_before_the_first_write_is_a_certain_refusal() {
+        let full = || HostError::Busy("full".into());
+        assert!(matches!(unwritten(true, full()), Ok(Err(None))));
+        assert!(matches!(unwritten(false, full()), Err(HostError::Busy(_))));
+    }
+
+    #[test]
+    fn only_an_own_idle_reflection_can_be_ended() -> TestResult {
+        let mut desk = Desk::new()?;
+        let scope = ContentDigest::of(b"scope");
+        let id = WorkId::try_from_str("later")?;
+        let create = NoteChange::Create {
+            author: Author::Owner,
+            content: NoteContent {
+                title: None,
+                text: "Which offer is best?".into(),
+                tags: Vec::new(),
+                checklist: Vec::new(),
+            },
+        };
+        let source = desk
+            .state
+            .notes
+            .apply(&WorkId::try_from_str("note")?, 0, create, at(0))
+            .map_err(|error| format!("{error:?}"))?
+            .note;
+        let plan = Plan {
+            id: id.clone(),
+            source,
+            action: Action::Reflect {
+                about: Question::Note {},
+                memories: Vec::new(),
+                processor: ContentDigest::of(b"route"),
+            },
+            due_at: at(500),
+            timezone: "UTC".into(),
+            expires_at: at(1000),
+            recurrence: None,
+            quiet_hours: None,
+        };
+        desk.state.agenda.entries.push(Entry {
+            approval: standing_approval(scope, &desk.binding, &plan)?,
+            next_due: Some(plan.due_at),
+            plan,
+            binding: desk.binding.clone(),
+            approved_at: at(0),
+            revision: 1,
+            status: Status::Scheduled,
+            reservation: None,
+            runs: Vec::new(),
+            anchor: None,
+            detached: None,
+        });
+        let review = |state: &State, now, until| {
+            let grant = state.scheduling.first().ok_or(HostError::Revoked)?;
+            ending(state, grant, scope, &id, at(now), at(until))
+        };
+        // One of the local command is not listed in the release.
+        assert!(matches!(review(&desk.state, 100, 2000), Ok(Err(None))));
+        let grant = desk.state.scheduling.first_mut().ok_or("grant")?;
+        grant.reminders.push(id.clone());
+        let seen = review(&desk.state, 100, 2000)?.map_err(|_| "no review")?;
+        // The review does not depend on the clock.
+        assert!(matches!(review(&desk.state, 200, 2000), Ok(Ok(same)) if same == seen));
+        for (now, until) in [(1000, 2000), (100, 900)] {
+            assert!(matches!(
+                review(&desk.state, now, until),
+                Ok(Err(Some(AssistantIntentBlock::NotEnrolled)))
+            ));
+        }
+        let entry = desk.state.agenda.find_mut(&id).ok_or("entry")?;
+        entry.reservation = Some(Reserved {
+            due_at: at(500),
+            reserved_at: at(500),
+            revision: 1,
+        });
+        assert!(matches!(
+            review(&desk.state, 500, 2000),
+            Err(HostError::Busy(_))
+        ));
+        let entry = desk.state.agenda.find_mut(&id).ok_or("entry")?;
+        entry.reservation = None;
+        entry.control(1, Control::Pause, at(100))?;
+        assert!(matches!(review(&desk.state, 100, 2000), Ok(Ok(other)) if other != seen));
+        let entry = desk.state.agenda.find_mut(&id).ok_or("entry")?;
+        entry.control(2, Control::Cancel, at(100))?;
+        assert!(matches!(review(&desk.state, 100, 2000), Ok(Err(None))));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_running_watch_of_the_own_device_can_be_named() -> TestResult {
+        let mut desk = Desk::new()?;
+        let found = watched(&desk.state, &desk.binding, at(300));
+        let [(_, target)] = found.as_slice() else {
+            return Err("expected one watch".into());
+        };
+        assert_eq!(target.kind, AssistantIntentTargetKind::Watch);
+        assert_eq!(
+            (target.id.as_str(), target.revision),
+            ("one", Some(REVISION))
+        );
+        assert!(target.valid());
+        let mut other = desk.binding.clone();
+        other.enrollment += 1;
+        assert!(watched(&desk.state, &other, at(300)).is_empty());
+        desk.state.watches[0].status = AssistantWatchStatus::Finished;
+        assert!(watched(&desk.state, &desk.binding, at(300)).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_confirmed_topic_and_note_must_be_unchanged() -> TestResult {
+        let mut state = empty()?;
+        let topic = WorkId::try_from_str("topic")?;
+        let content = TopicContent {
+            title: "Offers".into(),
+            objective: "Find the best one".into(),
+            questions: Vec::new(),
+            hypotheses: Vec::new(),
+            baseline: None,
+            gaps: Vec::new(),
+            next_review_at: None,
+            stopping: Vec::new(),
+        };
+        let receipt = state
+            .notes
+            .change_topic(&topic, 0, TopicChange::Save { content }, at(10))
+            .map_err(|error| format!("{error:?}"))?;
+        let revision = receipt.current_revision;
+        let named = |revision| AssistantIntentTarget {
+            kind: AssistantIntentTargetKind::Topic,
+            id: "topic".into(),
+            revision,
+            label: "Offers".into(),
+        };
+        assert_eq!(
+            open_topic(&state, &named(Some(revision))),
+            Some(topic.clone())
+        );
+        for other in [None, Some(revision + 1)] {
+            assert!(open_topic(&state, &named(other)).is_none());
+        }
+        let closed = TopicChange::SetState {
+            state: TopicState::Closed,
+        };
+        let receipt = state
+            .notes
+            .change_topic(&topic, revision, closed, at(20))
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(open_topic(&state, &named(Some(receipt.current_revision))).is_none());
+
+        let content = NoteContent {
+            title: None,
+            text: "Which offer is best?".into(),
+            tags: Vec::new(),
+            checklist: Vec::new(),
+        };
+        let create = NoteChange::Create {
+            author: Author::Owner,
+            content,
+        };
+        state
+            .notes
+            .apply(&WorkId::try_from_str("note")?, 0, create, at(30))
+            .map_err(|error| format!("{error:?}"))?;
+        let found = |revision, text| confirmed_note(&state, "note", revision, text);
+        assert!(found(1, "Which offer is best?").is_some());
+        assert!(found(1, "Which offer is cheapest?").is_none());
+        assert!(found(2, "Which offer is best?").is_none());
+        assert!(confirmed_note(&state, "missing", 1, "Which offer is best?").is_none());
+        Ok(())
+    }
+
     /// A device with the release for watches and an assistant without a model.
     struct Desk {
         root: tempfile::TempDir,
@@ -2329,6 +3166,7 @@ mod tests {
                 key: KEY,
                 automation_reminders: false,
                 automation_research: false,
+                automation_thinking: false,
                 watches: true,
             });
             Ok(Self {

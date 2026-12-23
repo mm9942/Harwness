@@ -312,6 +312,25 @@ impl FolderProfileIndex {
         .then_some(canonical)
     }
 
+    /// Kennung eines Chats ohne eigenen Teil, dessen neues Wissen einem anderen Projekt
+    /// gehört.
+    pub(super) fn reader_badge(&self, id: &SessionId) -> Option<ProjectMemoryBadge> {
+        self.memory.as_ref()?.reader_badge(id)
+    }
+
+    /// Lehnt einen Chat mit freigegebenem Wissen eines anderen Projekts als Quelle einer
+    /// Abzweigung ab: seine Kopie wäre dort nicht als Leserin verzeichnet.
+    pub(super) fn check_fork_source(&self, source: &SessionId) -> Result<(), HostError> {
+        let Some(scope) = &self.memory else {
+            return Ok(());
+        };
+        let part = session_part(&self.sessions_root, source).map_err(|_| denied())?;
+        if scope.has_released_reads(part.as_ref(), source) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     /// Bindet `id` an das isolierte Projekt in `folder`, wenn dessen Teil `expected` ist.
     pub(super) fn bind_to_part(
         &self,

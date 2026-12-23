@@ -3,6 +3,9 @@
 //! each device. A review can assign rules and duties, it can never answer a
 //! ticket, enforce a measure, sign, or reach the text of a finding. Mandatory
 //! alerts do not depend on anything here.
+//!
+//! Such a device can also order granted work on one finding. A visit only
+//! stores the order, the gateway carries it out after it.
 
 use std::{fs::File, num::NonZeroU64, path::Path, sync::Arc, time::Instant};
 
@@ -16,8 +19,8 @@ use harw_protocol::{
         AssistantDefenseChoices, AssistantDefenseGrant, AssistantDefensePolicy,
         AssistantDefenseProcessor, AssistantDefenseReply, AssistantDefenseRequest,
         AssistantDefenseResult as Outcome, AssistantDefenseScope, AssistantDefenseView,
-        AssistantHumanAction, AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef,
-        is_safe_display_name,
+        AssistantDefenseWork, AssistantDefenseWorkState, AssistantHumanAction,
+        AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef, is_safe_display_name,
     },
 };
 use harw_runtime::dod_watch::DodSystemSource;
@@ -37,6 +40,7 @@ use super::{
         self, Applied, Assignment, Grant, Installation, Locked, Pinned, Principal, State, Terms,
         files, roster,
     },
+    work,
 };
 use crate::{
     cli::{DodReview, DodSharingAccess},
@@ -97,6 +101,27 @@ impl Share {
             self.binding,
             self.revision,
             change,
+            until,
+            source,
+        ))
+        .map_err(|_| HostError::Revoked)?;
+        Ok(blake3::keyed_hash(&self.key, &bytes))
+    }
+
+    /// The same for work on one finding, which can never confirm a change.
+    fn work_review(
+        &self,
+        epoch: NonZeroU64,
+        work: &AssistantDefenseWork,
+        until: Timestamp,
+        source: &Installation,
+    ) -> Result<blake3::Hash> {
+        let bytes = serde_json::to_vec(&(
+            "harw.dod.work.review.v1",
+            epoch,
+            self.binding,
+            self.revision,
+            work,
             until,
             source,
         ))
@@ -412,9 +437,15 @@ pub(crate) struct Visit<'a> {
 
 type Projection = (AssistantDefenseReply, Box<dyn AssistantNotebookWitness>);
 
+enum Next {
+    State(Box<State>),
+    /// Leaves the assignment as it is.
+    Order(Box<work::Order>),
+}
+
 struct Write<'a> {
     locked: Locked<'a>,
-    next: State,
+    next: Next,
     evidence: Option<(Frame, Installation)>,
 }
 
@@ -500,12 +531,16 @@ impl Visit<'_> {
             evidence,
         }) = &write
         {
-            locked.store_guarded(next, || {
+            let authorized = || {
                 live()
                     && evidence
                         .as_ref()
                         .is_none_or(|(frame, source)| frame.revalidate(source).is_ok())
-            })?;
+            };
+            match next {
+                Next::State(next) => locked.store_guarded(next, authorized)?,
+                Next::Order(order) => work::store(locked, order, authorized)?,
+            }
         }
         let witness = Witness {
             source: self.source.clone(),
@@ -563,6 +598,18 @@ impl Visit<'_> {
                         self.change(remote, share, change, confirm, checked, until)
                     }
                 }
+            }
+            AssistantDefenseAction::Ask { work } => {
+                self.ask(remote, share, work, None, checked, until)
+            }
+            AssistantDefenseAction::Start {
+                work,
+                review,
+                review_until,
+            } => {
+                let review: ContentDigest = review.parse().map_err(|_| HostError::Revoked)?;
+                let confirm = Some((review, *review_until));
+                self.ask(remote, share, work, confirm, checked, until)
             }
         }
     }
@@ -824,8 +871,97 @@ impl Visit<'_> {
             shown: vec![(name, next.clone())],
             write: Some(Write {
                 locked,
-                next,
+                next: Next::State(Box::new(next)),
                 evidence,
+            }),
+        })
+    }
+
+    /// Prepares or stores an order for work. It never begins that work, and an
+    /// order which is already known only tells its state.
+    fn ask<'r>(
+        &self,
+        remote: &'r File,
+        share: &Share,
+        work: &AssistantDefenseWork,
+        confirm: Option<(ContentDigest, Timestamp)>,
+        checked: Timestamp,
+        until: Timestamp,
+    ) -> Result<Evaluated<'r>> {
+        let at = checked.as_second();
+        let epoch = self.source.instance.coordinator.epoch;
+        let name = stored_name(&work.id)?;
+        let state = state::read(remote, &name)?;
+        let principal = match &state.assignment {
+            Some(a) if self.owns(a) && a.live(at) => a.rebind(self.record, self.member, epoch)?,
+            _ => return Ok(Evaluated::answer(Outcome::Conflict {}, until)),
+        };
+        let Ok(source) = state.current(&principal).map(|a| a.source.clone()) else {
+            return Ok(Evaluated::answer(Outcome::Protected {}, until));
+        };
+        let assignment = row(&state, Some(&self.seen(None, checked)?))?;
+        let until = shown_until(&assignment, checked, until);
+        let shown = vec![(name.clone(), state.clone())];
+        let current = state.revision == work.expected.get();
+        let rule = principal.rule.clone();
+        let mut locked = Locked::at(remote, principal, state, name, rule);
+        locked.live = epoch;
+        // Work can change the assignment itself, so this comes before its
+        // revision. A lost reply is answered again in the same way.
+        let review = confirm.map(|(review, _)| review);
+        if let Some(state) = work::known(&locked, work, review, at)? {
+            return Ok(Evaluated {
+                outcome: Outcome::Work { state },
+                until,
+                shown,
+                write: None,
+            });
+        }
+        if !current {
+            return Ok(Evaluated::answer(Outcome::Conflict {}, until));
+        }
+        let Some((frame, installation)) = self
+            .frame()
+            .ok()
+            .filter(|(frame, _)| frame.revalidate(&source).is_ok())
+        else {
+            return Ok(Evaluated::answer(Outcome::Protected {}, until));
+        };
+        let review_until = confirm.map_or(until, |(_, end)| end);
+        let token = share.work_review(epoch, work, review_until, &installation)?;
+        // Comparing two blake3 hashes takes constant time.
+        if let Some((review, _)) = confirm
+            && (checked >= review_until
+                || review_until > until
+                || token != blake3::Hash::from_bytes(*review.as_bytes()))
+        {
+            return Ok(Evaluated::answer(Outcome::Protected {}, until));
+        }
+        let id = token
+            .to_hex()
+            .as_str()
+            .parse::<ContentDigest>()
+            .map_err(|_| HostError::Revoked)?;
+        let Some(order) = work::order(&locked, &frame.snapshot, work, id, at)? else {
+            return Ok(Evaluated::answer(Outcome::Protected {}, until));
+        };
+        if confirm.is_none() {
+            let outcome = Outcome::Review {
+                review: token.to_hex().to_string(),
+                review_until,
+            };
+            return Ok(Evaluated::answer(outcome, until));
+        }
+        Ok(Evaluated {
+            outcome: Outcome::Work {
+                state: AssistantDefenseWorkState::Queued,
+            },
+            until: review_until,
+            shown,
+            write: Some(Write {
+                locked,
+                next: Next::Order(Box::new(order)),
+                evidence: Some((frame, installation)),
             }),
         })
     }
@@ -1160,6 +1296,8 @@ impl AssistantNotebookWitness for Witness {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use harw_protocol::uia::AssistantDefenseWorkKind;
+
     use super::*;
     use crate::personal_uia_defense::{Duty, state::fixture};
 
@@ -1224,6 +1362,46 @@ pub(super) mod tests {
         share.key = [7; 32];
         share.binding = ContentDigest::of(b"other device");
         assert_ne!(review, share.review(start, &revoke(4), until, None)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_work_review_is_bound_to_work_deadline_source_and_sharing() -> TestResult {
+        let asked = |sequence, kind| -> TestResult<AssistantDefenseWork> {
+            Ok(AssistantDefenseWork {
+                id: "ab".repeat(32),
+                expected: fixture::revision(4)?,
+                finding_id: "919e0f2a-e61c-4330-b937-2ff06d707dce".into(),
+                sentinel: "0b4dac99-8300-42da-bb65-c44740a638d4".into(),
+                sequence,
+                record_digest: "cd".repeat(32),
+                kind,
+            })
+        };
+        let work = asked(7, AssistantDefenseWorkKind::Assess {})?;
+        let until = Timestamp::from_second(90)?;
+        let (start, source) = (fixture::revision(5)?, fixture::source()?);
+        let mut share = share()?;
+        let review = share.work_review(start, &work, until, &source)?;
+        assert_eq!(review, share.work_review(start, &work, until, &source)?);
+        for other in [
+            asked(8, AssistantDefenseWorkKind::Assess {})?,
+            asked(7, AssistantDefenseWorkKind::Recommend {})?,
+        ] {
+            assert_ne!(review, share.work_review(start, &other, until, &source)?);
+        }
+        let later = Timestamp::from_second(91)?;
+        assert_ne!(review, share.work_review(start, &work, later, &source)?);
+        let restarted = fixture::revision(6)?;
+        assert_ne!(review, share.work_review(restarted, &work, until, &source)?);
+        let mut other = fixture::source()?;
+        other.identity = (3, 4);
+        assert_ne!(review, share.work_review(start, &work, until, &other)?);
+        share.revision = fixture::revision(4)?;
+        assert_ne!(review, share.work_review(start, &work, until, &source)?);
+        share.revision = fixture::revision(3)?;
+        share.key = [8; 32];
+        assert_ne!(review, share.work_review(start, &work, until, &source)?);
         Ok(())
     }
 

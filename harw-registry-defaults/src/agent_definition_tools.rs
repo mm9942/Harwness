@@ -89,6 +89,13 @@
 //! einer Modellbehauptung zu unterscheiden — sie verlässt sich strukturell
 //! auf die Freigabekette, genau wie `fs.write`.
 //!
+//! # Projektgedächtnis
+//! Mit [`ToolMemory`] ([`AgentDefinitionToolProvider::with_project_memory`],
+//! [`UiaSelfDocumentToolProvider::with_project_memory`]) lehnt in einem
+//! isolierten Projekt jedes schreibende Werkzeug dieser Datei außer
+//! `agents.build` ab, bevor es eine Datei liest oder schreibt; dasselbe gilt für
+//! eine Sitzung, die aus einem freigegebenen isolierten Projekt gelesen hat.
+//!
 //! # Schlüsseltypen
 //! - [`AgentDefinitionToolProvider`]
 //! - [`DefinitionWriteMode`]
@@ -126,6 +133,7 @@ use harw_tools::{AdditionalProperties, FunctionToolSpec, JsonSchema, JsonSchemaT
 use serde::Deserialize;
 
 use crate::config_agents::lower_candidate;
+use crate::memory_tools::ToolMemory;
 
 /// Zähler für eindeutige Temp-/Vorschlags-Namen innerhalb eines Prozesses
 /// (mehrere gleichzeitige Aufrufe dürfen sich nie denselben Pfad teilen).
@@ -250,8 +258,9 @@ pub struct DefinitionAuthorCeiling {
 /// immer — einen Vorschlag unter `profile_agents_dir/.proposals/<id>/` ab.
 ///
 /// # Concurrency
-/// `Send + Sync`; hält nur zwei `PathBuf`s, den Modus und die optionale
-/// Decke, kein veränderlicher Zustand.
+/// `Send + Sync`; hält nur zwei `PathBuf`s, den Modus, die optionale Decke
+/// und das Projektgedächtnis der Sitzung, keinen eigenen veränderlichen
+/// Zustand.
 pub struct AgentDefinitionToolProvider {
     /// Zielverzeichnis für `scope = "project"` und für `scope = "run"`
     /// (relativ dazu: `../state/runs/<run_id>/agents/`). `None`, wenn kein
@@ -267,6 +276,8 @@ pub struct AgentDefinitionToolProvider {
     /// Die Urheber-Decke; `None` ⇒ fail-closed (nur `agents.validate` und
     /// `agents.list_proposals`).
     ceiling: Option<DefinitionAuthorCeiling>,
+    /// Das Projektgedächtnis der Sitzung; siehe [`EditGuard`].
+    memory: Option<ToolMemory>,
 }
 
 impl AgentDefinitionToolProvider {
@@ -297,7 +308,71 @@ impl AgentDefinitionToolProvider {
             profile_agents_dir,
             mode,
             ceiling,
+            memory: None,
         }
+    }
+
+    /// Bindet das Projektgedächtnis der Sitzung an die schreibenden Werkzeuge:
+    /// in einem isolierten Projekt lehnen sie ab. `None` ⇒ wie ohne
+    /// Projektgedächtnis.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        self.memory = memory;
+        self
+    }
+}
+
+/// Stellt einem schreibenden Werkzeug die Prüfung des Projektgedächtnisses
+/// voran. Agenten, UIA-Dateien und USER.md gehören dem Profil und wirken in
+/// jedem Projekt; ein isoliertes Projekt gäbe dort sein Wissen weiter.
+struct EditGuard {
+    tool: &'static str,
+    memory: ToolMemory,
+    inner: std::sync::Arc<dyn ToolExecutor>,
+}
+
+impl EditGuard {
+    /// `inner` unverändert ohne Projektgedächtnis, sonst mit der Prüfung davor.
+    fn wrap(
+        memory: Option<&ToolMemory>,
+        tool: &'static str,
+        inner: std::sync::Arc<dyn ToolExecutor>,
+    ) -> std::sync::Arc<dyn ToolExecutor> {
+        match memory {
+            Some(memory) => std::sync::Arc::new(Self {
+                tool,
+                memory: memory.clone(),
+                inner,
+            }),
+            None => inner,
+        }
+    }
+
+    fn check(&self, session: &str) -> Result<(), String> {
+        self.memory.check_write()?;
+        if self.memory.is_isolated() {
+            return Err(
+                "in einem Projekt mit eigenem Gedächtnis werden Agenten, UIA-Dateien und USER.md \
+                 nicht geändert; das geht in einem gewöhnlichen Projekt"
+                    .to_owned(),
+            );
+        }
+        self.memory.refuse_after_released_read(session)
+    }
+}
+
+impl ToolExecutor for EditGuard {
+    fn execute<'a>(
+        &'a self,
+        context: &'a ToolExecutionContext,
+        call: &'a ToolCall,
+    ) -> ToolExecutorFuture<'a> {
+        Box::pin(async move {
+            match self.check(context.session_id().as_str()) {
+                Ok(()) => self.inner.execute(context, call).await,
+                Err(reason) => Ok(ToolOutput::error(format!("{}: {reason}", self.tool))),
+            }
+        })
     }
 }
 
@@ -2440,10 +2515,12 @@ impl ToolExecutor for UiaSelfUpdateDocumentExecutor {
 /// aufrufenden UIA-Sitzung, nie auf einen fremden.
 ///
 /// # Concurrency
-/// `Send + Sync`; zustandslos außer Agentenordner und Rolle.
+/// `Send + Sync`; zustandslos außer Agentenordner, Rolle und dem
+/// Projektgedächtnis der Sitzung.
 pub struct UiaSelfDocumentToolProvider {
     agent_dir: PathBuf,
     role: AgentRoleId,
+    memory: Option<ToolMemory>,
 }
 
 impl UiaSelfDocumentToolProvider {
@@ -2459,7 +2536,19 @@ impl UiaSelfDocumentToolProvider {
     /// Den fertig konfigurierten Provider.
     #[must_use]
     pub fn new(agent_dir: PathBuf, role: AgentRoleId) -> Self {
-        Self { agent_dir, role }
+        Self {
+            agent_dir,
+            role,
+            memory: None,
+        }
+    }
+
+    /// Bindet das Projektgedächtnis der Sitzung: in einem isolierten Projekt
+    /// lehnt das Werkzeug ab. `None` ⇒ wie ohne Projektgedächtnis.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        self.memory = memory;
+        self
     }
 }
 
@@ -2477,11 +2566,13 @@ impl ToolProvider for UiaSelfDocumentToolProvider {
             return None;
         }
         match name.as_str() {
-            "uia_self.update_document" => {
-                Some(std::sync::Arc::new(UiaSelfUpdateDocumentExecutor {
+            "uia_self.update_document" => Some(EditGuard::wrap(
+                self.memory.as_ref(),
+                "uia_self.update_document",
+                std::sync::Arc::new(UiaSelfUpdateDocumentExecutor {
                     agent_dir: self.agent_dir.clone(),
-                }))
-            }
+                }),
+            )),
             _ => None,
         }
     }
@@ -2519,6 +2610,7 @@ impl ToolProvider for AgentDefinitionToolProvider {
 
     /// Gibt den Executor für den angegebenen Tool-Namen zurück; `None` für
     /// jedes Werkzeug, das laut [`Self::tools`] gerade nicht registriert ist.
+    /// Vor jedem schreibenden steht [`EditGuard`].
     fn executor(&self, name: &ToolName) -> Option<std::sync::Arc<dyn ToolExecutor>> {
         match name.as_str() {
             "agents.validate" => Some(std::sync::Arc::new(AgentsValidateExecutor)),
@@ -2526,32 +2618,48 @@ impl ToolProvider for AgentDefinitionToolProvider {
                 profile_agents_dir: self.profile_agents_dir.clone(),
             })),
             "agents.write_definition" => self.ceiling.clone().map(|ceiling| {
-                std::sync::Arc::new(AgentsWriteDefinitionExecutor {
-                    project_agents_dir: self.project_agents_dir.clone(),
-                    profile_agents_dir: self.profile_agents_dir.clone(),
-                    ceiling,
-                }) as std::sync::Arc<dyn ToolExecutor>
-            }),
-            "agents.write_uia" => self.ceiling.clone().map(|ceiling| {
-                std::sync::Arc::new(AgentsWriteUiaExecutor {
-                    profile_agents_dir: self.profile_agents_dir.clone(),
-                    ceiling,
-                }) as std::sync::Arc<dyn ToolExecutor>
-            }),
-            "agents.commit_proposal" if self.mode == DefinitionWriteMode::Commit => {
-                self.ceiling.clone().map(|ceiling| {
-                    std::sync::Arc::new(AgentsCommitProposalExecutor {
+                EditGuard::wrap(
+                    self.memory.as_ref(),
+                    "agents.write_definition",
+                    std::sync::Arc::new(AgentsWriteDefinitionExecutor {
                         project_agents_dir: self.project_agents_dir.clone(),
                         profile_agents_dir: self.profile_agents_dir.clone(),
                         ceiling,
-                    }) as std::sync::Arc<dyn ToolExecutor>
+                    }),
+                )
+            }),
+            "agents.write_uia" => self.ceiling.clone().map(|ceiling| {
+                EditGuard::wrap(
+                    self.memory.as_ref(),
+                    "agents.write_uia",
+                    std::sync::Arc::new(AgentsWriteUiaExecutor {
+                        profile_agents_dir: self.profile_agents_dir.clone(),
+                        ceiling,
+                    }),
+                )
+            }),
+            "agents.commit_proposal" if self.mode == DefinitionWriteMode::Commit => {
+                self.ceiling.clone().map(|ceiling| {
+                    EditGuard::wrap(
+                        self.memory.as_ref(),
+                        "agents.commit_proposal",
+                        std::sync::Arc::new(AgentsCommitProposalExecutor {
+                            project_agents_dir: self.project_agents_dir.clone(),
+                            profile_agents_dir: self.profile_agents_dir.clone(),
+                            ceiling,
+                        }),
+                    )
                 })
             }
             "agents.reject_proposal" if self.mode == DefinitionWriteMode::Commit => {
                 self.ceiling.as_ref().map(|_| {
-                    std::sync::Arc::new(AgentsRejectProposalExecutor {
-                        profile_agents_dir: self.profile_agents_dir.clone(),
-                    }) as std::sync::Arc<dyn ToolExecutor>
+                    EditGuard::wrap(
+                        self.memory.as_ref(),
+                        "agents.reject_proposal",
+                        std::sync::Arc::new(AgentsRejectProposalExecutor {
+                            profile_agents_dir: self.profile_agents_dir.clone(),
+                        }),
+                    )
                 })
             }
             _ => None,
@@ -4381,6 +4489,275 @@ child_orchestrators = ["*"]
                 .load(dir.path(), "/etc/passwd")
                 .is_err()
         );
+        Ok(())
+    }
+
+    // --- Projektgedächtnis vor den schreibenden Werkzeugen ---
+
+    use crate::memory_tools::fixture::{Reads, World};
+    use std::sync::Arc;
+
+    const UIA_DEFINITION: &str = "schema = \"harwness.agent/v1\"\n\
+         id = \"user.agent.own-uia@1\"\nversion = \"1.0.0\"\n\
+         role = \"user-interface\"\nspecialization = \"own-uia\"\n";
+
+    /// Ein Aufrufkontext der Sitzung `session` im Profil von `world`.
+    fn session_context(world: &World, session: &str) -> TestResult<ToolExecutionContext> {
+        let tenant = harw_types::TenantId::from_str("test-tenant");
+        let workspace = harw_types::WorkspaceId::from_str("project");
+        let registry = harw_authority::WorkspaceRegistry::build(
+            &world.home,
+            [harw_authority::WorkspaceRegistration {
+                tenant: tenant.clone(),
+                workspace: workspace.clone(),
+                root: world.profile(),
+            }],
+        )
+        .map_err(ctx("registry"))?;
+        let binding = registry
+            .resolve(&tenant, &workspace)
+            .map_err(ctx("binding"))?;
+        Ok(ToolExecutionContext::new(
+            harw_types::SessionId::from_str(session),
+            harw_types::TurnId::new(),
+            harw_authority::SandboxSpec::from_resolved(
+                binding,
+                PermissionSet::from_policy(vec![Permission::WriteWorkspace]),
+            ),
+        ))
+    }
+
+    /// Beide Provider über den Ordnern von `world`, mit einer Decke, die für
+    /// `COMMITTED_WORKER` und `UIA_DEFINITION` reicht.
+    fn guarded_providers(
+        world: &World,
+        memory: Option<ToolMemory>,
+    ) -> TestResult<Vec<Box<dyn ToolProvider>>> {
+        let agents = world.profile().join("agents");
+        std::fs::create_dir_all(agents.join("uia")).map_err(ctx("agents"))?;
+        let mut ceiling = ceiling_holding(UIA_DEFINITION)?;
+        let worker = ceiling_holding(COMMITTED_WORKER)?;
+        ceiling.tools.extend(worker.tools);
+        ceiling.permissions = PermissionSet::from_policy(
+            ceiling
+                .permissions
+                .iter()
+                .chain(worker.permissions.iter())
+                .collect::<Vec<_>>(),
+        );
+        ceiling.max_depth = ceiling.max_depth.max(worker.max_depth);
+        ceiling.budget_tokens = ceiling.budget_tokens.max(worker.budget_tokens);
+        ceiling.effort_cap = Some("high".to_owned());
+        Ok(vec![
+            Box::new(
+                AgentDefinitionToolProvider::new(
+                    None,
+                    Some(agents.clone()),
+                    DefinitionWriteMode::Commit,
+                    Some(ceiling),
+                )
+                .with_project_memory(memory.clone()),
+            ),
+            Box::new(
+                UiaSelfDocumentToolProvider::new(agents.join("uia"), AgentRoleId::UserInterface)
+                    .with_project_memory(memory),
+            ),
+        ])
+    }
+
+    async fn run_guarded(
+        providers: &[Box<dyn ToolProvider>],
+        context: &ToolExecutionContext,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> TestResult<ToolOutput> {
+        let executor: Arc<dyn ToolExecutor> = providers
+            .iter()
+            .find_map(|provider| provider.executor(&ToolName::new(tool)))
+            .ok_or(TestError::Missing("executor"))?;
+        executor
+            .execute(context, &call(tool, arguments))
+            .await
+            .map_err(ctx("execute"))
+    }
+
+    /// Je ein Aufruf aller schreibenden Werkzeuge.
+    fn edits(proposal_id: &str) -> [(&'static str, serde_json::Value); 5] {
+        [
+            (
+                "agents.write_definition",
+                serde_json::json!({
+                    "scope": "profile", "name": "note-taker", "toml": COMMITTED_WORKER,
+                }),
+            ),
+            (
+                "agents.write_uia",
+                serde_json::json!({
+                    "dir_name": "own-uia",
+                    "definition_toml": UIA_DEFINITION,
+                    "personality_md": "ruhig",
+                }),
+            ),
+            (
+                "agents.commit_proposal",
+                serde_json::json!({ "proposal_id": proposal_id, "user_confirmed": true }),
+            ),
+            (
+                "agents.reject_proposal",
+                serde_json::json!({ "proposal_id": proposal_id, "reason": "nein" }),
+            ),
+            (
+                "uia_self.update_document",
+                serde_json::json!({ "target": "user", "content": "mag Tee", "reason": "gesagt" }),
+            ),
+        ]
+    }
+
+    /// Alle Dateien unter `dir` mit Inhalt, sortiert.
+    fn tree(dir: &Path) -> TestResult<Vec<(PathBuf, Vec<u8>)>> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(ctx("read dir"))? {
+            let path = entry.map_err(ctx("dir entry"))?.path();
+            if path.is_dir() {
+                files.extend(tree(&path)?);
+            } else {
+                let bytes = std::fs::read(&path).map_err(ctx("read file"))?;
+                files.push((path, bytes));
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Legt ohne Projektgedächtnis einen Vorschlag an und gibt seine Id zurück.
+    async fn seed_proposal(world: &World, context: &ToolExecutionContext) -> TestResult<String> {
+        let (tool, arguments) = edits("")[0].clone();
+        let providers = guarded_providers(world, None)?;
+        let proposed = json_of(run_guarded(&providers, context, tool, arguments).await?)?;
+        proposed["proposal_id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(TestError::Missing("proposal_id"))
+    }
+
+    #[tokio::test]
+    async fn an_isolated_project_edits_no_agent_and_no_uia_file() -> TestResult {
+        let world = World::new()?;
+        let record = world.isolate("garden", Reads::default(), false)?;
+        let context = session_context(&world, "s")?;
+        let proposal = seed_proposal(&world, &context).await?;
+        let agents = world.profile().join("agents");
+        let before = tree(&agents)?;
+
+        let providers = guarded_providers(&world, Some(world.memory("garden")?))?;
+        for (tool, arguments) in edits(&proposal) {
+            match run_guarded(&providers, &context, tool, arguments).await? {
+                ToolOutput::Error { message } => {
+                    assert!(message.starts_with(tool), "{message}");
+                    assert!(message.contains("eigenem Gedächtnis"), "{message}");
+                    assert!(!message.contains(record.id.as_str()), "{message}");
+                }
+                other => return Err(TestError::Unexpected(format!("{tool}: {other:?}"))),
+            }
+        }
+        // Auch ein Auftragsziel im Projektordner bleibt zu.
+        let run = serde_json::json!({
+            "scope": "run", "name": "note-taker", "toml": COMMITTED_WORKER, "run_id": "run-1",
+        });
+        let refused = run_guarded(&providers, &context, "agents.write_definition", run).await?;
+        assert!(matches!(refused, ToolOutput::Error { .. }), "{refused:?}");
+        assert_eq!(tree(&agents)?, before);
+
+        // Lesen und Prüfen bleiben.
+        let listed = run_guarded(
+            &providers,
+            &context,
+            "agents.list_proposals",
+            serde_json::json!({}),
+        )
+        .await?;
+        assert!(matches!(listed, ToolOutput::Json { .. }), "{listed:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_project_edits_agents_with_and_without_memory() -> TestResult {
+        for with_memory in [false, true] {
+            let world = World::new()?;
+            let context = session_context(&world, "s")?;
+            let memory = if with_memory {
+                Some(world.memory("shop")?)
+            } else {
+                None
+            };
+            let providers = guarded_providers(&world, memory)?;
+            let agents = world.profile().join("agents");
+
+            let (tool, arguments) = edits("")[0].clone();
+            let proposed = json_of(run_guarded(&providers, &context, tool, arguments).await?)?;
+            let first = proposed["proposal_id"]
+                .as_str()
+                .ok_or(TestError::Missing("proposal_id"))?;
+            let (tool, arguments) = edits(first)[2].clone();
+            let committed = json_of(run_guarded(&providers, &context, tool, arguments).await?)?;
+            assert_eq!(committed["ok"], serde_json::json!(true), "{committed}");
+            assert!(definition_path(&agents, "note-taker").is_file());
+
+            let (tool, arguments) = edits("")[1].clone();
+            let bundle = json_of(run_guarded(&providers, &context, tool, arguments).await?)?;
+            assert_eq!(bundle["ok"], serde_json::json!(true), "{bundle}");
+            let second = bundle["proposal_id"]
+                .as_str()
+                .ok_or(TestError::Missing("proposal_id"))?;
+            let (tool, arguments) = edits(second)[3].clone();
+            let rejected = json_of(run_guarded(&providers, &context, tool, arguments).await?)?;
+            assert_eq!(rejected["ok"], serde_json::json!(true), "{rejected}");
+
+            let (tool, arguments) = edits("")[4].clone();
+            let written = json_of(run_guarded(&providers, &context, tool, arguments).await?)?;
+            assert_eq!(written["written"], serde_json::json!(true), "{written}");
+            assert_eq!(
+                std::fs::read_to_string(agents.join("uia").join("USER.md"))
+                    .map_err(ctx("USER.md"))?,
+                "mag Tee"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reader_of_a_released_project_edits_no_agent_file() -> TestResult {
+        let world = World::new()?;
+        let source = world.isolate("garden", Reads::default(), true)?;
+        let reader = world.reader_of("shop", &source)?;
+        let context = session_context(&world, "reader")?;
+        let proposal = seed_proposal(&world, &context).await?;
+        let part = world
+            .part_dir(&source)?
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| harw_memory::PartId::parse(name).ok())
+            .ok_or(TestError::Missing("part id"))?;
+        world
+            .parts()
+            .record_reader(
+                &part,
+                "reader",
+                &harw_memory::ProjectId::parse(reader.id.as_str()).map_err(ctx("project id"))?,
+            )
+            .map_err(ctx("record reader"))?;
+        let agents = world.profile().join("agents");
+        let before = tree(&agents)?;
+
+        let providers = guarded_providers(&world, Some(world.memory("shop")?))?;
+        for (tool, arguments) in edits(&proposal) {
+            let refused = run_guarded(&providers, &context, tool, arguments).await?;
+            assert!(
+                matches!(&refused, ToolOutput::Error { message } if message.contains("freigegebenen")),
+                "{tool}: {refused:?}"
+            );
+        }
+        assert_eq!(tree(&agents)?, before);
         Ok(())
     }
 }

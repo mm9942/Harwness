@@ -63,8 +63,10 @@ static SECRET_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 ///   gescaffoldet sein (`harw_home::ensure_home`).
 ///
 /// # Returns
-/// `Ok(())`, wenn alle Artefakte geschrieben und die Endkonfiguration valide
-/// ist.
+/// [`FirstRun::Local`], wenn alle Artefakte geschrieben und die
+/// Endkonfiguration valide ist. [`FirstRun::Server`], wenn dieser Rechner
+/// stattdessen Client eines vorhandenen Servers wurde; dann entstehen keine
+/// Provider- und Modelldateien.
 ///
 /// # Errors
 /// Ein `String` mit menschenlesbarer Ursache bei Eingabe-, Schreib- oder
@@ -72,9 +74,22 @@ static SECRET_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 ///
 /// # Concurrency
 /// Nutzt keinen geteilten Zustand; sicher aus einem einzelnen Prozess.
-pub fn run_wizard(home: &Path) -> Result<(), String> {
+pub(crate) fn run_wizard(home: &Path) -> Result<FirstRun, String> {
     let interactive = std::env::var_os(NONINTERACTIVE_ENV).is_none();
     run_wizard_with_interaction_mode(home, interactive)
+}
+
+/// What the first run set up.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FirstRun {
+    /// This computer itself, with its own provider and model.
+    Local,
+    /// A client of the server with this alias.
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "onion")),
+        allow(dead_code, reason = "only the onion client can join a server")
+    )]
+    Server(String),
 }
 
 /// The first-run wizard can be skipped when this local configuration has setup evidence.
@@ -89,7 +104,7 @@ pub(crate) fn workspace_setup_seen(config: &harw_config::ResolvedConfig) -> bool
 /// Der private Seam hält den nicht-interaktiven Pfad deterministisch: Tests
 /// müssen weder die Prozessumgebung verändern noch davon abhängen, ob Cargo
 /// über ein TTY läuft.
-fn run_wizard_with_interaction_mode(home: &Path, interactive: bool) -> Result<(), String> {
+fn run_wizard_with_interaction_mode(home: &Path, interactive: bool) -> Result<FirstRun, String> {
     // Interaktiv mit echtem Terminal: der ratatui-Setup-Picker über den
     // Provider-Katalog. Ohne TTY (Tests/Pipes) verwenden wir die
     // zeilenbasierten Prompts; ein expliziter Abbruch bleibt ein Abbruch.
@@ -97,11 +112,24 @@ fn run_wizard_with_interaction_mode(home: &Path, interactive: bool) -> Result<()
         // Der Setup-Picker bleibt deterministisch. Die konto-spezifische
         // Quelle ist `harw models scan`, nicht ein impliziter Drittanbieter-
         // Download, der die Auswahl unerwartet aufbläht.
-        if let Some(outcome) = run_terminal_setup_with(home, harw_tui::run_setup_for)? {
-            persist_outcome(home, &outcome)?;
-            return maybe_recommend_openrouter(home, interactive);
-        }
-        return Err("Einrichtung abgebrochen".to_owned());
+        const CANCELLED: &str = "Einrichtung abgebrochen";
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        let outcome = match run_terminal_setup_with(home, harw_tui::run_first_setup_for)? {
+            Some(harw_tui::SetupChoice::ExistingServer) => {
+                use crate::attach_cmd::join::{JoinArgs, join};
+                return join(home, JoinArgs::default())?
+                    .map(FirstRun::Server)
+                    .ok_or_else(|| CANCELLED.to_owned());
+            }
+            Some(harw_tui::SetupChoice::Provider(outcome)) => Some(outcome),
+            None => None,
+        };
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
+        let outcome = run_terminal_setup_with(home, harw_tui::run_setup_for)?;
+        let outcome = outcome.ok_or(CANCELLED)?;
+        persist_outcome(home, &outcome)?;
+        maybe_recommend_openrouter(home, interactive)?;
+        return Ok(FirstRun::Local);
     }
 
     let provider_name = prompt_default(interactive, "Provider-Name", "openai")?;
@@ -146,18 +174,19 @@ fn run_wizard_with_interaction_mode(home: &Path, interactive: bool) -> Result<()
         auth_header: None,
     };
     persist_outcome(home, &outcome)?;
-    maybe_recommend_openrouter(home, interactive)
+    maybe_recommend_openrouter(home, interactive)?;
+    Ok(FirstRun::Local)
 }
 
 /// Resolve the active profile on the production terminal-call boundary. The
 /// callback allows a headless regression without changing TTY or locale globals.
-fn run_terminal_setup_with(
+fn run_terminal_setup_with<T>(
     home: &Path,
     run: impl FnOnce(
         harw_config::UiLanguage,
         Vec<harw_model_catalog::ProviderSpec>,
-    ) -> Result<Option<harw_tui::SetupOutcome>, harw_tui::TuiError>,
-) -> Result<Option<harw_tui::SetupOutcome>, String> {
+    ) -> Result<Option<T>, harw_tui::TuiError>,
+) -> Result<Option<T>, String> {
     run(
         setup_language(home)?,
         harw_model_catalog::embedded_catalog(),
@@ -1028,12 +1057,15 @@ mod tests {
                 .map_err(ctx("write profile language"))?;
             }
             let mut called = false;
-            let outcome = run_terminal_setup_with(home.path(), |language, providers| {
-                called = true;
-                assert_eq!(language, expected);
-                assert_eq!(providers, harw_model_catalog::embedded_catalog());
-                Ok(None)
-            })
+            let outcome = run_terminal_setup_with::<harw_tui::SetupOutcome>(
+                home.path(),
+                |language, providers| {
+                    called = true;
+                    assert_eq!(language, expected);
+                    assert_eq!(providers, harw_model_catalog::embedded_catalog());
+                    Ok(None)
+                },
+            )
             .map_err(ctx("terminal setup boundary"))?;
             assert!(called);
             assert!(outcome.is_none(), "cancellation remains cancellation");
@@ -1111,7 +1143,7 @@ mod tests {
         let profile = harw_home::profile_dir(home.path(), &profile_name).map_err(ctx("profile"))?;
         std::fs::write(profile.join("config.toml"), "[tui]\ntheme = \"dark\"\n")
             .map_err(ctx("write profile without language"))?;
-        run_terminal_setup_with(home.path(), |language, _| {
+        run_terminal_setup_with::<harw_tui::SetupOutcome>(home.path(), |language, _| {
             assert_eq!(language, harw_config::UiLanguage::German);
             Ok(None)
         })
@@ -1121,7 +1153,7 @@ mod tests {
             "[tui]\nlanguage = \"unsupported\"\n",
         )
         .map_err(ctx("write invalid language"))?;
-        let error = run_terminal_setup_with(home.path(), |_, _| {
+        let error = run_terminal_setup_with::<harw_tui::SetupOutcome>(home.path(), |_, _| {
             panic!("invalid explicit language must not reach the terminal")
         })
         .expect_err("invalid language remains an error");
@@ -1655,7 +1687,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
 
         harw_home::ensure_home(&home).map_err(ctx("ensure_home"))?;
-        run_wizard_with_interaction_mode(&home, false).map_err(ctx("run_wizard"))?;
+        // Without a terminal nothing asks for an existing server.
+        let done = run_wizard_with_interaction_mode(&home, false).map_err(ctx("run_wizard"))?;
+        assert_eq!(done, FirstRun::Local);
 
         let profile_name = harw_home::active_profile_name(&home);
         let profile = harw_home::profile_dir(&home, &profile_name).map_err(ctx("profile_dir"))?;

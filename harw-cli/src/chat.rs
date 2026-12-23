@@ -315,7 +315,24 @@ pub fn run_chat(
     // `onboarding.seen`-Flags sind vollständig ODER es sind bereits ein
     // Default-Provider bzw. Provider gesetzt (robust gegen driftende Flags).
     if !crate::onboarding::workspace_setup_seen(&config) {
-        crate::onboarding::run_wizard(&home)?;
+        if let crate::onboarding::FirstRun::Server(alias) = crate::onboarding::run_wizard(&home)? {
+            // This computer is only a client now: there is no local chat.
+            if initial_prompt.is_some() {
+                return Err(format!(
+                    "Der Prompt wurde nicht gesendet. Verbinden mit: harw attach --host {alias}"
+                ));
+            }
+            let args = crate::cli::AttachArgs {
+                in_process: false,
+                rollover_preflight: false,
+                rollover_recover: None,
+                rollover_fetch: false,
+                session: None,
+                socket: None,
+                host: Some(alias),
+            };
+            return crate::attach_cmd::run(&args, Some(home.clone()));
+        }
         (config, agents) = load_chat_config(&spec)?;
     }
     // Veraltete Credential-Pool-Einträge überspringt der Provider-Aufbau nur
@@ -1532,6 +1549,13 @@ impl TurnGuardStateStore {
 }
 
 impl StateStore for TurnGuardStateStore {
+    fn archive_journal_binding(
+        &self,
+        sid: &SessionId,
+    ) -> Option<(std::path::PathBuf, harw_types::ThreadRef)> {
+        self.inner.archive_journal_binding(sid)
+    }
+
     fn record_agent_orchestration<'a>(
         &'a self,
         sid: &'a SessionId,

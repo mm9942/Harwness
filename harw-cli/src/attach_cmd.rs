@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use harw_infra_client::KeyRef;
 use harw_node_transport::{
-    AuthHubNodeSigner, LocalNode, NodeIdentity, NodeVerifier, TranscriptWrappedVerifier,
+    AuthHubNodeSigner, AuthHubSign, LocalNode, NodeIdentity, NodeVerifier, SignFuture, SignerError,
+    TranscriptWrappedVerifier,
 };
 use harw_protocol::SessionPort;
 use harw_session_remote::alias::{AliasStore, HostAlias, validate_record};
@@ -26,6 +27,8 @@ use harw_types::{IngressSurface, NodeId};
 use crate::cli::AttachArgs;
 
 pub(crate) mod hosted;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod join;
 
 /// Dial options of the line client. `RemotePort` answers `hello` with the
 /// dial-time grant, so the attachment features are requested here.
@@ -671,6 +674,9 @@ async fn connect_node_target(
 #[derive(Clone)]
 pub(crate) struct NodeCustodyConfig {
     pub(crate) node: NodeId,
+    /// Name of the node key in the AuthHub. It is the node ID itself, unless
+    /// `harw device join` created the key before the node ID was known.
+    key_id: String,
     /// Minimum transport class the operator requires for outgoing connections.
     pub(crate) required_transport: Option<harw_node_transport::TransportClass>,
     infrastructure: harw_config::InfrastructureSection,
@@ -680,13 +686,17 @@ impl NodeCustodyConfig {
     pub(crate) fn load(home: &Path, profile: &str) -> Result<Self, String> {
         let cwd = std::env::current_dir().map_err(|e| format!("Arbeitsverzeichnis: {e}"))?;
         let config = load_node_config(home, profile, &cwd)?;
-        let node = config
-            .harness
-            .session_listener
-            .node_id
-            .as_deref()
-            .ok_or_else(|| "[session_listener] node_id fehlt für den lokalen Client".to_owned())
-            .and_then(|id| NodeId::try_from_str(id).map_err(|e| format!("lokale node_id: {e}")))?;
+        // A configured node always wins over the record of a joined client.
+        let (node, key_id) = match config.harness.session_listener.node_id.as_deref() {
+            Some(id) => {
+                let node = NodeId::try_from_str(id).map_err(|e| format!("lokale node_id: {e}"))?;
+                let key_id = node.as_str().to_owned();
+                (node, key_id)
+            }
+            None => joined_identity(home, profile)?.ok_or_else(|| {
+                "[session_listener] node_id fehlt für den lokalen Client".to_owned()
+            })?,
+        };
         let required_transport = config
             .harness
             .session_listener
@@ -697,13 +707,20 @@ impl NodeCustodyConfig {
             .ok_or_else(|| "[infrastructure] AuthHub fehlt".to_owned())?;
         Ok(Self {
             node,
+            key_id,
             required_transport,
             infrastructure,
         })
     }
 
+    /// Name under which the AuthHub signs for this node.
+    pub(crate) fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
     pub(crate) fn same_custody(&self, other: &Self) -> bool {
         self.node == other.node
+            && self.key_id == other.key_id
             && self.required_transport == other.required_transport
             && self.infrastructure.auth_socket == other.infrastructure.auth_socket
             && self.infrastructure.token_file == other.infrastructure.token_file
@@ -719,7 +736,7 @@ impl NodeCustodyConfig {
     ) -> Result<Vec<u8>, String> {
         let key = KeyRef::latest(
             crate::session_listener::NODE_IDENTITY_NAMESPACE,
-            self.node.as_str(),
+            self.key_id(),
         )
         .map_err(|e| format!("node identity key: {e}"))?;
         client
@@ -727,6 +744,40 @@ impl NodeCustodyConfig {
             .await
             .map(harw_infra_client::PublicKeyBytes::into_vec)
             .map_err(|_| "AuthHub node identity public key nicht lesbar".to_owned())
+    }
+}
+
+/// The node that `harw device join` recorded for this profile, with the name
+/// of its key.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn joined_identity(home: &Path, profile: &str) -> Result<Option<(NodeId, String)>, String> {
+    join::identity(home, profile)
+}
+
+#[cfg(not(all(target_os = "linux", feature = "onion")))]
+fn joined_identity(_home: &Path, _profile: &str) -> Result<Option<(NodeId, String)>, String> {
+    Ok(None)
+}
+
+/// Signs for exactly one node with the key that the AuthHub holds for it.
+pub(crate) struct KeyedSign {
+    hub: crate::session_listener::HubSign,
+    node: String,
+    key_id: String,
+}
+
+impl AuthHubSign for KeyedSign {
+    fn sign_with_key<'a>(
+        &'a self,
+        namespace: &'a str,
+        key_id: &'a str,
+        message: Vec<u8>,
+    ) -> SignFuture<'a> {
+        // The signer asks by node ID. Any other name is not this node.
+        if key_id != self.node {
+            return Box::pin(async { Err(SignerError::new("foreign node signing key refused")) });
+        }
+        self.hub.sign_with_key(namespace, &self.key_id, message)
     }
 }
 
@@ -738,7 +789,7 @@ pub(crate) async fn load_enrolled_node_custody(
     (
         NodeId,
         Vec<u8>,
-        Arc<crate::session_listener::HubSign>,
+        Arc<KeyedSign>,
         Option<harw_node_transport::TransportClass>,
     ),
     String,
@@ -746,16 +797,22 @@ pub(crate) async fn load_enrolled_node_custody(
     let custody = NodeCustodyConfig::load(home, profile)?;
     let client = custody.authhub()?;
     let public_key = custody.public_key(&client).await?;
+    let signer = KeyedSign {
+        hub: crate::session_listener::HubSign(client),
+        node: custody.node.as_str().to_owned(),
+        key_id: custody.key_id,
+    };
     Ok((
         custody.node,
         public_key,
-        Arc::new(crate::session_listener::HubSign(client)),
+        Arc::new(signer),
         custody.required_transport,
     ))
 }
 
 pub(crate) async fn load_node_identity(home: &Path, profile: &str) -> Result<LocalNode, String> {
     let (node, public_key, custody, required) = load_enrolled_node_custody(home, profile).await?;
+    let key_ref = format!("harw.node-identity/{}", custody.key_id);
     let signer = AuthHubNodeSigner::new(custody, &node)
         .and_then(|signer| signer.with_self_check(public_key.clone()))
         .map_err(|e| format!("node signer: {e}"))?;
@@ -763,7 +820,7 @@ pub(crate) async fn load_node_identity(home: &Path, profile: &str) -> Result<Loc
         NodeIdentity {
             node_id: node.clone(),
             public_key,
-            key_ref: format!("harw.node-identity/{}", node.as_str()),
+            key_ref,
         },
         Arc::new(signer),
     )
@@ -1155,6 +1212,53 @@ mod tests {
             config.infrastructure.and_then(|i| i.auth_socket),
             Some(PathBuf::from("/trusted/auth.sock"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_key_name_is_another_custody() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[session_listener]\nnode_id = \"configured\"\n[infrastructure]\nauth_socket = \"/trusted/auth.sock\"\n",
+        )?;
+        let custody = NodeCustodyConfig::load(home.path(), "default")?;
+        assert_eq!(custody.key_id(), "configured");
+        assert!(custody.same_custody(&custody.clone()));
+        let mut other = custody.clone();
+        other.key_id = "client-other".to_owned();
+        assert!(!custody.same_custody(&other));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_node_signer_refuses_the_name_of_another_node()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The socket does not exist, so a request to the hub fails differently.
+        let hub = crate::secret_store::authhub_client(&harw_config::InfrastructureSection {
+            auth_socket: Some(PathBuf::from("/nonexistent/harw-auth-test.sock")),
+            ..Default::default()
+        })?;
+        let signer = KeyedSign {
+            hub: crate::session_listener::HubSign(hub),
+            node: "phone-own".to_owned(),
+            key_id: "client-own".to_owned(),
+        };
+        let namespace = crate::session_listener::NODE_IDENTITY_NAMESPACE;
+        for foreign in ["client-own", "gateway"] {
+            let error = signer
+                .sign_with_key(namespace, foreign, Vec::new())
+                .await
+                .err()
+                .ok_or("a foreign name must not sign")?;
+            assert!(error.to_string().contains("foreign"), "{error}");
+        }
+        let error = signer
+            .sign_with_key(namespace, "phone-own", Vec::new())
+            .await
+            .err()
+            .ok_or("no hub is running")?;
+        assert!(!error.to_string().contains("foreign"), "{error}");
         Ok(())
     }
 

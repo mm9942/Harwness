@@ -39,6 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -657,12 +658,20 @@ internal open class MainActivity : HarwLocaleActivity() {
     private fun handleLink(intent: Intent?) {
         if (intent == null) return
         personalAlert = null
+        window.savedUiaAlert = null
         window.localUiaOpening.reminder = null
         cancelLocalUiaOpen()
         when (intent.action) {
             OpenPersonalUiaAction -> {
-                val visit = personalUiaAlertLinks.consume(intent.dataString) ?: return
-                if (!visit.current(cloud)) return
+                val link = intent.dataString
+                // A recreated window must not open it a second time.
+                intent.action = null
+                val visit = personalUiaAlertLinks.consume(link)
+                if (visit == null || !visit.current(cloud)) {
+                    // Posted by an earlier process or connection, or by the periodic check. The saved link names the assistant.
+                    if (isPersonalUiaAlertLink(link)) window.savedUiaAlert = link
+                    return
+                }
                 preparePrivateWindow()
                 closeExternalSurfaces()
                 window.dodRoute = null
@@ -944,6 +953,21 @@ internal open class MainActivity : HarwLocaleActivity() {
                     openPersonalUia(PersonalUiaEntryPoint.Alert)
                 } else personalAlert = null
             }
+        }
+        val savedAlert = window.savedUiaAlert
+        LaunchedEffect(savedAlert) {
+            if (savedAlert == null) return@LaunchedEffect
+            lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
+            val open = cloud.openSavedPersonalUiaAlert(savedAlert)
+            if (window.savedUiaAlert != savedAlert) return@LaunchedEffect
+            window.savedUiaAlert = null
+            if (!open || (startupPin != null && !startupAuthenticated)) return@LaunchedEffect
+            preparePrivateWindow()
+            closeExternalSurfaces()
+            window.dodRoute = null
+            // An unfinished message keeps its page.
+            if (cloud.personalUiaReceipts.value.isEmpty()) window.uiaAlertVisits++
+            openPersonalUia(PersonalUiaEntryPoint.Alert)
         }
         // A file result may arrive behind the startup PIN. Return to the same
         // profile after unlocking. Opening a document never confirms its pin.
@@ -1405,7 +1429,8 @@ internal open class MainActivity : HarwLocaleActivity() {
             fun taken() = settingsRouteName != null || monitorOpen || viewChosen || window.sessionId != null ||
                 window.projectKey != null || window.alertTarget != null || window.newChat != null ||
                 window.dodRoute != null || window.cloudFiles != null || window.operatorCommands != null ||
-                window.remoteTerminal != null || personalAlert != null || localUiaOpening.reminder != null ||
+                window.remoteTerminal != null || personalAlert != null || window.savedUiaAlert != null ||
+                localUiaOpening.reminder != null ||
                 localUiaOpening.pending != null || assistantDev != null || cloudAssistant != null ||
                 cloudLibrary.visit != null || (landingSource == AssistantLandingSource.Unpaired && !firstRunDone)
             lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
@@ -1707,56 +1732,58 @@ internal open class MainActivity : HarwLocaleActivity() {
                     settingsRouteName == SettingsRoute.PersonalUia.name && (startupPin == null || startupAuthenticated) &&
                     phone != null && phone == onDevice.state.value.localPersonalUiaSource()
 
-                PersonalUiaScreen(
-                    connection = cloud,
-                    alert = alert,
-                    consumeAlert = { if (personalAlert === it) personalAlert = null },
-                    openLocal = personalUiaLocal,
-                    localConnection = onDevice,
-                    localOpening = localUiaOpening,
-                    source = personalUiaSource(cloudState),
-                    onProtectHistory = ::preparePrivateWindow,
-                    workExport = window.workExport,
-                    chooseWorkFile = { workFilePicker.launch("harw-owner-work-reference.json") },
-                    jobImport = window.jobImport,
-                    chooseJobFile = { jobFilePicker.launch(serverProfileImportMimeTypes()) },
-                    documentPicker = window.personalDocument,
-                    chooseDocument = { personalDocumentPicker.launch(it) },
-                    workUnlocked = {
-                        !isFinishing && settingsRouteName == SettingsRoute.PersonalUia.name &&
-                            (startupPin == null || startupAuthenticated)
-                    },
-                    viewingLocal = viewLocal,
-                    privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
-                    onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,
-                    onOpenLocalUia = { if (currentPicker() && review == null) openLocalUia(it, devProfile?.key) },
-                    onNewLocalUiaWork = selected@{ uiaId ->
-                        if (!currentPicker() || review != null) return@selected
-                        review = window.localUiaDraftReview(uiaId)
-                        if (review == null && window.openLocalUiaDraft(uiaId)) openSettings(null)
-                    },
-                    onCancelLocalUia = ::cancelLocalUiaOpen,
-                    onOpenSettings = {
-                        openSettings(if (personalUiaLocal) SettingsRoute.AssistantLocal else SettingsRoute.AssistantCloud)
-                    },
-                    onOpenSession = open@{ id ->
-                        val current = cloud.state.value
-                        val profile = current.sessionSourceKey() ?: return@open false
-                        val valid = !personalUiaLocal && !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
-                            settingsRouteName == SettingsRoute.PersonalUia.name && (startupPin == null || startupAuthenticated) &&
-                            window.newChat == null && personalUiaSource(current) != null &&
-                            current.sessionSummariesGeneration == current.generation &&
-                            current.sessions.any { it.sessionId == id }
-                        if (!valid || !SessionIdPattern.matches(id) || !window.selectCloudSession(id, profile)) return@open false
-                        window.dodRoute = null
-                        viewChosen = true
-                        viewLocal = false
-                        openSettings(null)
-                        true
-                    },
-                    onBack = { openSettings(null) },
-                    onOpenMonitor = { openSettings(null); monitorOpen = true },
-                )
+                key(window.uiaAlertVisits) {
+                    PersonalUiaScreen(
+                        connection = cloud,
+                        alert = alert,
+                        consumeAlert = { if (personalAlert === it) personalAlert = null },
+                        openLocal = personalUiaLocal,
+                        localConnection = onDevice,
+                        localOpening = localUiaOpening,
+                        source = personalUiaSource(cloudState),
+                        onProtectHistory = ::preparePrivateWindow,
+                        workExport = window.workExport,
+                        chooseWorkFile = { workFilePicker.launch("harw-owner-work-reference.json") },
+                        jobImport = window.jobImport,
+                        chooseJobFile = { jobFilePicker.launch(serverProfileImportMimeTypes()) },
+                        documentPicker = window.personalDocument,
+                        chooseDocument = { personalDocumentPicker.launch(it) },
+                        workUnlocked = {
+                            !isFinishing && settingsRouteName == SettingsRoute.PersonalUia.name &&
+                                (startupPin == null || startupAuthenticated)
+                        },
+                        viewingLocal = viewLocal,
+                        privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
+                        onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,
+                        onOpenLocalUia = { if (currentPicker() && review == null) openLocalUia(it, devProfile?.key) },
+                        onNewLocalUiaWork = selected@{ uiaId ->
+                            if (!currentPicker() || review != null) return@selected
+                            review = window.localUiaDraftReview(uiaId)
+                            if (review == null && window.openLocalUiaDraft(uiaId)) openSettings(null)
+                        },
+                        onCancelLocalUia = ::cancelLocalUiaOpen,
+                        onOpenSettings = {
+                            openSettings(if (personalUiaLocal) SettingsRoute.AssistantLocal else SettingsRoute.AssistantCloud)
+                        },
+                        onOpenSession = open@{ id ->
+                            val current = cloud.state.value
+                            val profile = current.sessionSourceKey() ?: return@open false
+                            val valid = !personalUiaLocal && !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
+                                settingsRouteName == SettingsRoute.PersonalUia.name && (startupPin == null || startupAuthenticated) &&
+                                window.newChat == null && personalUiaSource(current) != null &&
+                                current.sessionSummariesGeneration == current.generation &&
+                                current.sessions.any { it.sessionId == id }
+                            if (!valid || !SessionIdPattern.matches(id) || !window.selectCloudSession(id, profile)) return@open false
+                            window.dodRoute = null
+                            viewChosen = true
+                            viewLocal = false
+                            openSettings(null)
+                            true
+                        },
+                        onBack = { openSettings(null) },
+                        onOpenMonitor = { openSettings(null); monitorOpen = true },
+                    )
+                }
                 review?.let { request ->
                     AlertDialog(
                         onDismissRequest = { review = null },
@@ -2647,6 +2674,12 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     /** A tap on the transfer notification that has not been served yet. */
     var transfersWanted by mutableStateOf(false)
 
+    /** The link of a tapped assistant notice that has not been served yet. Only in memory. */
+    var savedUiaAlert by mutableStateOf<String?>(null)
+
+    /** Raised for every served one, so that the assistant page starts a new visit. */
+    var uiaAlertVisits by mutableStateOf(0)
+
     fun openTerminalIn(
         service: RemoteTerminalServiceOwner, access: PinnedOnionAccess, presentation: Any, focused: Boolean,
         sourceId: String, directory: String,
@@ -2935,6 +2968,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         chatFiles.clearCloud()
         dodRoute = null
         transfersWanted = false
+        savedUiaAlert = null
         closeCloudFiles()
         closeOperatorCommands()
         retireRemoteTerminal()

@@ -607,6 +607,8 @@ fn project(
         }
         AssistantDefenseResult::Conflict {} => (MobileDefenseResult::Conflict, None, expires),
         AssistantDefenseResult::Protected {} => (MobileDefenseResult::Protected, None, expires),
+        // The page never asks for work, so this answer cannot belong to it.
+        AssistantDefenseResult::Work { .. } => return Err(Status::Unavailable),
     })
 }
 

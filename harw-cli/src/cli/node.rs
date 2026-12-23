@@ -119,6 +119,23 @@ pub enum DeviceAction {
         #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
         file: Option<std::path::PathBuf>,
     },
+    /// Verbindet diesen Rechner als Client mit einem vorhandenen Server.
+    ///
+    /// Zeigt den Code dieses Rechners (`HARW:ENROLL:1:…`) für `harw device add`
+    /// auf dem Server und fragt danach nach dem Code des Servers. Der Schlüssel
+    /// liegt im AuthHub dieses Profils. Ein erneuter Aufruf setzt fort.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Join {
+        /// Name, unter dem der Server hier gespeichert wird.
+        #[arg(long, value_name = "ALIAS")]
+        name: Option<String>,
+        /// Name dieses Rechners in der Geräteliste des Servers.
+        #[arg(long, value_name = "NAME")]
+        label: Option<String>,
+        /// Datei mit dem Code oder dem JSON-Profil des Servers.
+        #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+        file: Option<std::path::PathBuf>,
+    },
 }
 
 /// Aktionen des `harw node`-Subcommands.

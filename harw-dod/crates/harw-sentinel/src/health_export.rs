@@ -77,6 +77,11 @@
 //!   recent changes of `health`, oldest first, at most
 //!   [`MAX_SENSOR_HISTORY`] per sensor and about [`MAX_HISTORY_ENTRIES`]
 //!   per document. It is absent for the pushing probe.
+//! - An optional sensor that is not set up (`crate::sensors::not_configured`)
+//!   has a row with `health` `unknown`, `detail.configured` `false`,
+//!   `degrade_reason` naming the setting that turns it on (flag and key names
+//!   only) and no counters, times or history. It is not on
+//!   `expected_sensors`.
 //! - `ipc.peers_rejected_total` (PL-100 WP0.5, additive) counts probe
 //!   socket connections closed because their `SO_PEERCRED` uid is not on
 //!   the probe allowlist (`crate::peer_allow`). Expected: `0`.
@@ -177,6 +182,7 @@ use serde::Serialize;
 use crate::listener_state::ListenerHistoryHealth;
 use crate::log_gate::{LogGate, LogStep};
 use crate::sandbox::LandlockReport;
+use crate::sensors::NotConfigured;
 use crate::spool_writer::{SpoolCounters, SpoolFailure, SpoolStats};
 
 /// Schema version of the health document (`schema_version`).
@@ -442,7 +448,7 @@ const fn degrade_reason_of(health: &SensorHealth, virtual_machine: bool) -> Opti
 }
 
 /// Id of the health row that stands for the kernel Audit probe.
-const AUTH_PROBE_ROW_ID: &str = "audit-auth-ipc";
+pub(crate) const AUTH_PROBE_ROW_ID: &str = "audit-auth-ipc";
 
 /// What the fixed roster of this binary says about one sensor id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,8 +613,10 @@ struct SensorLine<'a> {
     degrade_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_ok_at: Option<Timestamp>,
-    readings_total: u64,
-    errors_total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    readings_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    errors_total: Option<u64>,
     detail: SensorDetailLine,
 }
 
@@ -747,8 +755,8 @@ impl AuthProbeCoverage {
             },
             degrade_reason,
             last_ok_at,
-            readings_total: self.counters.readings_total,
-            errors_total: self.counters.errors_total,
+            readings_total: Some(self.counters.readings_total),
+            errors_total: Some(self.counters.errors_total),
             detail: SensorDetailLine::default(),
         }
     }
@@ -956,6 +964,8 @@ pub struct DocumentInputs<'a> {
     pub ipc: IpcCounters,
     /// Optional coverage for the named kernel Audit probe.
     auth_probe: Option<&'a AuthProbeCoverage>,
+    /// Rows for the optional sensors that are not set up.
+    not_configured: &'a [NotConfigured],
     /// Cumulative ring overflow counters (`ring`).
     pub ring: RingCounters,
     /// The finding spool writer's counters; `None` without a spool
@@ -998,6 +1008,7 @@ impl<'a> DocumentInputs<'a> {
             expected_sensors: None,
             tracker,
             auth_probe: None,
+            not_configured: &[],
             ipc: IpcCounters {
                 probes_connected: 0,
                 events_total: 0,
@@ -1035,6 +1046,7 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
         expected_sensors,
         tracker,
         auth_probe,
+        not_configured,
         ipc,
         ring,
         spool,
@@ -1059,8 +1071,8 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
                 health: health_label(health),
                 degrade_reason: degrade_reason_of(health, tracker.virtual_machine),
                 last_ok_at: counters.last_ok_at,
-                readings_total: counters.readings_total,
-                errors_total: counters.errors_total,
+                readings_total: Some(counters.readings_total),
+                errors_total: Some(counters.errors_total),
                 detail: SensorDetailLine::of(
                     id.as_str(),
                     expected_sensors,
@@ -1079,6 +1091,28 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
             ),
             ..probe.line(now)
         }))
+        .chain(
+            not_configured
+                .iter()
+                // Never a second row for an id that already has one.
+                .filter(|row| {
+                    !(auth_probe.is_some() && row.id == AUTH_PROBE_ROW_ID)
+                        && snapshot.iter().all(|(id, _)| id.as_str() != row.id)
+                })
+                .map(|row| SensorLine {
+                    id: row.id,
+                    health: "unknown",
+                    degrade_reason: Some(row.setting),
+                    last_ok_at: None,
+                    readings_total: None,
+                    errors_total: None,
+                    detail: SensorDetailLine {
+                        // Stays `false` even without a valid roster.
+                        configured: Some(false),
+                        ..SensorDetailLine::of(row.id, expected_sensors, None)
+                    },
+                }),
+        )
         .collect();
     let document = HealthDocument {
         schema_version: HEALTH_SCHEMA_VERSION,
@@ -1305,6 +1339,8 @@ pub struct HealthExporter {
     tracker: SensorTracker,
     expected_sensors: Option<Vec<String>>,
     auth_probe: Option<AuthProbeCoverage>,
+    /// Optional sensors that are not set up; never on `expected_sensors`.
+    not_configured: Vec<NotConfigured>,
     /// Per-cycle snapshots behind the windowed deltas.
     windows: WindowTracker,
     /// Counters of the finding spool writer (`spool`), if one runs.
@@ -1333,6 +1369,7 @@ impl HealthExporter {
             tracker: SensorTracker::default(),
             expected_sensors: None,
             auth_probe: None,
+            not_configured: Vec::new(),
             windows: WindowTracker::default(),
             spool: None,
             landlock: None,
@@ -1358,6 +1395,15 @@ impl HealthExporter {
         }
         ids.sort_unstable();
         self.expected_sensors = harw_types::dod_health::valid_sensor_inventory(&ids).then_some(ids);
+    }
+
+    /// Freezes the rows of the optional sensors that are not set up, like
+    /// [`Self::register_sensors`] the roster. They do not join that roster.
+    pub(crate) fn register_not_configured(&mut self, rows: Vec<NotConfigured>) {
+        if !self.not_configured.is_empty() || self.written != 0 {
+            return;
+        }
+        self.not_configured = rows;
     }
 
     /// Reports the configured Audit probe, with no UID when unavailable.
@@ -1519,6 +1565,7 @@ impl HealthExporter {
         let windows = self.windows.record(now, current);
         let result = encode_document(&DocumentInputs {
             auth_probe: self.auth_probe.as_ref(),
+            not_configured: &self.not_configured,
             ipc,
             ring,
             spool: spool.as_ref(),
@@ -1658,8 +1705,10 @@ mod tests {
         degrade_reason: Option<String>,
         #[serde(default)]
         last_ok_at: Option<Timestamp>,
-        readings_total: u64,
-        errors_total: u64,
+        #[serde(default)]
+        readings_total: Option<u64>,
+        #[serde(default)]
+        errors_total: Option<u64>,
         detail: Detail,
     }
 
@@ -1757,7 +1806,7 @@ mod tests {
         probe.observe(uid + 1, &event, observed_at);
         probe.observe(uid, &event, at(9_999)?);
         assert_eq!(probe.line(observed_at).degrade_reason, Some("stale"));
-        assert_eq!(probe.line(observed_at).readings_total, 1);
+        assert_eq!(probe.line(observed_at).readings_total, Some(1));
 
         probe.observe(uid, &event, observed_at);
         assert_eq!(probe.line(observed_at).health, "bound");
@@ -1776,7 +1825,7 @@ mod tests {
         probe.observe(uid, &event, unavailable_at);
         let degraded = probe.line(unavailable_at);
         assert_eq!(degraded.degrade_reason, Some("probe_degraded"));
-        assert_eq!(degraded.errors_total, 1);
+        assert_eq!(degraded.errors_total, Some(1));
 
         event.kind = outcome;
         event.observed_at = observed_at;
@@ -1789,6 +1838,80 @@ mod tests {
         event.observed_at = recovered_at;
         probe.observe(uid, &event, recovered_at);
         assert_eq!(probe.line(recovered_at).health, "bound");
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_sensor_that_is_not_set_up_has_a_row_off_the_roster() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join(DEFAULT_HEALTH_FILE_NAME);
+        let mut exporter = HealthExporter::new(path.clone(), identity());
+        exporter.register_sensors(["cpu-0"].into_iter());
+        exporter.register_not_configured(vec![
+            NotConfigured {
+                id: "advisory-0",
+                setting: "--advisory-db, --advisory-lockfile",
+            },
+            NotConfigured {
+                id: AUTH_PROBE_ROW_ID,
+                setting: "--probe-peer-user",
+            },
+        ]);
+        let snapshot = vec![(id("cpu-0"), SensorHealth::Bound)];
+        assert!(exporter.record_cycle(
+            &NullSink,
+            &snapshot,
+            &snapshot,
+            IpcCounters::default(),
+            RingCounters::default(),
+            at(10)?,
+        ));
+        let document = read_document(&path)?;
+        assert_eq!(document.expected_sensors, Some(vec!["cpu-0".to_owned()]));
+        let [_, advisory, probe] = document.sensors.as_slice() else {
+            return Err(TestError::Missing("three sensor rows"));
+        };
+        assert_eq!(advisory.id, "advisory-0");
+        assert_eq!(
+            advisory.degrade_reason.as_deref(),
+            Some("--advisory-db, --advisory-lockfile")
+        );
+        assert_eq!(probe.id, AUTH_PROBE_ROW_ID);
+        for row in [advisory, probe] {
+            assert_eq!(row.health, "unknown");
+            assert_eq!(row.detail.configured, Some(false));
+            assert_eq!(row.last_ok_at, None);
+            assert_eq!((row.readings_total, row.errors_total), (None, None));
+            assert_eq!(row.detail.last_poll_at, None);
+            assert_eq!(row.detail.dropped_total, None);
+            assert!(row.detail.history.is_none());
+        }
+
+        // An id that already has a row gets no second one.
+        let mut exporter = HealthExporter::new(path.clone(), identity()).with_auth_probe(None);
+        exporter.register_sensors(["cpu-0"].into_iter());
+        exporter.register_not_configured(vec![
+            NotConfigured {
+                id: "cpu-0",
+                setting: "--unused",
+            },
+            NotConfigured {
+                id: AUTH_PROBE_ROW_ID,
+                setting: "--probe-peer-user",
+            },
+        ]);
+        assert!(exporter.record_cycle(
+            &NullSink,
+            &snapshot,
+            &snapshot,
+            IpcCounters::default(),
+            RingCounters::default(),
+            at(10)?,
+        ));
+        let document = read_document(&path)?;
+        let ids: Vec<&str> = document.sensors.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["cpu-0", AUTH_PROBE_ROW_ID]);
+        assert_eq!(document.sensors[1].health, "degraded");
         Ok(())
     }
 
@@ -2028,7 +2151,7 @@ mod tests {
             };
             assert_eq!(row.health, "not_present");
             assert_eq!(row.degrade_reason.as_deref(), reason);
-            assert_eq!((row.readings_total, row.errors_total), (0, 0));
+            assert_eq!((row.readings_total, row.errors_total), (Some(0), Some(0)));
             assert_eq!(row.last_ok_at, None);
             assert_eq!(row.detail.last_poll_at, Some(at(10)?));
             let Some([change]) = row.detail.history.as_deref() else {
@@ -2092,12 +2215,12 @@ mod tests {
         assert_eq!((cpu.id.as_str(), cpu.health.as_str()), ("cpu-0", "bound"));
         assert_eq!(cpu.degrade_reason, None);
         assert_eq!(cpu.last_ok_at, Some(now));
-        assert_eq!((cpu.readings_total, cpu.errors_total), (1, 0));
+        assert_eq!((cpu.readings_total, cpu.errors_total), (Some(1), Some(0)));
         let gpu = &document.sensors[1];
         assert_eq!(gpu.health, "degraded");
         assert_eq!(gpu.degrade_reason.as_deref(), Some("permanent"));
         assert_eq!(gpu.last_ok_at, None);
-        assert_eq!((gpu.readings_total, gpu.errors_total), (0, 1));
+        assert_eq!((gpu.readings_total, gpu.errors_total), (Some(0), Some(1)));
         assert_eq!(document.ipc.probes_connected, 1);
         assert_eq!(document.ipc.events_total, 40);
         assert_eq!(document.ipc.dropped_total, 2);
@@ -2432,7 +2555,7 @@ mod tests {
         }
         let document = read_document(&path)?;
         assert_eq!(document.written_at, at(3)?);
-        assert_eq!(document.sensors[0].readings_total, 3);
+        assert_eq!(document.sensors[0].readings_total, Some(3));
         let leftovers: Vec<_> = fs::read_dir(dir.path())
             .map_err(ctx("read dir"))?
             .filter_map(Result::ok)

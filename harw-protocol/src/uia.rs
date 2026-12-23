@@ -220,10 +220,11 @@ mod defense;
 pub use defense::{
     ASSISTANT_DEFENSE_ASSIGNMENTS, ASSISTANT_DEFENSE_HOURS, ASSISTANT_DEFENSE_SCOPE_ROWS,
     AssistantDefenseAction, AssistantDefenseAssignment, AssistantDefenseChange,
-    AssistantDefenseChoices, AssistantDefenseContact, AssistantDefenseDuty, AssistantDefenseGrant,
-    AssistantDefensePolicy, AssistantDefenseProcessor, AssistantDefenseReply,
-    AssistantDefenseRequest, AssistantDefenseResult, AssistantDefenseScope, AssistantDefenseView,
-    AssistantHumanAction, AssistantQuietHours,
+    AssistantDefenseChoices, AssistantDefenseContact, AssistantDefenseDuty,
+    AssistantDefenseEvidence, AssistantDefenseGrant, AssistantDefensePolicy,
+    AssistantDefenseProcessor, AssistantDefenseReply, AssistantDefenseRequest,
+    AssistantDefenseResult, AssistantDefenseScope, AssistantDefenseView, AssistantDefenseWork,
+    AssistantDefenseWorkKind, AssistantDefenseWorkState, AssistantHumanAction, AssistantQuietHours,
 };
 mod devices;
 pub use devices::{

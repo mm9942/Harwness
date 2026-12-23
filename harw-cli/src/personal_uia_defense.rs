@@ -20,6 +20,8 @@ mod reflection;
 pub(crate) mod remote;
 pub(crate) mod reviewer;
 mod state;
+mod work;
+pub(crate) use work::Working;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -140,8 +142,16 @@ fn withdrawal(action: &Action) -> bool {
     )
 }
 
+/// Who asks: the owner at the command line, or the gateway for work which a
+/// live grant already covers.
+enum Origin<'a> {
+    Command(&'a GlobalArgs),
+    /// Reads a new page of findings. It cannot attest an operator receipt.
+    Gateway(&'a dyn Fn() -> Result<Snapshot>),
+}
+
 struct Session<'a> {
-    global: &'a GlobalArgs,
+    origin: Origin<'a>,
     args: &'a DodAssistantArgs,
     home: PathBuf,
     target: Arc<Target>,
@@ -169,7 +179,7 @@ impl<'a> Session<'a> {
         }
         .map_err(HostError::Denied)?;
         let session = Self {
-            global,
+            origin: Origin::Command(global),
             args,
             home,
             target: Arc::new(target),
@@ -181,17 +191,42 @@ impl<'a> Session<'a> {
         Ok(session)
     }
 
+    /// The same session inside the gateway, on a target it has already opened.
+    /// It must not start inside an entered runtime.
+    fn gateway(
+        args: &'a DodAssistantArgs,
+        home: PathBuf,
+        target: Arc<Target>,
+        page: &'a dyn Fn() -> Result<Snapshot>,
+    ) -> Result<Self> {
+        if !valid_rule(&args.rule) {
+            return Err(denied("Eine eindeutige Regel ist erforderlich."));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let session = Self {
+            origin: Origin::Gateway(page),
+            args,
+            home,
+            target,
+            runtime,
+        };
+        session.locked(|_| Ok(()))?;
+        Ok(session)
+    }
+
     /// Without an active assistant hosted here only a withdrawal remains
     /// possible. The profile has to match for every command.
     fn hosted(&self, withdrawal: bool) -> Result<()> {
         let active = harw_home::active_profile_name(&self.home);
         let record = self.target.record();
+        let chosen = match &self.origin {
+            Origin::Command(global) => global.profile.as_deref(),
+            Origin::Gateway(_) => None,
+        };
         if self.target.profile_name() != active
-            || self
-                .global
-                .profile
-                .as_deref()
-                .is_some_and(|name| name != active)
+            || chosen.is_some_and(|name| name != active)
             || (!withdrawal
                 && !(record.is_active()
                     && crate::personal_uia_lifecycle::hosted_here(&self.home, record)))
@@ -298,38 +333,50 @@ impl<'a> Session<'a> {
             Action::Recovery { action } => recovery::run(self, action),
             Action::Review { action } => reviewer::run(self, action),
             Action::Checks { action } => delegation::run(self, action),
-            Action::Incident { id } => {
-                self.locked(|locked| assessment::show_incident(&locked, id))
-            }
+            Action::Incident { id } => self.locked(|locked| assessment::show_incident(&locked, id)),
             Action::Observe(occurrence)
             | Action::Orient(occurrence)
             | Action::Recommend(occurrence)
             | Action::Recover(occurrence)
             | Action::Learn { occurrence, .. } => {
                 let (state, frame, evidence) = self.acquire(occurrence)?;
-                let frame = Arc::new(frame);
-                // Outside of every lock, the last check of the request takes
-                // them itself. A right revoked meanwhile discards the answer.
-                let outcome = matches!(self.args.action, Action::Orient(_))
-                    .then(|| processor::run(self, &state, &frame, &evidence));
-                self.locked(|locked| {
-                    let assignment = self.require(&locked, &state)?;
-                    frame.revalidate(&assignment.source)?;
-                    let mut value = assessment::present(
-                        &locked,
-                        &self.args.action,
-                        &frame,
-                        &evidence,
-                        outcome.as_ref(),
-                    )?;
-                    // The assignment names its leading rule, the finding its own.
-                    if value.get("rule").is_some() {
-                        value["rule"] = json!(self.args.rule);
-                    }
-                    Ok(value)
-                })
+                self.advise(&state, frame, &evidence)
+                    .map(|(value, _)| value)
             }
         }
+    }
+
+    /// What follows once a finding is acquired, with the model call of an
+    /// assessment. The outcome tells whether that call can have left. An error
+    /// leaves it open, because it can come after the call.
+    fn advise(
+        &self,
+        state: &State,
+        frame: Frame,
+        evidence: &Evidence,
+    ) -> Result<(Value, Option<processor::Outcome>)> {
+        let frame = Arc::new(frame);
+        // Outside of every lock, the last check of the request takes them
+        // itself. A right revoked meanwhile discards the answer.
+        let outcome = matches!(self.args.action, Action::Orient(_))
+            .then(|| processor::run(self, state, &frame, evidence));
+        let value = self.locked(|locked| {
+            let assignment = self.require(&locked, state)?;
+            frame.revalidate(&assignment.source)?;
+            let mut value = assessment::present(
+                &locked,
+                &self.args.action,
+                &frame,
+                evidence,
+                outcome.as_ref(),
+            )?;
+            // The assignment names its leading rule, the finding its own.
+            if value.get("rule").is_some() {
+                value["rule"] = json!(self.args.rule);
+            }
+            Ok(value)
+        })?;
+        Ok((value, outcome))
     }
 
     fn frame_for_learning(&self, state: &State) -> Result<Frame> {
@@ -356,13 +403,16 @@ impl<'a> Session<'a> {
     fn frame(&self, receipt: Option<String>) -> Result<Frame> {
         let source = DodSystemSource::open()
             .map_err(|_| denied("Der installierte DoD-Export ist nicht verifiziert."))?;
-        let snapshot = self
-            .runtime
-            .block_on(crate::dod_operator_cmd::assigned_snapshot(
-                self.global,
-                receipt,
-            ))
-            .map_err(HostError::Denied)?;
+        let snapshot = match (&self.origin, receipt) {
+            (Origin::Command(global), receipt) => self
+                .runtime
+                .block_on(crate::dod_operator_cmd::assigned_snapshot(global, receipt))
+                .map_err(HostError::Denied)?,
+            (Origin::Gateway(page), None) => page()?,
+            (Origin::Gateway(_), Some(_)) => {
+                return Err(denied("Einen Operator-Beleg prüft nur der Owner-Befehl."));
+            }
+        };
         let frame = Frame { source, snapshot };
         frame.revalidate(&frame.installation()?)?;
         Ok(frame)
@@ -594,10 +644,7 @@ fn status(session: &Session<'_>, locked: &Locked<'_>, frame: Option<&Frame>) -> 
         );
     }
     let at = now();
-    let stored = a
-        .processor()
-        .map(std::slice::from_ref)
-        .unwrap_or_default();
+    let stored = a.processor().map(std::slice::from_ref).unwrap_or_default();
     let grant = a
         .grant
         .as_ref()

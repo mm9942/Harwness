@@ -274,8 +274,13 @@ impl ChatApp {
     /// Binds the persistent input history and the memory mark to the project of
     /// this run. The composition root calls it before the event loop starts.
     #[must_use]
-    pub(crate) fn with_home_context(mut self, context: &harw_home::ResolvedHomeContext) -> Self {
-        self.session_ui.memory_mark = crate::status_line::MemoryMark::from_context(&context.memory);
+    pub(crate) fn with_home_context(
+        mut self,
+        context: &harw_home::ResolvedHomeContext,
+        learned_in: Option<&str>,
+    ) -> Self {
+        self.session_ui.memory_mark =
+            crate::status_line::MemoryMark::from_local(&context.memory, learned_in);
         self.with_input_history(InputHistoryStore::for_context(
             Some(context),
             INPUT_HISTORY_CAP,

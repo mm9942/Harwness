@@ -25,9 +25,10 @@ use harw_protocol::{
         ASSISTANT_INTENTS_PAGE, ASSISTANT_REVIEW_SECS, AssistantCapability, AssistantInstanceKey,
         AssistantInstanceRef, AssistantIntentBlock as Block, AssistantIntentBody as Body,
         AssistantIntentDecision as Decision, AssistantIntentQuestion as Question,
-        AssistantIntentReceipt, AssistantIntentRow, AssistantIntentsAction as Action,
+        AssistantIntentReceipt, AssistantIntentRow, AssistantIntentTarget,
+        AssistantIntentTargetKind, AssistantIntentWish as Wish, AssistantIntentsAction as Action,
         AssistantIntentsReply as Reply, AssistantIntentsRequest as Request,
-        AssistantIntentsResult as Outcome,
+        AssistantIntentsResult as Outcome, AssistantLearningControlAction, AssistantThreadId,
     },
 };
 use harw_session_host::{
@@ -37,19 +38,21 @@ use harw_session_host::{
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
     uia_grants::PersonalUiaGrantStore,
 };
-use harw_types::ContentDigest;
+use harw_types::{ContentDigest, ItemId};
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use super::{
+    label,
     storage::{self, Effect, Journal, Mark, NoteStep, Phase, Row, Writer},
     targets::{self, Done, Plan, Ports, Probe, Reach, Stop},
     unavailable,
 };
 use crate::{
     personal_uia_grant::{require_delegate_owner, require_permanent_owner},
+    personal_uia_persona::learning,
     personal_uia_workbench::setup::{Source, identity},
 };
 
@@ -134,6 +137,7 @@ impl AssistantIntentsProvider for Fleet {
         };
         let reach = Reach {
             targets: &self.targets,
+            source: &served.source,
             catalog: &self.catalog,
             admission,
             record,
@@ -383,6 +387,15 @@ struct Desk<'a> {
     until: Timestamp,
 }
 
+struct Listing<'a> {
+    /// None selects only the canonical conversation.
+    thread: Option<&'a AssistantThreadId>,
+    closed: bool,
+    /// Also what an older client cannot read.
+    later: bool,
+    offset: usize,
+}
+
 struct Apply<'a> {
     id: &'a str,
     expected: u64,
@@ -420,6 +433,89 @@ impl Drop for Attempt<'_> {
     }
 }
 
+/// What a confirmation carries out.
+enum Planned {
+    /// A change as its target feature reviewed it.
+    Target(Box<Plan>),
+    /// One message stays out of learning. The host does this itself, and what
+    /// was already learned from the message stays.
+    KeepOut {
+        substance: ContentDigest,
+        message: ItemId,
+    },
+}
+
+impl Planned {
+    fn substance(&self) -> ContentDigest {
+        match self {
+            Self::Target(plan) => plan.substance,
+            Self::KeepOut { substance, .. } => *substance,
+        }
+    }
+
+    /// None if nothing but the proposal limits the review.
+    fn until(&self) -> Option<Timestamp> {
+        match self {
+            Self::Target(plan) => plan.until,
+            Self::KeepOut { .. } => None,
+        }
+    }
+}
+
+/// Whether the proposal excludes one message. No target feature has a path
+/// for it.
+fn keeps_out(body: &Body) -> bool {
+    matches!(
+        body,
+        Body::LearningWish {
+            wish: Wish::DoNotGeneralize {}
+        }
+    )
+}
+
+/// The owner takes back what the reply proposed. Only a proposal that still
+/// waits in the same conversation ends. A confirmed one, schedules and running
+/// work stay as they are. `authorized` is checked directly before the write.
+pub(crate) fn withdraw(
+    directory: &File,
+    key: &AssistantInstanceKey,
+    thread: Option<&AssistantThreadId>,
+    reply: &ItemId,
+    authorized: impl FnOnce() -> bool,
+) -> Result<(), HostError> {
+    let open = |journal: &Journal| -> Vec<Row> {
+        journal
+            .rows
+            .iter()
+            .filter(|row| {
+                row.phase.waits()
+                    && row.head.as_ref() == Some(reply)
+                    && row.thread.as_ref() == thread
+            })
+            .cloned()
+            .collect()
+    };
+    if open(&storage::read(directory, key)?).is_empty() {
+        return Ok(());
+    }
+    let writer = Writer::begin(directory, key)?;
+    let mut journal = writer.read()?;
+    journal.tidy(Timestamp::now());
+    let rows = open(&journal);
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for row in rows {
+        journal.put(Row {
+            phase: Phase::Retracted,
+            question: None,
+            candidates: Vec::new(),
+            ..row
+        })?;
+    }
+    writer.save(&journal, authorized)
+}
+
 /// A finished answer, or the row that a decision is about.
 type Subject = Result<Row, Outcome>;
 
@@ -431,20 +527,24 @@ impl Desk<'_> {
                 include_closed,
                 offset,
                 expected,
+            }
+            | Action::ListAll {
+                thread,
+                include_closed,
+                offset,
+                expected,
             } => {
                 let journal = self.journal()?;
                 if expected.is_some_and(|expected| expected != journal.revision) {
                     return Ok((Outcome::Conflict {}, Seen::of(&journal, [])));
                 }
-                // A named conversation makes no proposals.
-                if thread.is_some() {
-                    let none = Outcome::Proposals {
-                        rows: Vec::new(),
-                        next_offset: None,
-                    };
-                    return Ok((none, Seen::of(&journal, [])));
-                }
-                self.list(&journal, *include_closed, usize::from(*offset))
+                let listing = Listing {
+                    thread: thread.as_ref(),
+                    closed: *include_closed,
+                    later: matches!(action, Action::ListAll { .. }),
+                    offset: usize::from(*offset),
+                };
+                self.list(&journal, &listing)
             }
             Action::Status { request_id } => self.status(request_id, live),
             Action::Preview { .. } | Action::Apply { .. } if !self.writable => {
@@ -507,28 +607,43 @@ impl Desk<'_> {
         self.shown(row, None).map(Box::new).ok_or_else(unavailable)
     }
 
-    /// Newest first. A long page ends early instead of failing.
-    fn list(
-        &self,
-        journal: &Journal,
-        closed: bool,
-        offset: usize,
-    ) -> Result<(Outcome, Seen), HostError> {
+    /// The proposals of exactly one conversation, newest first. A long page
+    /// ends early instead of failing.
+    fn list(&self, journal: &Journal, listing: &Listing<'_>) -> Result<(Outcome, Seen), HostError> {
+        let offset = listing.offset;
         let listed: Vec<&Row> = journal
             .rows
             .iter()
             .rev()
-            .filter(|row| row.phase != Phase::Staged && (closed || !row.phase.settled()))
+            .filter(|row| row.thread.as_ref() == listing.thread)
+            .filter(|row| row.phase != Phase::Staged && (listing.closed || !row.phase.settled()))
+            // Left out before the offset, so that no page skips another row.
+            .filter(|row| {
+                listing.later
+                    || self
+                        .shown(row, None)
+                        .is_some_and(|shown| shown.in_first_view())
+            })
             .collect();
+        // Asked once for the whole page.
+        let mut excluding = None;
         let mut probe = Probe::new(self.ports);
         let mut rows = Vec::new();
         let mut seen = Vec::new();
         let mut room = MAX_PAGE_BYTES;
         for row in listed.iter().skip(offset).take(ASSISTANT_INTENTS_PAGE) {
-            let block = if row.phase.waits() {
-                probe.block(row)
-            } else {
+            let block = if !row.phase.waits() {
                 None
+            } else if !keeps_out(&row.body) {
+                probe.block(row)
+            } else if row.about.is_none() {
+                Some(Block::NotSupported)
+            } else {
+                *excluding.get_or_insert_with(|| match self.learning_right() {
+                    Err(Stop::Refused(block)) => Some(block),
+                    // An unknown answer blocks nothing here.
+                    Ok(_) | Err(_) => None,
+                })
             };
             let shown = self.shown(row, block).ok_or_else(unavailable)?;
             let size = serde_json::to_vec(&shown)
@@ -646,7 +761,7 @@ impl Desk<'_> {
         };
         let review_until = plan
             .as_ref()
-            .and_then(|plan| plan.until)
+            .and_then(Planned::until)
             .into_iter()
             .chain([row.expires_at])
             .fold(self.until, Timestamp::min);
@@ -662,9 +777,48 @@ impl Desk<'_> {
         Ok((outcome, Seen::of(&self.journal()?, [row])))
     }
 
+    /// The state of learning, if this device may change it.
+    fn learning_right(&self) -> Result<u64, Stop> {
+        let action = AssistantLearningControlAction::Status { thread: None };
+        let shown = self.ports.learning(action)?;
+        if !shown.writable {
+            return Err(Stop::Refused(Block::NotEnrolled));
+        }
+        Ok(shown.generation)
+    }
+
+    /// The exclusion of the one message that the proposal refers to.
+    fn keep_out(&self, row: &Row) -> Result<Planned, Stop> {
+        let Some(message) = &row.about else {
+            return Err(Stop::Refused(Block::NotSupported));
+        };
+        let generation = self.learning_right()?;
+        let substance = digest(&(
+            "harw.personal-uia.intent.keep-out/v1",
+            self.instance,
+            &row.thread,
+            message,
+            generation,
+        ))
+        .map_err(Stop::Host)?;
+        Ok(Planned::KeepOut {
+            substance,
+            message: message.clone(),
+        })
+    }
+
     /// The preview of the target feature, or the answer if there is none.
-    fn plan(&self, row: &Row, live: &dyn Fn() -> bool) -> Result<Result<Plan, Outcome>, HostError> {
-        match targets::preview(self.ports, row, self.now) {
+    fn plan(
+        &self,
+        row: &Row,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Result<Planned, Outcome>, HostError> {
+        let planned = if keeps_out(&row.body) {
+            self.keep_out(row)
+        } else {
+            targets::preview(self.ports, row, self.now).map(|plan| Planned::Target(Box::new(plan)))
+        };
+        match planned {
             Ok(plan) => Ok(Ok(plan)),
             Err(Stop::Refused(reason)) => Ok(Err(Outcome::Refused { reason })),
             Err(Stop::Conflict) => Ok(Err(Outcome::Conflict {})),
@@ -676,7 +830,7 @@ impl Desk<'_> {
         }
     }
 
-    /// The time of a reminder passed while it waited. The owner has to name a
+    /// The time of a proposal passed while it waited. The owner has to name a
     /// new one, and nothing moves it by itself.
     fn ask_again(
         &self,
@@ -685,7 +839,11 @@ impl Desk<'_> {
         live: &dyn Fn() -> bool,
     ) -> Result<(), HostError> {
         let mut asked = row.clone();
-        let Body::Remind { due_at, .. } = &mut asked.body else {
+        let (Body::Remind { due_at, .. }
+        | Body::Reflect { due_at, .. }
+        | Body::Briefing { due_at, .. }
+        | Body::Survey { due_at, .. }) = &mut asked.body
+        else {
             return Ok(());
         };
         *due_at = None;
@@ -707,7 +865,7 @@ impl Desk<'_> {
         &self,
         row: &Row,
         decision: Decision,
-        plan: Option<&Plan>,
+        plan: Option<&Planned>,
         until: Timestamp,
     ) -> Result<String, HostError> {
         let bytes = serde_json::to_vec(&(
@@ -715,7 +873,7 @@ impl Desk<'_> {
             self.binding,
             (&row.id, row.revision, &row.body),
             decision,
-            plan.map(|plan| plan.substance),
+            plan.map(Planned::substance),
             until,
         ))
         .map_err(|_| HostError::Revoked)?;
@@ -753,7 +911,7 @@ impl Desk<'_> {
         if request.review_until <= self.now || request.review_until > latest {
             return Err(HostError::Revoked);
         }
-        let same = |plan: Option<&Plan>| -> Result<bool, HostError> {
+        let same = |plan: Option<&Planned>| -> Result<bool, HostError> {
             let review = self.review(&row, request.decision, plan, request.review_until)?;
             Ok(bool::from(
                 request.review.as_bytes().ct_eq(review.as_bytes()),
@@ -833,7 +991,7 @@ impl Desk<'_> {
     fn confirm(
         &self,
         row: Row,
-        plan: Plan,
+        plan: Planned,
         mark: Mark,
         authorized: &dyn Fn() -> bool,
     ) -> Result<(Outcome, Seen), HostError> {
@@ -863,22 +1021,56 @@ impl Desk<'_> {
             writer.save(&journal, authorized)?;
             (started, attempt)
         };
-        let mut current = started.clone();
-        let mut noted = |step: NoteStep| -> Result<(), HostError> {
-            current = self.store(&current, |journal, mut row| {
-                if let Some(effect) = &mut row.effect {
-                    effect.note = Some(step);
-                }
-                replaced(journal, row)
-            })?;
-            Ok(())
+        let (current, done) = match plan {
+            Planned::Target(plan) => {
+                let mut current = started.clone();
+                let mut noted = |step: NoteStep| -> Result<(), HostError> {
+                    current = self.store(&current, |journal, mut row| {
+                        if let Some(effect) = &mut row.effect {
+                            effect.note = Some(step);
+                        }
+                        replaced(journal, row)
+                    })?;
+                    Ok(())
+                };
+                let done = targets::apply(self.ports, self.instance, &started, *plan, &mut noted);
+                (current, done)
+            }
+            Planned::KeepOut { message, .. } => {
+                let done = self.exclude(&started, &message, authorized);
+                (started, done)
+            }
         };
-        let done = targets::apply(self.ports, self.instance, &started, plan, &mut noted);
         // If this fails, the outcome stays open and is never tried again.
         let row = self.store(&current, |journal, row| finished(journal, row, done))?;
         drop(attempt);
         let journal = self.journal()?;
         self.applied(&journal, row, false)
+    }
+
+    /// Excludes only this message. An error counts as failed only if it proves
+    /// that nothing was written.
+    fn exclude(&self, row: &Row, message: &ItemId, authorized: &dyn Fn() -> bool) -> Done {
+        let excluded = learning::exclude_message(
+            self.directory,
+            self.instance,
+            row.thread.as_ref(),
+            message,
+            authorized,
+        );
+        match excluded {
+            Ok(receipt) => Done::Applied {
+                target: message_target(message),
+                receipt,
+            },
+            Err(
+                HostError::Busy(_)
+                | HostError::Revoked
+                | HostError::Denied(_)
+                | HostError::NotFound,
+            ) => Done::Failed,
+            Err(_) => Done::Uncertain,
+        }
     }
 
     /// Records what already happened, so no right is asked again.
@@ -906,6 +1098,23 @@ impl Desk<'_> {
     }
 }
 
+/// The excluded message. An ID that does not fit the wire is shown as its
+/// digest.
+fn message_target(message: &ItemId) -> AssistantIntentTarget {
+    let named = |id: String| AssistantIntentTarget {
+        kind: AssistantIntentTargetKind::Conversation,
+        label: label(&id, &id),
+        id,
+        revision: None,
+    };
+    let target = named(message.as_str().to_owned());
+    if target.valid() {
+        target
+    } else {
+        named(ContentDigest::of(message.as_str().as_bytes()).to_string())
+    }
+}
+
 fn replaced(journal: &mut Journal, row: Row) -> Result<Row, HostError> {
     let id = row.id.clone();
     journal.put(row)?;
@@ -926,4 +1135,241 @@ fn finished(journal: &mut Journal, mut row: Row, done: Done) -> Result<Row, Host
         Done::Uncertain => Phase::Uncertain,
     };
     replaced(journal, row)
+}
+
+#[cfg(test)]
+mod conversation_tests {
+    use harw_protocol::uia::{
+        AssistantAutomationAction, AssistantAutomationReply, AssistantLearningControlReply,
+        AssistantMemoryAction, AssistantMemoryReply, AssistantNotebook2Action,
+        AssistantNotebook2Reply, AssistantPersonaEditorAction, AssistantPersonaEditorReply,
+        AssistantSchedulingAction, AssistantSchedulingReply, AssistantWatchesAction,
+        AssistantWatchesReply, AssistantWorkControlAction, AssistantWorkControlReply,
+    };
+
+    use super::{targets::Failure, *};
+    use crate::{
+        personal_uia_intents::Draft,
+        personal_uia_policy::tests::{TestResult, instance},
+        personal_uia_provision::{STORE, open_private},
+    };
+
+    /// One shown note of its own message.
+    fn shown(
+        journal: &mut Journal,
+        key: &AssistantInstanceKey,
+        thread: Option<&AssistantThreadId>,
+        reply: &ItemId,
+        phase: Phase,
+    ) -> TestResult<String> {
+        let draft = Draft {
+            body: Body::Note {
+                text: "Tomatoes".into(),
+            },
+            question: (phase == Phase::NeedsAnswer).then_some(Question::Schedule),
+            candidates: Vec::new(),
+        };
+        let digest = ContentDigest::of(b"message");
+        let now = Timestamp::now();
+        let mut row = Row::new(key, &ItemId::new(), digest, draft, None, now)?;
+        row.thread = thread.cloned();
+        journal.add(row.clone());
+        row.head = Some(reply.clone());
+        row.phase = phase;
+        if phase == Phase::Started {
+            row.effect = Some(Effect {
+                request_id: "started".into(),
+                started_at: now,
+                note: None,
+            });
+        }
+        let id = row.id.clone();
+        journal.put(row)?;
+        Ok(id)
+    }
+
+    type Asked<T> = Result<T, Failure>;
+
+    /// Answers nothing, because a list asks a feature only for the block.
+    struct Silent;
+
+    impl Ports for Silent {
+        fn persona(&self, _: AssistantPersonaEditorAction) -> Asked<AssistantPersonaEditorReply> {
+            Err(Failure::Missing)
+        }
+
+        fn learning(
+            &self,
+            _: AssistantLearningControlAction,
+        ) -> Asked<AssistantLearningControlReply> {
+            Err(Failure::Missing)
+        }
+
+        fn memory(
+            &self,
+            _: Option<NonZeroU64>,
+            _: AssistantMemoryAction,
+        ) -> Asked<AssistantMemoryReply> {
+            Err(Failure::Missing)
+        }
+
+        fn notebook(
+            &self,
+            _: Option<NonZeroU64>,
+            _: AssistantNotebook2Action,
+        ) -> Asked<AssistantNotebook2Reply> {
+            Err(Failure::Missing)
+        }
+
+        fn automation(
+            &self,
+            _: Option<NonZeroU64>,
+            _: AssistantAutomationAction,
+        ) -> Asked<AssistantAutomationReply> {
+            Err(Failure::Missing)
+        }
+
+        fn scheduling(
+            &self,
+            _: Option<NonZeroU64>,
+            _: AssistantSchedulingAction,
+        ) -> Asked<AssistantSchedulingReply> {
+            Err(Failure::Missing)
+        }
+
+        fn work(&self, _: AssistantWorkControlAction) -> Asked<AssistantWorkControlReply> {
+            Err(Failure::Missing)
+        }
+
+        fn watches(
+            &self,
+            _: Option<NonZeroU64>,
+            _: AssistantWatchesAction,
+        ) -> Asked<AssistantWatchesReply> {
+            Err(Failure::Missing)
+        }
+
+        fn admits_work(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_list_holds_one_conversation_and_only_what_its_client_can_read() -> TestResult {
+        let (_root, remote, record) = instance()?;
+        let directory = open_private(&remote.join(STORE))?;
+        let key = &record.instance;
+        let thread = AssistantThreadId::parse("holiday").map_err(|_| "thread")?;
+        let reply = ItemId::new();
+        let now = Timestamp::now();
+        let mut journal = Journal::default();
+        let first = shown(&mut journal, key, None, &reply, Phase::Pending)?;
+        let later = shown(&mut journal, key, None, &reply, Phase::Pending)?;
+        let last = shown(&mut journal, key, None, &reply, Phase::Pending)?;
+        let named = shown(&mut journal, key, Some(&thread), &reply, Phase::Pending)?;
+        let reflect = Row {
+            body: Body::Reflect {
+                text: "Tomatoes".into(),
+                due_at: Some(now),
+                time_zone: "UTC".into(),
+                repeat: None,
+            },
+            ..journal.row(&later).cloned().ok_or("missing row")?
+        };
+        journal.put(reflect)?;
+        Writer::begin(&directory, key)?.save(&journal, || true)?;
+
+        let running = Running::default();
+        let desk = Desk {
+            directory: &directory,
+            instance: key,
+            ports: &Silent,
+            running: &running,
+            device: ContentDigest::of(b"device"),
+            binding: ContentDigest::of(b"binding"),
+            writable: true,
+            key: &[7; 32],
+            now: Timestamp::now(),
+            until: Timestamp::MAX,
+        };
+        let listed = |action: Action| -> TestResult<Vec<String>> {
+            match desk.run(&action, &|| true)?.0 {
+                Outcome::Proposals { rows, .. } => Ok(rows.into_iter().map(|row| row.id).collect()),
+                _ => Err("expected the list".into()),
+            }
+        };
+        let list = |thread: Option<&AssistantThreadId>, offset| Action::List {
+            thread: thread.cloned(),
+            include_closed: false,
+            offset,
+            expected: None,
+        };
+        let all = |thread: Option<&AssistantThreadId>| Action::ListAll {
+            thread: thread.cloned(),
+            include_closed: false,
+            offset: 0,
+            expected: None,
+        };
+        assert_eq!(listed(list(None, 0))?, [last.clone(), first.clone()]);
+        // The row that is left out does not count for the offset either.
+        assert_eq!(listed(list(None, 1))?, [first.clone()]);
+        assert_eq!(listed(all(None))?, [last, later.clone(), first]);
+        assert_eq!(listed(list(Some(&thread), 0))?, [named.clone()]);
+        assert_eq!(listed(all(Some(&thread)))?, [named]);
+
+        // A later kind whose time passed asks again like a reminder.
+        let row = desk.journal()?.row(&later).cloned().ok_or("missing row")?;
+        desk.ask_again(&row, Question::Time, &|| true)?;
+        let asked = desk.journal()?.row(&later).cloned().ok_or("missing row")?;
+        assert_eq!(asked.phase, Phase::NeedsAnswer);
+        assert_eq!(asked.question, Some(Question::Time));
+        assert!(matches!(asked.body, Body::Reflect { due_at: None, .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_waiting_proposal_of_that_reply_and_conversation_ends() -> TestResult {
+        let (_root, remote, record) = instance()?;
+        let directory = open_private(&remote.join(STORE))?;
+        let key = &record.instance;
+        let thread = AssistantThreadId::parse("holiday").map_err(|_| "thread")?;
+        let reply = ItemId::new();
+        // Without a file there is nothing to end, and none is written.
+        withdraw(&directory, key, None, &reply, || false)?;
+
+        let mut journal = Journal::default();
+        let pending = shown(&mut journal, key, None, &reply, Phase::Pending)?;
+        let asked = shown(&mut journal, key, None, &reply, Phase::NeedsAnswer)?;
+        let started = shown(&mut journal, key, None, &reply, Phase::Started)?;
+        let other = shown(&mut journal, key, None, &ItemId::new(), Phase::Pending)?;
+        let named = shown(&mut journal, key, Some(&thread), &reply, Phase::Pending)?;
+        Writer::begin(&directory, key)?.save(&journal, || true)?;
+
+        let phases = || -> TestResult<Vec<Phase>> {
+            let journal = storage::read(&directory, key)?;
+            [&pending, &asked, &started, &other, &named]
+                .into_iter()
+                .map(|id| Ok(journal.row(id).ok_or("missing row")?.phase))
+                .collect()
+        };
+        let before = phases()?;
+        assert!(withdraw(&directory, key, None, &reply, || false).is_err());
+        assert_eq!(phases()?, before);
+
+        withdraw(&directory, key, None, &reply, || true)?;
+        let after = [
+            Phase::Retracted,
+            Phase::Retracted,
+            Phase::Started,
+            Phase::Pending,
+            Phase::Pending,
+        ];
+        assert_eq!(phases()?, after);
+
+        // Nothing waits there any more, so nothing is written.
+        withdraw(&directory, key, None, &reply, || false)?;
+        withdraw(&directory, key, Some(&thread), &reply, || true)?;
+        assert_eq!(phases()?[4], Phase::Retracted);
+        Ok(())
+    }
 }

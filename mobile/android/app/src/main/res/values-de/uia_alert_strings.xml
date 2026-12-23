@@ -3,11 +3,16 @@
     <string name="uia_alert_channel">Nachrichten und Hinweise der persönlichen Assistenz</string>
     <string name="uia_alert_title">Neue Nachricht</string>
     <string name="uia_alert_text">Harw entsperren, um die Nachricht zu prüfen.</string>
-    <string name="uia_alert_stop">Hinweise für diese Verbindung beenden</string>
+    <string name="uia_alert_stop">Hinweise ausschalten</string>
     <string name="uia_alert_disabled">Android-Hinweise sind aus. Ungelesene Nachrichten bleiben hier verfügbar.</string>
     <string name="uia_alert_android">Android-Benachrichtigungen</string>
     <string name="uia_alert_enable">Über neue Nachrichten und Hinweise informieren</string>
-    <string name="uia_alert_confirm">Etwa jede Minute über Onion auf neue Nachrichten, Erinnerungen und Ergebnisse von %1$s auf %2$s prüfen, auch im Hintergrund. Hinweise verbergen Namen und Text. Die Prüfung endet beim Trennen oder beim Wechsel der Assistenz. Öffnen markiert die Nachricht nicht als gelesen.</string>
+    <string name="uia_alert_confirm">Harw prüft über Onion, ob es neue Nachrichten, Erinnerungen und Ergebnisse von %1$s auf %2$s gibt, bei bestehender Verbindung etwa jede Minute. Ohne Verbindung sieht Harw etwa alle 30 Minuten nach. Android kann das verzögern, manchmal um Stunden. Wenn du selbst trennst, prüft Harw nicht. Das bleibt auch nach einem Neustart an, bis du es ausschaltest oder der Zugriff endet. Hinweise verbergen Namen und Text. Öffnen markiert die Nachricht nicht als gelesen.</string>
     <string name="uia_alert_stale">Dieser Hinweis ist nicht mehr verfügbar. Prüfe den aktuellen Verlauf.</string>
     <string name="uia_alert_linked">Nachricht aus deinem Hinweis</string>
+    <string name="uia_alert_on">Hinweise sind für diese Assistenz an, bis du sie ausschaltest.</string>
+    <string name="uia_alert_on_connected">Hinweise sind an, aber nur solange Harw verbunden ist. Ohne Verbindung prüft Harw nur, wenn „Automatisch verbinden“ an ist.</string>
+    <string name="uia_alert_blocked">Android blockiert die Benachrichtigungen. Es wird nichts angezeigt.</string>
+    <string name="uia_alert_not_saved">Das konnte nicht gespeichert werden. Versuche es noch einmal.</string>
+    <string name="uia_alert_unknown">Harw konnte nicht lesen, ob Hinweise an sind.</string>
 </resources>

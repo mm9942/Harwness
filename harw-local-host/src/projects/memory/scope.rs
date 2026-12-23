@@ -14,7 +14,7 @@ use harw_home::{
 use harw_memory::ProjectPartStore;
 use harw_protocol::project_memory as wire;
 use harw_protocol::project_memory::{
-    ProjectMemoryBadge, ProjectMemorySettings, ProjectMemoryState,
+    ProjectMemoryBadge, ProjectMemoryName, ProjectMemorySettings, ProjectMemoryState,
 };
 use harw_session_store::PartId as SessionPart;
 use harw_types::SessionId;
@@ -186,6 +186,32 @@ impl ProjectScope {
         }
     }
 
+    /// Kennung eines gewöhnlichen Chats, dessen neues Wissen einem anderen Projekt gehört.
+    /// Der Aufrufer hat geprüft, dass er an keinen eigenen Teil gebunden ist.
+    pub(super) fn reader_badge(&self, id: &SessionId) -> Option<ProjectMemoryBadge> {
+        let found = harw_runtime::project_memory::released_reader(&self.home, &self.part_base, id)?;
+        let key = found.source.project_key();
+        Some(ProjectMemoryBadge {
+            state: ProjectMemoryState::Ordinary,
+            project_id: super::wire_project(&found.reading.id),
+            part_id: None,
+            settings: None,
+            learned_in: Some(ProjectMemoryName {
+                label: super::wire_label(&found.source.name, &key),
+                project_key: key,
+            }),
+        })
+    }
+
+    /// Ob ein Chat freigegebenes Wissen eines anderen Projekts enthält; `part` ist sein
+    /// eigener Teil. Was sich nicht prüfen lässt, zählt als ja.
+    pub(super) fn has_released_reads(&self, part: Option<&SessionPart>, id: &SessionId) -> bool {
+        let root =
+            part.map(|part| harw_home::project_parts_dir(&self.part_base).join(part.as_str()));
+        harw_runtime::project_memory::has_released_reads(&self.part_base, root.as_deref(), id)
+            .unwrap_or(true)
+    }
+
     /// Schalter nur dort, wo der Host sie bestätigen kann.
     pub(super) fn settings(
         &self,
@@ -284,5 +310,99 @@ impl ProjectScope {
             }
         }
         Some(parts)
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use harw_home::project_registry::{
+        CreateIsolated, PendingOperation, PolicyChange, SessionInventory, activate_create,
+        begin_create, prepare_create, register_ordinary, select_source, update_policy,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_reader_of_exactly_one_released_project_is_named() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let user = std::fs::canonicalize(dir.path())?.join("user");
+        let home = user.join(".harw");
+        std::fs::create_dir_all(home.join("profiles/default"))?;
+        let scope = ProjectScope::open(&home).ok_or("scope missing")?;
+        let shop = user.join("projects/shop");
+        std::fs::create_dir_all(&shop)?;
+        let mut reading = register_ordinary(&home, &shop, "shop")?;
+        let own = harw_memory::ProjectId::parse(reading.id.as_str())?;
+        let chat = SessionId::from_str("chat");
+        assert!(scope.reader_badge(&chat).is_none());
+        assert!(!scope.has_released_reads(None, &chat));
+
+        let mut sources = Vec::new();
+        for name in ["Garden", "Cellar"] {
+            let folder = user.join("projects").join(name);
+            std::fs::create_dir_all(&folder)?;
+            let request = CreateIsolated {
+                folder,
+                name: name.to_owned(),
+                request_id: format!("request-{name}"),
+                principal: scope.principal.clone(),
+                read_general: false,
+                include_unknown_origin: false,
+                read_projects: false,
+                released: true,
+                part_base: scope.part_base.clone(),
+            };
+            let begun = begin_create(&home, &request, &SessionInventory::complete(Vec::new()))?;
+            let Some(PendingOperation::Create { operation, .. }) = &begun.pending else {
+                return Err("open creation missing".into());
+            };
+            prepare_create(&home, &begun.id, operation)?;
+            let source = activate_create(&home, &begun.id, operation)?;
+            reading = select_source(
+                &home,
+                &reading.id,
+                &scope.principal,
+                reading.revision,
+                &source.id,
+            )?;
+            let part = harw_memory::PartId::parse(source.part_id(&scope.principal).as_str())?;
+            let store = scope.part_store();
+            store.create(&part, &harw_memory::ProjectId::parse(source.id.as_str())?)?;
+            sources.push((part, source));
+        }
+
+        let (part, garden) = &sources[0];
+        scope.part_store().record_reader(part, "chat", &own)?;
+        let badge = scope.reader_badge(&chat).ok_or("badge missing")?;
+        assert_eq!(badge.state, ProjectMemoryState::Ordinary);
+        assert!(badge.part_id.is_none() && badge.settings.is_none());
+        let learned = badge.learned_in.ok_or("learned_in missing")?;
+        assert_eq!(learned.label, "Garden");
+        assert_eq!(learned.project_key, garden.project_key());
+        assert!(scope.has_released_reads(None, &chat));
+
+        // Zwei Quellen haben keinen gemeinsamen Ort für Gelerntes.
+        scope
+            .part_store()
+            .record_reader(&sources[1].0, "chat", &own)?;
+        assert!(scope.reader_badge(&chat).is_none());
+
+        let other = SessionId::from_str("other");
+        scope.part_store().record_reader(part, "other", &own)?;
+        assert!(scope.reader_badge(&other).is_some());
+        update_policy(
+            &home,
+            &garden.id,
+            &scope.principal,
+            garden.revision,
+            PolicyChange {
+                released: Some(false),
+                ..PolicyChange::default()
+            },
+        )?;
+        assert!(scope.reader_badge(&other).is_none());
+        assert!(scope.has_released_reads(None, &other));
+        Ok(())
     }
 }

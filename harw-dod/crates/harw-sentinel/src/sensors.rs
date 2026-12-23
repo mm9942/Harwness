@@ -72,6 +72,10 @@
 //! stand die Wurzel auf `.` und weitete die Sandbox über das
 //! Arbeitsverzeichnis auf `/`).
 //!
+//! Ein nicht eingerichteter Sensor bleibt ungebaut und ohne Leseregel,
+//! `health.json` führt ihn aber als nicht eingerichtet auf
+//! ([`not_configured`]), samt der Einstellung, die ihn einschaltet.
+//!
 //! Ebenso bedingt ist der Advisory-Sensor ([`SensorRoots::advisory`], aus
 //! `--advisory-db` und `--advisory-lockfile`): ohne beide Flags gibt es
 //! weder den Sensor noch seine Leseregeln. Mit ihnen liest er nur die
@@ -153,6 +157,66 @@ use crate::container_plan::PlannedLayout;
 
 /// Kennung des Advisory-Sensors ([`SensorRoots::advisory`]).
 pub const ADVISORY_SENSOR_ID: &str = "advisory-0";
+
+/// Kennung des Workspace-Sensors ([`SensorRoots::workspace_root`]).
+const WORKSPACE_SENSOR_ID: &str = "workspace-drift-0";
+
+/// Ein optionaler Sensor, der nicht eingerichtet ist ([`not_configured`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NotConfigured {
+    /// Kennung, unter der der Sensor laufen würde.
+    pub(crate) id: &'static str,
+    /// Flag bzw. Konfigurationsschlüssel, der ihn einschaltet. Nur Namen,
+    /// nie Pfade oder Werte des Hosts; höchstens 128 Bytes.
+    pub(crate) setting: &'static str,
+}
+
+/// Die optionalen Sensoren, die mit dieser Einrichtung nicht laufen.
+///
+/// # Description
+/// Reine Aufzählung: baut keinen Sensor, liest nichts und gewährt nichts.
+/// Fehlende Hardware und gescheiterte Sensoren gehören nicht dazu, sie sind
+/// registriert.
+///
+/// # Arguments
+/// - `roots` (`&SensorRoots`): dieselben Wurzeln wie für
+///   [`build_with_listener`].
+/// - `audit_probe` (`bool`): ob die Audit-Sonde unter den Sonden-Konten ist.
+///
+/// # Returns
+/// Je nicht eingerichtetem Sensor eine Zeile.
+#[must_use]
+pub(crate) fn not_configured(roots: &SensorRoots, audit_probe: bool) -> Vec<NotConfigured> {
+    let mut rows = Vec::new();
+    if roots.workspace_root.is_none() {
+        rows.push(NotConfigured {
+            id: WORKSPACE_SENSOR_ID,
+            setting: "--workspace-root",
+        });
+    }
+    // Leer nur bei abgeschaltetem Schalter ([`crate::container_plan::plan`]).
+    if roots.containers.is_empty() {
+        rows.extend(
+            crate::container_plan::ContainerLayout::ALL.map(|layout| NotConfigured {
+                id: layout.sensor_id(),
+                setting: "--container-sensor / [sentinel] container_sensor",
+            }),
+        );
+    }
+    if roots.advisory.is_none() {
+        rows.push(NotConfigured {
+            id: ADVISORY_SENSOR_ID,
+            setting: "--advisory-db, --advisory-lockfile",
+        });
+    }
+    if !audit_probe {
+        rows.push(NotConfigured {
+            id: crate::health_export::AUTH_PROBE_ROW_ID,
+            setting: "--probe-peer-user / [sentinel] probe_peer_users (harw-probe-netlink)",
+        });
+    }
+    rows
+}
 
 /// Wurzel, unterhalb derer eine Sensorwurzel als sysfs-Klassenverzeichnis
 /// gilt (siehe Moduldoku, „sysfs-Klassenwurzeln über Alias-Wurzeln").
@@ -345,7 +409,7 @@ fn workspace_sensor(root: &Path) -> Arc<dyn Sensor> {
     let scope = ReadScope::from_roots([root.to_path_buf()]);
     let baseline = initial_workspace_baseline(&scope, root);
     let handle = SensorHandle::new(
-        SensorId::from_str("workspace-drift-0"),
+        SensorId::from_str(WORKSPACE_SENSOR_ID),
         Capability::ReadWorkspaceGraph,
     )
     .bind(scope);
@@ -510,7 +574,8 @@ pub fn all_unprivileged(sensors: &[Arc<dyn Sensor>]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        SensorRoots, all_unprivileged, build_sensors, sysfs_alias_prefixes, sysfs_class_scope,
+        SensorRoots, all_unprivileged, build_sensors, not_configured, sysfs_alias_prefixes,
+        sysfs_class_scope,
     };
     use crate::container_plan::{ContainerLayout, PlannedLayout};
     use crate::test_support::{TestError, TestResult, ctx};
@@ -553,6 +618,58 @@ mod tests {
         // stillschweigend herausfällt, ist genau der Befund, den die
         // Bottom-up-Analyse an dieser Stelle gefunden hat.
         assert_eq!(sensors.len(), 10);
+    }
+
+    #[test]
+    fn test_not_configured_names_each_optional_sensor_that_is_off() {
+        let rows = not_configured(&roots(), false);
+        let ids: Vec<&str> = rows.iter().map(|row| row.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "container-machine",
+                "container-system",
+                "advisory-0",
+                "audit-auth-ipc",
+            ]
+        );
+        assert!(
+            rows.iter()
+                .all(|row| !row.setting.is_empty() && row.setting.len() <= 128)
+        );
+        let built = build_sensors(&roots());
+        assert!(rows.iter().all(|row| {
+            built
+                .iter()
+                .all(|sensor| sensor.handle().id().as_str() != row.id)
+        }));
+
+        let without_workspace = SensorRoots {
+            workspace_root: None,
+            ..roots()
+        };
+        let rows = not_configured(&without_workspace, true);
+        assert!(rows.iter().any(|row| row.id == "workspace-drift-0"));
+        let built = build_sensors(&without_workspace);
+        assert!(rows.iter().all(|row| {
+            built
+                .iter()
+                .all(|sensor| sensor.handle().id().as_str() != row.id)
+        }));
+    }
+
+    #[test]
+    fn test_not_configured_is_empty_when_everything_is_set_up() {
+        let roots = SensorRoots {
+            containers: every_layout(MissingRoot::Empty),
+            advisory: Some(harw_dod_advisory::AdvisoryConfig {
+                lockfiles: vec![PathBuf::from("/srv/a/Cargo.lock")],
+                db_path: PathBuf::from("/var/lib/harw-dod/advisory-db"),
+                max_advisories: harw_dod_advisory::DEFAULT_MAX_ADVISORIES,
+            }),
+            ..roots()
+        };
+        assert!(not_configured(&roots, true).is_empty());
     }
 
     /// PL-100 WP0.7: ohne `--workspace-root` kein Workspace-Sensor, die

@@ -487,7 +487,7 @@ impl ProfileIndex for FolderProfileIndex {
     /// Fehler und nie eine gewoehnliche Session.
     fn session_badge(&self, id: &SessionId) -> Result<Option<ProjectMemoryBadge>, HostError> {
         match session_part(&self.sessions_root, id) {
-            Ok(None) => Ok(None),
+            Ok(None) => Ok(self.reader_badge(id)),
             Ok(Some(part)) => self
                 .own_project(&part)
                 .map(|project| Some(project.badge))
@@ -504,6 +504,7 @@ impl ProfileIndex for FolderProfileIndex {
     }
 
     fn bind_fork(&self, source: &SessionId, new: &SessionId) -> Result<(), HostError> {
+        self.check_fork_source(source)?;
         match session_part(&self.sessions_root, source) {
             Ok(None) => Ok(()),
             Ok(Some(part)) => {

@@ -9,6 +9,9 @@ use crate::sanitize::sanitize_inline;
 /// Marks the end of a text that is being typed.
 const CARET: &str = "▏";
 
+/// Starts a new, empty memory after a deletion. No host has a request for it.
+const RESTART_COMMAND: &str = "harw project new --own-memory";
+
 /// The parts of one step.
 struct Page {
     title: String,
@@ -110,6 +113,30 @@ impl ProjectDialog {
                 "This chat works in this project. Restart it after a change: new rights apply only then, and a withdrawn right stops it.",
             )
         })
+    }
+
+    /// How to go on after a deletion. An assistant starts over in its own list.
+    fn fresh_line(&self) -> String {
+        let language = self.language;
+        if self.is_assistant() {
+            let action = tr_for(
+                language,
+                "uia_projects.start_empty",
+                "Start with empty memory",
+            );
+            return tr_args_for(
+                language,
+                "uia_projects.dialog_fresh",
+                "To go on with a new, empty memory, choose “{action}” in the list of projects.",
+                &[("action", action)],
+            );
+        }
+        tr_args_for(
+            language,
+            "project_memory.fresh",
+            "To go on with a new, empty memory, run this in the project folder on its computer: {command}",
+            &[("command", RESTART_COMMAND)],
+        )
     }
 
     fn page(&self, prompt: String, details: Vec<String>, options: Vec<(Pick, String)>) -> Page {
@@ -319,6 +346,9 @@ impl ProjectDialog {
             | ProjectMemoryState::Unavailable
             | ProjectMemoryState::Unknown) => {
                 lines.push(blocked_text(language, state));
+                if state == ProjectMemoryState::Deleted {
+                    lines.push(self.fresh_line());
+                }
                 options.push(self.again_option());
             }
         }
@@ -573,8 +603,19 @@ impl ProjectDialog {
             return self.unread(ReadFault::Failed);
         };
         let mut details = vec![project_line(language, &detail.view.label)];
-        details.extend(self.delete_lines());
-        let mut options = vec![self.back_option()];
+        details.extend(self.delete_lines(self.delete_chats));
+        let chats = say(
+            language,
+            "project_memory.option_delete_chats",
+            "Also delete the chats of this project. This is final.",
+        );
+        let mut options = vec![
+            self.back_option(),
+            (
+                Pick::DeleteChats,
+                format!("{} {chats}", toggle_mark(self.delete_chats)),
+            ),
+        ];
         if self.typed == detail.view.label {
             options.push(self.continue_option());
         }
@@ -709,6 +750,9 @@ impl ProjectDialog {
             _ if creating && self.is_assistant() => vec![self.close()],
             _ => vec![self.again_option(), self.close()],
         };
+        if matches!(outcome, Outcome::Applied { deleted: true }) {
+            details.push(self.fresh_line());
+        }
         if receipt_open && !matches!(outcome, Outcome::Unknown) {
             details.push(if self.is_assistant() {
                 assistant_receipt_text(language)
@@ -755,23 +799,29 @@ impl ProjectDialog {
                 lines.push(decision_text(language, params.decision));
                 lines
             }
-            Change::Delete(_) => {
+            Change::Delete(params) => {
                 let mut lines = self.changed_project();
                 lines.push(say(
                     language,
                     "project_memory.effect_delete",
                     "The isolated memory of this project is deleted.",
                 ));
-                lines.extend(self.delete_lines());
+                lines.extend(self.delete_lines(params.delete_chats));
                 lines
             }
         }
     }
 
-    /// What a deletion does not reach and what stays.
-    fn delete_lines(&self) -> [String; 3] {
+    /// What a deletion does not reach and what stays. `chats`: the chats go too.
+    fn delete_lines(&self, chats: bool) -> [String; 3] {
         let mut lines = delete_lines(self.language);
-        if self.is_assistant() {
+        if chats {
+            lines[1] = say(
+                self.language,
+                "project_memory.delete_chats_too",
+                "The chats of the project are deleted too. This is final and cannot be undone.",
+            );
+        } else if self.is_assistant() {
             lines[1] = say(
                 self.language,
                 "uia_projects.dialog_delete",
@@ -1183,7 +1233,7 @@ fn fault_text(language: UiLanguage, fault: ReadFault, local: bool) -> String {
 fn outcome_text(language: UiLanguage, outcome: &Outcome, local: bool) -> String {
     let (key, english) = match outcome {
         Outcome::Created { .. } => ("project_memory.result_created", "The project was created."),
-        Outcome::Applied => ("project_memory.result_applied", "The change was made."),
+        Outcome::Applied { .. } => ("project_memory.result_applied", "The change was made."),
         Outcome::Refused { reason, .. } => refusal_text(*reason, local),
         Outcome::Conflict => (
             "project_memory.result_conflict",

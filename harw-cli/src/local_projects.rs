@@ -539,8 +539,8 @@ impl ProjectSource for LocalProjects {
     ) -> SourceFuture<'_, Result<Answer<ProjectMemoryChange>, NotDone>> {
         Box::pin(async move {
             params.validate().map_err(|_| NotDone::Invalid)?;
-            // Chats löscht der Dialog nie mit.
-            if params.target.instance_id.is_some() || params.delete_chats {
+            // Mit `delete_chats` löscht der Index auch die Chats, aber nur, wenn keiner offen ist.
+            if params.target.instance_id.is_some() {
                 return Err(NotDone::Invalid);
             }
             let token = params.confirmation.take();

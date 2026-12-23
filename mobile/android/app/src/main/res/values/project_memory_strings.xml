@@ -96,4 +96,15 @@
     <string name="project_memory_delete">Delete this memory</string>
     <string name="project_memory_delete_text">The own memory of this project is deleted. Its chats stay. The project does not go back to the normal memory. Copies in backups or at model providers are not deleted.</string>
     <string name="project_memory_delete_name">Type the exact project name: %1$s</string>
+    <string name="project_memory_reads_unknown">Read access unknown</string>
+    <string name="project_memory_reads_own">Reads: only this project</string>
+    <string name="project_memory_reads_general">Reads: general memory</string>
+    <string name="project_memory_reads_projects">Reads: other projects</string>
+    <string name="project_memory_reads_both">Reads: general memory and other projects</string>
+    <string name="project_memory_restart">To go on with a new, empty memory, run this command in the project folder on the server: %1$s</string>
+    <string name="project_memory_restart_assistant">To go on with a new, empty memory, choose “%1$s” in the list of projects.</string>
+    <string name="project_memory_restart_phone">This project cannot get a new memory on this phone. Create a new project to go on.</string>
+    <string name="project_memory_delete_chats">Also delete the chats of this project</string>
+    <string name="project_memory_delete_chats_final">This is final. Deleted chats cannot be restored.</string>
+    <string name="project_memory_delete_text_chats">The own memory of this project and its chats are deleted. This is final. The project does not go back to the normal memory. Copies in backups or at model providers are not deleted.</string>
 </resources>

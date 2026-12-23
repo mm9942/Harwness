@@ -22,7 +22,7 @@ use harw_protocol::{
     Cursor, PortError,
     uia::{
         AssistantAttachmentRef, AssistantAttachmentRefusal, AssistantInstanceKey,
-        AssistantInstanceRef, AssistantProviderError,
+        AssistantInstanceRef, AssistantProviderError, AssistantThreadId,
     },
 };
 use harw_runtime::{
@@ -33,9 +33,9 @@ use harw_session_host::{
     AssistantAdmission, AssistantAttachmentRefused, AssistantAttachmentStore,
     AssistantSubmitHorizon, AssistantTurnFiles, HostConnection, HostError,
     canonical_persistent_uia_user_message_id,
-    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord, ThreadKey},
 };
-use harw_types::{ContentDigest, ItemId, SessionId};
+use harw_types::{ContentDigest, ItemId, SessionId, ThreadId};
 use tokio::sync::Mutex;
 
 use super::live::{self, TurnEnd};
@@ -44,6 +44,7 @@ use crate::{
         PersonalTurnUsage, TurnBudget, TurnDefaults, reserve_turn, turn_defaults_at,
     },
     personal_uia_chat_tools::{ChatTools, used},
+    personal_uia_intents::{discusses, takes_back},
     personal_uia_memory::RecallDirectory,
     personal_uia_project::{ProjectConversation, ProjectTools, ProjectTurn},
     personal_uia_recall::ProcessorRoutePolicy,
@@ -99,20 +100,31 @@ pub(super) struct Submission {
     /// The confirmed destination of the composer, which a thread must share.
     processor_route: Option<String>,
     pub(super) kind: ConversationKind,
-    /// Not the canonical conversation. It teaches the assistant nothing, starts
-    /// no follow-up and gets none of its tools. A project conversation has
-    /// tools for its own memory only.
-    pub(super) in_thread: bool,
+    /// The named conversation. `None` for the canonical one and for a project.
+    /// Message IDs repeat between conversations, so everything that is stored
+    /// about a message also needs this. A named conversation has the tools and
+    /// follow-ups of the canonical one, a project has tools for its own memory
+    /// only and teaches nothing.
+    pub(super) thread: Option<AssistantThreadId>,
 }
 
 impl Submission {
-    /// The same assistant for one named thread. Only the transcript differs, and the destination must be the confirmed one. The record stays the canonical one.
+    /// The same assistant for one named thread. Only the transcript differs, and
+    /// the destination must be the confirmed one. The record stays the
+    /// canonical one. The session must be the one of exactly this thread.
     pub(super) fn for_thread(
         &self,
         instance: &AssistantInstanceRef,
+        thread: &AssistantThreadId,
         session: &SessionId,
     ) -> Result<Self, String> {
-        self.derived(instance, session, ConversationKind::Thread)
+        let own = ThreadKey::of(&self.record, &ThreadId::from_str(thread.as_str()))
+            .is_ok_and(|key| key.session() == *session);
+        if !own || thread.project_part().is_some() {
+            return Err("Personal UIA thread is unavailable".into());
+        }
+        let kind = ConversationKind::Thread;
+        self.derived(instance, session, kind, Some(thread.clone()))
     }
 
     /// The same assistant for its conversation in a project with its own memory.
@@ -126,7 +138,7 @@ impl Submission {
             return Err("Personal UIA project conversation is unavailable".into());
         }
         let session = project.session.clone();
-        self.derived(instance, &session, ConversationKind::Project(project))
+        self.derived(instance, &session, ConversationKind::Project(project), None)
     }
 
     fn derived(
@@ -134,6 +146,7 @@ impl Submission {
         instance: &AssistantInstanceRef,
         session: &SessionId,
         kind: ConversationKind,
+        thread: Option<AssistantThreadId>,
     ) -> Result<Self, String> {
         const UNAVAILABLE: &str = "Personal UIA thread is unavailable";
         if session == &self.record.canonical_session || !self.record.may_name_session(session) {
@@ -183,8 +196,8 @@ impl Submission {
             files: None,
             image_input,
             processor_route: self.processor_route.clone(),
-            in_thread: !matches!(kind, ConversationKind::Canonical),
             kind,
+            thread,
         })
     }
 
@@ -324,7 +337,7 @@ impl Submission {
             image_input,
             processor_route,
             kind: ConversationKind::Canonical,
-            in_thread: false,
+            thread: None,
         }))
     }
 
@@ -494,7 +507,7 @@ impl Submission {
             context,
         } = message;
         let unrestricted = context.restriction().is_none();
-        let learn = unrestricted && !self.in_thread;
+        let learn = unrestricted && !matches!(self.kind, ConversationKind::Project(_));
         // These read the general memory by name, which a project may not see.
         if project.is_some() && live::names_recall(&text) {
             let end = self.refused_in_project(NOT_HERE).await;
@@ -553,6 +566,8 @@ impl Submission {
                 .map_err(|_| PortError::Protocol("invalid personal UIA message ID".into()))?,
             text,
         };
+        let taken_back = project.is_none() && takes_back(&message.text);
+        let discussed = project.is_none() && discusses(&message.text);
         let budget_id = canonical_persistent_uia_user_message_id(
             &admission.instance().key,
             connection.identity(),
@@ -565,6 +580,7 @@ impl Submission {
                 crate::personal_uia_persona::learning::Signal::parse(
                     &message.text,
                     &message.client_message_id,
+                    self.thread.as_ref(),
                 )
             })
             .flatten();
@@ -618,7 +634,9 @@ impl Submission {
             &message,
             project.as_ref(),
         );
-        let follow_ups = if learn {
+        // A correction is itself restricted, but it still ends the open proposal
+        // that it answers.
+        let follow_ups = if learn || taken_back {
             super::turn::listen(self, &message)
         } else {
             Vec::new()
@@ -665,8 +683,16 @@ impl Submission {
             let (admission, record) = (admission.clone(), self.record.clone());
             let id = budget_id.clone();
             let digest = ContentDigest::of(message.text.as_bytes());
+            let thread = self.thread.clone();
             tokio::task::spawn_blocking(move || {
-                crate::personal_uia_chat_tools::for_turn(&home, &admission, &record, &id, digest)
+                crate::personal_uia_chat_tools::for_turn(
+                    &home,
+                    &admission,
+                    &record,
+                    thread.as_ref(),
+                    &id,
+                    digest,
+                )
             })
             .await
             .ok()
@@ -674,8 +700,26 @@ impl Submission {
         } else {
             None
         };
-        // Apart from `tools`, whose use is recorded for the canonical
-        // conversation.
+        if discussed {
+            // Without tools nothing else ends an action that this conversation
+            // prepared before. A failure needs no answer: the action still
+            // needs its code and expires after ten minutes.
+            let home = self.processor.spec().home.clone();
+            let (admission, record) = (admission.clone(), self.record.clone());
+            let (thread, id) = (self.thread.clone(), budget_id.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::personal_uia_chat_tools::drop_prepared(
+                    &home,
+                    &admission,
+                    &record,
+                    thread.as_ref(),
+                    &id,
+                );
+            })
+            .await;
+        }
+        // Apart from `tools`, whose use is recorded for the canonical and the
+        // named conversations.
         let project_tools = project
             .filter(|_| unrestricted && composer.recall_processor_route().is_some())
             .map(|project| {

@@ -556,11 +556,7 @@ impl Chat {
     async fn defense_step(&mut self, action: Action) -> Result<Report, String> {
         self.require(Capability::ReadConversation)?;
         let page = self.defense.page.take();
-        let grant = self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision;
+        let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         let Action::Step { review, step } = action else {
             return self.defense_open().await;
         };
@@ -597,11 +593,7 @@ impl Chat {
         until: Option<Instant>,
     ) -> Result<Answer, String> {
         let selected = self.selected()?;
-        let grant = self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision;
+        let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         let request = AssistantDefenseRequest {
             instance: selected.instance.clone(),
             definition: selected.definition.clone(),
@@ -797,7 +789,9 @@ impl Chat {
                 )
                 .into(),
             ),
-            Outcome::View { .. } | Outcome::Review { .. } => Err(UNAVAILABLE.into()),
+            Outcome::View { .. } | Outcome::Review { .. } | Outcome::Work { .. } => {
+                Err(UNAVAILABLE.into())
+            }
         }
     }
 
@@ -806,10 +800,8 @@ impl Chat {
         match refusal {
             Refusal::NotOffered => {
                 self.defense.refused = true;
-                let mut report = self.report(
-                    title(self.language),
-                    json!({ "status": "not_offered" }),
-                )?;
+                let mut report =
+                    self.report(title(self.language), json!({ "status": "not_offered" }))?;
                 report.view.rows.push(
                     self.label(
                         "uia_defense.not_offered",
@@ -1417,8 +1409,11 @@ impl Chat {
                 if row.expires_at == Timestamp::MAX {
                     self.defense_until(row.expires_at)
                 } else {
-                    self.label("uia_defense.with_assignment", "Together with the assignment")
-                        .to_owned()
+                    self.label(
+                        "uia_defense.with_assignment",
+                        "Together with the assignment",
+                    )
+                    .to_owned()
                 }
             },
             |secs| self.defense_span(secs),
@@ -1562,7 +1557,11 @@ mod tests {
         // The own name stays usable although the host no longer offers it.
         assert!(matches!(
             planned(&page),
-            Some(Change::Assign { id: Some(_), expected: 4, .. })
+            Some(Change::Assign {
+                id: Some(_),
+                expected: 4,
+                ..
+            })
         ));
         let draft = page.draft.clone().ok_or("draft")?;
         let mut fresh = page.view.clone();

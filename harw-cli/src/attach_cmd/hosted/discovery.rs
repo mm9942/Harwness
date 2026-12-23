@@ -134,7 +134,7 @@ impl NodeSigner for Custodian {
             crate::session_listener::HubSign(custody.authhub().map_err(|_| SigningError)?)
                 .sign_with_key(
                     crate::session_listener::NODE_IDENTITY_NAMESPACE,
-                    key_id,
+                    custody.key_id(),
                     message.to_vec(),
                 )
                 .await

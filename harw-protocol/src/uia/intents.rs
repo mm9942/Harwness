@@ -61,6 +61,19 @@ pub enum AssistantIntentTargetKind {
     Persona,
     /// The switch that keeps a conversation out of learning and memory.
     Conversation,
+    /// A watch that this device created.
+    Watch,
+    /// A research topic of the notebook.
+    Topic,
+}
+
+impl AssistantIntentTargetKind {
+    /// Whether an older client can read the name of this kind. Only the
+    /// answer to `list_all` names another one.
+    #[must_use]
+    pub const fn in_first_view(self) -> bool {
+        !matches!(self, Self::Watch | Self::Topic)
+    }
 }
 
 /// A selection resolved by the host. The ID grants no access to the target.
@@ -225,14 +238,62 @@ pub enum AssistantIntentBody {
     LearningWish {
         wish: AssistantIntentWish,
     },
+    /// Think about a question of the owner again later.
+    Reflect {
+        text: String,
+        /// None means that the message named no time that can be used.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_at: Option<Timestamp>,
+        time_zone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat: Option<AssistantIntentRepeat>,
+    },
+    /// A regular short overview of new results.
+    Briefing {
+        /// What the overview should look at first.
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_at: Option<Timestamp>,
+        time_zone: String,
+        /// None is a question, because an overview always repeats.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat: Option<AssistantIntentRepeat>,
+    },
+    /// Research on one existing topic over several sources.
+    Survey {
+        /// None means that the message named no single topic.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<AssistantIntentTarget>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_at: Option<Timestamp>,
+        time_zone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat: Option<AssistantIntentRepeat>,
+    },
 }
 
 impl AssistantIntentBody {
+    /// Whether an older client can read this body. Only the answer to
+    /// `list_all` holds another one.
+    #[must_use]
+    pub fn in_first_view(&self) -> bool {
+        match self {
+            Self::Reflect { .. } | Self::Briefing { .. } | Self::Survey { .. } => false,
+            Self::Watch { target, .. } | Self::Cancel { target } => target
+                .as_ref()
+                .is_none_or(|target| target.kind.in_first_view()),
+            _ => true,
+        }
+    }
+
     /// Whether nothing that a confirmation needs is missing.
     #[must_use]
     pub fn complete(&self) -> bool {
         match self {
-            Self::Remind { due_at, .. } => due_at.is_some(),
+            Self::Remind { due_at, .. } | Self::Reflect { due_at, .. } => due_at.is_some(),
+            Self::Briefing { due_at, repeat, .. } => due_at.is_some() && repeat.is_some(),
+            Self::Survey { target, due_at, .. } => target.is_some() && due_at.is_some(),
             Self::Watch { target, .. } | Self::Cancel { target } => target.is_some(),
             _ => true,
         }
@@ -257,7 +318,32 @@ impl AssistantIntentBody {
                 time_zone,
                 repeat,
                 ..
+            }
+            | Self::Reflect {
+                text: note,
+                time_zone,
+                repeat,
+                ..
+            }
+            | Self::Briefing {
+                text: note,
+                time_zone,
+                repeat,
+                ..
             } => text(note) && zone(time_zone) && repeats(repeat),
+            Self::Survey {
+                target,
+                text: note,
+                time_zone,
+                repeat,
+                ..
+            } => {
+                target.as_ref().is_none_or(|target| {
+                    target.kind == AssistantIntentTargetKind::Topic && target.valid()
+                }) && text(note)
+                    && zone(time_zone)
+                    && repeats(repeat)
+            }
             Self::Research {
                 topic,
                 url,
@@ -399,6 +485,20 @@ pub struct AssistantIntentRow {
 }
 
 impl AssistantIntentRow {
+    /// Whether an older client can read every part of this row.
+    #[must_use]
+    pub fn in_first_view(&self) -> bool {
+        self.body.in_first_view()
+            && self
+                .candidates
+                .iter()
+                .all(|target| target.kind.in_first_view())
+            && self
+                .receipt
+                .as_ref()
+                .is_none_or(|receipt| receipt.target.kind.in_first_view())
+    }
+
     fn valid(&self, checked_at: Timestamp) -> bool {
         use AssistantIntentState as S;
         token(&self.id)
@@ -488,6 +588,17 @@ pub enum AssistantIntentsAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<u64>,
     },
+    /// Like `list`, and also with proposals that an older client cannot read.
+    /// An older host refuses it.
+    ListAll {
+        /// None selects only the canonical conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<AssistantThreadId>,
+        include_closed: bool,
+        offset: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<u64>,
+    },
     /// Resolve an unknown outcome without acting again.
     Status { request_id: String },
     Preview {
@@ -529,6 +640,9 @@ impl AssistantIntentsRequest {
         self.definition.validate()?;
         let valid = match &self.action {
             A::List {
+                offset, expected, ..
+            }
+            | A::ListAll {
                 offset, expected, ..
             } => *offset < MAX_INTENTS && (*offset == 0 || expected.is_some()),
             A::Status { request_id } => valid_request_id(request_id),
@@ -612,12 +726,18 @@ impl AssistantIntentsReply {
         }
         let valid = match (&request.action, &self.result) {
             (
-                A::List {
+                list @ (A::List {
                     thread,
                     include_closed,
                     offset,
                     expected,
-                },
+                }
+                | A::ListAll {
+                    thread,
+                    include_closed,
+                    offset,
+                    expected,
+                }),
                 R::Proposals { rows, next_offset },
             ) => {
                 expected.is_none_or(|expected| expected == self.revision)
@@ -632,10 +752,12 @@ impl AssistantIntentsReply {
                         row.valid(self.checked_at)
                             && row.source.thread == *thread
                             && (*include_closed || row.state.open())
+                            // An older client could not read the whole page.
+                            && (row.in_first_view() || matches!(list, A::ListAll { .. }))
                             && !rows[..i].iter().any(|other| other.id == row.id)
                     })
             }
-            (A::List { expected, .. }, R::Conflict {}) => {
+            (A::List { expected, .. } | A::ListAll { expected, .. }, R::Conflict {}) => {
                 expected.is_some_and(|expected| expected != self.revision)
             }
             (A::Status { .. }, R::Outcome { row }) => {
@@ -745,6 +867,13 @@ mod tests {
         request(action)
     }
 
+    /// The same page, asked for with the kinds that an older client lacks.
+    fn list_all(offset: u16, expected: Option<u64>) -> Value {
+        let mut all = list(offset, expected);
+        all["action"]["kind"] = json!("list_all");
+        all
+    }
+
     fn row(id: &str, revision: u64, state: &str) -> Value {
         json!({
             "id":id.repeat(32),"revision":revision,
@@ -766,6 +895,34 @@ mod tests {
             json!({"kind":"remind","text":"x","time_zone":"UTC"}),
             json!({"kind":"watch","condition":"failed"}),
             json!({"kind":"cancel"}),
+        ]
+    }
+
+    /// Complete bodies that an older client cannot read.
+    fn later_bodies() -> [Value; 5] {
+        let due = "2026-01-03T08:00:00Z";
+        [
+            json!({"kind":"reflect","text":"x","due_at":due,"time_zone":"UTC"}),
+            json!({"kind":"briefing","text":"x","due_at":due,"time_zone":"UTC",
+                   "repeat":{"rule":{"kind":"daily"},"end":{"kind":"count","runs":4}}}),
+            json!({"kind":"survey","target":target("topic"),"text":"x","due_at":due,
+                   "time_zone":"UTC","repeat":{"rule":{"kind":"month_day","day":2}}}),
+            json!({"kind":"survey","target":target("topic"),"text":"x","due_at":due,
+                   "time_zone":"UTC"}),
+            json!({"kind":"cancel","target":target("watch")}),
+        ]
+    }
+
+    /// Later bodies without a part that only the owner can name.
+    fn later_incomplete() -> [Value; 5] {
+        let due = "2026-01-03T08:00:00Z";
+        [
+            json!({"kind":"reflect","text":"x","time_zone":"UTC"}),
+            json!({"kind":"briefing","text":"x","due_at":due,"time_zone":"UTC"}),
+            json!({"kind":"briefing","text":"x","time_zone":"UTC",
+                   "repeat":{"rule":{"kind":"daily"}}}),
+            json!({"kind":"survey","text":"x","due_at":due,"time_zone":"UTC"}),
+            json!({"kind":"survey","target":target("topic"),"text":"x","time_zone":"UTC"}),
         ]
     }
 
@@ -880,6 +1037,67 @@ mod tests {
                 answer
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn later_kinds_round_trip_only_in_the_whole_list() -> TestResult {
+        let mut rows = Vec::new();
+        for (i, body) in later_bodies().into_iter().enumerate() {
+            let mut proposal = row(&format!("{i:02x}"), 1, "pending");
+            proposal["body"] = body;
+            rows.push(proposal);
+        }
+        for (i, kind) in ["watch", "topic"].into_iter().enumerate() {
+            let mut question = row(&format!("e{i}"), 1, "needs_answer");
+            question["question"] = json!("target");
+            question["candidates"] = json!([target(kind)]);
+            rows.push(question);
+        }
+        let mut done = completed(1);
+        done["receipt"]["target"] = target("watch");
+        for row in &rows {
+            assert!(!accepts(list(0, None), proposals(vec![row.clone()], None))?);
+        }
+        for (sent, answer) in [
+            (list_all(0, None), proposals(rows, None)),
+            // It also holds what an older client can read.
+            (
+                list_all(16, Some(9)),
+                proposals(vec![row("a1", 1, "pending")], None),
+            ),
+        ] {
+            let typed: AssistantIntentsRequest =
+                serde_json::from_value(sent.clone()).map_err(ctx("request"))?;
+            assert!(!typed.action.writes());
+            assert_eq!(
+                serde_json::to_value(&typed).map_err(ctx("encode request"))?,
+                sent
+            );
+            let bound: AssistantIntentsReply =
+                serde_json::from_value(answer.clone()).map_err(ctx("reply"))?;
+            bound.validate_for(&typed).map_err(ctx("valid reply"))?;
+            assert_eq!(
+                serde_json::to_value(&bound).map_err(ctx("encode reply"))?,
+                answer
+            );
+        }
+        let closed = |mut request: Value| {
+            request["action"]["include_closed"] = json!(true);
+            request
+        };
+        assert!(accepts(
+            closed(list_all(0, None)),
+            proposals(vec![done.clone()], None)
+        )?);
+        assert!(!accepts(
+            closed(list(0, None)),
+            proposals(vec![done], None)
+        )?);
+        assert!(!valid(list_all(16, None))?);
+        let conflict = || reply(json!({"kind":"conflict"}));
+        assert!(accepts(list_all(16, Some(8)), conflict())?);
+        assert!(!accepts(list_all(16, Some(9)), conflict())?);
         Ok(())
     }
 
@@ -1050,14 +1268,14 @@ mod tests {
 
     #[test]
     fn a_proposal_without_its_last_part_can_only_wait_or_end() -> TestResult {
-        for body in incomplete() {
+        for body in incomplete().into_iter().chain(later_incomplete()) {
             let shown = |state: &str| -> TestResult<bool> {
                 let mut row = row("a1", 1, state);
                 row["body"] = body.clone();
                 if state == "needs_answer" {
                     row["question"] = json!("target");
                 }
-                let mut all = list(0, None);
+                let mut all = list_all(0, None);
                 all["action"]["include_closed"] = json!(true);
                 accepts(all, proposals(vec![row], None))
             };
@@ -1090,6 +1308,11 @@ mod tests {
                    "repeat":{"rule":{"kind":"daily"},"end":{"kind":"count","runs":0}}}),
             json!({"kind":"correct","target":target("work"),"text":"x"}),
             json!({"kind":"cancel","target":{"kind":"work","id":"a/b","label":"x"}}),
+            json!({"kind":"reflect","text":" ","time_zone":"UTC"}),
+            json!({"kind":"briefing","text":"x","time_zone":"+01"}),
+            json!({"kind":"survey","target":target("work"),"text":"x","time_zone":"UTC"}),
+            json!({"kind":"survey","text":"x","time_zone":"UTC",
+                   "repeat":{"rule":{"kind":"daily"},"end":{"kind":"count","runs":0}}}),
             json!({"kind":"persona_patch","fields":[]}),
             json!({"kind":"execute","objective":"x","workspace":"a\nb"}),
         ] {

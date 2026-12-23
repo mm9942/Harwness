@@ -806,6 +806,23 @@ const SOURCE_PROJECT: &str = "project";
 const SOURCE_UNKNOWN: &str = "unknown";
 const SOURCE_RELEASED: &str = "released_project";
 
+/// Was die Laufzeit festhält, bevor eine Sitzung Inhalte aus einer
+/// freigegebenen Quelle bekommt.
+///
+/// # Beschreibung
+/// Der Aufruf kommt vor dem Leser-Eintrag im Anteil der Quelle und vor jedem
+/// ausgelieferten Text. Die Implementierung merkt sich, ab welcher Stelle des
+/// Gesprächs es fremdes Wissen enthält, damit der Verlauf nach dem Ende der
+/// Freigabe ohne diesen Teil weitergeht.
+pub trait ReleasedDelivery: Send + Sync {
+    /// Lässt die Auslieferung aus `source` an `session` zu.
+    ///
+    /// # Errors
+    /// Die Stelle ist nicht festgehalten; dann darf nichts aus der Quelle
+    /// ausgeliefert werden. Der Text nennt weder Pfade noch Kennungen.
+    fn admit(&self, session: &str, source: &ReleasedSource) -> Result<(), String>;
+}
+
 /// Das aufgelöste Projektgedächtnis einer Sitzung für die Werkzeuge.
 ///
 /// # Beschreibung
@@ -824,6 +841,8 @@ pub struct ToolMemory {
     shared_knowledge: Option<Arc<KnowledgeStore>>,
     /// Verbrauch des laufenden Turns je Sitzung.
     turns: Arc<Mutex<HashMap<String, TurnUse>>>,
+    /// Vor jeder Auslieferung aus einer freigegebenen Quelle gefragt.
+    delivery: Option<Arc<dyn ReleasedDelivery>>,
 }
 
 /// Was ein Turn an fremden Treffern bereits erhalten hat.
@@ -867,7 +886,16 @@ impl ToolMemory {
             parts: ProjectPartStore::new(project_parts_dir(part_base)),
             shared_knowledge: None,
             turns: Arc::default(),
+            delivery: None,
         }
+    }
+
+    /// Fragt `delivery` vor jeder Auslieferung aus einer freigegebenen Quelle.
+    /// Lehnt sie ab, zählt die Quelle als nicht verfügbar.
+    #[must_use]
+    pub fn with_released_delivery(mut self, delivery: Arc<dyn ReleasedDelivery>) -> Self {
+        self.delivery = Some(delivery);
+        self
     }
 
     /// Hängt den allgemeinen Wissensspeicher des Profils an. Er wird nur
@@ -1398,9 +1426,9 @@ impl ForeignHits<'_> {
     /// Liest die freigegebenen Anteile; `read` bekommt ein Verzeichnis mit dem
     /// Layout eines Anteils.
     ///
-    /// Die Sitzung wird in der Quelle dauerhaft als Leserin verzeichnet, bevor
-    /// der erste Treffer aufgenommen wird. Scheitert das, kommt nichts aus
-    /// dieser Quelle.
+    /// Erst lässt [`ReleasedDelivery`] die Auslieferung zu, dann wird die Sitzung
+    /// in der Quelle dauerhaft als Leserin verzeichnet, bevor der erste Treffer
+    /// aufgenommen wird. Scheitert eines davon, kommt nichts aus dieser Quelle.
     pub(crate) fn add_released(
         &mut self,
         text_field: &str,
@@ -1425,6 +1453,14 @@ impl ForeignHits<'_> {
             if self.hits.len() >= self.limit {
                 self.truncated = true;
                 return;
+            }
+            let admitted = memory
+                .delivery
+                .as_ref()
+                .is_none_or(|delivery| delivery.admit(self.session, source).is_ok());
+            if !admitted {
+                self.unavailable += 1;
+                continue;
             }
             let recorded = memory.own_project().is_some_and(|own| {
                 memory
@@ -2267,6 +2303,80 @@ mod tests {
             json!({"text": "Apfel normal"}),
         )?)?;
         assert_eq!(names_in(&normal, FactScope::Project)?, ["apfel-normal"]);
+        Ok(())
+    }
+
+    /// Merkt sich, wie viele Leser es bei jedem Aufruf schon gab.
+    struct RecordingDelivery {
+        parts: ProjectPartStore,
+        allow: bool,
+        readers_seen: Mutex<Vec<usize>>,
+    }
+
+    impl ReleasedDelivery for RecordingDelivery {
+        fn admit(&self, _session: &str, source: &ReleasedSource) -> Result<(), String> {
+            let part = PartId::parse(source.part.as_str()).map_err(|error| error.to_string())?;
+            let record = self.parts.load(&part).map_err(|error| error.to_string())?;
+            let readers = record.map_or(0, |record| record.readers().len());
+            self.readers_seen
+                .lock()
+                .map_err(|error| error.to_string())?
+                .push(readers);
+            if self.allow {
+                Ok(())
+            } else {
+                Err("nicht festgehalten".to_owned())
+            }
+        }
+    }
+
+    #[test]
+    fn a_delivery_is_admitted_before_the_reader_is_recorded() -> TestResult {
+        for allow in [true, false] {
+            let world = World::new()?;
+            let source = world.isolate("garden", Reads::default(), true)?;
+            write_fact(
+                &world.part_dir(&source)?.join(MEMORIES_DIR),
+                FactScope::Project,
+                None,
+                "beet",
+                "Apfel im Beet",
+            )?;
+            world.reader_of("shop", &source)?;
+            let delivery = Arc::new(RecordingDelivery {
+                parts: world.parts(),
+                allow,
+                readers_seen: Mutex::new(Vec::new()),
+            });
+            let hook: Arc<dyn ReleasedDelivery> = delivery.clone();
+            let memory = world.memory("shop")?.with_released_delivery(hook);
+            let output =
+                json_of(world.recall("shop", memory.call("s", "t"), json!({"query": "apfel"}))?)?;
+
+            let seen = delivery
+                .readers_seen
+                .lock()
+                .map_err(|_| TestError::Missing("readers seen"))?
+                .clone();
+            assert_eq!(seen, [0]);
+            let recorded = memory
+                .released_reads_of("s")
+                .map_err(TestError::Unexpected)?;
+            if allow {
+                assert_eq!(values(&output, "foreign", "name"), ["beet"]);
+                assert_eq!(recorded.len(), 1);
+            } else {
+                assert_eq!(output["foreign"], json!([]));
+                assert!(!output.to_string().contains("Beet"), "{output}");
+                assert!(
+                    output["foreign_notice"]
+                        .as_str()
+                        .is_some_and(|notice| notice.contains(": 1.")),
+                    "{output}"
+                );
+                assert!(recorded.is_empty());
+            }
+        }
         Ok(())
     }
 }

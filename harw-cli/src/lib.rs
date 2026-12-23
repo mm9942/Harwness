@@ -1273,7 +1273,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Onboard) => {
             let home = home::resolve_home(home_override)?;
             home::ensure_home(&home).map_err(|error| error.to_string())?;
-            onboarding::run_wizard(&home)
+            onboarding::run_wizard(&home).map(|_| ())
         }
         Some(Command::Setup { action }) => setup_cmd::run(home_override, action),
         Some(Command::Channel {

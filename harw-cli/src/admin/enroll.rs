@@ -98,6 +98,7 @@ pub(crate) struct RecordedApproval {
     phase: ApprovalPhase,
 }
 
+#[cfg(any(test, not(all(target_os = "linux", feature = "onion"))))]
 pub(crate) enum ApprovalStart {
     Missing,
     DifferentDecision,
@@ -559,6 +560,7 @@ impl EnrollState {
 
     /// Persist an authenticated decision before touching the pin or registry.
     /// A recorded decision is readback-only: this method never authorizes it to be applied again.
+    #[cfg(any(test, not(all(target_os = "linux", feature = "onion"))))]
     pub(crate) fn begin_approval(
         &mut self,
         id: &str,
@@ -889,6 +891,7 @@ pub(crate) fn add_record(remote_dir: &Path, record: &DeviceRecord) -> Result<(),
 
 /// Apply only the freshly journaled in-process decision. Never call this from
 /// restart/readback code or from a recorded POST.
+#[cfg(any(test, not(all(target_os = "linux", feature = "onion"))))]
 pub(crate) fn apply_approval(
     remote_dir: &Path,
     tenant: &str,
@@ -905,6 +908,7 @@ pub(crate) fn apply_approval(
 }
 
 /// The least privileged tier. The guided setup never offers another one.
+#[cfg(any(test, not(all(target_os = "linux", feature = "onion"))))]
 const SETUP_TIER: PermissionTier = PermissionTier::Observer;
 const SETUP_REQUEST: &str = "Keine wartende, noch gültige Geräteanfrage mit dieser Kennung. Auf der Verwaltungsseite prüfen.";
 
@@ -1004,6 +1008,7 @@ pub(crate) fn client_locator_dir(
 /// Approves one reviewed request with [`SETUP_TIER`] and without the right
 /// to answer approvals. Same order as the admin page: check, journal the
 /// decision, apply it once, read both stores back.
+#[cfg(any(test, not(all(target_os = "linux", feature = "onion"))))]
 pub(crate) fn approve_for_setup(
     home: &Path,
     remote_dir: &Path,

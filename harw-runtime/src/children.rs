@@ -3177,7 +3177,8 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
     ///   auf `agents.validate`/`agents.list_proposals` beschränkt, genau wie
     ///   Nachtrag K3 es fordert ("Fehlt sie → fail-closed").
     /// - `memory` = das Projektgedächtnis aus [`Self::with_project_memory`]:
-    ///   ein isoliertes Projekt behält seine Skill-Vorschläge im Anteil.
+    ///   ein isoliertes Projekt behält seine Skill-Vorschläge im Anteil und
+    ///   ändert keine Agentendefinition.
     ///
     /// # Arguments
     /// - `role` (`&str`): der registrierte Rollenname.
@@ -8216,6 +8217,45 @@ specialization = "web-scout"
             ToolOutput::Text { content } => assert!(content.contains(&scope), "{content}"),
             other => return Err(TestError::Unexpected(format!("kein Text: {other:?}"))),
         }
+        Ok(())
+    }
+
+    /// Der Steward eines isolierten Projekts legt keinen Definitionsvorschlag
+    /// im Profil ab.
+    #[tokio::test]
+    async fn agent_steward_of_an_isolated_project_writes_no_definition() -> TestResult {
+        use crate::project_memory::fixture::{Reads, World, files};
+        use harw_tools::ToolOutput;
+
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let agents = context.profile_dir.join("agents");
+        std::fs::create_dir_all(&agents).map_err(ctx("agents"))?;
+        let factory = factory_with_bundled_skills()?
+            .with_home_context(Arc::clone(&context))
+            .with_project_memory(Some(tool_memory_of(&context)))
+            .with_profile_agents_dir(Some(agents.clone()));
+        let parent = parent_grant(harw_registry_defaults::tool_index::catalog_tool_names());
+        let registry = factory
+            .build_registry_from_capability_snapshot_for_parent(
+                role_names::AGENT_STEWARD,
+                &test_spawn_input(),
+                None,
+                &parent,
+            )
+            .map_err(|error| TestError::Unexpected(error.message))?;
+
+        let refused = run_registry_tool(
+            &registry,
+            "agents.write_definition",
+            serde_json::json!({ "scope": "profile", "name": "note-taker", "toml": "" }),
+        )
+        .await?;
+        assert!(
+            matches!(&refused, ToolOutput::Error { message } if message.contains("eigenem Gedächtnis")),
+            "{refused:?}"
+        );
+        assert!(files(&agents)?.is_empty());
         Ok(())
     }
 

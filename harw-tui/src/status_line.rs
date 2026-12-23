@@ -374,9 +374,20 @@ impl MemoryMark {
     }
 
     /// Kennung des lokal aufgelösten Projekts; `None` für ein normales.
-    pub(crate) fn from_context(context: &ProjectMemoryContext) -> Option<Self> {
+    /// `learned_in` nennt bei einem normalen Projekt das Projekt, dem neues
+    /// Wissen dieses Chats gehört; ein eigenes Gedächtnis geht immer vor.
+    pub(crate) fn from_local(
+        context: &ProjectMemoryContext,
+        learned_in: Option<&str>,
+    ) -> Option<Self> {
         let (state, reads) = match context.state() {
-            harw_home::ProjectMemoryState::Ordinary => return None,
+            harw_home::ProjectMemoryState::Ordinary => {
+                return learned_in.map(|project| Self {
+                    state: None,
+                    reads: None,
+                    learned_in: Some(sanitize_inline(project)),
+                });
+            }
             harw_home::ProjectMemoryState::Isolated => {
                 let reads = context.reads();
                 let projects = reads.project_entries || !reads.sources.is_empty();
@@ -514,6 +525,22 @@ mod memory_mark_tests {
         let shown = text(&elsewhere).unwrap_or_default();
         assert!(shown.starts_with("Learned here belongs to: Garden"));
         assert!(!shown.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_local_chat_names_the_project_it_learns_for() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let user = std::fs::canonicalize(dir.path())?.join("user");
+        let (home, folder) = (user.join(".harw"), user.join("shop"));
+        std::fs::create_dir_all(home.join("profiles/default"))?;
+        std::fs::create_dir_all(&folder)?;
+        let project = harw_home::discover_project(&folder, &[])?;
+        let context = harw_home::ResolvedHomeContext::new(&home, "default".to_owned(), project)?;
+        assert!(MemoryMark::from_local(&context.memory, None).is_none());
+        let shown = MemoryMark::from_local(&context.memory, Some("Garden"))
+            .map(|mark| mark.text(UiLanguage::English));
+        assert_eq!(shown.as_deref(), Some("Learned here belongs to: Garden"));
+        Ok(())
     }
 }
 

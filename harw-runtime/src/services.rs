@@ -498,6 +498,9 @@ pub struct RuntimeServices {
     knowledge: Option<Arc<KnowledgeStore>>,
     agent_events: Option<Arc<AgentEventHub>>,
     dream_launcher: Option<Arc<dyn harw_ops::dream_run::DreamLauncher>>,
+    /// Vor der ersten Ausgabe eines freigegebenen Projektteils durch
+    /// `/memory recall`. Ohne ihn bleiben diese Teile dort ungelesen.
+    released_delivery: Option<Arc<dyn harw_registry_defaults::memory_tools::ReleasedDelivery>>,
     /// Runde 5, Teil E: Protokoll des Auto-Modus für `/permissions log`.
     auto_decision_log: Option<harw_extension_api::auto_mode::AutoDecisionLog>,
     /// Runde 5, Teil P: Bestätigungskanal der `plan`-Operation zum
@@ -563,6 +566,7 @@ impl RuntimeServices {
             knowledge: None,
             agent_events: None,
             dream_launcher: None,
+            released_delivery: None,
             auto_decision_log: None,
             plan_confirm: None,
             live_model_control: None,
@@ -726,6 +730,16 @@ impl RuntimeServices {
         launcher: Arc<dyn harw_ops::dream_run::DreamLauncher>,
     ) -> Self {
         self.dream_launcher = Some(launcher);
+        self
+    }
+
+    /// Bindet die Ausgabe freigegebener Projektteile für `/memory recall`.
+    #[must_use]
+    pub fn with_released_delivery(
+        mut self,
+        delivery: Arc<dyn harw_registry_defaults::memory_tools::ReleasedDelivery>,
+    ) -> Self {
+        self.released_delivery = Some(delivery);
         self
     }
 
@@ -1159,6 +1173,13 @@ impl RuntimeServices {
             .filter(|_| surface == ServiceSurface::Slash)
         {
             insert_service(&mut map, &mut names, Arc::clone(launcher));
+        }
+        if let Some(delivery) = self
+            .released_delivery
+            .as_ref()
+            .filter(|_| surface == ServiceSurface::Slash)
+        {
+            insert_service(&mut map, &mut names, Arc::clone(delivery));
         }
         // Die Vorschläge gehören zum Profil. `/dream review` prüft das selbst
         // noch einmal.

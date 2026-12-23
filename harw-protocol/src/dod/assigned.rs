@@ -11,9 +11,13 @@ use serde::{Deserialize, Serialize};
 mod detail;
 pub(super) use detail::readable;
 pub use detail::{
-    AssignedCandidate, AssignedCandidateState, AssignedEvidence, AssignedIncidentDetail,
-    AssignedOperation, AssignedPrior, AssignedReference, CandidateProgress, MAX_DETAIL_EVIDENCE,
-    MAX_PRIOR_DECISIONS, MAX_PRIOR_PREFERENCES, PriorDecision, ReviewedPreference,
+    AssignedAnalysis, AssignedAssessment, AssignedAssessmentState, AssignedCandidate,
+    AssignedCandidateState, AssignedCheck, AssignedCheckState, AssignedChecks, AssignedEvidence,
+    AssignedIncidentDetail, AssignedLink, AssignedLinkKind, AssignedLinks, AssignedOperation,
+    AssignedPlan, AssignedPreserved, AssignedPrior, AssignedRecovery, AssignedReference,
+    AssignedWork, CandidateProgress, MAX_DETAIL_EVIDENCE, MAX_PRIOR_DECISIONS,
+    MAX_PRIOR_PREFERENCES, MAX_WORK_CHECKS, MAX_WORK_EVIDENCE, MAX_WORK_LINKS, PriorDecision,
+    ReviewedPreference, WORK_REFERENCE_CHARS,
 };
 
 pub const MAX_ASSIGNED_INCIDENTS: usize = 16;

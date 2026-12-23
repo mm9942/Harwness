@@ -272,7 +272,11 @@ async fn exchange(
         Err(error) => return refused(session, error).await.map(Answer::Status),
     };
     if reply.grant_revision != grant || share.is_some_and(|share| share != reply.sharing_revision) {
-        return Ok(Answer::Status(if writing { uncertain() } else { changed() }));
+        return Ok(Answer::Status(if writing {
+            uncertain()
+        } else {
+            changed()
+        }));
     }
     Ok(Answer::Reply(Box::new(reply), start))
 }
@@ -325,9 +329,7 @@ fn deadline(
 }
 
 fn millis(until: Instant) -> u128 {
-    until
-        .saturating_duration_since(Instant::now())
-        .as_millis()
+    until.saturating_duration_since(Instant::now()).as_millis()
 }
 
 async fn open(session: &mut Session, home: &Path) -> Result<Value> {
@@ -421,12 +423,7 @@ async fn preview(session: &mut Session, home: &Path, wish: &Wish) -> Result<Valu
             return outcome(result);
         }
     };
-    let until = deadline(
-        session,
-        &reply,
-        reply.expires_at.min(review_until),
-        start,
-    )?;
+    let until = deadline(session, &reply, reply.expires_at.min(review_until), start)?;
     let digest = proof(session, grant, visit.share, wish)?;
     let handle = token()?;
     let device = wish.needs_device();
@@ -491,11 +488,7 @@ async fn apply(
     if proposal.device {
         session
             .binding
-            .authorize(
-                home,
-                review,
-                access.code.as_deref().ok_or(Failure::Review)?,
-            )
+            .authorize(home, review, access.code.as_deref().ok_or(Failure::Review)?)
             .map_err(|_| Failure::Review)?;
     }
     let action = Call::Apply {
@@ -591,7 +584,9 @@ fn outcome(result: &Outcome) -> Result<Value> {
         }
         Outcome::Conflict {} => json!({"status":"conflict"}),
         Outcome::Protected {} => json!({"status":"protected"}),
-        Outcome::View { .. } | Outcome::Review { .. } => return Err(Failure::Changed),
+        Outcome::View { .. } | Outcome::Review { .. } | Outcome::Work { .. } => {
+            return Err(Failure::Changed);
+        }
     })
 }
 
@@ -756,8 +751,7 @@ impl Visit {
                     .iter()
                     .enumerate()
                     .any(|(at, duty)| duties.iter().take(at).any(|other| other == duty));
-                if repeated
-                    || row.policy.is_none() && duties.iter().any(|duty| needs_limits(*duty))
+                if repeated || row.policy.is_none() && duties.iter().any(|duty| needs_limits(*duty))
                 {
                     return Err(Refused::Invalid);
                 }
@@ -866,11 +860,7 @@ mod tests {
         })
     }
 
-    fn row(
-        limits: Option<Policy>,
-        expires_at: Timestamp,
-        duties: Option<Vec<Duty>>,
-    ) -> Assignment {
+    fn row(limits: Option<Policy>, expires_at: Timestamp, duties: Option<Vec<Duty>>) -> Assignment {
         Assignment {
             id: "cd".repeat(32),
             revision: NonZeroU64::MIN.saturating_add(8),
@@ -928,8 +918,12 @@ mod tests {
         let assign = assign(Value::Null, &["offered.rule"], None);
         let revoke = json!({"kind":"revoke", "assignment":"handle"});
         let unassign = json!({"kind":"unassign", "assignment":"handle"});
-        for (change, device) in [(grant, true), (assign, true), (revoke, false), (unassign, false)]
-        {
+        for (change, device) in [
+            (grant, true),
+            (assign, true),
+            (revoke, false),
+            (unassign, false),
+        ] {
             let apply = json!({"op":"apply", "review":"r", "change":change});
             assert_eq!(needs_device(&apply), device, "{apply}");
             assert!(!needs_device(&json!({"op":"preview", "change":change})));
@@ -970,7 +964,11 @@ mod tests {
         ));
         assert!(matches!(
             planned(&visit, assign(json!("handle"), &["kept.rule"], None))?,
-            Ok(Change::Assign { id: Some(_), expected: 9, .. })
+            Ok(Change::Assign {
+                id: Some(_),
+                expected: 9,
+                ..
+            })
         ));
         for refused in [
             assign(Value::Null, &["kept.rule"], None),
@@ -978,17 +976,11 @@ mod tests {
             assign(Value::Null, &["offered.rule"], Some(0)),
             assign(json!("other"), &["offered.rule"], None),
         ] {
-            assert!(matches!(
-                planned(&visit, refused)?,
-                Err(Refused::Invalid)
-            ));
+            assert!(matches!(planned(&visit, refused)?, Err(Refused::Invalid)));
         }
         let mut processor = assign(Value::Null, &["offered.rule"], None);
         processor["processor"] = json!(0);
-        assert!(matches!(
-            planned(&visit, processor)?,
-            Err(Refused::Invalid)
-        ));
+        assert!(matches!(planned(&visit, processor)?, Err(Refused::Invalid)));
         Ok(())
     }
 
@@ -1029,10 +1021,7 @@ mod tests {
             row.revision = row.revision.saturating_add(1);
         }
         for wish in [revoke(), unassign(), grant(&["orient"], None)] {
-            assert!(matches!(
-                planned(&granted, wish)?,
-                Err(Refused::Changed)
-            ));
+            assert!(matches!(planned(&granted, wish)?, Err(Refused::Changed)));
         }
         Ok(())
     }

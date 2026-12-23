@@ -3097,9 +3097,10 @@ pub struct AgentDefinitionAccess {
     /// `SkillProposalToolProvider` nur `skills.validate`/
     /// `skills.list_proposals`).
     pub ceiling: Option<DefinitionAuthorCeiling>,
-    /// Das aufgelöste Projektgedächtnis der Sitzung für den daneben
-    /// montierten `SkillProposalToolProvider`: ein isoliertes Projekt behält
-    /// seine Skill-Vorschläge im eigenen Anteil. `None` ⇒ wie ohne
+    /// Das aufgelöste Projektgedächtnis der Sitzung. Ein isoliertes Projekt
+    /// behält die Skill-Vorschläge des daneben montierten
+    /// `SkillProposalToolProvider` im eigenen Anteil und lehnt jede Änderung
+    /// an Agentendefinitionen und UIA-Bundles ab. `None` ⇒ wie ohne
     /// Projektgedächtnis.
     pub memory: Option<crate::memory_tools::ToolMemory>,
 }
@@ -3809,7 +3810,7 @@ fn profile_tool_providers(
                             mcps: Default::default(),
                         }),
                 )
-                .with_project_memory(agent_definition_access.memory),
+                .with_project_memory(agent_definition_access.memory.clone()),
             );
             let agent_definitions: Arc<dyn ToolProvider> = Arc::new(
                 crate::agent_definition_tools::AgentDefinitionToolProvider::new(
@@ -3817,7 +3818,8 @@ fn profile_tool_providers(
                     agent_definition_access.profile_agents_dir,
                     agent_definition_access.mode,
                     agent_definition_access.ceiling,
-                ),
+                )
+                .with_project_memory(agent_definition_access.memory),
             );
             vec![filesystem, doc, agent_definitions, skill_proposals]
         }

@@ -1786,5 +1786,41 @@
     "ko": "지금은 이 프로젝트의 기억을 사용할 수 없습니다. 아무것도 전송되지 않았습니다.",
     "vi": "Hiện không thể dùng bộ nhớ của dự án này. Chưa có gì được gửi.",
     "hi": "इस प्रोजेक्ट की स्मृति अभी उपयोग नहीं की जा सकती। कुछ भी भेजा नहीं गया।"
+  },
+  "project_memory.fresh": {
+    "en": "To go on with a new, empty memory, run this in the project folder on its computer: {command}",
+    "de": "Um mit einem neuen, leeren Gedächtnis weiterzumachen, führe dies im Projektordner auf seinem Computer aus: {command}",
+    "es": "Para seguir con una memoria nueva y vacía, ejecuta esto en la carpeta del proyecto en su equipo: {command}",
+    "fr": "Pour continuer avec une mémoire neuve et vide, exécutez ceci dans le dossier du projet sur son ordinateur : {command}",
+    "pt": "Para continuar com uma memória nova e vazia, execute isto na pasta do projeto no respetivo computador: {command}",
+    "ja": "新しい空の記憶で続けるには、プロジェクトのあるコンピューターのプロジェクトフォルダーで次を実行してください: {command}",
+    "zh-CN": "要使用新的空白记忆继续，请在项目所在计算机的项目文件夹中运行：{command}",
+    "ko": "새로운 빈 기억으로 계속하려면 프로젝트가 있는 컴퓨터의 프로젝트 폴더에서 다음을 실행하세요: {command}",
+    "vi": "Để tiếp tục với bộ nhớ mới và trống, hãy chạy lệnh này trong thư mục dự án trên máy tính chứa dự án: {command}",
+    "hi": "नई, खाली स्मृति के साथ आगे बढ़ने के लिए, प्रोजेक्ट वाले कंप्यूटर पर प्रोजेक्ट फ़ोल्डर में यह चलाएँ: {command}"
+  },
+  "project_memory.option_delete_chats": {
+    "en": "Also delete the chats of this project. This is final.",
+    "de": "Auch die Chats dieses Projekts löschen. Das ist endgültig.",
+    "es": "Eliminar también los chats de este proyecto. Es definitivo.",
+    "fr": "Supprimer aussi les chats de ce projet. C’est définitif.",
+    "pt": "Eliminar também os chats deste projeto. É definitivo.",
+    "ja": "このプロジェクトのチャットも削除する。元に戻せません。",
+    "zh-CN": "同时删除此项目的聊天。此操作不可恢复。",
+    "ko": "이 프로젝트의 채팅도 삭제합니다. 되돌릴 수 없습니다.",
+    "vi": "Xóa cả các cuộc trò chuyện của dự án này. Không thể khôi phục.",
+    "hi": "इस प्रोजेक्ट की चैट भी हटाएँ। यह अंतिम है।"
+  },
+  "project_memory.delete_chats_too": {
+    "en": "The chats of the project are deleted too. This is final and cannot be undone.",
+    "de": "Die Chats des Projekts werden auch gelöscht. Das ist endgültig und lässt sich nicht rückgängig machen.",
+    "es": "Los chats del proyecto también se eliminan. Es definitivo y no se puede deshacer.",
+    "fr": "Les chats du projet sont aussi supprimés. C’est définitif et irréversible.",
+    "pt": "Os chats do projeto também são eliminados. É definitivo e não pode ser desfeito.",
+    "ja": "プロジェクトのチャットも削除されます。これは最終的な操作で、元に戻せません。",
+    "zh-CN": "项目的聊天也会被删除。此操作不可恢复，无法撤销。",
+    "ko": "프로젝트의 채팅도 삭제됩니다. 최종적이며 되돌릴 수 없습니다.",
+    "vi": "Các cuộc trò chuyện của dự án cũng bị xóa. Đây là thao tác vĩnh viễn, không thể hoàn tác.",
+    "hi": "प्रोजेक्ट की चैट भी हटाई जाएँगी। यह अंतिम है और इसे वापस नहीं लिया जा सकता।"
   }
 }

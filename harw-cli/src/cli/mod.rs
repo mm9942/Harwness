@@ -614,9 +614,9 @@ pub enum SetupAction {
     Verify(crate::setup_cmd::VerifyArgs),
     /// Legt für ein Ziel einen Einrichtungsplan an. Genehmigt und ändert keinen Schritt.
     Start {
-        /// Umfang der gewünschten Einrichtung.
+        /// Umfang der gewünschten Einrichtung. Ohne Angabe werden die Möglichkeiten gezeigt.
         #[arg(long, value_enum)]
-        topology: crate::setup_cmd::Topology,
+        topology: Option<crate::setup_cmd::StartTarget>,
     },
     /// Zeigt den Fortschritt des Einrichtungsplans aus Belegen und lokaler Prüfung.
     Progress {

@@ -20,6 +20,10 @@
 //!   write only after `stepup.confirm`. Gated by
 //!   `harw_ops::command_meta::REMOTE_ENABLED_SLICE` (see [`HostedOps::stepup_enabled`]).
 //!
+//! A session of a project with isolated memory gets a context of its part
+//! ([`PartHome`]) for the few commands that read the project, and the profile's
+//! for profile configuration. Every other command is refused by name.
+//!
 //! Secrets: `secret.put` values go straight into a `SecretString` and into
 //! [`StagedSecrets`]; they are never logged, never echoed in errors and never
 //! returned. Logs carry no params, lines or values.
@@ -29,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use harw_authority::SandboxSpec;
-use harw_home::SessionBinding;
+use harw_home::{MemoryRequest, ProjectMemoryState, SessionBinding, UiaPrincipal};
 use harw_operations::adapter::CommandAdapter;
 use harw_operations::context::ServiceMap;
 use harw_operations::operation::{
@@ -59,6 +63,7 @@ use harw_session_host::driver::DriverFuture;
 use harw_session_host::ops::{OpsCaller, OpsPort, OpsRun, OpsSession, SessionAction};
 use harw_session_host::stepup::{StepUpRegistry, StepUpRequest, TracingStepUpAudit};
 use harw_session_host::{ClientIdentity, ConnectionId, HostError};
+use harw_session_store::JobStore;
 use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier, SessionId, TurnId};
 use jiff::Timestamp;
 
@@ -67,6 +72,10 @@ pub(crate) const RUN_DEDUP_PER_CONNECTION: usize = 64;
 
 /// Text of a session action the host runs.
 const SESSION_ACCEPTED: &str = "übernommen";
+
+/// The project of the session cannot be verified. Never names the cause, which
+/// may contain paths or ids.
+const PROJECT_UNVERIFIED: &str = "Das Projekt dieses Gesprächs lässt sich nicht prüfen.";
 
 /// The listener owns the live enrollment and peer pin checks. At commit,
 /// hold its human policy lock while checking and performing the write.
@@ -92,6 +101,41 @@ struct CachedRun {
     /// Bind UIA retries to the exact line without retaining command text.
     uia_line: Option<ContentDigest>,
     result: CommandRunResult,
+}
+
+/// What a command of a session in an isolated project runs on.
+struct PartHome {
+    home: Arc<harw_home::ResolvedHomeContext>,
+    /// Bound to the project folder, not yet narrowed to a caller.
+    sandbox: SandboxSpec,
+    /// The job ledger of the part.
+    jobs: Option<Arc<JobStore>>,
+}
+
+/// Where a command of a session in an isolated project may read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartAccess {
+    /// Only the part of the project.
+    Part,
+    /// Profile configuration, the same for every project.
+    Profile,
+    /// Nowhere; every command that is not listed.
+    Refused,
+}
+
+/// Explicit list: a new remote command stays refused until it is added here.
+fn part_access(path: &str, verb: &RemoteVerb, args: &[String]) -> PartAccess {
+    if verb.stepup || verb.cap != RemoteCap::Observe {
+        return PartAccess::Refused;
+    }
+    match path {
+        "/memory" if args.first().is_some_and(|sub| sub == "list") => PartAccess::Part,
+        "/status" | "/usage" | "/help" | "/work" => PartAccess::Part,
+        "/settings" | "/provider" | "/models" | "/model" | "/mode" | "/effort" => {
+            PartAccess::Profile
+        }
+        _ => PartAccess::Refused,
+    }
 }
 
 /// A parked global write behind a step-up.
@@ -196,27 +240,65 @@ impl HostedOps {
         self
     }
 
-    /// The context of [`Self::op_context`] is the profile's. A session of an
-    /// isolated project must not run on it, nor one whose project cannot be
-    /// verified. `None`: the call may run.
-    fn refuse_isolated_session(&self, session: Option<&OpsSession>) -> Option<CommandRunResult> {
-        let text = match harw_runtime::session_binding(&self.sessions_root, &session?.session_id) {
-            SessionBinding::New | SessionBinding::Ordinary => return None,
-            SessionBinding::Part(_) => {
-                "In einem Projekt mit eigenem Gedächtnis ist dieser Befehl noch nicht verfügbar."
-            }
-            SessionBinding::Unverifiable => "Das Projekt dieses Gesprächs lässt sich nicht prüfen.",
+    /// The part a command of `session` runs on; `None` for the profile, that is
+    /// without a session, for a new one and in an ordinary project. Writes
+    /// nothing.
+    ///
+    /// The folder is the one the session itself names, under the rule of
+    /// `FsProfileIndex::part_workdir`. Only the part of the profile counts: a chat
+    /// of a local assistant is bound to another one and is refused.
+    ///
+    /// # Errors
+    /// [`PROJECT_UNVERIFIED`] for everything that does not match or cannot be read.
+    fn session_part(&self, session: Option<&OpsSession>) -> Result<Option<PartHome>, &'static str> {
+        let Some(session) = session else {
+            return Ok(None);
         };
-        Some(refused_code(refusal_codes::NOT_AVAILABLE, text))
+        match harw_runtime::session_binding(&self.sessions_root, &session.session_id) {
+            SessionBinding::New | SessionBinding::Ordinary => Ok(None),
+            SessionBinding::Unverifiable => Err(PROJECT_UNVERIFIED),
+            SessionBinding::Part(part) => self
+                .resolve_part(&session.session_id, part)
+                .map(Some)
+                .ok_or(PROJECT_UNVERIFIED),
+        }
     }
 
-    /// Remote operation context (pattern `web_op_context`): fresh turn, the
-    /// call's session or a fresh one, sandbox narrowed to the caller's tier,
-    /// bound home, the profile tenant, and the given remote markers.
-    ///
-    /// The bound home is the profile's for every session. A command line runs
-    /// here only after [`Self::refuse_isolated_session`]; the catalog, config
-    /// and command list are profile configuration, not project memory.
+    /// [`Self::session_part`] for a session bound to `part`.
+    fn resolve_part(&self, session: &SessionId, part: harw_home::PartId) -> Option<PartHome> {
+        let folder =
+            harw_session_store::meta::assigned_folder(&self.sessions_root, session).ok()??;
+        if std::fs::canonicalize(&folder).ok()? != folder || !folder.is_dir() {
+            return None;
+        }
+        let profile = harw_home::active_profile_name(&self.bound.home);
+        let request = MemoryRequest {
+            home: self.bound.home.clone(),
+            principal: UiaPrincipal::profile_root(profile.as_str()).ok()?,
+            part_base: self.bound.profile_dir.clone(),
+            project: harw_home::discover_project(&folder, &[]).ok()?,
+            cwd: folder,
+            session: SessionBinding::Part(part.clone()),
+        };
+        let home = harw_runtime::resolve_home_context(&request, &profile).ok()?;
+        if home.memory.state() != ProjectMemoryState::Isolated || home.memory.part() != Some(&part)
+        {
+            return None;
+        }
+        let sandbox =
+            harw_runtime::root_sandbox(harw_runtime::EntryKind::Web, &home.project.root).ok()?;
+        let jobs = harw_runtime::job_store_root(&home).map(|root| Arc::new(JobStore::new(&root)));
+        Some(PartHome {
+            home: Arc::new(home),
+            sandbox,
+            jobs,
+        })
+    }
+
+    /// Remote operation context (pattern `web_op_context`) of the profile, for
+    /// every call that is not a command of a session in an isolated project
+    /// ([`Self::session_part`]). The catalog, config and command list are profile
+    /// configuration, not project memory.
     fn op_context(
         &self,
         caller: &OpsCaller,
@@ -224,25 +306,15 @@ impl HostedOps {
         invocation: Option<RemoteInvocation>,
         manage: Option<Arc<RemoteManage>>,
     ) -> OpContext {
-        let mut services = ServiceMap::new();
-        services.insert(Arc::clone(&self.bound));
-        if let Some(invocation) = invocation {
-            services.insert(invocation);
-        }
-        if let Some(manage) = manage {
-            services.insert(manage);
-        }
-        let session_id = session.map_or_else(SessionId::new, |s| s.session_id.clone());
-        let ctx = OpContext::new(
-            session_id,
-            TurnId::new(),
-            crate::runtime_web::narrow_web_sandbox(&self.root_sandbox, caller.tier),
-            services,
-        );
-        match &caller.profile_tenant {
-            Some(tenant) => ctx.with_tenant(tenant.clone()),
-            None => ctx,
-        }
+        context_on(
+            &self.bound,
+            &self.root_sandbox,
+            None,
+            caller,
+            session,
+            invocation,
+            manage,
+        )
     }
 
     /// Profile config of the bound home (home layer, then profile layer).
@@ -332,8 +404,12 @@ impl HostedOps {
         };
         let invocation = RemoteInvocation { grant, verb };
         if verb.stepup {
-            if let Some(refusal) = self.refuse_isolated_session(session) {
-                return OpsRun::Done(refusal);
+            match self.session_part(session) {
+                Ok(None) => {}
+                Ok(Some(_)) => return OpsRun::Done(refused_in_part(adapter.path())),
+                Err(text) => {
+                    return OpsRun::Done(refused_code(refusal_codes::NOT_AVAILABLE, text));
+                }
             }
             return OpsRun::Done(
                 self.stage_global(caller, session, adapter, args, invocation, now)
@@ -364,14 +440,32 @@ impl HostedOps {
             };
         }
         // Session actions above never use the context and stay available.
-        if let Some(refusal) = self.refuse_isolated_session(session) {
-            return OpsRun::Done(refusal);
-        }
-        let ctx = self.op_context(caller, session, Some(invocation), None);
-        OpsRun::Done(dispatch_result(
-            adapter.dispatch(&ctx, args).await,
-            verb.effect,
-        ))
+        let part = match self.session_part(session) {
+            Ok(part) => part,
+            Err(text) => return OpsRun::Done(refused_code(refusal_codes::NOT_AVAILABLE, text)),
+        };
+        let Some(part) = part else {
+            let ctx = self.op_context(caller, session, Some(invocation), None);
+            return OpsRun::Done(dispatch_result(
+                adapter.dispatch(&ctx, args).await,
+                verb.effect,
+            ));
+        };
+        let ctx = match part_access(adapter.path(), verb, &args) {
+            PartAccess::Refused => return OpsRun::Done(refused_in_part(adapter.path())),
+            PartAccess::Profile => self.op_context(caller, session, Some(invocation), None),
+            PartAccess::Part => context_on(
+                &part.home,
+                &part.sandbox,
+                part.jobs.clone(),
+                caller,
+                session,
+                Some(invocation),
+                None,
+            ),
+        };
+        let result = dispatch_result(adapter.dispatch(&ctx, args).await, verb.effect);
+        OpsRun::Done(without_part_id(result, &part.home, adapter.path()))
     }
 
     fn stage_profile_uia(
@@ -1071,6 +1165,42 @@ pub(crate) fn grant_for(caller: &OpsCaller) -> RemoteGrant {
     }
 }
 
+/// An operation context: fresh turn, the call's session or a fresh one,
+/// `sandbox` narrowed to the caller's tier, the bound home, the profile tenant,
+/// and the given ledger and remote markers.
+fn context_on(
+    home: &Arc<harw_home::ResolvedHomeContext>,
+    sandbox: &SandboxSpec,
+    jobs: Option<Arc<JobStore>>,
+    caller: &OpsCaller,
+    session: Option<&OpsSession>,
+    invocation: Option<RemoteInvocation>,
+    manage: Option<Arc<RemoteManage>>,
+) -> OpContext {
+    let mut services = ServiceMap::new();
+    services.insert(Arc::clone(home));
+    if let Some(jobs) = jobs {
+        services.insert(jobs);
+    }
+    if let Some(invocation) = invocation {
+        services.insert(invocation);
+    }
+    if let Some(manage) = manage {
+        services.insert(manage);
+    }
+    let session_id = session.map_or_else(SessionId::new, |s| s.session_id.clone());
+    let ctx = OpContext::new(
+        session_id,
+        TurnId::new(),
+        crate::runtime_web::narrow_web_sandbox(sandbox, caller.tier),
+        services,
+    );
+    match &caller.profile_tenant {
+        Some(tenant) => ctx.with_tenant(tenant.clone()),
+        None => ctx,
+    }
+}
+
 /// Owner of staged secrets, from the authenticated identity.
 fn secret_owner(identity: &ClientIdentity) -> SecretOwner {
     SecretOwner {
@@ -1208,6 +1338,38 @@ fn refused_code(code: &str, text: impl Into<String>) -> CommandRunResult {
         effect: CommandEffect::Refused,
         reason_code: Some(code.to_owned()),
         stepup: None,
+    }
+}
+
+/// A command that has no answer from the part of an isolated project. Names the
+/// command, never the project.
+fn refused_in_part(path: &str) -> CommandRunResult {
+    refused_code(
+        refusal_codes::NOT_AVAILABLE,
+        format!("{path} ist in einem Projekt mit eigenem Gedächtnis hier nicht verfügbar."),
+    )
+}
+
+/// `result` unless it names the part, as the path in a store error does.
+fn without_part_id(
+    result: CommandRunResult,
+    home: &harw_home::ResolvedHomeContext,
+    path: &str,
+) -> CommandRunResult {
+    let named = home.memory.part().is_some_and(|part| {
+        result.text.contains(part.as_str())
+            || result
+                .data
+                .as_ref()
+                .is_some_and(|data| data.to_string().contains(part.as_str()))
+    });
+    if named {
+        refused_code(
+            refusal_codes::OP_FAILED,
+            format!("{path} ist fehlgeschlagen."),
+        )
+    } else {
+        result
     }
 }
 
@@ -1489,39 +1651,122 @@ mod tests {
         Ok(())
     }
 
-    /// A command never runs on the profile's context for a session of an
-    /// isolated project; typed session actions still reach it.
-    #[tokio::test]
-    async fn a_session_of_an_isolated_project_runs_no_profile_command() -> TestResult {
-        use crate::runtime_entry::memory_fixture::{World, part_name};
+    use crate::runtime_entry::memory_fixture::{World, part_name};
 
-        let world = World::new()?;
-        let garden = world.isolated("garden")?;
-        let shop = world.folder("shop")?;
-        let session = |session_id| OpsSession {
+    fn session_of(session_id: SessionId) -> OpsSession {
+        OpsSession {
             session_id,
             hosted: true,
             model: None,
-        };
-        let isolated = session(world.session(&garden, "garden-1")?);
-        let ordinary = session(world.session(&shop, "shop-1")?);
-        let part = part_name(&world.memory(&garden)?)?;
-        let ops = ops(&world.home)?;
-        let owner = caller(OWNER_CAPS);
-
-        let refused = run_done(&ops, &owner, Some(isolated.clone()), "/status", "i-1").await?;
-        assert!(!refused.ok);
-        assert_eq!(code(&refused), refusal_codes::NOT_AVAILABLE);
-        assert!(!refused.text.contains(&part), "{refused:?}");
-        assert!(!refused.text.contains("garden-1"), "{refused:?}");
-
-        for (id, session) in [("i-2", ordinary), ("i-3", hosted_session())] {
-            let status = run_done(&ops, &owner, Some(session), "/status", id).await?;
-            assert!(status.ok, "{status:?}");
         }
+    }
+
+    /// A hosted session in `folder` as the session host creates it: bound to the
+    /// part of the profile, with `named` as the folder in its metadata.
+    fn part_session(
+        world: &World,
+        folder: &Path,
+        named: Option<&Path>,
+        id: &str,
+    ) -> TestResult<(OpsSession, Arc<harw_home::ResolvedHomeContext>)> {
+        let sessions = crate::runtime_entry::profile_sessions_root(&world.home)
+            .map_err(TestError::Unexpected)?;
+        let context = crate::runtime_entry::profile_memory_context(&world.home, folder)
+            .map_err(TestError::Unexpected)?;
+        harw_runtime::prepare_project_home(&context).map_err(ctx("prepare part"))?;
+        let session = SessionId::from_str(id);
+        harw_runtime::bind_new_session(&context, &sessions, &session)
+            .map_err(ctx("bind session"))?;
+        if let Some(named) = named {
+            harw_session_store::meta::set_project(
+                &sessions,
+                &session,
+                Some(named),
+                Some(named),
+                Some(&harw_home::project_key(named)),
+            )
+            .map_err(ctx("tag session"))?;
+        }
+        Ok((session_of(session), Arc::new(context)))
+    }
+
+    /// One line in the HOT tier below `tier`.
+    fn seed_hot(tier: &Path, text: &str) -> TestResult {
+        use harw_memory::Memory as _;
+
+        harw_memory::FileMemoryStore::open(tier).map_err(ctx("open tier"))?;
+        std::fs::write(tier.join("HOT.md"), format!("- {text}\n")).map_err(ctx("seed HOT"))?;
+        let hot = harw_memory::FileMemoryStore::open(tier)
+            .map_err(ctx("reopen tier"))?
+            .hot()
+            .map_err(ctx("read HOT"))?;
+        if hot.contains(text) {
+            Ok(())
+        } else {
+            Err(TestError::Unexpected(hot))
+        }
+    }
+
+    /// Commands that read the project answer from its part, profile
+    /// configuration stays readable, everything else is refused by name.
+    #[tokio::test]
+    async fn a_session_of_an_isolated_project_reads_only_its_part() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let (session, context) = part_session(&world, &garden, Some(&garden), "garden-1")?;
+        let part = context
+            .memory
+            .part()
+            .ok_or(TestError::Missing("part"))?
+            .as_str()
+            .to_owned();
+        let layout = context
+            .memory
+            .part_layout()
+            .ok_or(TestError::Missing("layout"))?;
+        let ops = ops(&world.home)?;
+        seed_hot(&layout.tier, "PART-MARKER")?;
+        seed_hot(&ops.bound.profile_dir.join("memory"), "PROFILE-MARKER")?;
+        let owner = caller(OWNER_CAPS);
+        let run = async |line: &str, id: &str| {
+            run_done(&ops, &owner, Some(session.clone()), line, id).await
+        };
+
+        let list = run("/memory list", "i-1").await?;
+        assert!(list.ok, "{list:?}");
+        assert!(list.text.contains("PART-MARKER"), "{list:?}");
+        assert!(!list.text.contains("PROFILE-MARKER"), "{list:?}");
+        for (line, id) in [("/status", "i-2"), ("/work", "i-3"), ("/settings", "i-4")] {
+            let read = run(line, id).await?;
+            assert!(read.ok, "{line}: {read:?}");
+            assert!(!read.text.contains(&part), "{line}: {read:?}");
+        }
+        for (line, id) in [
+            ("/goal", "i-5"),
+            ("/diff", "i-6"),
+            ("/skills", "i-7"),
+            ("/plan show", "i-8"),
+            ("/agent", "i-9"),
+            ("/jobs", "i-10"),
+        ] {
+            let refused = run(line, id).await?;
+            assert!(!refused.ok, "{line}");
+            assert_eq!(code(&refused), refusal_codes::NOT_AVAILABLE, "{line}");
+            let name = line.split(' ').next().unwrap_or(line);
+            assert!(refused.text.starts_with(name), "{refused:?}");
+            assert!(!refused.text.contains(&part), "{refused:?}");
+        }
+        let before = read_bytes(&config_path(&ops));
+        let write = run("/settings set tui.theme dark", "i-11").await?;
+        assert!(!write.ok, "{write:?}");
+        assert_eq!(read_bytes(&config_path(&ops)), before);
 
         let stop = ops
-            .command_run(owner, Some(isolated), run_params("/stop", "i-4"))
+            .command_run(
+                owner.clone(),
+                Some(session.clone()),
+                run_params("/stop", "i-12"),
+            )
             .await
             .map_err(ctx("command_run"))?;
         assert!(
@@ -1535,6 +1780,51 @@ mod tests {
             "{stop:?}"
         );
         Ok(())
+    }
+
+    /// Without its own folder, with the folder of another project, or bound to
+    /// the part of a local assistant, a session has no project to answer from.
+    #[tokio::test]
+    async fn a_session_with_an_unverified_project_runs_no_command() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let owner = caller(OWNER_CAPS);
+        let (missing, _) = part_session(&world, &garden, None, "garden-1")?;
+        let (elsewhere, _) = part_session(&world, &garden, Some(&shop), "garden-2")?;
+        let local = session_of(world.session(&garden, "garden-3")?);
+        let local_part = part_name(&world.memory(&garden)?)?;
+        let ops = ops(&world.home)?;
+        for (session, id) in [(missing, "u-1"), (elsewhere, "u-2"), (local, "u-3")] {
+            for line in ["/status", "/settings", "/goal"] {
+                let id = format!("{id}{line}");
+                let refused = run_done(&ops, &owner, Some(session.clone()), line, &id).await?;
+                assert!(!refused.ok, "{id}: {refused:?}");
+                assert_eq!(code(&refused), refusal_codes::NOT_AVAILABLE);
+                assert_eq!(refused.text, PROJECT_UNVERIFIED);
+                assert!(!refused.text.contains(&local_part));
+            }
+        }
+
+        let ordinary = session_of(world.session(&shop, "shop-1")?);
+        for (id, session) in [("o-1", ordinary), ("o-2", hosted_session())] {
+            let status = run_done(&ops, &owner, Some(session), "/status", id).await?;
+            assert!(status.ok, "{status:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unlisted_command_is_refused_in_a_part() {
+        let list = ["list".to_owned()];
+        let read = RemoteVerb::read(&["*"]);
+        assert_eq!(part_access("/memory", &read, &list), PartAccess::Part);
+        assert_eq!(part_access("/memory", &read, &[]), PartAccess::Refused);
+        assert_eq!(part_access("/brand-new", &read, &[]), PartAccess::Refused);
+        let control = RemoteVerb::control(&["*"], RemoteEffect::Applied);
+        assert_eq!(part_access("/status", &control, &[]), PartAccess::Refused);
+        let global = RemoteVerb::global(&["*"], RemoteEffect::NextSession);
+        assert_eq!(part_access("/settings", &global, &[]), PartAccess::Refused);
     }
 
     #[tokio::test]

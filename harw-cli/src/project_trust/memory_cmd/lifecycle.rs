@@ -207,6 +207,28 @@ fn own_memory(
             }
             (Some(PendingOperation::Relink { .. }), _) => return Err(RELINK_OPEN.to_owned()),
             (None, PartState::Active) => {
+                // Geteilte Chats laufen im Namen des Profils. Ihr gelöschter
+                // Teil beginnt hier neu, auch wenn das Terminal eine UIA hat.
+                let shared = UiaPrincipal::profile_root(place.profile.clone())
+                    .map_err(|error| explain(&error, registry.as_ref()))?;
+                if shared != place.principal
+                    && record.effective_policy(&shared).part_state == PartState::Deleted
+                {
+                    confirm(
+                        &mut *ask,
+                        &format!(
+                            "Das eigene Gedächtnis von „{}“ wurde für {} gelöscht. Es wird neu \
+                             und leer angelegt.",
+                            record.name,
+                            uia(&shared)
+                        ),
+                    )?;
+                    let place = Place {
+                        principal: shared,
+                        ..place
+                    };
+                    return restart(&place, folder, &record, request);
+                }
                 return Err(format!(
                     "Projekt „{}“ hat schon ein eigenes Gedächtnis. `harw project memory show` \
                      zeigt seine Schalter.",

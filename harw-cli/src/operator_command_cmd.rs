@@ -58,7 +58,7 @@ impl NodeSigner for Custodian {
             signer
                 .sign_with_key(
                     crate::session_listener::NODE_IDENTITY_NAMESPACE,
-                    key_id,
+                    current.key_id(),
                     message.to_vec(),
                 )
                 .await

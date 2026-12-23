@@ -1247,6 +1247,11 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
                 .iter()
                 .map(|sensor| sensor.handle().id().as_str()),
         );
+        // Nicht eingerichtete optionale Sensoren: nur Zeilen, kein Sensor.
+        health.register_not_configured(sensors::not_configured(
+            &sensor_roots,
+            peer_users.iter().any(|entry| entry == AUDIT_PROBE_USER),
+        ));
     }
     tracing::info!(
         sensor_count = sensor_list.len(),
@@ -4683,6 +4688,58 @@ egress_allow_cidrs = []
             json_at(&document, &["listener_history", "keys"]),
             Some(&serde_json::json!(1))
         );
+        Ok(())
+    }
+
+    /// Nicht eingerichtete Sensoren liest `harw-dod-client` als unbekannt:
+    /// weder fehlend noch degradiert.
+    #[test]
+    fn test_sensors_that_are_not_set_up_read_as_unknown_in_the_client() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join(health_export::DEFAULT_HEALTH_FILE_NAME);
+        let roots = SensorRoots {
+            proc_root: PathBuf::from("/proc"),
+            thermal_root: PathBuf::from("/sys/class/thermal"),
+            workspace_root: None,
+            blockio_root: PathBuf::from("/sys/block"),
+            gpu_root: PathBuf::from("/sys/class/drm"),
+            cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+            home: dir.path().to_path_buf(),
+            containers: Vec::new(),
+            advisory: None,
+        };
+        let rows = sensors::not_configured(&roots, false);
+        let expected_rows = rows.len();
+        let mut health = health_export::HealthExporter::new(
+            path.clone(),
+            health_export::ConfigIdentity::default(),
+        );
+        health.register_sensors(["cpu-0"].into_iter());
+        health.register_not_configured(rows);
+        let snapshot = vec![(
+            harw_types::SensorId::from_str("cpu-0"),
+            harw_dod_sentinel::SensorHealth::Bound,
+        )];
+        assert!(health.record_cycle(
+            &harw_observe::NullSink,
+            &snapshot,
+            &snapshot,
+            health_export::IpcCounters::default(),
+            health_export::RingCounters::default(),
+            Timestamp::UNIX_EPOCH,
+        ));
+
+        let report = harw_dod_client::health::read_health(&path)
+            .map_err(ctx("harw-dod-client reads the health document"))?
+            .ok_or(TestError::Missing("health document"))?;
+        assert_eq!(report.missing_sensors(), Some(Vec::new()));
+        assert_eq!(report.degraded_sensors(), 0);
+        let unknown = report
+            .sensors
+            .iter()
+            .filter(|row| row.health == harw_dod_client::health::SensorHealthState::Unknown)
+            .count();
+        assert_eq!(unknown, expected_rows);
         Ok(())
     }
 

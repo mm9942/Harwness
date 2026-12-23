@@ -243,6 +243,7 @@ mod tests {
             holder: None,
             last_origin: None,
             first_message: Some(SECRET.into()),
+            memory: None,
         }
     }
 

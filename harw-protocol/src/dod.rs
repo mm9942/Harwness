@@ -941,11 +941,14 @@ mod sensor;
 mod severity;
 mod wake;
 pub use assigned::{
-    AssignedCandidate, AssignedCandidateState, AssignedEvidence, AssignedIncident,
-    AssignedIncidentDetail, AssignedOperation, AssignedPrior, AssignedReference, AssignedReview,
-    AssignmentAdvice, CandidateProgress, MAX_ASSIGNED_INCIDENTS, MAX_ASSIGNED_REVIEWS,
-    MAX_DETAIL_EVIDENCE, MAX_PRIOR_DECISIONS, MAX_PRIOR_PREFERENCES, PriorDecision,
-    ReviewedPreference,
+    AssignedAnalysis, AssignedAssessment, AssignedAssessmentState, AssignedCandidate,
+    AssignedCandidateState, AssignedCheck, AssignedCheckState, AssignedChecks, AssignedEvidence,
+    AssignedIncident, AssignedIncidentDetail, AssignedLink, AssignedLinkKind, AssignedLinks,
+    AssignedOperation, AssignedPlan, AssignedPreserved, AssignedPrior, AssignedRecovery,
+    AssignedReference, AssignedReview, AssignedWork, AssignmentAdvice, CandidateProgress,
+    MAX_ASSIGNED_INCIDENTS, MAX_ASSIGNED_REVIEWS, MAX_DETAIL_EVIDENCE, MAX_PRIOR_DECISIONS,
+    MAX_PRIOR_PREFERENCES, MAX_WORK_CHECKS, MAX_WORK_EVIDENCE, MAX_WORK_LINKS, PriorDecision,
+    ReviewedPreference, WORK_REFERENCE_CHARS,
 };
 pub use attribution::{FindingAttribution, FindingCgroup, FindingProcess};
 pub use dispatcher::{

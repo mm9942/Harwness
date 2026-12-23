@@ -2,6 +2,7 @@ package dev.harw.mobile
 
 import android.app.Activity
 import android.app.Application
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -15,6 +16,7 @@ import android.view.Choreographer
 import androidx.annotation.StringRes
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.IdentityHashMap
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +47,7 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaChoice
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceipt
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceiptStatus
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSelection
 import uniffi.harw_mobile_ffi.MobileApproval
 import uniffi.harw_mobile_ffi.MobileApprovalAuthorization
 import uniffi.harw_mobile_ffi.ApprovalOutcome
@@ -549,6 +552,25 @@ internal val SharedStorageLock = Mutex()
 
 private const val ArchiveControllerLimit = 16
 
+/** How long a tapped notification decides which assistant opens. A first Onion circuit can take minutes. */
+private const val PersonalUiaAlertTargetMs = 10 * 60_000L
+
+/** A verified selection for reading the alerts of one assistant. It opens no chat. */
+internal class PersonalUiaAlertReference(
+    val source: PersonalUiaSource,
+    val selection: MobilePersonalUiaSelection,
+    /** The slot of the same selection on the assistant page, or null. */
+    val slot: Any?,
+) {
+    /** The host refused the notices on this connection. */
+    var noticesRefused = false
+}
+
+/** One complete directory read. A listed assistant can lack a reference. */
+internal class PersonalUiaAlertDirectory(
+    val listed: Set<String>, val references: Map<String, PersonalUiaAlertReference>,
+)
+
 /** Eine Verbindung zu genau einem Backend: Gateway (Cloud) oder On-Device-Host ([localBackend]). */
 internal class HarwConnection(private val context: Context, private val localBackend: Boolean = false) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -558,6 +580,10 @@ internal class HarwConnection(private val context: Context, private val localBac
     private val mutablePersonalUiaSelections = MutableStateFlow(PersonalUiaSelections())
     val personalUiaSelections = mutablePersonalUiaSelections.asStateFlow()
     val personalUiaAlerts = PersonalUiaAlertConsent()
+    /** The assistant of a slot, by identity. An entry itself does not name it. */
+    private val personalUiaInstances = IdentityHashMap<Any, String>()
+    private val personalUiaAlertReferences = mutableMapOf<String, PersonalUiaAlertReference>()
+    private var personalUiaAlertTarget: PersonalUiaAlertTarget? = null
     private val personalUiaExpiry = mutableMapOf<Any, Job>()
     private val mutablePersonalUiaReceipts = MutableStateFlow<Map<Any, PersonalUiaReceiptEntry>>(emptyMap())
     val personalUiaReceipts = mutablePersonalUiaReceipts.asStateFlow()
@@ -2785,6 +2811,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val scope = state.value.personalUiaReceiptScope() ?: return false
         val reference = access.reference() ?: return false
         val name = access.presentation()?.displayName ?: return false
+        val instance = access.conversationOwner()
         val selections = personalUiaSelections.value
         val previous = selections.entries.firstOrNull { it.reference.sameInstance(reference) }
         if (previous == null && selections.entries.size >= MaxPersonalUiaSelections) return false
@@ -2832,6 +2859,14 @@ internal class HarwConnection(private val context: Context, private val localBac
             previous.completedReceipt?.handle?.purge()
         }
         if (selections.selectedSlot !== entry.slot) personalUiaAlerts.stop()
+        if (previous != null && exact == null) personalUiaInstances.remove(previous.slot)
+        if (instance != null) {
+            personalUiaInstances[entry.slot] = instance
+            personalUiaAlertReferences.remove(instance)
+        }
+        val target = personalUiaAlertTarget
+        personalUiaAlertTarget = null
+        if (target?.notices == true && target.instanceId == instance) personalUiaNoticeOpening.request(entry.slot)
         mutablePersonalUiaSelections.value = PersonalUiaSelections(entries, entry.slot)
         if (restored != null && existing == null) {
             val receipt = PersonalUiaReceiptEntry(scope, entry.slot, restored)
@@ -2982,6 +3017,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         personalUiaReceipts.value[entry.slot]?.let { forgetPersonalUiaReceipt(it, persistSelection = false) }
         latest.entries.firstOrNull { it.slot === entry.slot }?.completedReceipt?.handle?.purge()
         if (latest.selectedSlot === entry.slot) personalUiaAlerts.stop()
+        personalUiaInstances.remove(entry.slot)
         personalUiaExpiry.remove(entry.slot)?.cancel()
         mutablePersonalUiaSelections.value = PersonalUiaSelections(
             latest.entries.filterNot { it.slot === entry.slot }, latest.selectedSlot.takeUnless { it === entry.slot },
@@ -3111,26 +3147,123 @@ internal class HarwConnection(private val context: Context, private val localBac
         return personalUiaEventSeen(expected, event, acknowledge, ::current)
     }
 
-    suspend fun readPersonalUiaAlert(watch: PersonalUiaAlertWatch): uniffi.harw_mobile_ffi.MobilePersonalUiaAlert? {
+    /** The assistant of a verified entry, or null after its selection was dropped. */
+    fun personalUiaInstance(slot: Any): String? = personalUiaInstances[slot]
+
+    /** Null means that a directory read has to find the assistant first. */
+    fun personalUiaAlertReference(expected: PersonalUiaSource, instanceId: String): PersonalUiaAlertReference? {
+        if (!personalUiaSourceCurrent(expected)) return null
+        val cached = personalUiaAlertReferences[instanceId]
+        if (cached?.source == expected) return cached
+        val known = if (cached != null && cached.source.copy(generation = expected.generation) == expected) {
+            // The selection survives a reconnect. What the last connection refused does not.
+            PersonalUiaAlertReference(expected, cached.selection, cached.slot)
+        } else {
+            personalUiaSelections.value.selected
+                ?.takeIf { personalUiaInstances[it.slot] == instanceId && it.scope == state.value.personalUiaReceiptScope() }
+                ?.let { PersonalUiaAlertReference(expected, it.reference, it.slot) }
+        }
+        if (known == null) personalUiaAlertReferences.remove(instanceId)
+        else personalUiaAlertReferences[instanceId] = known
+        return known
+    }
+
+    /** One complete directory with a verified selection for each of the [wanted]. Null means unknown.
+     * Never while a window is open: these reads would make its chat busy. */
+    suspend fun refreshPersonalUiaAlertReferences(
+        expected: PersonalUiaSource, wanted: Set<String>,
+    ): PersonalUiaAlertDirectory? {
         val native = core ?: return null
-        val entry = personalUiaSelections.value.selected ?: return null
-        if (!watch.current(this) || !personalUiaActivityCurrent(watch.source, entry)) return null
-        return native.readPersonalUiaAlert(watch.source.profile, entry.reference).takeIf {
-            native === core && watch.current(this) && personalUiaActivityCurrent(watch.source, entry)
+        fun current() = core === native && personalUiaSourceCurrent(expected)
+        if (foreground.isNotEmpty() || !current()) return null
+        val choices = try {
+            discoverPersonalUias(expected)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        if (choices == null) return null
+        try {
+            val references = mutableMapOf<String, PersonalUiaAlertReference>()
+            for (choice in choices) {
+                val instanceId = choice.instanceId
+                if (instanceId !in wanted || foreground.isNotEmpty()) continue
+                val visit = try {
+                    native.openDiscoveredPersonalUiaVisit(expected.profile, choice.selection)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    if (!current()) return null
+                    continue
+                }
+                // Reading alerts refuses a directory row itself, so only the verified selection is kept.
+                val selection = try {
+                    visit.selection()
+                } finally {
+                    visit.retire()
+                }
+                if (!current()) return null
+                if (selection == null) continue
+                val slot = personalUiaSelections.value.selected?.takeIf {
+                    personalUiaInstances[it.slot] == instanceId && it.reference.sameReference(selection)
+                }?.slot
+                val reference = PersonalUiaAlertReference(expected, selection, slot)
+                references[instanceId] = reference
+                personalUiaAlertReferences[instanceId] = reference
+            }
+            return PersonalUiaAlertDirectory(choices.map { it.instanceId }.toSet(), references)
+        } finally {
+            choices.forEach { it.selection.close() }
         }
     }
 
-    suspend fun readPersonalUiaNoticeAlert(watch: PersonalUiaAlertWatch): uniffi.harw_mobile_ffi.MobilePersonalUiaNoticeAlert? {
+    suspend fun readPersonalUiaAlert(
+        expected: PersonalUiaSource, reference: PersonalUiaAlertReference,
+    ): uniffi.harw_mobile_ffi.MobilePersonalUiaAlert? {
         val native = core ?: return null
-        val entry = personalUiaSelections.value.selected ?: return null
-        if (!watch.current(this) || !personalUiaActivityCurrent(watch.source, entry)) return null
-        return native.readPersonalUiaNoticeAlert(watch.source.profile, entry.reference).takeIf {
-            native === core && watch.current(this) && personalUiaActivityCurrent(watch.source, entry)
-        }
+        fun current() = core === native && reference.source == expected && personalUiaSourceCurrent(expected)
+        if (!current()) return null
+        return native.readPersonalUiaAlert(expected.profile, reference.selection).takeIf { current() }
     }
 
-    suspend fun personalUiaAlertSubmitted(visit: PersonalUiaAlertVisit, record: Boolean): Boolean? =
-        personalUiaEventSeen(visit.watch.source, visit.event, record) { visit.current(this) }
+    suspend fun readPersonalUiaNoticeAlert(
+        expected: PersonalUiaSource, reference: PersonalUiaAlertReference,
+    ): uniffi.harw_mobile_ffi.MobilePersonalUiaNoticeAlert? {
+        val native = core ?: return null
+        fun current() = core === native && reference.source == expected && personalUiaSourceCurrent(expected)
+        if (!current()) return null
+        return native.readPersonalUiaNoticeAlert(expected.profile, reference.selection).takeIf { current() }
+    }
+
+    /** The tap on a notification without a live binding, also after a restart of the app. True if the
+     * assistant page should open. It then opens this assistant and leaves the stored choice as it is. */
+    suspend fun openSavedPersonalUiaAlert(link: String): Boolean {
+        if (localBackend || !isPersonalUiaAlertLink(link)) return false
+        state.first { !it.setupPending }
+        try {
+            fleetCore()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return false
+        }
+        val owner = state.value.personalUiaReceiptScope() ?: return false
+        val target = PersonalUiaAlertChoices.of(context, state.value)?.take(link) ?: return false
+        if (state.value.personalUiaReceiptScope() != owner) return false
+        personalUiaAlertTarget = target
+        scope.launch {
+            delay(PersonalUiaAlertTargetMs)
+            if (personalUiaAlertTarget === target) personalUiaAlertTarget = null
+        }
+        val slot = personalUiaSelections.value.selectedSlot
+        if (slot != null && personalUiaInstances[slot] == target.instanceId) {
+            if (target.notices) personalUiaNoticeOpening.request(slot)
+        } else if (personalUiaReceipts.value.isEmpty()) {
+            clearPersonalUiaNames()
+        }
+        return true
+    }
 
     private suspend fun personalUiaEventSeen(
         expected: PersonalUiaSource, event: String, acknowledge: Boolean, current: () -> Boolean,
@@ -3265,8 +3398,8 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     /** One directory read with the choice stored for this server profile; null if the list
-     * is unreadable. The caller closes the result. */
-    suspend fun cloudUiaRows(expected: PersonalUiaSource): CloudUiaRows? {
+     * is unreadable. The caller closes the result. With [forOpening] a tapped notification decides instead. */
+    suspend fun cloudUiaRows(expected: PersonalUiaSource, forOpening: Boolean = false): CloudUiaRows? {
         if (!personalUiaSourceCurrent(expected)) return null
         val server = state.value.cloudUiaScope() ?: return null
         val choices = try {
@@ -3281,7 +3414,18 @@ internal class HarwConnection(private val context: Context, private val localBac
         try {
             // The complete list of the server. A copy of an assistant that is missing goes.
             if (personalUiaSourceCurrent(expected)) {
-                PersonalUiaOfflineCopies.of(context, state.value)?.retain(choices.map { it.instanceId }.toSet())
+                val owner = state.value
+                val listed = choices.map { it.instanceId }.toSet()
+                PersonalUiaOfflineCopies.of(context, owner)?.retain(listed)
+                endMissingPersonalUiaAlerts(context, owner, listed)
+            }
+            if (!personalUiaSourceCurrent(expected)) return null
+            val target = personalUiaAlertTarget.takeIf { forOpening }
+            if (target != null) {
+                // Never another assistant instead. A missing one is reported as missing.
+                val named = choices.singleOrNull { it.instanceId == target.instanceId }
+                if (named == null) personalUiaAlertTarget = null
+                return CloudUiaRows(choices, named, hasSetting = true).also { delivered = true }
             }
             var stored = withContext(Dispatchers.IO) { assistantSettings.cloudChoice(server) }
             if (stored == null) {
@@ -3333,6 +3477,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         // Compare before suspending: the page may release its rows meanwhile.
         val kept = personalUiaSelections.value.selected?.takeIf { it.reference.sameInstance(choice.selection) }?.slot
         val instanceId = choice.instanceId
+        personalUiaAlertTarget = null
         // Leaving the page must not separate the stored choice from the shown name.
         return withContext(NonCancellable) {
             val stored = withContext(Dispatchers.IO) {
@@ -5250,6 +5395,14 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     private fun Throwable.displayMessage(): String = displayMessageIn(context.harwDisplayContext())
 
+    /** The shown notifications belong to the profile that was left. Only a revocation ends its consents. */
+    private fun leavePersonalUiaAlerts(before: WorkspaceState, next: WorkspaceState) {
+        personalUiaAlertReferences.clear()
+        personalUiaAlertTarget = null
+        context.getSystemService(NotificationManager::class.java)?.let(::withdrawPersonalUiaAlerts)
+        if (next.phase == ConnectionPhase.REVOKED) scope.launch { clearPersonalUiaAlerts(context, before) }
+    }
+
     private inline fun change(transform: (WorkspaceState) -> WorkspaceState) {
         val before = mutableState.value
         val next = transform(before)
@@ -5261,6 +5414,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (!localBackend && before.invalidatesPersonalUiaRecovery(next)) {
             clearPersonalUiaRecovery()
             PersonalUiaOfflineCopies.eraseProfile(context, scope, before)
+            leavePersonalUiaAlerts(before, next)
         }
         val nextScope = next.personalUiaReceiptScope()
         personalUiaAlerts.enabled.value?.let { watch ->
@@ -5273,6 +5427,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             selected.entries.forEach { it.completedReceipt?.handle?.purge() }
             personalUiaExpiry.values.forEach { it.cancel() }
             personalUiaExpiry.clear()
+            personalUiaInstances.clear()
             mutablePersonalUiaSelections.value = PersonalUiaSelections()
         } else if (selected.entries.any { it.source != null && it.source != personalUiaSource(next) }) {
             clearPersonalUiaNames()

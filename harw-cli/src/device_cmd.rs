@@ -26,7 +26,7 @@ use crate::output::{Printer, render_table};
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod add;
 #[cfg(all(target_os = "linux", feature = "onion"))]
-mod code;
+pub(crate) mod code;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod console;
 #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -98,6 +98,11 @@ pub(crate) fn run(g: &GlobalArgs, action: DeviceAction) -> Result<(), String> {
         DeviceAction::Refuse { id } => requests::refuse(g, &home, &dir, &id),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         DeviceAction::Add { file } => add::run(g, &home, &dir, file.as_deref()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        DeviceAction::Join { name, label, file } => {
+            use crate::attach_cmd::join::{JoinArgs, run};
+            run(g, &home, JoinArgs { name, label, file })
+        }
     }
 }
 
@@ -873,7 +878,13 @@ mod tests {
         }
         let report = list(&dir).map_err(TestError::Unexpected)?;
         let text = report.text();
-        for needle in ["ROLLE BIS", "ZUGANG BIS", "beendet", "bis zum Widerruf", "unbekannt"] {
+        for needle in [
+            "ROLLE BIS",
+            "ZUGANG BIS",
+            "beendet",
+            "bis zum Widerruf",
+            "unbekannt",
+        ] {
             assert!(text.contains(needle), "{needle}: {text}");
         }
         let json = report.json();
@@ -885,10 +896,26 @@ mod tests {
                 .ok_or(TestError::Missing("device"))
         };
         for (name, ended, end) in [
-            ("ended", true, json!({ "state": "at", "at": "1970-01-01T00:00:01Z" })),
-            ("timed", false, json!({ "state": "at", "at": "2096-10-02T07:06:40Z" })),
-            ("open", false, json!({ "state": "until_revoked", "at": null })),
-            ("boss", false, json!({ "state": "until_revoked", "at": null })),
+            (
+                "ended",
+                true,
+                json!({ "state": "at", "at": "1970-01-01T00:00:01Z" }),
+            ),
+            (
+                "timed",
+                false,
+                json!({ "state": "at", "at": "2096-10-02T07:06:40Z" }),
+            ),
+            (
+                "open",
+                false,
+                json!({ "state": "until_revoked", "at": null }),
+            ),
+            (
+                "boss",
+                false,
+                json!({ "state": "until_revoked", "at": null }),
+            ),
         ] {
             let row = device(name)?;
             // The present values stay as they were.
@@ -960,8 +987,8 @@ mod tests {
             .ok_or(TestError::Missing("an error"))?;
         assert!(error.contains("--yes-owner"), "{error}");
         assert_eq!(read(&dir)?, "n|d|t|operator|active|x\n");
-        let lower = set_tier(&dir, "d", PermissionTier::Observer, false)
-            .map_err(TestError::Unexpected)?;
+        let lower =
+            set_tier(&dir, "d", PermissionTier::Observer, false).map_err(TestError::Unexpected)?;
         assert!(lower.text().contains("bereits beendet"), "{}", lower.text());
         assert_eq!(lower.json()["role_end"]["state"], json!("at"));
         // The present fields stay.

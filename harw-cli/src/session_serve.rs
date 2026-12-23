@@ -486,6 +486,9 @@ impl GatewayCoreFactory {
         ))]
         let builder = builder.embedded_transport(crate::embedded_uia::profiled::gateway_profile());
         let assembly = builder
+            // The turn below runs on the model and the store of the assembly.
+            // Both together stop released content once its release has ended.
+            .released_sources(true)
             .model(ModelSource::Override(Arc::clone(&self.model)))
             .stores(RuntimeStores {
                 state_store: Arc::clone(&self.store),
@@ -523,7 +526,7 @@ impl GatewayCoreFactory {
         let title_job = self.title_records.as_deref().and_then(|records| {
             harw_local_host::hosted_title_job(
                 &assembly,
-                &self.model,
+                assembly.model(),
                 &self.sessions_root,
                 records,
                 session_id,
@@ -531,8 +534,8 @@ impl GatewayCoreFactory {
         });
         Ok(CoreSession {
             session,
-            model: Arc::clone(&self.model),
-            store: Arc::clone(&self.store),
+            model: Arc::clone(assembly.model()),
+            store: Arc::clone(assembly.state_store()),
             spawner: assembly.spawner().cloned(),
             agent_jobs: assembly.agent_job_ledger().cloned(),
             title_job,

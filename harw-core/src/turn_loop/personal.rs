@@ -214,6 +214,7 @@ const fn limit(restriction: AssistantTurnRestriction) -> &'static str {
         AssistantTurnRestriction::DiscussOnly => concat!(
             "The person only wants to discuss this. ",
             "Answer in text alone and do not steer toward carrying it out.",
+            " Only an open proposal that the person takes back with this message can end.",
         ),
     }
 }

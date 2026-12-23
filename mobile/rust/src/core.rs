@@ -4029,6 +4029,7 @@ fn legacy_session_page(
                 holder: None,
                 last_origin: None,
                 first_message: None,
+                memory: None,
             })
             .collect()
     } else {

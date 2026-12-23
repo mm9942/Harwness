@@ -51,6 +51,7 @@ use super::{
 use crate::{
     personal_uia_chat_settings::TurnDefaults,
     personal_uia_chat_tools::used,
+    personal_uia_intents::discusses,
     personal_uia_project::{ProjectAccess, ProjectConversation, SharedProjects},
     personal_uia_provision::{STORE, open_private},
     personal_uia_threads,
@@ -1029,7 +1030,9 @@ pub(super) fn names_recall(text: &str) -> bool {
 /// Guidance for one message. `primary` alone binds the approvals. Clients write
 /// `/recall-spaces` themselves for attached memories, so a requested purpose
 /// goes along there. A setup question is named only to a peer that knows it.
-/// Every other directive speaks for itself.
+/// Every other directive speaks for itself. If the owner writes that this
+/// message is only for discussion, it has the narrowest restriction, in every
+/// conversation and in both versions, also after a wait in the queue.
 pub(super) fn turn_context(
     text: &str,
     primary: PersonalTurnPurpose,
@@ -1047,7 +1050,12 @@ pub(super) fn turn_context(
     } else {
         requested
     };
-    PersonalTurnContext::resolve(primary, asked, defaults.restricted(restriction))
+    let limit = if discusses(text) {
+        Some(AssistantTurnRestriction::DiscussOnly)
+    } else {
+        restriction
+    };
+    PersonalTurnContext::resolve(primary, asked, defaults.restricted(limit))
 }
 
 /// A message that opens with a disclosure directive carries its purpose
@@ -1100,6 +1108,7 @@ pub(super) struct Provider {
 /// A thread which the instance lists or a project conversation, with its
 /// reserved session.
 struct Thread {
+    id: AssistantThreadId,
     runtime: Arc<ThreadRuntime>,
     session: SessionId,
     archived: bool,
@@ -1122,10 +1131,11 @@ impl Thread {
         }
         let (source, instance, session) =
             (Arc::clone(&parent), instance.clone(), self.session.clone());
+        let id = self.id.clone();
         let project = self.project.clone();
         let submission = tokio::task::spawn_blocking(move || match project {
             Some(project) => source.for_project(&instance, project),
-            None => source.for_thread(&instance, &session),
+            None => source.for_thread(&instance, &id, &session),
         })
         .await
         .ok()?
@@ -1330,6 +1340,7 @@ impl Provider {
         access: ProjectAccess,
     ) -> Result<Thread, PortError> {
         let instance = admission.instance();
+        let named = AssistantThreadId::parse(id.as_str()).map_err(|_| PortError::NotFound)?;
         let project = self.project(admission, id, access).await?;
         let archived = match &project {
             Some(_) => false,
@@ -1354,6 +1365,7 @@ impl Provider {
             .ok_or(PortError::Revoked)?
             .thread(&session)?;
         Ok(Thread {
+            id: named,
             runtime,
             session,
             archived,
@@ -2415,6 +2427,28 @@ mod tests {
         assert_eq!(
             turn("/recall-spaces one:x hi", &[], research, None),
             (vec![Wire::Converse], None)
+        );
+        // The words of the owner narrow like the control beside the input.
+        let discuss = (vec![Wire::Converse], Some(Limit::DiscussOnly));
+        for text in [
+            "Delete it. Only discuss, do not act.",
+            "Nur besprechen, nicht handeln",
+            "I meant discuss it, not do it",
+        ] {
+            for limit in [None, Some(Limit::ReadOnly)] {
+                for defaults in [none, stored(Some(Wire::Execute), Some(Limit::NoTools))] {
+                    assert_eq!(
+                        turn(text, &[Wire::Execute], defaults, limit),
+                        discuss,
+                        "{text}"
+                    );
+                }
+            }
+        }
+        let quoted = "He wrote \"only discuss, do not act\"";
+        assert_eq!(
+            turn(quoted, &[Wire::Execute], none, None),
+            (vec![Wire::Converse, Wire::Execute], None)
         );
     }
 

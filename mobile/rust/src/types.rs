@@ -698,6 +698,9 @@ pub struct MobileSessionRow {
     pub holder: Option<MobileHolder>,
     pub last_origin: Option<MobileLastOrigin>,
     pub first_message: Option<String>,
+    /// `None` = the host makes no statement.
+    #[uniffi(default = None)]
+    pub memory: Option<crate::core::project_memory::MobileProjectMemoryBadge>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -845,6 +848,7 @@ impl From<SessionRow> for MobileSessionRow {
             holder: row.holder.map(Into::into),
             last_origin: row.last_origin.map(Into::into),
             first_message: row.first_message,
+            memory: row.memory.map(Into::into),
         }
     }
 }
@@ -1345,6 +1349,10 @@ impl From<SecretPutResult> for ManageSecretHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::project_memory::MobileProjectMemoryState;
+    use harw_protocol::project_memory::{
+        ProjectMemoryBadge, ProjectMemorySettings, ProjectMemoryState,
+    };
     use harw_types::SessionId;
 
     fn timestamp(raw: &str) -> jiff::Timestamp {
@@ -1394,6 +1402,42 @@ mod tests {
         assert_eq!(holder.since, "2026-01-02T03:00:00Z");
         assert_eq!(row.last_origin, Some(MobileLastOrigin::Tui));
         assert_eq!(row.first_message.as_deref(), Some("Hallo"));
+        // No statement is not the normal memory.
+        assert!(row.memory.is_none());
+    }
+
+    #[test]
+    fn session_row_keeps_the_memory_badge() {
+        let badge = |state, settings| ProjectMemoryBadge {
+            state,
+            project_id: None,
+            part_id: None,
+            settings,
+            learned_in: None,
+        };
+        let mapped = |memory| {
+            MobileSessionRow::from(SessionRow {
+                memory: Some(memory),
+                ..full_row()
+            })
+            .memory
+            .expect("badge")
+        };
+        let isolated = mapped(badge(
+            ProjectMemoryState::Isolated,
+            Some(ProjectMemorySettings {
+                read_general: true,
+                include_unknown_origin: false,
+                read_projects: false,
+                released: false,
+            }),
+        ));
+        assert_eq!(isolated.state, MobileProjectMemoryState::Isolated);
+        let settings = isolated.settings.expect("settings");
+        assert!(settings.read_general && !settings.read_projects);
+        let unknown = mapped(badge(ProjectMemoryState::Unknown, None));
+        assert_eq!(unknown.state, MobileProjectMemoryState::Unknown);
+        assert!(unknown.settings.is_none());
     }
 
     #[test]

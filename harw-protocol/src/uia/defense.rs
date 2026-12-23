@@ -1,9 +1,10 @@
 //! Owner-reviewed terms under which one named assistant accompanies security
 //! findings. No finding content, evidence, host path, credential, actor,
 //! owner or tenant can enter a request, and it always concerns the selected
-//! instance. Mandatory High and Critical alerts and the human tickets are
-//! independent of every field here. Answering tickets, enforcement and
-//! signing stay human actions that no duty can name.
+//! instance. Work on one finding only names its position in the export.
+//! Mandatory High and Critical alerts and the human tickets are independent of
+//! every field here. Answering tickets, enforcement and signing stay human
+//! actions that no duty can name.
 
 use std::num::NonZeroU64;
 
@@ -212,9 +213,10 @@ impl AssistantDefenseAssignment {
     fn valid(&self) -> bool {
         token(&self.id)
             && terms_valid(&self.scope, self.policy.as_ref(), self.processor.as_ref())
-            && self.grant.as_ref().is_none_or(|grant| {
-                distinct(&grant.duties) && grant.expires_at <= self.expires_at
-            })
+            && self
+                .grant
+                .as_ref()
+                .is_none_or(|grant| distinct(&grant.duties) && grant.expires_at <= self.expires_at)
     }
 
     /// An ended grant is not effective and must not be shown as one.
@@ -246,10 +248,7 @@ impl AssistantDefenseChoices {
             && rules_valid(&self.classes, CHOICE_ROWS)
             && rules_valid(&self.sources, CHOICE_ROWS)
             && self.processors.len() <= CHOICE_PROCESSORS
-            && self
-                .processors
-                .iter()
-                .all(AssistantDefenseProcessor::valid)
+            && self.processors.iter().all(AssistantDefenseProcessor::valid)
             && distinct(&self.processors)
     }
 }
@@ -398,6 +397,99 @@ impl AssistantDefenseChange {
     }
 }
 
+/// Lower case, as in the signed findings export.
+fn uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            14 => byte == b'4',
+            19 => matches!(byte, b'8' | b'9' | b'a' | b'b'),
+            _ => byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'),
+        })
+}
+
+/// What a snapshot may hold. Journals and files stay with the local command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDefenseEvidence {
+    FindingRecord,
+    DefenseAudit,
+}
+
+/// Work which the owner can also start with the local command. Each kind needs
+/// its duty, and none of them changes a target.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantDefenseWorkKind {
+    Assess {},
+    Recommend {},
+    Analyze {},
+    Collect {
+        evidence: AssistantDefenseEvidence,
+    },
+    /// By another assistant of the owner, without the first opinion.
+    SecondReview {
+        reviewer: AssistantInstanceId,
+        max_tokens: u32,
+        wall_secs: u32,
+    },
+}
+
+/// One kind of work on exactly one finding of an assignment.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseWork {
+    /// The assignment and its shown revision.
+    pub id: String,
+    pub expected: NonZeroU64,
+    pub finding_id: String,
+    pub sentinel: String,
+    pub sequence: u64,
+    pub record_digest: String,
+    pub kind: AssistantDefenseWorkKind,
+}
+
+impl AssistantDefenseWork {
+    /// Form and bounds only. It says nothing about a right.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let kind = match &self.kind {
+            AssistantDefenseWorkKind::SecondReview {
+                max_tokens,
+                wall_secs,
+                ..
+            } => (2048..=100_000).contains(max_tokens) && (10..=3600).contains(wall_secs),
+            AssistantDefenseWorkKind::Assess {}
+            | AssistantDefenseWorkKind::Recommend {}
+            | AssistantDefenseWorkKind::Analyze {}
+            | AssistantDefenseWorkKind::Collect { .. } => true,
+        };
+        kind && token(&self.id)
+            && self.expected != NonZeroU64::MAX
+            && uuid(&self.finding_id)
+            && uuid(&self.sentinel)
+            && self.sequence > 0
+            && token(&self.record_digest)
+    }
+}
+
+/// How far requested work is. It never tells what came out of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDefenseWorkState {
+    /// Waits for the limits of the assignment, at most for a short time.
+    Queued,
+    Running,
+    /// Ended. The result is part of the finding.
+    Done,
+    /// It certainly did not begin.
+    NotStarted,
+    /// The assignment, its duty or the finding does not allow it any more.
+    Refused,
+    /// Begun without a known end. It is never repeated by itself.
+    Unknown,
+}
+
 // Braces on variants without data make serde refuse unknown fields there
 // too. A plain unit variant of a tagged enum silently ignores them.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -413,12 +505,22 @@ pub enum AssistantDefenseAction {
         review: String,
         review_until: Timestamp,
     },
+    /// Prepares work on one finding, or tells the state of the same open work.
+    Ask {
+        work: AssistantDefenseWork,
+    },
+    /// Repeats the exact prepared work. Sent again it only tells the state.
+    Start {
+        work: AssistantDefenseWork,
+        review: String,
+        review_until: Timestamp,
+    },
 }
 
 impl AssistantDefenseAction {
     #[must_use]
     pub fn writes(&self) -> bool {
-        matches!(self, Self::Apply { .. })
+        matches!(self, Self::Apply { .. } | Self::Start { .. })
     }
 }
 
@@ -445,6 +547,8 @@ impl AssistantDefenseRequest {
             A::Inspect {} => true,
             A::Preview { change } => bound && change.valid(),
             A::Apply { change, review, .. } => bound && change.valid() && token(review),
+            A::Ask { work } => bound && work.valid(),
+            A::Start { work, review, .. } => bound && work.valid() && token(review),
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -470,6 +574,10 @@ pub enum AssistantDefenseResult {
     Overlap {
         instance: AssistantInstanceId,
         display_name: String,
+    },
+    /// Only for requested work.
+    Work {
+        state: AssistantDefenseWorkState,
     },
     Conflict {},
     Protected {},
@@ -503,7 +611,7 @@ impl AssistantDefenseReply {
                 .sharing_revision
                 .is_some_and(|revision| revision != self.sharing_revision)
             || !fresh(self.expires_at, self.checked_at)
-            || (matches!(request.action, A::Preview { .. } | A::Apply { .. }) && !self.writable)
+            || (!matches!(request.action, A::Inspect {}) && !self.writable)
         {
             return Err(UiaProtocolError::Capabilities);
         }
@@ -530,9 +638,8 @@ impl AssistantDefenseReply {
                 R::Applied { assignment, replay },
             ) => {
                 let row = assignment.as_deref();
-                row.is_none_or(|row| {
-                    row.valid() && (*replay || row.effective(self.checked_at))
-                }) && change.applied(row)
+                row.is_none_or(|row| row.valid() && (*replay || row.effective(self.checked_at)))
+                    && change.applied(row)
                     && (*replay || fresh(*review_until, self.checked_at))
             }
             (
@@ -546,7 +653,22 @@ impl AssistantDefenseReply {
                     && *instance != self.instance.key.instance_id
                     && is_safe_display_name(display_name)
             }
-            (A::Preview { .. } | A::Apply { .. }, R::Conflict {} | R::Protected {}) => true,
+            (
+                A::Ask { .. },
+                R::Review {
+                    review,
+                    review_until,
+                },
+            ) => {
+                token(review)
+                    && fresh(*review_until, self.checked_at)
+                    && *review_until <= self.expires_at
+            }
+            (A::Ask { .. } | A::Start { .. }, R::Work { .. }) => true,
+            (
+                A::Preview { .. } | A::Apply { .. } | A::Ask { .. } | A::Start { .. },
+                R::Conflict {} | R::Protected {},
+            ) => true,
             _ => false,
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
@@ -804,7 +926,10 @@ mod tests {
         assert!(accepted(grant(vec![AssistantDefenseDuty::Orient], 600)?)?);
         assert!(!accepted(grant(vec![AssistantDefenseDuty::Orient], 601)?)?);
         assert!(!accepted(grant(vec![AssistantDefenseDuty::Orient], 0)?)?);
-        assert!(!accepted(grant(vec![AssistantDefenseDuty::Orient; 2], 600)?)?);
+        assert!(!accepted(grant(
+            vec![AssistantDefenseDuty::Orient; 2],
+            600
+        )?)?);
 
         let mut twice = view(assignment()?);
         twice.assignments.push(assignment()?);
@@ -958,8 +1083,14 @@ mod tests {
         assert!(!accepted("/policy/cadence_secs", json!(59))?);
         assert!(!accepted("/policy/max_runs", json!(289))?);
         assert!(!accepted("/policy/concurrency", json!(5))?);
-        assert!(!accepted("/policy/contact/min_interval_secs", json!(86_401))?);
-        assert!(!accepted("/policy/contact/quiet/until_minute", json!(1320))?);
+        assert!(!accepted(
+            "/policy/contact/min_interval_secs",
+            json!(86_401)
+        )?);
+        assert!(!accepted(
+            "/policy/contact/quiet/until_minute",
+            json!(1320)
+        )?);
         assert!(!accepted("/expected", json!(1))?);
 
         // A model needs a token budget of its own.
@@ -979,6 +1110,131 @@ mod tests {
             })?;
             assert_eq!(request.validate().is_ok(), valid);
         }
+        Ok(())
+    }
+
+    fn work(kind: AssistantDefenseWorkKind) -> AssistantDefenseWork {
+        AssistantDefenseWork {
+            id: "ab".repeat(32),
+            expected: NonZeroU64::MIN,
+            finding_id: "919e0f2a-e61c-4330-b937-2ff06d707dce".into(),
+            sentinel: "0b4dac99-8300-42da-bb65-c44740a638d4".into(),
+            sequence: 7,
+            record_digest: "cd".repeat(32),
+            kind,
+        }
+    }
+
+    fn second(max_tokens: u32, wall_secs: u32) -> TestResult<AssistantDefenseWorkKind> {
+        Ok(AssistantDefenseWorkKind::SecondReview {
+            reviewer: AssistantInstanceId::parse("two")?,
+            max_tokens,
+            wall_secs,
+        })
+    }
+
+    #[test]
+    fn work_round_trips_and_names_no_unit_path_or_later_field() -> TestResult {
+        let collect = AssistantDefenseWorkKind::Collect {
+            evidence: AssistantDefenseEvidence::FindingRecord,
+        };
+        for kind in [
+            AssistantDefenseWorkKind::Assess {},
+            AssistantDefenseWorkKind::Recommend {},
+            AssistantDefenseWorkKind::Analyze {},
+            collect,
+            second(2048, 10)?,
+        ] {
+            let request = select(AssistantDefenseAction::Start {
+                work: work(kind),
+                review: "ef".repeat(32),
+                review_until: at(90)?,
+            })?;
+            request.validate()?;
+            assert!(request.action.writes());
+            let mut text = serde_json::to_value(&request)?;
+            assert!(serde_json::from_value::<AssistantDefenseRequest>(text.clone())? == request);
+            text["action"]["work"]["kind"]["unit"] = json!("ssh.service");
+            assert!(serde_json::from_value::<AssistantDefenseRequest>(text).is_err());
+        }
+        let ask = AssistantDefenseAction::Ask {
+            work: work(AssistantDefenseWorkKind::Assess {}),
+        };
+        assert!(!ask.writes());
+        let mut unbound = select(ask)?;
+        unbound.validate()?;
+        unbound.sharing_revision = None;
+        assert!(unbound.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn work_keeps_its_bounds_and_exact_coordinates() -> TestResult {
+        for (max_tokens, wall_secs) in [(2047, 10), (100_001, 10), (2048, 9), (2048, 3601)] {
+            assert!(!work(second(max_tokens, wall_secs)?).valid());
+        }
+        assert!(work(second(100_000, 3600)?).valid());
+        let changes: [fn(&mut AssistantDefenseWork); 7] = [
+            |row| row.id = "AB".repeat(32),
+            |row| row.expected = NonZeroU64::MAX,
+            |row| row.finding_id = row.finding_id.to_uppercase(),
+            |row| row.sentinel.truncate(35),
+            |row| row.sentinel = "0b4dac99-8300-12da-bb65-c44740a638d4".into(),
+            |row| row.sequence = 0,
+            |row| row.record_digest.clear(),
+        ];
+        for change in changes {
+            let mut row = work(AssistantDefenseWorkKind::Assess {});
+            assert!(row.valid());
+            change(&mut row);
+            assert!(!row.valid());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn work_is_answered_only_with_a_review_or_its_state() -> TestResult {
+        use AssistantDefenseResult as R;
+        let assess = || work(AssistantDefenseWorkKind::Assess {});
+        let ask = select(AssistantDefenseAction::Ask { work: assess() })?;
+        let start = select(AssistantDefenseAction::Start {
+            work: assess(),
+            review: "ef".repeat(32),
+            review_until: at(90)?,
+        })?;
+        let review = |second| -> TestResult<R> {
+            Ok(R::Review {
+                review: "ef".repeat(32),
+                review_until: at(second)?,
+            })
+        };
+        let state = |state| R::Work { state };
+        result(&ask, review(90)?)?.validate_for(&ask)?;
+        assert!(result(&ask, review(91)?)?.validate_for(&ask).is_err());
+        assert!(result(&start, review(90)?)?.validate_for(&start).is_err());
+        for request in [&ask, &start] {
+            for answer in [
+                state(AssistantDefenseWorkState::Queued),
+                state(AssistantDefenseWorkState::Unknown),
+                R::Conflict {},
+                R::Protected {},
+            ] {
+                let mut reply = result(request, answer)?;
+                reply.validate_for(request)?;
+                reply.writable = false;
+                assert!(reply.validate_for(request).is_err());
+            }
+            let applied = R::Applied {
+                assignment: None,
+                replay: true,
+            };
+            assert!(result(request, applied)?.validate_for(request).is_err());
+        }
+        let preview = select(AssistantDefenseAction::Preview {
+            change: assign(80)?,
+        })?;
+        let queued = state(AssistantDefenseWorkState::Queued);
+        assert!(result(&preview, queued)?.validate_for(&preview).is_err());
         Ok(())
     }
 }

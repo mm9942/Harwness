@@ -3,11 +3,16 @@
     <string name="uia_alert_channel">Mensajes y avisos del asistente personal</string>
     <string name="uia_alert_title">Mensaje nuevo</string>
     <string name="uia_alert_text">Desbloquea Harw para comprobar el mensaje.</string>
-    <string name="uia_alert_stop">Detener avisos de esta conexión</string>
+    <string name="uia_alert_stop">Desactivar los avisos</string>
     <string name="uia_alert_disabled">Las notificaciones de Android están desactivadas. Los mensajes no leídos siguen disponibles aquí.</string>
     <string name="uia_alert_android">Notificaciones de Android</string>
     <string name="uia_alert_enable">Avisarme de mensajes y avisos nuevos</string>
-    <string name="uia_alert_confirm">Comprobar por Onion los mensajes, recordatorios y resultados nuevos de %1$s en %2$s aproximadamente cada minuto, incluso en segundo plano. Los avisos ocultan nombres y texto. Las comprobaciones terminan al desconectar o cambiar de asistente. Abrir un aviso no marca el mensaje como leído.</string>
+    <string name="uia_alert_confirm">Harw comprueba por Onion si hay mensajes, recordatorios y resultados nuevos de %1$s en %2$s, aproximadamente cada minuto mientras está conectado. Sin conexión lo comprueba más o menos cada 30 minutos. Android puede retrasarlo, a veces durante horas. Si te desconectas tú, no comprueba nada. Sigue activado después de reiniciar hasta que lo desactives o termine el acceso. Los avisos ocultan nombres y texto. Abrir un aviso no marca el mensaje como leído.</string>
     <string name="uia_alert_stale">Este aviso ya no está disponible. Revisa la conversación actual.</string>
     <string name="uia_alert_linked">Mensaje del aviso</string>
+    <string name="uia_alert_on">Los avisos de este asistente están activados hasta que los desactives.</string>
+    <string name="uia_alert_on_connected">Los avisos están activados, pero solo mientras Harw está conectado. Sin conexión, Harw solo comprueba si «Conectar automáticamente» está activado.</string>
+    <string name="uia_alert_blocked">Android bloquea las notificaciones, así que no se muestra nada.</string>
+    <string name="uia_alert_not_saved">No se pudo guardar. Inténtalo de nuevo.</string>
+    <string name="uia_alert_unknown">Harw no pudo leer si los avisos están activados.</string>
 </resources>

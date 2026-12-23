@@ -96,4 +96,15 @@
     <string name="project_memory_delete">Borrar esta memoria</string>
     <string name="project_memory_delete_text">Se borra la memoria propia de este proyecto. Sus chats se quedan. El proyecto no vuelve a la memoria normal. Las copias en copias de seguridad o en los proveedores de modelos no se borran.</string>
     <string name="project_memory_delete_name">Escribe el nombre exacto del proyecto: %1$s</string>
+    <string name="project_memory_reads_unknown">Permisos de lectura desconocidos</string>
+    <string name="project_memory_reads_own">Lee: solo este proyecto</string>
+    <string name="project_memory_reads_general">Lee: memoria general</string>
+    <string name="project_memory_reads_projects">Lee: otros proyectos</string>
+    <string name="project_memory_reads_both">Lee: memoria general y otros proyectos</string>
+    <string name="project_memory_restart">Para seguir con una memoria nueva y vacía, ejecuta este comando en la carpeta del proyecto en el servidor: %1$s</string>
+    <string name="project_memory_restart_assistant">Para seguir con una memoria nueva y vacía, elige «%1$s» en la lista de proyectos.</string>
+    <string name="project_memory_restart_phone">Este proyecto no puede recibir una memoria nueva en este teléfono. Crea un proyecto nuevo para seguir.</string>
+    <string name="project_memory_delete_chats">Borrar también los chats de este proyecto</string>
+    <string name="project_memory_delete_chats_final">Es definitivo. Los chats borrados no se pueden recuperar.</string>
+    <string name="project_memory_delete_text_chats">Se borran la memoria propia de este proyecto y sus chats. Es definitivo. El proyecto no vuelve a la memoria normal. Las copias en copias de seguridad o en los proveedores de modelos no se borran.</string>
 </resources>

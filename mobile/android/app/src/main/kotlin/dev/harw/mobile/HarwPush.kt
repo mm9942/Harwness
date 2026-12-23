@@ -16,7 +16,8 @@ internal fun subscribeUpdatePush() {
 }
 
 /** Updates retain their existing topic. A DoD hint has its own private,
- * device-only path. It cannot start a connection or carry event details. */
+ * device-only path. It cannot start a connection or carry event details.
+ * Google never learns of news of an assistant: PersonalUiaAlerts asks the server itself. */
 internal class HarwPushService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         if (message.data["type"] == "dod_wake") {

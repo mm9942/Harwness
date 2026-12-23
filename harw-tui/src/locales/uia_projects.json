@@ -502,5 +502,17 @@
     "ko": "아무것도 보내지 않았습니다. 다른 변경이 진행 중이거나 그 결과가 검토되지 않았습니다. harw attach 로 워커를 열고 /receipts 를 확인한 뒤 /review <receipt> 를 사용하세요.",
     "vi": "Chưa gửi gì: một thay đổi khác vẫn đang chạy hoặc kết quả của nó chưa được xem xét. Hãy mở worker bằng harw attach, xem /receipts, rồi dùng /review <receipt>.",
     "hi": "कुछ नहीं भेजा गया: कोई और बदलाव अभी चल रहा है या उसका नतीजा जाँचा नहीं गया। harw attach से वर्कर खोलें, /receipts देखें, फिर /review <receipt> का उपयोग करें।"
+  },
+  "uia_projects.dialog_fresh": {
+    "en": "To go on with a new, empty memory, choose “{action}” in the list of projects.",
+    "de": "Um mit einem neuen, leeren Gedächtnis weiterzumachen, wähle in der Projektliste „{action}“.",
+    "es": "Para seguir con una memoria nueva y vacía, elige «{action}» en la lista de proyectos.",
+    "fr": "Pour continuer avec une mémoire neuve et vide, choisissez « {action} » dans la liste des projets.",
+    "pt": "Para continuar com uma memória nova e vazia, escolha “{action}” na lista de projetos.",
+    "ja": "新しい空の記憶で続けるには、プロジェクト一覧で「{action}」を選んでください。",
+    "zh-CN": "要使用新的空白记忆继续，请在项目列表中选择“{action}”。",
+    "ko": "새로운 빈 기억으로 계속하려면 프로젝트 목록에서 “{action}”을(를) 선택하세요.",
+    "vi": "Để tiếp tục với bộ nhớ mới và trống, hãy chọn “{action}” trong danh sách dự án.",
+    "hi": "नई, खाली स्मृति के साथ आगे बढ़ने के लिए, प्रोजेक्ट सूची में “{action}” चुनें।"
   }
 }

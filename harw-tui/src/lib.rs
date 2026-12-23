@@ -158,7 +158,9 @@ pub use runtime_root::{
     run_tui_with_sources, run_tui_with_work_driver,
 };
 pub use session_picker::{PickerAction, SessionEntry, SessionPicker};
-pub use setup::{SetupApp, SetupOutcome, SetupStage, run_setup, run_setup_for};
+pub use setup::{
+    SetupApp, SetupChoice, SetupOutcome, SetupStage, run_first_setup_for, run_setup, run_setup_for,
+};
 
 // Test-Fehlertyp (Bible R087/R165/R182), nur für Tests.
 #[cfg(test)]
