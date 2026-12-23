@@ -406,6 +406,20 @@ files under the root space) are updated according to the bundle manifest
 
 Nothing under `~/.harw` is ever silently overwritten once you've edited it.
 
+### If the app cannot load a list over Onion
+
+The Android app shows one of these notices for the list of chats, the projects
+or the chats of a project:
+
+| Notice | What to do |
+| --- | --- |
+| "This server is older than the app and does not know this list yet. Run harw update on the server. The app itself is fine." | Run `harw update` on the server and let it restart the services it lists, or run `harw update --yes --restart`. If there is nothing newer, the running gateway may still be the old version. Then run `harw gateway restart`. |
+| "The server cannot be reached for this list right now. Check your internet connection and try again in a moment." | Check the connection and try again. |
+| "This list could not be loaded over Onion. Possible reasons: the server cannot be reached right now, or it is older than the app and needs harw update." | Try again first. If the notice stays, update the server as above. |
+
+The first notice only means that the server does not offer this list. An update
+may not remove it in every case.
+
 ## Uninstalling
 
 ```sh

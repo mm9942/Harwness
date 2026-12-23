@@ -61,18 +61,38 @@ harw --home HOME setup unskip --step select-model
 harw --home HOME setup cancel
 ```
 
+`setup start` without `--topology` lists the choices with their commands and
+changes nothing. Its state is `choose_start`.
+
 | Topology | Required steps in order | Optional steps |
 | --- | --- | --- |
-| `this-computer` | `protect-home`, `bootstrap` | `select-model`, `select-uia`, `check-provider` |
-| `this-computer-with-gateway` | as above, then `check-gateway` | as above |
-| `personal-assistant` | `protect-home`, `bootstrap`, `select-model`, `select-uia`, `check-gateway` | `check-provider` |
-| `personal-assistant-with-devices` | as above, then `check-device` | `check-provider`, `handoff` |
+| `this-computer` | `protect-home`, `bootstrap` | `select-model`, `select-uia`, `check-provider`, `trust-project`, `tools-mcp` |
+| `this-computer-with-gateway` | as above, then `check-gateway` | as above, also `gateway-service` |
+| `personal-assistant` | `protect-home`, `bootstrap`, `select-model`, `select-uia`, `check-gateway` | `check-provider`, `gateway-service`, `trust-project`, `tools-mcp` |
+| `personal-assistant-with-devices` | as above, then `check-device` | as above, also `onion-identity`, `web-access`, `enroll-device`, `device-membership`, `provision-assistant`, `memory-space`, `handoff` |
+
+If the assistant already runs on another server, this computer needs no plan. On
+a Linux build with `onion`, `harw setup start --topology existing-server` returns
+the state `existing_server` and the command `harw device join`. It creates no
+plan and writes nothing. Without a plan, `setup next` names the same command as
+`existing_server_command`, and the first start in a terminal offers it too. See
+[Connect a computer as a client](../cli.md#connect-a-computer-as-a-client).
 
 `setup start` creates at most an empty private home and the plan file.
 `progress` and `next` read the plan, its receipts and the local state. They
 contact no service, read no credential and write nothing. `next` names one
 step and its command with placeholders for the identifiers. Output is JSON.
 `progress --text` prints the same codes as a table.
+
+When `check-device` is the next step, `next` also returns `commands`. These two
+commands give a device the conversation:
+
+```sh
+harw uia configure-personal-model --device DEVICE --instance INSTANCE --provider-id PROVIDER --model-id MODEL
+harw uia grant-personal --device DEVICE --instance INSTANCE --read-conversation --send-messages
+```
+
+Each shows a preview first. Repeat it with `--confirm TOKEN` from that preview.
 
 Use `--in-plan` on `setup plan` only. The confirmation then belongs to the
 plan and `resume` recognizes it. Preview, confirmation and effect approval
@@ -190,12 +210,21 @@ the expiration and a comparison key. Other enrolled devices retain their
 ordinary historical view. The proposal grants no model or health access.
 
 The setup carrier keeps its single `assistant.setup.v1` hello feature for
-compatibility. Only this carrier offers minor 6. The optional read requires
+compatibility. It offers minor 6 for this comparison. The optional read requires
 an ACK at that minor with both `assistant.setup.v1` and
-`assistant.setup.proposal.v1`. A historical peer receives the original query
-without `include_proposal`. A refusal never triggers a retry. Android hides
-the view on expiry, pause or a change of selection. There is no mobile
-approval or profile write.
+`assistant.setup.proposal.v1`. Minor 7 adds the shared setup steps and requires
+an ACK that also names `assistant.setup.steps.v1`. A historical peer receives
+the original query without `include_proposal`. A refusal never triggers a retry.
+Android hides the view on expiry, pause or a change of selection. There is no
+mobile approval or profile write.
+
+The steps are shared with the named device only, through `--share-steps` on
+`--step handoff`, see
+[Einrichtungsschritte teilen](../setup/personal-uia-chat.md#einrichtungsschritte-teilen)
+(in German). A client may ask for a fresh check of a step that this computer can
+check locally. The check only reads, and a result up to 5 seconds old is reused.
+`check-provider`, `check-gateway`, `check-device`, `handoff`, `memory-space` and
+`web-access` cannot be checked again this way.
 
 Before the ten-minute handoff plan deadline the local operator can compare
 the proposal against the live profile and review a new plan.
@@ -217,8 +246,9 @@ cannot substitute for either approval.
 In a governed work session the assistant can prepare one more step for
 the operator: a model switch, one provider check, one gateway check or one
 of the repairs `protect-home`, `gateway-service`, `tools-mcp` and `web-access`.
-A prepared proposal changes nothing. It expires after a short time because
-it is bound to the state that was checked.
+A prepared proposal changes nothing. It is bound to the state that was checked
+and expires after at most ten minutes. Each profile has at most one pending
+proposal.
 
 ```sh
 harw --home HOME setup proposals
@@ -227,11 +257,27 @@ harw --home HOME setup plan --step STEP --expect-proposal REFERENCE
 ```
 
 `setup proposals` shows the pending proposal with its effects, its expiry
-and the matching command. `setup help-chat` checks the state and, if you
-agree, asks the setup helper, which can only propose an assistant or its
-selection. It prepares at most one proposal. The operator
-reviews the new plan and approves it separately, as for the profile
-selection above.
+and the matching command. Its state is `none`, `pending`, `expired` or
+`outdated`. `outdated` means that this computer has changed since.
+`setup help-chat` checks the state and, if you agree, asks the setup helper,
+which can only propose an assistant or its selection. It prepares at most one
+proposal. A single installed UIA is proposed without asking a model. Without a
+configured model the state is otherwise `no_model_route`, and `next` names
+`harw onboard`. With an active UIA it is `uia_active`. The operator reviews the
+new plan and approves it separately, as for the profile selection above.
+
+To show the proposal on one enrolled device, share it through a handoff. This
+needs a Linux build with `onion`:
+
+```sh
+harw --home HOME setup plan --step handoff --instance INSTANCE --device DEVICE \
+  --source-receipt BOOTSTRAP --offer STEP --expect-proposal REFERENCE
+```
+
+Add `--provider PROVIDER --model-id MODEL` for `select-model` and
+`check-provider`. `--offer` cannot be combined with `--definition` and does not
+take `select-uia`, which is shared with `--definition` as above. `setup proposals`
+prints this command as `share_command` where it applies.
 
 The clients display such a proposal with its key and have no button to apply
 it. The host sends these kinds only to a peer that acknowledged both
@@ -251,8 +297,17 @@ harw uia notebook --device DEVICE --instance INSTANCE setup-health \
 
 The interval is one hour to 90 days and the count is 2 to 32. The health
 check reads local configuration, auth file permissions, storage, local
-model catalog and installed UIA status. It never resolves a provider
-credential, contacts a remote service, repairs files or grants access.
+model catalog and installed UIA status. Without `--online-update-check` it
+never contacts a remote service. It never resolves a provider credential,
+repairs files or grants access.
+
+`--extended` also checks, read-only, the gateway service, the local listener,
+known updates, access that ends soon, the onion identity, changes since the
+approved configuration and open setup steps. A check that cannot be read is
+reported as unknown, not as passed. For updates it uses the result of the last
+update check. `--online-update-check` needs `--extended` and sends one request
+without credentials per run.
+
 A device using `assistant.setup.get` can see the approved handoff time and
 the most recent applicable observation for its enrollment. A failed
 latest run cannot expose an older pass as current health. The projection

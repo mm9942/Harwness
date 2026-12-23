@@ -70,6 +70,7 @@ System
   init | onboard | doctor [--config-dir DIR]
   setup status | plan | resume | verify | start | progress | next
       | skip | unskip | cancel                  Reviewed local setup steps
+      | proposals | help-chat                   Prepared setup proposals; approve nothing
   diagnose [--host ALIAS] list | status | logs | trace | compare | bundle | …
                                                 Endpoint diagnosis (Linux with Onion)
   update [--check] [--channel stable|beta] [--yes] [--restart]
@@ -260,6 +261,7 @@ covers messages, notes and the remaining views.
 | `sessions list\|show\|history\|follow\|notices\|tell\|stop` | See other chats through this assistant. `tell` and `stop` need a preview first. An unknown outcome is never sent again. `notices` only shows that an approval is open. |
 | `offline-copy show\|on\|off` | Keep an [encrypted copy](setup/personal-uia-chat.md#offline-kopie-des-gesprächs) of the newest messages on this device. Off by default. Without a connection it is shown read-only and never as the current state. |
 | `proposals list\|show\|confirm\|dismiss\|withdraw\|status` | Decide on [suggestions](setup/personal-uia-chat.md#vorschläge-unter-einer-nachricht) from the main conversation. A decision needs a preview first and is sent once. `status` reads the outcome of a decision without an answer. |
+| `work list\|show\|start\|stop\|pause\|resume\|tell\|receipt` | [Control the work](#control-the-work-of-an-assistant) of this assistant. A change needs a preview first and is sent once. `receipt` reads what became of it. |
 
 No command sets which tools the conversation may use. You switch each class on in
 the app, the web page or the full-screen view, see the
@@ -362,6 +364,30 @@ finishes nothing.
    from `data.result.review` and `--until` from `data.result.review_until`. A
    calendar rule also needs `--starts-at` from `data.change`. The text output
    of the preview prints these arguments.
+
+### Control the work of an assistant
+
+Each change needs [its own permission](#manage-personal-instances-on-the-gateway)
+for this device.
+
+| Command after `harw --json uia chat --host ALIAS --instance UIA` | Use |
+| --- | --- |
+| `work list` | Shows what this device may do and the running and waiting work it may stop or steer. |
+| `work show --work HANDLE` | Shows one job and what this device may do with it now. |
+| `work start --item MESSAGE` | Shows your own message and the offered workspaces. `MESSAGE` is its ID from `history`. |
+| `work start --item MESSAGE --digest DIGEST --objective TEXT --review TOKEN --workspace NAME` | Previews a new job. `DIGEST` is `data.source_digest`, `TOKEN` is `data.review` and `NAME` is one of `data.result.workspaces` from the step before. With a single workspace `--workspace` can be left out. |
+| `work stop\|pause\|resume --work HANDLE --expected REVISION --lease N --review TOKEN` | Previews the change. `REVISION` and `N` are `revision` and `lease_epoch` in `data.result.target` of `work show`, `TOKEN` is its `data.review`. |
+| `work tell --work HANDLE --expected REVISION --lease N --review TOKEN --text TEXT` | Previews an instruction for the next step of the job. |
+| `work receipt --request ID` | Reads what became of a sent change. It sends nothing again. |
+
+To confirm, repeat the unchanged command with `--confirm` from `data.result.review`,
+`--until` from `data.result.review_until` and `--request` from `data.request_id`
+of the preview. Without `--json` the preview prints the full command. If the
+answer is missing, do not send the change again. Read it with `work receipt`.
+
+`--objective` and `--text` take at most 4096 bytes each. A pause takes effect at
+the next safe point, and the time budget of the job keeps running. A stop is
+final. What the job already did stays.
 
 ### Run a stored schedule now
 
@@ -593,8 +619,9 @@ the same absolute expiry when confirming.
 | `capabilities --device A --instance I --purpose converse` | Read the configured conversation surface and the tools that a turn from this device would get now, the same list as on the device. `configured_conversation` reports stored model metadata only. |
 | `export-personal-reference --device A --instance I` | Optionally obtain an exact selector for diagnostics or an SDK client with a current grant. The selector conveys no authority. |
 
-This example gives an Owner device every permission until you revoke it.
-Omit the flags you do not need.
+This example gives an Owner device the usual permissions until you revoke it.
+Omit the flags you do not need. The rights over work and other sessions follow
+below.
 
 ```sh
 harw uia grant-personal --device A --instance I \
@@ -624,6 +651,37 @@ choose the sessions with `--allow-session ID` (up to 32 times) or
 you revoke it, and the next grant replaces it. An approval notice never permits
 an answer. Steering and cancelling other sessions need their own permission, see
 [Let a device see your chats through an assistant](#let-a-device-see-your-chats-through-an-assistant).
+
+Four flags of `grant-personal` let the device act on work of this assistant. All
+are off by default:
+
+| Flag | The device may |
+| --- | --- |
+| `--allow-cancel-tasks` | stop running work |
+| `--allow-steer-tasks` | pause and resume work and give it an instruction |
+| `--allow-start-tasks DIRECTORY` | start work from one of its own messages in exactly this project directory; repeat the flag for up to four |
+| `--allow-approval-answers` | answer open questions and approvals of this work |
+
+Each needs an Owner device with `approve`, `--instance`, `--read-conversation`,
+`--send-messages` and `--observe-activity`. They last until you revoke the grant
+and cannot be combined with `--expires-at` or `--for`. The device sees only the
+name of a directory, so the names must differ. The next grant replaces all of
+this, so repeat every flag you want to keep.
+
+With the first three flags the device uses the
+[`work` commands](#control-the-work-of-an-assistant). With
+`--allow-approval-answers` it uses these after
+`harw --json uia chat --host ALIAS --instance I`:
+
+- `approvals list` shows the open questions and approvals.
+- `approvals approve --id ID --review TOKEN` approves exactly this one step. `ID`
+  is `approval_id` of the entry in `data.result.rows`, `TOKEN` is `data.review`.
+  `--note TEXT` adds at most 4096 bytes, which may go to the approved model.
+- `approvals deny --id ID --review TOKEN` refuses and ends the job for good.
+- `approvals state --id ID` reads what became of an answer. It sends nothing again.
+
+`approve` and `deny` send the answer at once, without a preview. If the reply is
+missing, do not answer again. Read it with `approvals state`.
 
 To end access, preview and confirm `revoke-personal` for the same device and
 instance. A grant until revocation gives no access while the device is neither
@@ -930,6 +988,8 @@ decides twice.
 
 If you stop in between, run `harw device join` again. It shows the same code.
 The first start in a terminal and `harw setup start` offer this as well.
+`harw setup start --topology existing-server` prints this command and creates no
+plan.
 
 ### Without a running gateway
 

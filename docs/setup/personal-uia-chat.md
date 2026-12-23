@@ -145,6 +145,20 @@ harw setup resume --step handoff --device DEVICE --instance UIA --source-receipt
 - Ein Plan, der sich nicht lesen lässt, erscheint als unbekannt.
 - Das Teilen gilt, bis du dem Gerät den Notizbuchzugriff mit `harw uia notebook --device DEVICE --instance UIA disable` entziehst. Der Befehl zeigt zuerst eine Vorschau. Wiederhole ihn mit `--confirm` und dem Wert aus `confirmation`. Das beendet auch künftige Termine und Beobachtungen dieses Geräts. Eine spätere Übergabe ohne die Option beendet das Teilen nicht.
 
+#### Einrichtungsvorschlag prüfen und teilen
+
+- `harw setup proposals` zeigt auf dem Gateway den vorbereiteten Vorschlag mit Wirkung, Ende und passendem Befehl. Es genehmigt nichts.
+- `harw setup help-chat` prüft den Stand, fragt nach deiner Zustimmung die Einrichtungshilfe und bereitet höchstens einen Vorschlag vor. Auch das genehmigt nichts.
+
+Damit genau dieses Gerät den Vorschlag sieht, starte auf dem Gateway eine Übergabe. Den Befehl mit `STEP` und `REFERENCE` nennt `harw setup proposals` unter `share_command`, wenn sich der Vorschlag so teilen lässt:
+
+```sh
+harw setup plan --step handoff --instance UIA --device DEVICE \
+  --source-receipt RECEIPT --offer STEP --expect-proposal REFERENCE
+```
+
+Für `select-model` und `check-provider` zusätzlich `--provider` und `--model-id` angeben. Bestätige danach wie oben mit `harw setup resume` und denselben Optionen. Die Clients zeigen den Vorschlag nur an. Es gibt dort keine Schaltfläche zum Anwenden. Einzelheiten stehen in der [geführten Einrichtung](../design/assistant-guided-setup.md#prepared-model-check-and-repair-proposals).
+
 ## Hintergrundarbeit und lokale Daten
 
 ```sh
@@ -242,7 +256,7 @@ proposals status --request REQUEST
 
 `withdraw` nimmt einen bestätigten Vorschlag zurück, solange er noch nicht begonnen hat. Eine Entscheidung wird nur einmal gesendet. Fehlt die Antwort, liest `status`, was daraus wurde, und sendet nichts.
 
-Überlegungen, Überblicke und Themenrecherchen beendet ein Vorschlag nur, wenn dieses Gerät sie angelegt hat und sie gerade nicht laufen. Auf dem Gateway angelegte, laufende oder noch nicht zugestellte beendest du dort mit `harw uia notebook ... cancel`.
+Überlegungen, Überblicke und Themenrecherchen beendet ein Vorschlag nur, wenn dieses Gerät sie angelegt hat und sie gerade nicht laufen. Auf dem Gateway angelegte, laufende oder noch nicht zugestellte beendest du dort mit `harw uia notebook ... cancel`. Was eine Themenrecherche liest und wie du sie auf dem Gateway anlegst, steht in der [Befehlsübersicht](../cli.md#research-a-topic-from-several-sources).
 
 Möchtest du einen Vorschlag ändern, schreibe es im Chat neu und verwirf den alten. Ist noch eine Frage offen, antworte mit einer neuen Nachricht. Ein offener Vorschlag verschwindet nach höchstens 30 Tagen ohne Hinweis.
 
@@ -266,7 +280,7 @@ Eine andere UIA fragen und die lesende Diagnose sind keine Klassen. Sie haben ei
 
 **Vorbereitete Aktionen bestätigen**
 
-Anweisungen und Stopps für andere Chats sowie jede Änderung und jeder Befehl auf einem Host werden nur vorbereitet. Der Server zeigt über der Antwort die vollständige Vorschau und einen Code. Es passiert nichts, bis du auf demselben Gerät mit einer neuen Nachricht antwortest, die genau aus `ok` und diesem Code besteht. Nur die zuletzt vorbereitete Aktion zählt. Der Code läuft nach kurzer Zeit ab. Ist der Ausgang einer Aktion unbekannt, wird sie nicht noch einmal gestartet.
+Anweisungen und Stopps für andere Chats sowie jede Änderung und jeder Befehl auf einem Host werden nur vorbereitet. Der Server zeigt über der Antwort die vollständige Vorschau und einen Code. Es passiert nichts, bis du auf demselben Gerät und im selben Gespräch mit einer neuen Nachricht antwortest, die genau aus `ok` und diesem Code besteht. In einem anderen Gespräch gilt der Code nicht. Schreibst du im selben Gespräch etwas anderes, verfällt die vorbereitete Aktion. Nur die zuletzt vorbereitete Aktion zählt, auch wenn die neue aus einem anderen Gespräch kommt. Der Code gilt höchstens 10 Minuten. Ist der Ausgang einer Aktion unbekannt, wird sie nicht noch einmal gestartet.
 
 **Was in derselben Antwort nicht mehr geht**
 
@@ -351,6 +365,8 @@ Die Auslassung steht für `--device DEVICE --instance UIA` und gegebenenfalls di
 ### Lernvorschläge
 
 Strg+L zeigt nur aktuell zulässige [Vorschläge und Korrekturen](../design/personal-uia-learning.md). Eine Zeile mit `learning approve --review TOKEN` übernehmen oder mit `learning reject --review TOKEN` ablehnen. Der einmalige Wert steht in `data.result.rows[].review`. Nur die jeweiligen Feld-, Geltungsbereichs- und Wertangaben werden zur Prüfung übertragen. Private Quellen, Arbeitsauswertungen und Modellaufrufe gehören nicht zu dieser Freigabe.
+
+In der Zugriffsübersicht (F4) und in der Verwaltung der Webseite zeigt „Was die UIA gelernt hat“ das Gelernte. Nimmst du dort ein Gespräch vom Lernen aus, löscht das wartende Lernnachrichten und die gespeicherte Zusammenfassung. Die Nachrichten selbst und alles bereits Gelernte bleiben. „Identität und Persönlichkeit“ zeigt die Beschreibung der UIA. Ändern kannst du sie dort erst, wenn du es diesem Gerät auf dem Gateway mit `harw uia persona --device DEVICE --instance UIA remote-edit --access edit` erlaubt hast.
 
 ### Persönliche Erinnerungen
 

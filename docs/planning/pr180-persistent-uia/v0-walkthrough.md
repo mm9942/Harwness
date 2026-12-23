@@ -198,6 +198,8 @@ inputs=(--source "$RUN/source.json" --spec "$RUN/cycle.json")
 
 The gateway verifies the completed receipt in A's export against its own transcript. In the CLI preview, compare `.review.request.source_revision` to the export's `config_revision`, `.review.request.fence.owner_epoch` to the exported coordinator epoch and `.review.request.fence.grant_revision` to the saved grant revision. Review the proposed Work ID, workspace, target, acceptance check, model route, destination commitment, budget and time window. For `phone` also require `action == "prepare_for_device"` and the exact device A. The local Owner confirms only once the work is due and strictly before its expiry. The example gives about 20 minutes for admission. The [personal job budget](../../../harw-plan-bridge/src/cycle_job.rs) allows one attempt with a 30-minute wall-time budget.
 
+If the cycle document names `memories`, also compare `.memories.records`, `.memories.readers` and `.memories.processor` in the preview. The text of a record is never shown. See [selected memories for one background task](../../cli.md#give-one-background-task-selected-memories).
+
 ```bash
 if [[ "$START_MODE" == phone ]]; then
     review "${cycle[@]}" prepare-for-device "${inputs[@]}" > "$RUN/prepared.json"
@@ -247,6 +249,13 @@ fi
 ```
 
 Preserve `admission.json` for the epoch comparison. For `phone`, use an authorized transport assertion to compare the offer’s activity and approval digest with the recovered selector and the Owner’s `prepared.json`. Android displays the scope and counts without exposing the full Work ID or digest. If a reply is lost, use the saved Work ID and [interrupted admission checks](#interrupted-admission). For the CLI control run, `requested` records a successful process spawn. A confirmed replay in the original window and epoch may return `not_requested` with the same Work ID. For `uncertain`, `spawn_failed` or `already_recorded`, recover first.
+
+Three more launch values mean that no worker was started:
+
+- `source_withdrawn`: a memory named in the document was changed or withdrawn. Release the current revision and use a new cycle document with another `trigger_id`.
+- `owner_budget` and `policy`: the job stays ready without an attempt, because the shared budget or the assistant policy does not allow the start now.
+
+`recover` shows `"launch": "source_withdrawn"` for a job that stopped before it began. `null` in `launch` or `memories` means that the record could not be read, not that there is none.
 
 ### Close A while the worker is running for AC-02
 
