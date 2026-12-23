@@ -99,6 +99,9 @@ private const val AssistantPromptBytes = 8 * 1024
 private const val AssistantRecallBytes = 8 * 1024
 private const val AssistantRecallTurns = 4
 
+/** Reserved by the server for its summary of older exchanges. It is not a message and cannot be recalled. */
+internal const val CloudSummaryId = "summary"
+
 internal const val CloudFollowUps = "assistant:cloud"
 internal const val SharedFollowUps = "assistant:cloud-shared"
 internal fun personalFollowUps(instanceId: String) = "assistant:personal:$instanceId"
@@ -404,9 +407,11 @@ internal fun cloudSendEnd(
 
 internal fun assistantBusyDelay(tries: Int): Long = if (tries <= 1) 2_000L else 4_000L
 
-private fun cloudTurnBytes(turns: List<MobileCloudAssistantTurn>): Map<String, Int> = turns.associate {
-    it.clientMessageId to (it.text.toByteArray(Charsets.UTF_8).size + it.answer.toByteArray(Charsets.UTF_8).size)
-}
+/** The exchanges that can be recalled. Without the summary, so it can neither be chosen nor sent. */
+private fun cloudTurnBytes(turns: List<MobileCloudAssistantTurn>): Map<String, Int> =
+    turns.filter { it.clientMessageId != CloudSummaryId }.associate {
+        it.clientMessageId to (it.text.toByteArray(Charsets.UTF_8).size + it.answer.toByteArray(Charsets.UTF_8).size)
+    }
 
 /** Checked again before each delivery: a waiting message can outlive its model or its exchanges. */
 internal fun cloudChoiceValid(choice: AssistantSendChoice, models: List<String>?, turnBytes: Map<String, Int>): Boolean =
@@ -650,6 +655,15 @@ internal fun AssistantStopNote(stop: AssistantStop, supported: Boolean?) {
         style = MaterialTheme.typography.bodySmall,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
     )
+}
+
+/** The server's summary of older exchanges, under a heading of this app instead of the server's text. */
+@Composable
+internal fun CloudSummaryTurn(summary: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(R.string.cloud_assistant_summary), style = MaterialTheme.typography.labelLarge)
+        Text(summary)
+    }
 }
 
 /** A separate route. No session composer, saved input, import, attachment, tool, or local fallback. */
@@ -976,7 +990,8 @@ internal fun CloudAssistantScreen(
                             Text(stringResource(R.string.cloud_screen_search_sessions))
                         }
                     }
-                    if (owner.recallSupported && turns.isNotEmpty()) item {
+                    // The button must stay while choosing, or the choice could not be ended.
+                    if (owner.recallSupported && (recallMode || recallBytes.isNotEmpty())) item {
                         TextButton(onClick = {
                             recallMode = !recallMode
                             if (!recallMode) selectedRecall = emptySet()
@@ -991,7 +1006,8 @@ internal fun CloudAssistantScreen(
                         }
                     }
                     items(turns) { turn ->
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (turn.clientMessageId == CloudSummaryId) CloudSummaryTurn(turn.answer)
+                        else Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(stringResource(R.string.personal_uia_history_you), style = MaterialTheme.typography.labelLarge)
                             Text(turn.text)
                             Text(stringResource(R.string.directory_cloud_assistant), style = MaterialTheme.typography.labelLarge)

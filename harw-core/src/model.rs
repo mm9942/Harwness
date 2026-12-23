@@ -1809,12 +1809,19 @@ pub(crate) async fn with_current_session<F: std::future::Future>(
 /// Führt `future` als Zusammenfassungs-Aufruf der Verdichtung von `session`
 /// aus: [`current_session_id`] liefert die Session, [`is_compaction_call`]
 /// ist `true`. `respond` muss innerhalb von `future` aufgerufen werden, weil
-/// ein Wrapper beides schon vor seinem ersten `await` lesen darf.
+/// ein Wrapper beides schon vor seinem ersten `await` lesen darf. Wartezeiten
+/// gehen an den Beobachter aus [`ModelRetryProgress::observe_compactions`],
+/// falls einer gesetzt ist.
 pub(crate) async fn with_compaction_call<F: std::future::Future>(
     session: harw_types::SessionId,
     future: F,
 ) -> F::Output {
-    with_current_session(session, None, COMPACTION_CALL.scope((), future)).await
+    with_current_session(
+        session,
+        retry_progress::of_compactions(),
+        COMPACTION_CALL.scope((), future),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1839,6 +1846,33 @@ mod compaction_call_tests {
         .await;
         assert_eq!(normal, (false, Some(session)));
         assert!(!is_compaction_call());
+    }
+
+    #[tokio::test]
+    async fn only_compaction_calls_report_to_the_compaction_observer() {
+        const DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+        let session = harw_types::SessionId::new();
+        let progress = ModelRetryProgress::default();
+        progress
+            .observe_compactions(async {
+                let ordinary = with_current_session(session.clone(), None, async {
+                    begin_rate_limit_wait(DELAY).is_some()
+                })
+                .await;
+                assert!(!ordinary, "an ordinary call without an observer is silent");
+                with_compaction_call(session.clone(), async {
+                    let wait = begin_rate_limit_wait(DELAY);
+                    assert!(wait.is_some());
+                    assert!(progress.remaining().is_some());
+                })
+                .await;
+                assert_eq!(progress.remaining(), None);
+            })
+            .await;
+        let unobserved =
+            with_compaction_call(session, async { begin_rate_limit_wait(DELAY).is_some() }).await;
+        assert!(!unobserved);
+        assert_eq!(progress.remaining(), None);
     }
 
     #[test]

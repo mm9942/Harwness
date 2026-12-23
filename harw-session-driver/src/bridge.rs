@@ -621,8 +621,9 @@ impl CoreTurnDriver {
         retry: ModelRetryProgress,
         sink: &Arc<dyn EventSink>,
     ) -> Result<T, DriverBridgeError> {
-        let mut leg = runtime_leg;
-        let mut notices = RetryNotices::new(retry);
+        let mut notices = RetryNotices::new(retry.clone());
+        // Summary calls of a compaction, in a turn or manual, report here too.
+        let mut leg = std::pin::pin!(retry.observe_compactions(runtime_leg));
         let mut poll = tokio::time::interval(POLL_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut watching = true;
@@ -4026,6 +4027,22 @@ mod live_events {
             self.0.lock().map_or(0, |events| events.len())
         }
 
+        /// The announced rate-limit waits, in order.
+        fn waits(&self) -> Vec<Option<u64>> {
+            self.0.lock().map_or_else(
+                |_| Vec::new(),
+                |events| {
+                    events
+                        .iter()
+                        .filter_map(|event| match event {
+                            DriverEvent::RateLimit { retry_after_ms } => Some(*retry_after_ms),
+                            _ => None,
+                        })
+                        .collect()
+                },
+            )
+        }
+
         fn child_agents(&self) -> Vec<SessionId> {
             self.0.lock().map_or_else(
                 |_| Vec::new(),
@@ -4889,14 +4906,7 @@ mod live_events {
         let input = leg_input(&SessionId::new());
         let outcome = TurnDriver::run_turn(&driver, input, cancel, Arc::clone(&sink) as _).await?;
         assert!(matches!(outcome, TurnOutcome::Completed));
-        let events = sink.0.lock().map_err(|_| "poisoned")?;
-        let waits: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                DriverEvent::RateLimit { retry_after_ms } => Some(*retry_after_ms),
-                _ => None,
-            })
-            .collect();
+        let waits = sink.waits();
         assert!(matches!(waits.as_slice(), [Some(_), None]), "{waits:?}");
         Ok(())
     }
@@ -5436,6 +5446,137 @@ mod live_events {
         assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Chat);
         turn(&runtime, &sid).await?;
         assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Plan);
+        Ok(())
+    }
+
+    /// What [`LimitedSummaries`] does once its wait is over.
+    #[derive(Clone, Copy)]
+    enum AfterWait {
+        Answer,
+        Fail,
+        /// The wait outlasts the test.
+        Never,
+    }
+
+    /// Waits for a rate limit only in the summary call of a compaction.
+    struct LimitedSummaries(AfterWait);
+
+    impl ModelProvider for LimitedSummaries {
+        fn respond<'a>(&'a self, _: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+            let summary = harw_core::is_compaction_call();
+            let after = self.0;
+            Box::pin(async move {
+                if summary {
+                    let delay = match after {
+                        AfterWait::Answer | AfterWait::Fail => POLL_INTERVAL * 3,
+                        AfterWait::Never => Duration::from_secs(60),
+                    };
+                    let wait = harw_core::model::begin_rate_limit_wait(delay);
+                    tokio::time::sleep(delay).await;
+                    drop(wait);
+                    if matches!(after, AfterWait::Fail) {
+                        return Err(ModelError::RequestFailed("refused".to_owned()));
+                    }
+                }
+                Ok(harw_core::ModelResponse::text("ok"))
+            })
+        }
+    }
+
+    /// A driver whose session has a history worth compacting. With `pending`
+    /// the next turn compacts it before its first model call.
+    async fn limited_summaries(
+        after: AfterWait,
+        root: &std::path::Path,
+        sid: &SessionId,
+        pending: bool,
+    ) -> Result<CoreTurnDriver, Box<dyn std::error::Error + Send + Sync>> {
+        let runtime = Arc::new(capped_runtime(LimitedSummaries(after), false, root));
+        let driver = CoreTurnDriver::with_runtime(
+            CoreDriverConfig::new(root.to_path_buf()),
+            Arc::clone(&runtime) as Arc<dyn CoreRuntime>,
+        )?;
+        runtime.open_session(sid, None).await?;
+        let slot = runtime.existing_slot(sid).await?;
+        let mut guard = slot.lock().await;
+        let session = &mut guard.core.session;
+        for i in 0..12 {
+            session.history_mut().push_user_text(format!("frage {i}"));
+            session
+                .history_mut()
+                .push_assistant_text("x".repeat(24_000), None);
+        }
+        session.set_pending_compaction(pending);
+        drop(guard);
+        Ok(driver)
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_manual_compaction_reports_its_wait_and_clears_it() -> TestResult {
+        for after in [AfterWait::Answer, AfterWait::Fail] {
+            let dir = tempfile::tempdir()?;
+            let sid = SessionId::new();
+            let driver = limited_summaries(after, dir.path(), &sid, false).await?;
+            let sink = Arc::new(RecordingSink::default());
+            let cancel = tokio::sync::watch::channel(false).1;
+            // A failed summary leaves the deterministic result, so only the
+            // successful one has a fixed end.
+            let end =
+                TurnDriver::compact_session(&driver, &sid, cancel, Arc::clone(&sink) as _).await?;
+            if matches!(after, AfterWait::Answer) {
+                assert!(
+                    matches!(
+                        end,
+                        CompactionEnd::Applied {
+                            summarized: true,
+                            ..
+                        }
+                    ),
+                    "{end:?}"
+                );
+            }
+            let waits = sink.waits();
+            assert!(matches!(waits.as_slice(), [Some(_), None]), "{waits:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_manual_compaction_withdraws_its_wait() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let sid = SessionId::new();
+        let driver = limited_summaries(AfterWait::Never, dir.path(), &sid, false).await?;
+        let sink = Arc::new(RecordingSink::default());
+        let (stop, cancel) = tokio::sync::watch::channel(false);
+        let stopping = async {
+            while !matches!(sink.waits().last(), Some(Some(_))) {
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+            stop.send(true)
+        };
+        let compaction = TurnDriver::compact_session(&driver, &sid, cancel, Arc::clone(&sink) as _);
+        let (end, stopped) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(compaction, stopping)
+        })
+        .await?;
+        stopped?;
+        assert_eq!(end?, CompactionEnd::Cancelled);
+        assert_eq!(sink.waits().last(), Some(&None));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_compaction_inside_a_turn_reports_its_wait() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let sid = SessionId::new();
+        let driver = limited_summaries(AfterWait::Answer, dir.path(), &sid, true).await?;
+        let sink = Arc::new(RecordingSink::default());
+        let cancel = tokio::sync::watch::channel(false).1;
+        let outcome =
+            TurnDriver::run_turn(&driver, leg_input(&sid), cancel, Arc::clone(&sink) as _).await?;
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        let waits = sink.waits();
+        assert!(matches!(waits.as_slice(), [Some(_), None]), "{waits:?}");
         Ok(())
     }
 

@@ -9,8 +9,8 @@ use std::io::{self, Read};
 use harw_protocol::cloud_library::{CloudLibraryCommandV1, CloudLibraryReplyV1};
 use harw_protocol::session_wire::{
     CloudAssistantRecallSubmit, CloudAssistantSharedCommandV1, CloudAssistantSubmit,
-    ManualCloudWorkCommandV1, ManualCloudWorkReplyV1, OwnerObservationStatus, PageParams,
-    ProjectsParams, RenameParams, SetProjectParams, features,
+    CloudAssistantTurn, ManualCloudWorkCommandV1, ManualCloudWorkReplyV1, OwnerObservationStatus,
+    PageParams, ProjectsParams, RenameParams, SetProjectParams, features,
 };
 use harw_protocol::{ClientCaps, PortError, SessionPort};
 use harw_session_remote::{ConnectOptions, RemotePort};
@@ -25,6 +25,8 @@ use crate::cli::{
 use crate::output::Printer;
 
 const ASSISTANT_MESSAGE_LIMIT: usize = 8 * 1024;
+/// Reserved by the host for its summary of older turns.
+const ASSISTANT_SUMMARY_ID: &str = "summary";
 
 pub(crate) fn run(global: &GlobalArgs, args: GatewayControlArgs) -> Result<(), String> {
     #[cfg(feature = "onion")]
@@ -351,9 +353,10 @@ async fn dispatch(
                         _ => port.cloud_assistant_status().await,
                     }
                     .map_err(port_error)?;
+                    let completed = completed_turns(&snapshot.turns);
                     printer.value(
-                        &format!("{:?} ({} completed turns)", snapshot.status, snapshot.turns.len()),
-                        json!({ "status": snapshot.status, "completed_turns": snapshot.turns.len() }),
+                        &format!("{:?} ({completed} completed turns)", snapshot.status),
+                        json!({ "status": snapshot.status, "completed_turns": completed }),
                     )
                 }
                 HostedAssistantAction::History => {
@@ -528,7 +531,8 @@ async fn dispatch_shared_assistant(
         Status::Participant => "participant",
         Status::Revoked => "revoked",
     };
-    let mut text = format!("{status} ({} completed turns)", snapshot.turns.len());
+    let completed = completed_turns(&snapshot.turns);
+    let mut text = format!("{status} ({completed} completed turns)");
     if let Some(request) = &snapshot.own_request_id {
         text.push_str(&format!("\nYour request: {}", escape(request)));
     }
@@ -549,10 +553,18 @@ async fn dispatch_shared_assistant(
     printer.value(
         &text,
         json!({
-            "status": snapshot.status, "completed_turns": snapshot.turns.len(),
+            "status": snapshot.status, "completed_turns": completed,
             "own_request_id": snapshot.own_request_id, "devices": snapshot.devices,
         }),
     )
+}
+
+/// Completed turns of a snapshot, without the host's summary of older ones.
+fn completed_turns(turns: &[CloudAssistantTurn]) -> usize {
+    turns
+        .iter()
+        .filter(|turn| turn.client_message_id != ASSISTANT_SUMMARY_ID)
+        .count()
 }
 
 fn valid_exact_hex(value: &str, len: usize) -> bool {
@@ -668,6 +680,18 @@ mod tests {
         assert!(read_assistant_prompt(&vec![b'a'; ASSISTANT_MESSAGE_LIMIT + 1][..]).is_err());
         assert!(read_assistant_prompt(&b"a\x1b[2J"[..]).is_err());
         assert!(read_assistant_prompt(&[0xff][..]).is_err());
+    }
+
+    #[test]
+    fn the_summary_is_not_a_completed_turn() {
+        let turns = ["summary", "message-one", "message-two"].map(|id| CloudAssistantTurn {
+            client_message_id: id.into(),
+            text: "Text".into(),
+            answer: "Answer".into(),
+        });
+        assert_eq!(completed_turns(&turns), 2);
+        assert_eq!(completed_turns(&turns[..1]), 0);
+        assert_eq!(completed_turns(&[]), 0);
     }
 
     #[test]

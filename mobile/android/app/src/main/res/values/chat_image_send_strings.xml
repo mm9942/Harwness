@@ -14,4 +14,5 @@
     <string name="chat_image_send_rejected">This message was rejected with its images. The images are not sent again.</string>
     <string name="chat_image_send_restore">Bring back message with images</string>
     <string name="chat_image_send_show_more">Show more images (%1$d)</string>
+    <string name="chat_tool_images_rejected">The provider rejected the request with the images opened by tools. The images are not sent again.</string>
 </resources>

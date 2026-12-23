@@ -6,4 +6,5 @@
     <string name="cloud_assistant_recall_include">Incluir este intercambio</string>
     <string name="cloud_assistant_recall_count">%1$d de %2$d intercambios seleccionados para este mensaje</string>
     <string name="cloud_assistant_recall_send">Enviar con los intercambios seleccionados</string>
+    <string name="cloud_assistant_summary">Resumen de los mensajes anteriores</string>
 </resources>

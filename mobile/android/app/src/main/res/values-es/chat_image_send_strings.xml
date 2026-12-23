@@ -14,4 +14,5 @@
     <string name="chat_image_send_rejected">Este mensaje fue rechazado con sus imágenes. Las imágenes no se vuelven a enviar.</string>
     <string name="chat_image_send_restore">Recuperar el mensaje con imágenes</string>
     <string name="chat_image_send_show_more">Mostrar más imágenes (%1$d)</string>
+    <string name="chat_tool_images_rejected">El proveedor rechazó la solicitud con las imágenes abiertas por herramientas. Las imágenes no se vuelven a enviar.</string>
 </resources>

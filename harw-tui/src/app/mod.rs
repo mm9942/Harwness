@@ -4139,8 +4139,10 @@ async fn drive_turn_animated(
         // Turn-Future in einen Block scopen, damit der `&mut session`-Borrow
         // freigegeben wird, bevor wir `session.history()` lesen.
         let result = {
+            // The wait of a summary call shows like that of the reply itself.
+            let retry = app.turn_ui.provider_retry.clone().unwrap_or_default();
             let (session, store, model) = gateway.borrow_turn_ctx();
-            let turn = run_turn(session, model, store, input);
+            let turn = retry.observe_compactions(run_turn(session, model, store, input));
             tokio::pin!(turn);
             let mut refresh = busy_refresh_interval(tokio::time::Instant::now());
             loop {

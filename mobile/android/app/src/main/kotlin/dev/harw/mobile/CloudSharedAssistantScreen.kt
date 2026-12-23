@@ -297,7 +297,8 @@ internal fun CloudSharedAssistantScreen(
             if (page == SharedPage.Conversation && canRead && current != null) {
                 if (current.turns.isEmpty()) item { Text(stringResource(R.string.cloud_shared_assistant_no_messages)) }
                 items(current.turns) { turn ->
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (turn.clientMessageId == CloudSummaryId) CloudSummaryTurn(turn.answer)
+                    else Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(stringResource(R.string.cloud_shared_assistant_message), style = MaterialTheme.typography.labelLarge)
                         Text(turn.text)
                         Text(stringResource(R.string.cloud_shared_assistant_answer), style = MaterialTheme.typography.labelLarge)

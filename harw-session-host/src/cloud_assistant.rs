@@ -235,17 +235,6 @@ impl Fold {
     }
 }
 
-/// Result of [`CloudAssistant::compact`]. The bytes are the summary and the
-/// turns it does not cover, so what a later message can draw on. Covered turns
-/// stay stored until the room needs their space and are not counted.
-// The host's compact hook calls this.
-#[allow(dead_code)]
-pub(crate) struct CloudAssistantCompaction {
-    pub(crate) bytes_before: usize,
-    pub(crate) bytes_after: usize,
-    pub(crate) changed: bool,
-}
-
 fn storage() -> HostError {
     HostError::Storage("Cloud Assistant could not verify or commit its room".into())
 }
@@ -705,74 +694,6 @@ impl CloudAssistant {
         Ok(reply)
     }
 
-    /// Fold the older turns into the summary now, with the default model. This
-    /// adds no message and no attempt ID. The room is busy meanwhile, and
-    /// [`Self::cancel_turn`] with the reserved ID `summary` stops it. An error
-    /// changes nothing.
-    // The host's compact hook calls this.
-    #[allow(dead_code)]
-    pub(crate) async fn compact(
-        self: &Arc<Self>,
-        grant: CloudAssistantGrant,
-    ) -> Result<CloudAssistantCompaction> {
-        grant.require_live(self)?;
-        let _slot = self.limit.try_acquire().map_err(|_| busy())?;
-        let mut active = self.claim(&grant, SUMMARY_ID)?;
-        let disk_grant = grant.clone();
-        let (bytes_before, fold) = self
-            .disk(move |store| {
-                disk_grant.require_authorized(store)?;
-                let room = store.ready_room(&disk_grant)?;
-                Ok((usable_bytes(&room), plan_fold(&room, true)))
-            })
-            .await?;
-        grant.require_live(self)?;
-        active.require_live()?;
-        active.require_not_stopped()?;
-        let Some(fold) = fold else {
-            return Ok(CloudAssistantCompaction {
-                bytes_before,
-                bytes_after: bytes_before,
-                changed: false,
-            });
-        };
-        let until = Instant::now() + SUMMARY_TIMEOUT;
-        let reply = self
-            .ask_model(
-                &grant,
-                &mut active,
-                &fold.turns,
-                SUMMARY_REQUEST,
-                None,
-                until,
-            )
-            .await??;
-        let folded = fold.finish(&reply).ok_or_else(|| {
-            HostError::Driver("Cloud Assistant model returned no usable summary".into())
-        })?;
-        active.begin_commit()?;
-        let disk_grant = grant.clone();
-        let revoked = active.revoked.clone();
-        let bytes_after = self
-            .disk(move |store| {
-                disk_grant.require_authorized(store)?;
-                require_running(Some(&revoked))?;
-                let mut room = store.ready_room(&disk_grant)?;
-                apply_fold(&mut room, folded)?;
-                trim_covered(&mut room);
-                store.save(&disk_grant, &room, Some(&revoked))?;
-                Ok(usable_bytes(&room))
-            })
-            .await?;
-        grant.require_live(self)?;
-        active.require_live()?;
-        Ok(CloudAssistantCompaction {
-            bytes_before,
-            bytes_after,
-            changed: true,
-        })
-    }
-
     fn claim(&self, grant: &CloudAssistantGrant, message_id: &str) -> Result<InFlight<'_>> {
         let mut active = self.active.lock().map_err(|_| storage())?;
         grant.require_live(self)?;
@@ -924,7 +845,7 @@ impl CloudAssistant {
                 "Cloud Assistant delivery was not confirmed; reload before sending again".into(),
             ));
         }
-        let fold = plan_fold(&room, false);
+        let fold = plan_fold(&room);
         let covered = covered(&room);
         let uncovered = &room.turns[covered..];
         // Covered turns do not count, saving the answer may remove them.
@@ -1264,14 +1185,10 @@ fn drop_old_attempts(room: &mut Room) {
         .retain(|id, _| known.contains(id.as_str()));
 }
 
-/// Choose what to fold. An automatic fold waits until too much is uncovered, a
-/// manual one only needs a folded part that is larger than any summary.
-fn plan_fold(room: &Room, manual: bool) -> Option<Fold> {
+/// Choose what to fold. A fold waits until too much is uncovered.
+fn plan_fold(room: &Room) -> Option<Fold> {
     let uncovered = &room.turns[covered(room)..];
-    if !manual
-        && uncovered.len() <= MAX_UNCOVERED_TURNS
-        && turns_bytes(uncovered) <= MAX_UNCOVERED_BYTES
-    {
+    if uncovered.len() <= MAX_UNCOVERED_TURNS && turns_bytes(uncovered) <= MAX_UNCOVERED_BYTES {
         return None;
     }
     let mut kept = 0;
@@ -1285,9 +1202,6 @@ fn plan_fold(room: &Room, manual: bool) -> Option<Fold> {
     }
     let folded = &uncovered[..uncovered.len() - kept];
     let through = folded.last()?.client_message_id.clone();
-    if manual && turns_bytes(folded) <= MAX_SUMMARY_BYTES + SUMMARY_HEADING.len() {
-        return None;
-    }
     let previous = room.summary.as_ref();
     Some(Fold {
         previous: previous.map(|summary| summary.through.clone()),
@@ -2170,6 +2084,10 @@ mod tests {
         *lock(&model.on_fold) = OnFold::Hold;
         let running = send(&store, &grant, "message-one");
         model.started.notified().await;
+        assert!(matches!(
+            ask(&store, &grant, "message-two").await,
+            Err(HostError::Busy(_))
+        ));
         assert!(store.cancel_turn(&grant, "message-one")?);
         assert!(was_stopped(&running.await?));
         assert_eq!(model.ended.load(Ordering::SeqCst), 1);
@@ -2208,7 +2126,6 @@ mod tests {
         assert_eq!(revoked.status, CloudAssistantStatus::Revoked);
         assert!(revoked.turns.is_empty());
         assert!(store.status(grant.clone()).await?.turns.is_empty());
-        assert!(store.compact(grant.clone()).await.is_err());
         assert_eq!(through(&stored(&store, &grant)?), Some("gone"));
         assert_eq!(model.folds(), [true]);
         Ok(())
@@ -2230,82 +2147,6 @@ mod tests {
         ));
         assert!(model.folds().is_empty());
         assert!(stored(&store, &grant)?.attempts.is_empty());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_manual_compaction_only_replaces_what_the_model_reads() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let (store, model) = scripted_store(&dir)?;
-        let grant = grant_on(&store, 1);
-        store.save(&grant, &room_of(old_turns(3, 100), None), None)?;
-        let small = store.compact(grant.clone()).await?;
-        assert!(!small.changed);
-        assert_eq!((small.bytes_before, small.bytes_after), (300, 300));
-        assert!(model.folds().is_empty());
-
-        store.save(&grant, &room_of(old_turns(14, 1024), None), None)?;
-        *lock(&model.on_fold) = OnFold::Fail;
-        assert!(store.compact(grant.clone()).await.is_err());
-        assert!(stored(&store, &grant)?.summary.is_none());
-
-        let text = "They planned a garden.";
-        *lock(&model.on_fold) = OnFold::Reply(text.into());
-        let large = store.compact(grant.clone()).await?;
-        assert!(large.changed);
-        assert_eq!(large.bytes_before, 14 * 1024);
-        assert_eq!(
-            large.bytes_after,
-            KEPT_BYTES + SUMMARY_HEADING.len() + text.len()
-        );
-        let room = stored(&store, &grant)?;
-        assert_eq!(through(&room), Some("old-5"));
-        assert_eq!(ids(&room.turns), names(0..14));
-        assert_eq!(room.attempts, names(0..14));
-        assert!(!store.compact(grant.clone()).await?.changed);
-        assert_eq!(model.folds(), [true, true]);
-        assert!(lock(&model.asked).iter().all(|asked| asked.model.is_none()));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_manual_compaction_and_an_answer_exclude_each_other() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let (store, model) = scripted_store(&dir)?;
-        let grant = grant_on(&store, 1);
-        store.save(&grant, &room_of(old_turns(14, 1024), None), None)?;
-        model.hold_answer.store(true, Ordering::SeqCst);
-        let running = send(&store, &grant, "message-one");
-        model.started.notified().await;
-        assert!(matches!(
-            store.compact(grant.clone()).await,
-            Err(HostError::Busy(_))
-        ));
-        assert!(!store.cancel_turn(&grant, SUMMARY_ID)?);
-        model.release.notify_one();
-        assert_eq!(running.await??.turns.len(), 15);
-
-        *lock(&model.on_fold) = OnFold::Hold;
-        let compacting = tokio::spawn({
-            let (store, grant) = (Arc::clone(&store), grant.clone());
-            async move { store.compact(grant).await }
-        });
-        model.started.notified().await;
-        assert!(matches!(
-            ask(&store, &grant, "message-two").await,
-            Err(HostError::Busy(_))
-        ));
-        assert!(store.cancel_turn(&grant, SUMMARY_ID)?);
-        assert!(matches!(
-            compacting.await?,
-            Err(HostError::Denied(text)) if text == "Cloud Assistant reply stopped"
-        ));
-        let room = stored(&store, &grant)?;
-        assert!(room.summary.is_none());
-        assert_eq!(room.turns.len(), 15);
-        // The refused message was never recorded and can be sent now.
-        model.hold_answer.store(false, Ordering::SeqCst);
-        ask(&store, &grant, "message-two").await?;
         Ok(())
     }
 

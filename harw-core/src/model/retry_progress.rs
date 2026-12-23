@@ -1,4 +1,4 @@
-//! Numeric progress for a rate-limit wait in one observed model call.
+//! Numeric progress for a rate-limit wait in an observed model call.
 
 use std::{
     future::Future,
@@ -8,10 +8,13 @@ use std::{
 
 tokio::task_local! {
     static RETRY_PROGRESS: Option<ModelRetryProgress>;
+    /// Observer for the summary calls of compactions inside the current leg.
+    static COMPACTION_PROGRESS: ModelRetryProgress;
 }
 
-/// A local observer installed on a single turn's provider calls. It carries
-/// neither provider response content nor estimated or measured usage.
+/// A local observer installed on a single turn's provider calls, on the
+/// summary calls of compactions, or on both. It carries neither provider
+/// response content nor estimated or measured usage.
 #[derive(Clone, Default)]
 pub struct ModelRetryProgress(Arc<Mutex<Option<Arc<RetryWindow>>>>);
 
@@ -35,10 +38,21 @@ impl ModelRetryProgress {
     pub async fn observe<F: Future>(&self, future: F) -> F::Output {
         scope(Some(self.clone()), future).await
     }
+
+    /// Observe the summary calls of every compaction that runs inside `future`,
+    /// in a turn or on its own. Ordinary model calls keep their own observer.
+    pub async fn observe_compactions<F: Future>(&self, future: F) -> F::Output {
+        COMPACTION_PROGRESS.scope(self.clone(), future).await
+    }
 }
 
 pub(super) async fn scope<F: Future>(progress: Option<ModelRetryProgress>, future: F) -> F::Output {
     RETRY_PROGRESS.scope(progress, future).await
+}
+
+/// The observer set by [`ModelRetryProgress::observe_compactions`], if any.
+pub(super) fn of_compactions() -> Option<ModelRetryProgress> {
+    COMPACTION_PROGRESS.try_with(Clone::clone).ok()
 }
 
 /// Dropping this guard clears the exact wait, including if a parent cancels

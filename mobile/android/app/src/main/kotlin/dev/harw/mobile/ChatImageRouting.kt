@@ -31,6 +31,10 @@ import uniffi.harw_mobile_ffi.TranscriptKind
 internal const val RejectedImagesNotice =
     "The provider rejected this message with its images. These images are not sent again with later messages."
 
+/** Exact transcript text of harw-core (`REJECTED_TOOL_IMAGES_NOTICE`). It says nothing about the images of the prompt. */
+internal const val RejectedToolImagesNotice =
+    "The provider rejected the request with the images opened by tools. These images are not sent again with later messages."
+
 /** The model the images of the next message go to; [label] is `null` while it is unknown. */
 internal data class ChatImageTarget(
     val label: String?,

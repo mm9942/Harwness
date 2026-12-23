@@ -3191,7 +3191,7 @@ async fn transition_after_turn_failure(
     // the notice before that event, using the existing transcript sequence.
     // The notice for refused images is stored even when durable notices are
     // off: later requests need it to leave those images out.
-    let notice = rejected_images_notice(error, session.history().unanswered_user_images())
+    let notice = rejected_images_notice(error, session.history().refused_images_notice())
         .or_else(|| model_failure_notice(error).filter(|_| session.durable_model_notices()));
     if let Some(message) = notice {
         session.history_mut().push_error(message, retryable);

@@ -2,9 +2,10 @@
 
 Cloud Assistant is a separate text-only room on the Harw gateway. It is not a
 coding session and does not read phone storage, import other conversations,
-send attachments, call tools or start a gateway job. Only an explicit message
-and the recent completed turns from that same Cloud room go to the configured
-gateway provider. This v1 RPC returns a completed answer, not live deltas.
+send attachments, call tools or start a gateway job. Only an explicit message,
+the recent completed turns from that same Cloud room and, in a long room, a
+summary of its older turns go to the configured gateway provider. This v1 RPC
+returns a completed answer, not live deltas.
 
 For listener configuration and smoke checks, follow the
 [gateway setup](cloud-library.md#configure-the-authenticated-gateway).
@@ -39,10 +40,44 @@ new inference after an uncertain outcome.
 
 Limits: 8 KiB input, 16 KiB answer, 48 KiB transcript, 64 completed turns, 128
 unique submission attempts and at most four simultaneous turns per gateway.
-A repeated identical message ID retrieves the committed answer or reports
-unconfirmed delivery; it never triggers a second provider request. Capacity
-limits stop new writes rather than silently dropping turns. A provider response
-blocked, truncated, or interrupted is reported without storing it as complete.
+While the gateway still knows a message ID, repeating the identical message
+retrieves the committed answer or reports unconfirmed delivery; it never
+triggers a second provider request. A provider response blocked, truncated, or
+interrupted is reported without storing it as complete.
+
+## Summary of older turns
+
+A long room replaces its older turns with a summary. This is the same for the
+device room and the shared room, and there is no separate command for it.
+
+- When more than 48 turns or more than 16 KiB of text are not yet covered by
+  the summary, the next message first folds the older ones into a summary of at
+  most 4 KiB. Up to 16 of the newest turns (at most 8 KiB) stay outside of it.
+- This is one extra call to the model used for that message. It may take at
+  most 25 of the 75 seconds for the whole message.
+- Covered turns stay stored and visible until the room needs their space: at 64
+  turns including a shown summary, at 48 KiB, or at the limit of attempt IDs.
+  Only then are covered turns removed for good, oldest first, and the summary
+  appears as the first entry.
+- The new summary, the new answer and the removals for space are saved together.
+  After a stop, a revocation or a failed answer, turns and summary stay
+  unchanged. The one exception is the limit of attempt IDs, see below.
+- If the summary fails, no turn is removed that an earlier summary does not
+  cover. The message still goes ahead if the room has space for it. Otherwise
+  it is refused, and its ID stays used.
+- At 128 attempt IDs the oldest ones whose turn is no longer stored are dropped;
+  the newest 64 always stay. If that is not enough, all turns already covered
+  by the stored summary are removed when the new attempt is recorded, before
+  the provider is asked. They stay removed even if that message then fails.
+- A repeated ID that is still known never causes a second provider request. If
+  its turn was removed, delivery is reported as unconfirmed instead of the
+  answer. Retry an uncertain message promptly: a dropped ID can count as a new
+  message.
+- `assistant history` and `assistant shared history` show the summary first,
+  with the reserved ID `summary`. The status commands do not count it as a
+  completed turn. Android shows it under its own heading. This ID cannot be used
+  for a message or with `--recall`.
+- In a shared room, only the owner and admitted participants can see it.
 
 ## Explicit recall from the same room
 
@@ -57,13 +92,27 @@ provider for this message. This does not enable global memory, cross-device
 rooms, or local-to-cloud synchronization. An older gateway that lacks the
 recall capability refuses the operation; it does not send the prompt without
 the requested recall. For an uncertain delivery, use the original message ID,
-prompt and selections rather than starting a second turn.
+prompt and selections rather than starting a second turn. A turn that was
+already removed in favour of the summary, and the summary itself, can no longer
+be recalled.
 
-Older gateway binaries can still read records that have not used recall. Once a
-room records a recall attempt, do not downgrade the gateway binary against that
-room's live storage: the earlier reader rejects the new receipt field. Retain a
-consistent encrypted pre-upgrade backup and its key separately for rollback;
-restoring that backup also discards newer room turns.
+## Downgrading the gateway
+
+Older gateway binaries can still read device-room records that have used neither
+recall nor a summary nor an explicitly chosen model. Once a room records a
+recall attempt or a model choice, do not downgrade the gateway binary against
+that room's live storage: the earlier reader rejects the new receipt field.
+
+**Warning:** once a room, device or shared, has stored a summary, an older
+gateway binary cannot open that room at all. The summary can already be stored
+while the history does not show it yet, so its absence from the history is no
+proof that a downgrade is safe.
+
+Rollback needs a consistent encrypted backup from before the upgrade and its
+separately kept key; restoring that backup also discards newer room turns. A
+backup taken after the first summary does not help the older binary. Still back
+up the current room files and their key before a downgrade, so that the newer
+rooms can be opened again after a later upgrade.
 
 
 ## Separately provisioned shared room

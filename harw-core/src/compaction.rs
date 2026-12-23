@@ -2094,10 +2094,7 @@ fn elide_current_turn(
         .iter()
         .flatten()
         .take_while(|item| !matches!(item, TurnItem::AssistantMessage(_) | TurnItem::ToolCall(_)))
-        .find(|item| {
-            matches!(item, TurnItem::Error(error)
-                if error.message == crate::history::REJECTED_IMAGES_NOTICE)
-        })
+        .find(|item| crate::history::is_rejected_images_notice(item))
         .cloned();
     for item in region.iter().flatten() {
         if let TurnItem::ToolResult(result) = item {
@@ -3085,6 +3082,77 @@ mod tests {
                 .await?;
         assert!(outcome.summarized);
         assert_eq!(model.prompts().len(), 1);
+        Ok(())
+    }
+
+    /// Meldet eine Wartezeit des Anbieters und antwortet nie.
+    #[derive(Default)]
+    struct LimitedSummaryModel {
+        waiting: tokio::sync::Notify,
+    }
+
+    impl ModelProvider for LimitedSummaryModel {
+        fn respond<'a>(&'a self, _: ModelRequest) -> ModelFuture<'a> {
+            Box::pin(async move {
+                let _wait = crate::model::begin_rate_limit_wait(std::time::Duration::from_secs(60));
+                self.waiting.notify_one();
+                std::future::pending::<Result<ModelResponse, ModelError>>().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_cancelled_compaction_reports_and_withdraws_its_rate_limit_wait() -> TestResult {
+        let (mut session, _, _) = session_with_old_turns();
+        let before = serde_json::to_string(session.history().items())?;
+        let model = LimitedSummaryModel::default();
+        let cancel = CancelToken::new();
+        let progress = crate::model::ModelRetryProgress::default();
+
+        let compaction = progress.observe_compactions(compact_for_budget_cancellable(
+            &mut session,
+            &model,
+            1,
+            0,
+            None,
+            &cancel,
+        ));
+        let stop = async {
+            model.waiting.notified().await;
+            assert!(progress.remaining().is_some(), "die Wartezeit ist sichtbar");
+            cancel.cancel(crate::cancel::CancelReason::User);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(compaction, stop)
+        })
+        .await
+        .map_err(|error| TestError::Unexpected(error.to_string()))?;
+
+        assert!(
+            matches!(result, Err(CoreError::Model(ModelError::Cancelled))),
+            "{result:?}"
+        );
+        assert_eq!(progress.remaining(), None);
+        assert_eq!(serde_json::to_string(session.history().items())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn test_the_progress_note_keeps_the_notice_for_tool_images() -> TestResult {
+        let mut history = ConversationHistory::new();
+        history.push(user("weiter"));
+        history.push_error(crate::history::REJECTED_TOOL_IMAGES_NOTICE, false);
+        push_worker_rounds(&mut history, 0..3, 8 * 1024);
+        let (elided, stats) =
+            elide_current_turn(&history, 0, &|_| false).ok_or(TestError::Missing("Elision"))?;
+        assert!(stats.progress_note);
+        assert!(
+            matches!(elided.items().get(1), Some(TurnItem::Error(error))
+                if error.message == crate::history::REJECTED_TOOL_IMAGES_NOTICE),
+            "{:?}",
+            elided.items()
+        );
+        assert_eq!(progress_notes(&elided).len(), 1);
         Ok(())
     }
 
