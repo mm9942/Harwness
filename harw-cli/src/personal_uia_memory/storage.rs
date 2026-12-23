@@ -3082,10 +3082,16 @@ mod tests {
     #[test]
     fn a_setup_disclosure_has_its_own_place() -> TestResult {
         let device = DeviceId::from_str("owner-device");
-        let own = slot_name(&device, SETUP_DISCLOSURE_SLOT)?;
+        let own = slot_name(&device, SETUP_DISCLOSURE_SLOT).map_err(ctx("setup slot"))?;
         assert!(!valid_fact_name(SETUP_DISCLOSURE_SLOT));
-        assert_ne!(own, slot_name(&device, PERSONA_DISCLOSURE_SLOT)?);
-        assert_ne!(own, slot_name(&device, "calendar")?);
+        assert_ne!(
+            own,
+            slot_name(&device, PERSONA_DISCLOSURE_SLOT).map_err(ctx("persona slot"))?
+        );
+        assert_ne!(
+            own,
+            slot_name(&device, "calendar").map_err(ctx("fact slot"))?
+        );
         Ok(())
     }
 

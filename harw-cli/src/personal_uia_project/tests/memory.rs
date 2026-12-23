@@ -258,7 +258,7 @@ fn projects_and_assistants_keep_their_facts_apart() -> TestResult {
 #[test]
 fn a_release_is_noted_before_it_is_read_and_its_end_hides_what_came_from_it() -> TestResult {
     let two = Two::new()?;
-    keep(&two.turn(&two.shed)?, "Paint", "The badger paint is blue")?;
+    keep(&*two.turn(&two.shed)?, "Paint", "The badger paint is blue")?;
     two.connect()?;
 
     // A release that matches nothing is not used.
@@ -417,7 +417,7 @@ fn a_marked_copy_does_not_hide_the_same_fact_of_another_project() -> TestResult 
         for ((source, name), sensitivity) in sources.iter().zip(&names).zip(marks) {
             mark(source, name, sensitivity)?;
         }
-        let told = body(&foreign(&two.turn(&two.garden)?, "paint"))?;
+        let told = body(&foreign(&*two.turn(&two.garden)?, "paint"))?;
         assert_eq!(count(&told["facts"]), shown);
         assert_eq!(told["omitted"], json!(marks.contains(&marked)));
     }
