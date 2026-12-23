@@ -134,6 +134,8 @@ enum Operation {
     Approvals(slots::ApprovalsArguments),
     /// Startet, beendet, pausiert und steuert Aufträge nach Vorschau.
     Work(slots::WorkArguments),
+    /// Zeigt Vorschläge aus dem Hauptgespräch und entscheidet nach Vorschau darüber.
+    Proposals(slots::ProposalsArguments),
     /// Zeigt andere Chats, gibt ihnen nach Vorschau eine Anweisung oder stoppt sie.
     Sessions(slots::SessionsArguments),
     /// Lädt eine Seite. --before lädt ältere sichtbare Einträge vor dieser ID.
@@ -624,6 +626,7 @@ struct Chat {
     watches: slots::WatchesState,
     policy: slots::PolicyState,
     work_control: slots::WorkControlState,
+    proposals: slots::ProposalsState,
     sessions: slots::SessionsState,
     memory_profile: slots::MemoryProfileState,
     attachments: slots::AttachmentsState,
@@ -709,6 +712,7 @@ impl Chat {
             watches: slots::WatchesState::default(),
             policy: slots::PolicyState::default(),
             work_control: slots::WorkControlState::default(),
+            proposals: slots::ProposalsState::default(),
             sessions: slots::SessionsState::default(),
             memory_profile: slots::MemoryProfileState::default(),
             attachments: slots::AttachmentsState::default(),
@@ -786,6 +790,7 @@ impl Chat {
         self.watches = slots::WatchesState::default();
         self.policy = slots::PolicyState::default();
         self.work_control.retire();
+        self.proposals.retire();
         self.sessions = slots::SessionsState::default();
         self.memory_profile = slots::MemoryProfileState::default();
         self.attachments.retire();
@@ -1088,6 +1093,7 @@ impl Chat {
                     .history(before.as_deref(), item.as_deref(), part)
                     .await?;
                 self.load_attachments(&mut report).await;
+                self.load_proposals(&mut report, false).await;
                 Ok(report)
             }
             Operation::Send {
@@ -1144,6 +1150,7 @@ impl Chat {
             Operation::Work(arguments) => {
                 self.domain(Domain::WorkControl(arguments.action()?)).await
             }
+            Operation::Proposals(arguments) => self.proposals_cli(arguments).await,
             Operation::Sessions(arguments) => {
                 // Without the probe no function is known yet.
                 self.probe_sessions().await?;
@@ -1357,6 +1364,7 @@ impl Chat {
         if !matches!(command, Command::Domain(Domain::Threads(_))) {
             self.open_threads().await?;
         }
+        let sent = matches!(command, Command::Submit { .. });
         let mut result = match command {
             Command::Open | Command::Directory | Command::Select { .. } | Command::Latest => {
                 if self.require(Capability::ReadConversation).is_ok() {
@@ -1455,6 +1463,7 @@ impl Chat {
             Command::Domain(command) => Box::pin(self.domain(command)).await?,
         };
         self.load_attachments(&mut result).await;
+        self.load_proposals(&mut result, sent).await;
         self.decorate(&mut result);
         self.verify().await?;
         Ok(result.view)

@@ -833,6 +833,7 @@ impl Chat {
             )?,
         };
         self.load_attachments(&mut report).await;
+        self.load_proposals(&mut report, false).await;
         self.decorate(&mut report);
         // An older notice would replace the status below.
         self.live.notice = None;
@@ -870,6 +871,7 @@ impl Chat {
         };
         let mut report = self.settle(delivered, None).await?;
         self.load_attachments(&mut report).await;
+        self.load_proposals(&mut report, true).await;
         self.decorate(&mut report);
         self.verify().await?;
         Ok(report.view)
@@ -880,6 +882,7 @@ impl Chat {
     async fn show_choice_refused(&mut self) -> Result<View, String> {
         let mut report = self.history(None, None, None).await?;
         self.load_attachments(&mut report).await;
+        self.load_proposals(&mut report, false).await;
         self.decorate(&mut report);
         // An older notice would replace the status below.
         self.live.notice = None;

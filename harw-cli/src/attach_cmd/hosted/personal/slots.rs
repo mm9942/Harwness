@@ -33,6 +33,7 @@ pub(super) use contact::Arguments as ContactArguments;
 pub(super) use defense::State as DefenseState;
 pub(super) use memory_profile::State as MemoryProfileState;
 pub(super) use policy::{Arguments as PolicyArguments, State as PolicyState};
+pub(super) use proposals::{Arguments as ProposalsArguments, State as ProposalsState};
 pub(super) use result_decision::Arguments as ResultArguments;
 pub(super) use sessions::{Arguments as SessionsArguments, State as SessionsState};
 pub(super) use topics::{Arguments as TopicsArguments, State as TopicsState};

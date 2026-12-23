@@ -100,6 +100,13 @@ pub use policy::{
     MobilePolicyResult, MobilePolicyReview, MobilePolicySettings, MobilePolicySource,
     MobilePolicyState, MobilePolicyStepUp, MobilePolicyUsage,
 };
+pub use proposals::{
+    MobileProposal, MobileProposalAnswer, MobileProposalBlock, MobileProposalBody,
+    MobileProposalCondition, MobileProposalDecision, MobileProposalEnd, MobileProposalList,
+    MobileProposalQuestion, MobileProposalReceipt, MobileProposalRepeat, MobileProposalRequest,
+    MobileProposalResult, MobileProposalReview, MobileProposalRule, MobileProposalState,
+    MobileProposalTarget, MobileProposalTargetKind, MobileProposalsPage,
+};
 pub use provisioning::{
     MobileOpenWork, MobileOpenWorkState, MobileProvisioningAssistant, MobileProvisioningCommand,
     MobileProvisioningDefinition, MobileProvisioningPage, MobileProvisioningPolicyDifference,

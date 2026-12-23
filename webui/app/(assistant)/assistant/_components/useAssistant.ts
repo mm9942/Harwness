@@ -75,12 +75,15 @@ function start(session: Session): Action {
 // Operations which only read. Any other one of a function may have taken
 // effect before its answer was lost.
 const domainReads: Record<string, readonly string[]> = {
+  approvals: ["inspect", "page"],
   contact: ["inspect", "preview", "why"],
   defense: ["open", "preview"],
   learning_control: ["activity", "preview", "renew", "show"],
   memory_profile: ["preview", "show"],
+  notices: ["page"],
   persona_editor: ["export", "history", "preview", "renew", "show"],
   policy: ["open", "preview"],
+  proposals: ["list", "preview", "status"],
   sessions: ["check", "follow", "history", "list", "notices", "open", "preview", "rights"],
   threads: ["open", "preview", "switch"],
   topics: ["checks", "evidence", "open", "page", "preview", "runs"],

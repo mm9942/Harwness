@@ -182,6 +182,60 @@ internal class PersonalUiaAccess(
         return null
     }
 
+    val proposalsState = PersonalUiaProposalsState()
+
+    suspend fun proposals(entry: PersonalUiaEntry): uniffi.harw_mobile_ffi.MobileProposalsPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.proposals()
+        if (matchesSelection(entry)) return reply
+        reply.list?.close()
+        return null
+    }
+
+    fun proposalsBelow(list: uniffi.harw_mobile_ffi.MobileProposalList, message: String): List<String> =
+        if (current()) visit.proposalsBelow(list, message) else emptyList()
+
+    fun proposalSource(list: uniffi.harw_mobile_ffi.MobileProposalList, id: String): String? =
+        if (current()) visit.proposalSource(list, id) else null
+
+    /** Changes nothing. */
+    suspend fun previewProposal(
+        entry: PersonalUiaEntry, list: uniffi.harw_mobile_ffi.MobileProposalList, id: String,
+        decision: uniffi.harw_mobile_ffi.MobileProposalDecision,
+    ): uniffi.harw_mobile_ffi.MobileProposalAnswer? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.previewProposal(list, id, decision)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        reply.request?.close()
+        return null
+    }
+
+    /** Null after the call leaves the outcome of the decision unknown. */
+    suspend fun decideProposal(
+        entry: PersonalUiaEntry, review: uniffi.harw_mobile_ffi.MobileProposalReview,
+    ): uniffi.harw_mobile_ffi.MobileProposalAnswer? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.decideProposal(review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        reply.request?.close()
+        return null
+    }
+
+    fun followsProposal(request: uniffi.harw_mobile_ffi.MobileProposalRequest) = current() && visit.followsProposal(request)
+
+    suspend fun proposalStatus(
+        entry: PersonalUiaEntry, request: uniffi.harw_mobile_ffi.MobileProposalRequest,
+    ): uniffi.harw_mobile_ffi.MobileProposalAnswer? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.proposalStatus(request)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        reply.request?.takeIf { it !== request }?.close()
+        return null
+    }
+
     val workControlState = PersonalUiaWorkControlState()
 
     fun followsWorkControl(request: uniffi.harw_mobile_ffi.MobileWorkControlRequest) = current() && visit.followsWorkControl(request)

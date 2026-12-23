@@ -1291,13 +1291,13 @@ private fun personaDate(text: String): String {
 }
 
 @Composable
-private fun personaName(field: Field, language: String?): String {
+internal fun personaName(field: Field, language: String?): String {
     val name = stringResource(field.personaLabel())
     return if (language == null) name else stringResource(R.string.uia_persona_editor_field_language, name, language)
 }
 
 @Composable
-private fun personaText(value: Value): String = when (value) {
+internal fun personaText(value: Value): String = when (value) {
     is Value.Text -> value.text
     is Value.Labels ->
         if (value.labels.isEmpty()) stringResource(R.string.uia_persona_editor_none)

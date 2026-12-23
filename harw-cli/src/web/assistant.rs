@@ -147,6 +147,7 @@ struct Session {
     provisioning: slots::ProvisioningState,
     result_decision: slots::ResultDecisionState,
     work_control: slots::WorkControlState,
+    proposals: slots::ProposalsState,
     sessions: slots::SessionsState,
     attachments: slots::AttachmentsState,
     monitor: Option<endpoint::Monitor>,
@@ -213,6 +214,7 @@ impl Bridge {
             provisioning: Default::default(),
             result_decision: Default::default(),
             work_control: Default::default(),
+            proposals: Default::default(),
             sessions: Default::default(),
             attachments: Default::default(),
             monitor: None,
@@ -433,6 +435,7 @@ impl Session {
         self.provisioning = Default::default();
         self.result_decision = Default::default();
         self.work_control.retire();
+        self.proposals.retire();
         self.sessions = Default::default();
         self.attachments = Default::default();
         self.questions = Default::default();

@@ -50,7 +50,7 @@ private fun panel(function: Function): PersonalUiaSlot? = when (function) {
     Function.CHAT_SETTINGS -> personalUiaChatSettingsSlot
     Function.PERSONA_EDITOR -> personalUiaPersonaEditorSlot
     Function.LEARNING_CONTROL -> personalUiaLearningSlot
-    Function.PROPOSALS -> null
+    Function.PROPOSALS -> personalUiaProposalsSlot
     Function.THREADS -> null
     Function.TRANSCRIPT -> null
     Function.ATTACHMENTS -> personalUiaAttachmentsSlot

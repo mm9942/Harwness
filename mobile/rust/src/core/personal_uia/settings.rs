@@ -630,6 +630,15 @@ reviewed_exchange!(
     notebook2
 );
 
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_intents,
+    harw_protocol::uia::AssistantIntentsRequest,
+    harw_protocol::uia::AssistantIntentsReply,
+    connect_assistant_intents,
+    intents
+);
+
 #[cfg(all(test, feature = "onion"))]
 mod tests {
     use super::*;
