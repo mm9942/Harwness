@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use harw_protocol::project_memory::{
     PartId, ProjectConfirmation, ProjectFolderDecision, ProjectId, ProjectMemoryChallenge,
-    ProjectMemorySettings, ProjectMemoryState,
+    ProjectMemoryChoice, ProjectMemorySettings, ProjectMemoryState,
 };
 use harw_protocol::session_wire::{
     AttachAck, AttachParams, CreateParams, HelloAck, HelloParams, HistoryParams, InterruptParams,
@@ -96,6 +96,8 @@ struct Host {
     relinked: Relinked,
     created: Mutex<Option<ProjectCreateResult>>,
     rows: Mutex<Vec<SessionRow>>,
+    /// Whose memory was asked for.
+    asked: Mutex<Vec<Option<AssistantInstanceId>>>,
 }
 
 impl Host {
@@ -105,7 +107,15 @@ impl Host {
             relinked,
             created: Mutex::new(None),
             rows: Mutex::new(Vec::new()),
+            asked: Mutex::new(Vec::new()),
         })
+    }
+
+    fn ask(&self, target: ProjectMemoryTarget) {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(target.instance_id);
     }
 
     fn calls(&self) -> usize {
@@ -137,6 +147,17 @@ impl SessionPort for Host {
                 next_cursor: None,
             })
         })
+    }
+    fn project_memory(&self, target: ProjectMemoryTarget) -> PortFuture<'_, ProjectMemoryView> {
+        self.ask(target);
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+    fn project_memory_sources(
+        &self,
+        target: ProjectMemoryTarget,
+    ) -> PortFuture<'_, ProjectMemorySourcesResult> {
+        self.ask(target);
+        Box::pin(async { Err(PortError::NotFound) })
     }
     fn project_create(&self, _: ProjectCreateParams) -> PortFuture<'_, ProjectCreateResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -391,6 +412,78 @@ async fn without_a_connection_or_a_free_journal_nothing_is_sent() -> TestResult 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_port_asks_only_for_its_own_assistant() -> TestResult {
+    let own = AssistantInstanceId::parse("garden").map_err(ctx("assistant"))?;
+    let other = AssistantInstanceId::parse("other").map_err(ctx("assistant"))?;
+    for assistant in [None, Some(own)] {
+        let host = Host::new(Ok(ProjectMemoryChange::Unavailable));
+        let journal = Arc::new(Journal::default());
+        let port = match &assistant {
+            Some(id) => ProjectPort::for_assistant(journal.clone(), host.clone(), id.clone()),
+            None => {
+                let port = ProjectPort::new(journal.clone());
+                port.set(Some(host.clone()));
+                port
+            }
+        };
+        assert!(port.view("garden-key".to_owned()).await.is_err());
+        assert!(port.sources("garden-key".to_owned()).await.is_err());
+        let asked = host
+            .asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(asked == [assistant.clone(), assistant.clone()]);
+
+        let foreign = if assistant.is_some() {
+            None
+        } else {
+            Some(other.clone())
+        };
+        let target = ProjectMemoryTarget {
+            project_key: "garden-key".to_owned(),
+            instance_id: foreign.clone(),
+        };
+        let create = ProjectCreateParams {
+            request_id: "request-1".to_owned(),
+            name: LABEL.to_owned(),
+            memory: ProjectMemoryChoice::Isolated,
+            read_general: false,
+            read_projects: false,
+            released: false,
+            instance_id: foreign,
+            confirmation: None,
+        };
+        assert_eq!(port.create(create).await.err(), Some(NotDone::Invalid));
+        let update = ProjectMemoryUpdateParams {
+            target: target.clone(),
+            project_id: Some(relink()?.project_id),
+            expected_revision: 3,
+            read_general: Some(true),
+            include_unknown_origin: None,
+            read_projects: None,
+            released: None,
+            sources: None,
+            confirmation: None,
+        };
+        assert_eq!(port.update(update).await.err(), Some(NotDone::Invalid));
+        let delete = ProjectMemoryDeleteParams {
+            target,
+            project_id: relink()?.project_id,
+            part_id: PartId::parse(&"0b".repeat(32)).map_err(ctx("part ID"))?,
+            expected_revision: 3,
+            name: LABEL.to_owned(),
+            delete_chats: false,
+            confirmation: None,
+        };
+        assert_eq!(port.delete(delete).await.err(), Some(NotDone::Invalid));
+        assert_eq!(host.calls(), 0);
+        assert_eq!(journal.written.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}
+
 #[test]
 fn lines_are_read_exactly() {
     for (line, expected) in [
@@ -450,7 +543,7 @@ async fn the_first_chat_opens_after_the_project_was_created() -> TestResult {
     let panel = view.projects.board.panel.as_ref();
     let panel = panel.ok_or(TestError::Missing("dialog"))?;
     let step = panel.0.borrow_mut().input(&press(KeyCode::Enter), later());
-    let Step::OpenChat { key, session } = step else {
+    let Step::OpenChat { key, session, .. } = step else {
         return Err(TestError::Missing("first chat"));
     };
     assert!(matches!(

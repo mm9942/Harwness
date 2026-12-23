@@ -13,6 +13,7 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use harw_config::UiLanguage;
+use harw_protocol::project_memory::ProjectId;
 use harw_protocol::uia::{
     AssistantEffectiveTurn, AssistantMemoryRow, AssistantSetupStepId, AssistantTurnPurpose,
     AssistantTurnRestriction, AssistantUsedTool, AssistantUsedToolKind, AssistantUsedToolOutcome,
@@ -39,7 +40,7 @@ pub use notebook::{FullNote, NoteEditor, NotebookCommand, format_note};
 use slots::{
     Domain, attachments, chat_settings,
     live::{Action as LiveAction, LivePhase, LiveUpdate},
-    threads,
+    projects, threads,
 };
 
 /// Pause between two history reads after live replies.
@@ -50,6 +51,24 @@ const RELOAD_PAUSE: Duration = Duration::from_secs(2);
 const RECALL_DIRECTIVE: &str = "/recall-spaces ";
 /// Most facts one message can name.
 const MAX_FACTS: usize = 8;
+/// Starts a question that the host answers from its own setup checks.
+const SETUP_DIRECTIVE: &str = "/setup";
+
+/// The draft as a setup question. `None` if it is another command or gets too
+/// long. The draft then stays as it is.
+fn setup_question(draft: &str, limit: usize) -> Option<Zeroizing<String>> {
+    let rest = draft.trim_start();
+    let text = Zeroizing::new(if rest == SETUP_DIRECTIVE {
+        format!("{SETUP_DIRECTIVE} ")
+    } else if rest.split(char::is_whitespace).next() == Some(SETUP_DIRECTIVE) {
+        rest.to_owned()
+    } else if rest.starts_with('/') {
+        return None;
+    } else {
+        format!("{SETUP_DIRECTIVE} {rest}")
+    });
+    (text.len() <= limit).then_some(text)
+}
 
 /// One remembered fact exactly as it was shown. It grants nothing. The driver
 /// reads the fact again and refuses every difference.
@@ -135,6 +154,7 @@ pub fn purpose_text(language: UiLanguage, purpose: Option<AssistantTurnPurpose>)
         Some(AssistantTurnPurpose::Recall) => ("personal.purpose_recall", "Recall earlier things"),
         Some(AssistantTurnPurpose::Execute) => ("personal.purpose_execute", "Get something done"),
         Some(AssistantTurnPurpose::FollowUp) => ("personal.purpose_follow_up", "Continue a topic"),
+        Some(AssistantTurnPurpose::Setup) => ("uia_setup_steps.question", "Setup question"),
         other => return chat_settings::purpose(language, other),
     };
     tr_for(language, key, english)
@@ -264,6 +284,9 @@ pub enum Command {
     SetupRecheck {
         step: AssistantSetupStepId,
     },
+    /// Puts /setup before the unsent text of this conversation and opens it.
+    /// Handled here, never sent.
+    AskSetup,
     Notebook(NotebookCommand),
     SuggestNote {
         item: String,
@@ -429,6 +452,8 @@ pub struct View {
     pub activity: Option<tokio::sync::watch::Receiver<ActivityUpdate>>,
     /// Live text of the running reply, if the host offers it.
     pub live: Option<LiveView>,
+    /// Opens the dialog that creates or changes a project of this assistant.
+    pub projects: Option<projects::Manager>,
     /// Conservative deadline measured before the authenticated request.
     pub valid_until: Option<Instant>,
     /// Retained independent operator visit. A stale or retired source
@@ -482,6 +507,8 @@ fn wipe(view: &mut View) {
     view.note_choices.clear();
     view.file_offer = None;
     view.returned = None;
+    // Also ends the connection it came with.
+    view.projects = None;
 }
 
 /// One line without control and direction characters, for text of others.
@@ -613,8 +640,10 @@ impl Screen {
             _ => None,
         };
         // The text of an open editor belongs to its request.
-        let rests =
-            matches!(&command, Command::Domain(Domain::Threads(_))) && self.editor.is_none();
+        let rests = matches!(
+            &command,
+            Command::Domain(Domain::Threads(_) | Domain::Projects(_))
+        ) && self.editor.is_none();
         match sender.try_send(command) {
             Ok(()) => {}
             // A stop or withdraw is still on its way to the driver.
@@ -701,6 +730,19 @@ impl Screen {
         rest.draft = std::mem::take(&mut self.draft);
         rest.cursor = std::mem::take(&mut self.cursor);
         rest.document = std::mem::take(&mut self.document);
+    }
+
+    /// Puts /setup before the unsent text of this conversation. The next
+    /// writable page shows it again. Without a result everything stays.
+    fn ask_setup(&mut self) -> bool {
+        let limit = self.text_limit();
+        let rest = self.resting.entry(self.conversation.clone()).or_default();
+        let Some(draft) = setup_question(&rest.draft, limit) else {
+            return false;
+        };
+        rest.cursor = draft.len();
+        rest.draft = draft;
+        true
     }
 
     /// Sends a stop or withdraw and keeps the view, the text and the draft.
@@ -1099,6 +1141,14 @@ impl Screen {
     /// The message together with the attached facts and the choice, or a hint
     /// why not.
     fn outgoing(&mut self, text: &str, review: &str) -> Option<Command> {
+        if text.trim() == SETUP_DIRECTIVE {
+            self.hint = tr(
+                "uia_setup_steps.question_empty",
+                "Write your question after /setup.",
+            )
+            .into();
+            return None;
+        }
         let attached = !self.facts.is_empty();
         if attached && text.trim_start().starts_with('/') {
             self.hint = tr(
@@ -1382,6 +1432,15 @@ impl Screen {
                     self.edit_note(editor.clone());
                 } else if let Command::PickFact(pick) = &option.command {
                     self.pick(pick.clone());
+                } else if matches!(option.command, Command::AskSetup) {
+                    if self.ask_setup() {
+                        return Some(Command::Latest);
+                    }
+                    self.hint = tr(
+                        "uia_setup_steps.question_blocked",
+                        "Your unsent text starts with another command or is too long. It stays as it is.",
+                    )
+                    .into();
                 } else if let Some(question) = &option.confirmation {
                     self.confirm(question.clone(), option.command.clone());
                 } else {
@@ -1686,6 +1745,12 @@ pub(crate) struct PersonalPane {
     local: Option<Arc<dyn super::local::LocalConnector>>,
     /// Open local conversations. The hosted view rests underneath.
     visit: Option<super::local::LocalPane>,
+    /// The open project dialog. The hosted view rests underneath.
+    desk: Option<projects::Desk>,
+    /// A project change whose dialog was closed before it ended.
+    running: Option<projects::Running>,
+    /// How that change ended, until a view can show it.
+    notice: Option<String>,
 }
 
 impl PersonalPane {
@@ -1712,6 +1777,9 @@ impl PersonalPane {
             usable: false,
             local: None,
             visit: None,
+            desk: None,
+            running: None,
+            notice: None,
         })
     }
 
@@ -1734,6 +1802,19 @@ impl PersonalPane {
         if let Some(visit) = &mut self.visit {
             return Ok(visit.tick());
         }
+        if let Some(desk) = &mut self.desk {
+            let dirty = desk.tick();
+            // Only how a change ends is still worth seeing without the driver.
+            if self.sender.is_closed() && !desk.busy() {
+                self.desk = None;
+                return Err(tr("personal.disconnected", "The connection closed.").into());
+            }
+            return Ok(dirty);
+        }
+        if let Some(notice) = self.running.as_mut().and_then(projects::Running::poll) {
+            self.running = None;
+            self.notice = Some(notice);
+        }
         let screen = &mut self.screen;
         let mut dirty = false;
         match self.replies.try_recv() {
@@ -1741,6 +1822,13 @@ impl PersonalPane {
                 screen.show(view);
                 self.loaded = Instant::now();
                 dirty = true;
+                if let Some(manager) = screen.view.projects.take() {
+                    if self.running.is_none() {
+                        self.desk = Some(projects::Desk::open(manager));
+                        return Ok(true);
+                    }
+                    screen.hint = projects::still_running().into();
+                }
             }
             Err(TryRecvError::Disconnected) => {
                 return Err(tr("personal.disconnected", "The connection closed.").into());
@@ -1793,7 +1881,30 @@ impl PersonalPane {
                 dirty = true;
             }
         }
+        if !screen.waiting
+            && let Some(notice) = self.notice.take()
+        {
+            screen.hint = notice;
+            dirty = true;
+        }
         Ok(dirty)
+    }
+
+    /// Ends the project dialog and asks for the next view at once, so that the
+    /// one underneath, which may have expired, does not appear.
+    fn leave_desk(&mut self, project: Option<ProjectId>) -> Result<(), String> {
+        // Its connection ends before the driver may need another one.
+        self.running = self.desk.take().and_then(projects::Desk::close);
+        let action = match project {
+            Some(project) => projects::Action::Enter { project },
+            None => projects::Action::Open,
+        };
+        let command = Command::Domain(Domain::Projects(action));
+        self.screen.request(command, &self.sender)?;
+        if !self.screen.waiting {
+            self.tick()?;
+        }
+        Ok(())
     }
 
     /// Applies one input. Returns whether the pane has to be drawn again.
@@ -1809,6 +1920,16 @@ impl PersonalPane {
                     self.visit = None;
                     // A hosted view that expired meanwhile must not appear.
                     self.tick()?;
+                    Ok(true)
+                }
+            };
+        }
+        if let Some(desk) = &mut self.desk {
+            return match desk.event(event) {
+                projects::Step::Idle => Ok(false),
+                projects::Step::Redraw => Ok(true),
+                projects::Step::Leave(project) => {
+                    self.leave_desk(project)?;
                     Ok(true)
                 }
             };
@@ -1862,6 +1983,10 @@ impl PersonalPane {
             visit.render(frame, area);
             return;
         }
+        if let Some(desk) = &mut self.desk {
+            desk.render(frame, area);
+            return;
+        }
         render::draw_in(frame, area, &mut self.screen, embedded);
     }
 
@@ -1871,6 +1996,9 @@ impl PersonalPane {
             return (None, PaneMode::Local);
         }
         let name = self.screen.assistant.as_deref();
+        if self.desk.is_some() {
+            return (name, PaneMode::View);
+        }
         let view = &self.screen.view;
         let mode = if self.screen.waiting {
             PaneMode::Waiting
@@ -1913,7 +2041,16 @@ impl Drop for PersonalPane {
 #[cfg(test)]
 mod pane_tests {
     use super::*;
+    use crate::project_memory_view::{Answer, NotDone, ProjectSource, ReadFault, SourceFuture};
     use crate::test_support::{TestError, TestResult, ctx, display_buffer_text};
+    use harw_protocol::project_memory::{
+        PartId, ProjectCreateParams, ProjectCreateResult, ProjectMemoryChange,
+        ProjectMemoryDeleteParams, ProjectMemoryRelinkParams, ProjectMemorySourcesResult,
+        ProjectMemoryState, ProjectMemoryUpdateParams, ProjectMemoryView,
+    };
+    use harw_protocol::session_wire::ProjectsResult;
+    use harw_protocol::uia::AssistantInstanceId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
     type Driver = (Receiver<Command>, Sender<Result<View, String>>);
@@ -2722,6 +2859,271 @@ mod pane_tests {
     }
 
     #[test]
+    fn a_draft_waits_in_its_conversation_while_a_project_is_open() -> Result<(), String> {
+        let (sender, mut commands) = mpsc::channel(1);
+        let project = format!("project-{}", "0b".repeat(32));
+        let mut screen = Screen::default();
+        screen.show(Ok(conversation(None)));
+        screen.insert("Main question");
+        screen.request(
+            Command::Domain(Domain::Projects(projects::Action::Open)),
+            &sender,
+        )?;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Domain(Domain::Projects(projects::Action::Open)))
+        ));
+        screen.show(Ok(conversations(None)));
+        screen.show(Ok(conversation(Some(&project))));
+        assert!(screen.draft.is_empty());
+        screen.insert("Project question");
+        screen.request(
+            Command::Domain(Domain::Projects(projects::Action::Leave)),
+            &sender,
+        )?;
+        screen.show(Ok(conversation(None)));
+        assert_eq!(screen.draft.as_str(), "Main question");
+        screen.show(Ok(conversation(Some(&project))));
+        assert_eq!(screen.draft.as_str(), "Project question");
+        Ok(())
+    }
+
+    /// Creates one project once it is released, and counts the requests.
+    #[derive(Default)]
+    struct Projects {
+        calls: AtomicUsize,
+        release: tokio::sync::Notify,
+    }
+
+    impl ProjectSource for Projects {
+        fn projects(
+            &self,
+            _: Option<String>,
+        ) -> SourceFuture<'_, Result<ProjectsResult, ReadFault>> {
+            Box::pin(async { Err(ReadFault::Failed) })
+        }
+        fn view(&self, _: String) -> SourceFuture<'_, Result<ProjectMemoryView, ReadFault>> {
+            Box::pin(async { Err(ReadFault::Missing) })
+        }
+        fn sources(
+            &self,
+            _: String,
+        ) -> SourceFuture<'_, Result<ProjectMemorySourcesResult, ReadFault>> {
+            Box::pin(async { Err(ReadFault::Failed) })
+        }
+        fn create(
+            &self,
+            params: ProjectCreateParams,
+        ) -> SourceFuture<'_, Result<Answer<ProjectCreateResult>, NotDone>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                self.release.notified().await;
+                Ok(Answer {
+                    value: ProjectCreateResult::Created {
+                        memory: Box::new(ProjectMemoryView {
+                            project_key: "key-of-the-host".into(),
+                            label: params.name,
+                            instance_id: params.instance_id,
+                            project_id: ProjectId::parse(&"0a".repeat(16)).ok(),
+                            part_id: PartId::parse(&"0b".repeat(32)).ok(),
+                            revision: 1,
+                            state: ProjectMemoryState::Isolated,
+                            settings: None,
+                            selected: Vec::new(),
+                            unknown_origin_entries: None,
+                        }),
+                        session_id: None,
+                    },
+                    receipt_open: false,
+                })
+            })
+        }
+        fn update(
+            &self,
+            _: ProjectMemoryUpdateParams,
+        ) -> SourceFuture<'_, Result<Answer<ProjectMemoryChange>, NotDone>> {
+            Box::pin(async { Err(NotDone::Denied) })
+        }
+        fn relink(
+            &self,
+            _: ProjectMemoryRelinkParams,
+        ) -> SourceFuture<'_, Result<Answer<ProjectMemoryChange>, NotDone>> {
+            Box::pin(async { Err(NotDone::Denied) })
+        }
+        fn delete(
+            &self,
+            _: ProjectMemoryDeleteParams,
+        ) -> SourceFuture<'_, Result<Answer<ProjectMemoryChange>, NotDone>> {
+            Box::pin(async { Err(NotDone::Denied) })
+        }
+    }
+
+    const SCREEN: Rect = Rect::new(0, 0, 100, 30);
+
+    /// The list of projects that opens the dialog for a new one.
+    fn managing(source: &Arc<Projects>) -> TestResult<View> {
+        Ok(View {
+            projects: Some(projects::Manager {
+                source: source.clone(),
+                assistant: AssistantInstanceId::parse("garden").map_err(ctx("assistant"))?,
+                start: projects::Start::New,
+            }),
+            ..conversations(None)
+        })
+    }
+
+    fn deliver(pane: &mut PersonalPane, driver: &Driver, view: View) -> TestResult {
+        driver
+            .1
+            .try_send(Ok(view))
+            .map_err(|_| TestError::Missing("view"))?;
+        assert_eq!(pane.tick(), Ok(true));
+        Ok(())
+    }
+
+    /// One key long after the dialog was drawn.
+    fn act(pane: &mut PersonalPane, code: KeyCode) -> TestResult<projects::Step> {
+        drawn(pane, SCREEN)?;
+        let desk = pane.desk.as_mut().ok_or(TestError::Missing("dialog"))?;
+        Ok(desk.event_at(press(code), Instant::now() + Duration::from_secs(60)))
+    }
+
+    /// Names an isolated project and sends it.
+    fn send_new(pane: &mut PersonalPane) -> TestResult {
+        let (down, enter) = (KeyCode::Down, KeyCode::Enter);
+        for letter in "Garden".chars() {
+            act(pane, KeyCode::Char(letter))?;
+        }
+        // Isolated, then past its three switches to the preview, then send.
+        for code in [down, enter, down, down, down, down, enter, down, enter] {
+            assert!(matches!(act(pane, code)?, projects::Step::Redraw));
+        }
+        assert!(pane.desk.as_ref().is_some_and(projects::Desk::busy));
+        Ok(())
+    }
+
+    /// Ticks until the screen shows `text`.
+    async fn until(pane: &mut PersonalPane, text: &str) -> TestResult {
+        for _ in 0..200 {
+            pane.tick().map_err(TestError::Unexpected)?;
+            if drawn(pane, SCREEN)?.contains(text) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Err(TestError::Unexpected(format!("never shown: {text}")))
+    }
+
+    #[tokio::test]
+    async fn the_project_dialog_takes_the_keys_and_returns_to_the_list() -> TestResult {
+        let source = Arc::new(Projects::default());
+        let (mut pane, mut driver) = opened()?;
+        assert!(matches!(driver.0.try_recv(), Ok(Command::Open)));
+        deliver(&mut pane, &driver, managing(&source)?)?;
+        assert_eq!(pane.header(), (Some("Mara Spoofed"), PaneMode::View));
+        assert!(drawn(&mut pane, SCREEN)?.contains("New project"));
+        // A key right after the first frame changes nothing, here or below.
+        assert_eq!(pane.handle_event(press(KeyCode::Char('x'))), Ok(false));
+        assert!(pane.screen.draft.is_empty());
+        assert!(matches!(
+            act(&mut pane, KeyCode::Char('x'))?,
+            projects::Step::Redraw
+        ));
+        // Without room for the text the dialog can only be left.
+        drawn(&mut pane, Rect::new(0, 0, 30, 10))?;
+        assert_eq!(pane.handle_event(press(KeyCode::Esc)), Ok(true));
+        assert!(pane.desk.is_none() && pane.running.is_none());
+        assert_eq!(Arc::strong_count(&source), 1);
+        assert_eq!(pane.header().1, PaneMode::Waiting);
+        assert!(matches!(
+            driver.0.try_recv(),
+            Ok(Command::Domain(Domain::Projects(projects::Action::Open)))
+        ));
+        assert!(driver.0.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_new_project_opens_its_conversation() -> TestResult {
+        let source = Arc::new(Projects::default());
+        let (mut pane, mut driver) = opened()?;
+        assert!(matches!(driver.0.try_recv(), Ok(Command::Open)));
+        deliver(&mut pane, &driver, managing(&source)?)?;
+        send_new(&mut pane)?;
+        source.release.notify_one();
+        until(&mut pane, "The project was created").await?;
+        let projects::Step::Leave(project) = act(&mut pane, KeyCode::Enter)? else {
+            return Err(TestError::Missing("conversation"));
+        };
+        assert!(project.is_some());
+        pane.leave_desk(project).map_err(TestError::Unexpected)?;
+        assert!(matches!(
+            driver.0.try_recv(),
+            Ok(Command::Domain(Domain::Projects(projects::Action::Enter { project })))
+                if project.as_str() == "0a".repeat(16)
+        ));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&source), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_change_that_outlives_its_dialog_is_told_once() -> TestResult {
+        let source = Arc::new(Projects::default());
+        let (mut pane, mut driver) = opened()?;
+        assert!(matches!(driver.0.try_recv(), Ok(Command::Open)));
+        deliver(&mut pane, &driver, managing(&source)?)?;
+        send_new(&mut pane)?;
+        let projects::Step::Leave(None) = act(&mut pane, KeyCode::Esc)? else {
+            return Err(TestError::Missing("way out"));
+        };
+        pane.leave_desk(None).map_err(TestError::Unexpected)?;
+        assert!(pane.running.is_some());
+        assert!(matches!(
+            driver.0.try_recv(),
+            Ok(Command::Domain(Domain::Projects(projects::Action::Open)))
+        ));
+        // Meanwhile no second dialog opens.
+        let second = Arc::new(Projects::default());
+        deliver(&mut pane, &driver, managing(&second)?)?;
+        assert!(pane.desk.is_none());
+        assert!(pane.screen.hint.contains("still running"));
+        assert_eq!(Arc::strong_count(&second), 1);
+
+        source.release.notify_one();
+        until(&mut pane, "The project was created").await?;
+        assert!(pane.running.is_none() && !pane.screen.hint.contains("Garden"));
+        pane.screen.hint.clear();
+        pane.tick().map_err(TestError::Unexpected)?;
+        assert!(pane.screen.hint.is_empty());
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        deliver(&mut pane, &driver, managing(&second)?)?;
+        assert!(pane.desk.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn without_the_driver_only_the_end_of_a_change_stays() -> TestResult {
+        for sent in [false, true] {
+            let source = Arc::new(Projects::default());
+            let (mut pane, driver) = opened()?;
+            deliver(&mut pane, &driver, managing(&source)?)?;
+            if sent {
+                send_new(&mut pane)?;
+            }
+            drop(driver);
+            assert_eq!(pane.tick().is_err(), !sent);
+            if sent {
+                source.release.notify_one();
+                until(&mut pane, "The project was created").await?;
+                assert!(pane.leave_desk(None).is_err());
+            }
+            assert!(pane.desk.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_resting_draft_never_reaches_another_assistant() -> Result<(), String> {
         let (sender, _commands) = mpsc::channel(4);
         for leaves in [true, false] {
@@ -2743,6 +3145,43 @@ mod pane_tests {
             }));
             assert!(screen.draft.is_empty() && screen.resting.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_question_keeps_the_resting_text() -> Result<(), String> {
+        for (text, expected) in [
+            ("Why is it offline?", Some("/setup Why is it offline?")),
+            ("/setup Why?", Some("/setup Why?")),
+            ("/persona x", None),
+        ] {
+            let (sender, _commands) = mpsc::channel(2);
+            let mut screen = Screen::default();
+            screen.show(Ok(conversation(None)));
+            screen.insert(text);
+            screen.request(
+                Command::Domain(Domain::Threads(threads::Action::Open)),
+                &sender,
+            )?;
+            screen.show(Ok(View {
+                options: vec![OptionRow {
+                    label: "Setup question".into(),
+                    command: Command::AskSetup,
+                    confirmation: None,
+                }],
+                ..conversations(None)
+            }));
+            let asked = enter(&mut screen);
+            assert_eq!(matches!(asked, Some(Command::Latest)), expected.is_some());
+            assert_eq!(screen.hint.is_empty(), expected.is_some());
+            screen.request(Command::Latest, &sender)?;
+            screen.show(Ok(conversation(None)));
+            assert_eq!(screen.draft.as_str(), expected.unwrap_or(text));
+        }
+        let mut screen = composing(Vec::new());
+        screen.insert("/setup ");
+        assert!(enter(&mut screen).is_none());
+        assert_eq!(screen.draft.as_str(), "/setup ");
         Ok(())
     }
 

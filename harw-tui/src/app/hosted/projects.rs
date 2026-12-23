@@ -6,7 +6,7 @@
 //! Only a definite answer clears its receipt. Keys, names, IDs and
 //! confirmations reach neither a log nor a notice.
 
-pub(in crate::app) mod panel;
+pub(crate) mod panel;
 
 use std::sync::PoisonError;
 
@@ -17,6 +17,7 @@ use harw_protocol::project_memory::{
     ProjectMemoryTarget, ProjectMemoryUpdateParams, ProjectMemoryView,
 };
 use harw_protocol::session_wire::{NO_PROJECT_KEY, PageParams, ProjectsParams, ProjectsResult};
+use harw_protocol::uia::AssistantInstanceId;
 use harw_protocol::{PortError, PortFuture, SessionPort};
 
 use super::*;
@@ -38,6 +39,9 @@ pub(crate) struct ProjectPort {
     source: Arc<dyn HostedConnector>,
     /// Set only while a connection is open that offers the feature.
     port: Mutex<Option<Arc<dyn SessionPort>>>,
+    /// Whose memory is read and changed. `None` is the assistant of the
+    /// connection itself.
+    assistant: Option<AssistantInstanceId>,
 }
 
 impl ProjectPort {
@@ -45,7 +49,38 @@ impl ProjectPort {
         Arc::new(Self {
             source,
             port: Mutex::new(None),
+            assistant: None,
         })
+    }
+
+    /// The projects of one personal assistant behind an open connection that
+    /// offers the feature. The connection ends with this source.
+    pub(crate) fn for_assistant(
+        source: Arc<dyn HostedConnector>,
+        port: Arc<dyn SessionPort>,
+        assistant: AssistantInstanceId,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            source,
+            port: Mutex::new(Some(port)),
+            assistant: Some(assistant),
+        })
+    }
+
+    fn target(&self, project_key: String) -> ProjectMemoryTarget {
+        ProjectMemoryTarget {
+            project_key,
+            instance_id: self.assistant.clone(),
+        }
+    }
+
+    /// A change for another assistant is refused before it is sent.
+    fn own(&self, assistant: Option<&AssistantInstanceId>) -> Result<(), NotDone> {
+        if assistant == self.assistant.as_ref() {
+            Ok(())
+        } else {
+            Err(NotDone::Invalid)
+        }
     }
 
     pub(crate) fn set(&self, port: Option<Arc<dyn SessionPort>>) {
@@ -173,14 +208,6 @@ fn first_chat(key: String, session: Option<SessionId>) -> Action {
     Action::ProjectChat(key, session)
 }
 
-/// Always the assistant of the connection itself.
-fn own_target(project_key: String) -> ProjectMemoryTarget {
-    ProjectMemoryTarget {
-        project_key,
-        instance_id: None,
-    }
-}
-
 fn receipt_id() -> String {
     SessionId::new().as_str().to_owned()
 }
@@ -199,14 +226,16 @@ impl ProjectSource for ProjectPort {
     }
 
     fn view(&self, key: String) -> SourceFuture<'_, Result<ProjectMemoryView, ReadFault>> {
-        Box::pin(self.read(move |port| port.project_memory(own_target(key))))
+        let target = self.target(key);
+        Box::pin(self.read(move |port| port.project_memory(target)))
     }
 
     fn sources(
         &self,
         key: String,
     ) -> SourceFuture<'_, Result<ProjectMemorySourcesResult, ReadFault>> {
-        Box::pin(self.read(move |port| port.project_memory_sources(own_target(key))))
+        let target = self.target(key);
+        Box::pin(self.read(move |port| port.project_memory_sources(target)))
     }
 
     fn create(
@@ -215,6 +244,7 @@ impl ProjectSource for ProjectPort {
     ) -> SourceFuture<'_, Result<Answer<ProjectCreateResult>, NotDone>> {
         Box::pin(async move {
             params.validate().map_err(|_| NotDone::Invalid)?;
+            self.own(params.instance_id.as_ref())?;
             let id = params.request_id.clone();
             self.change(
                 &id,
@@ -232,6 +262,7 @@ impl ProjectSource for ProjectPort {
     ) -> SourceFuture<'_, Result<Answer<ProjectMemoryChange>, NotDone>> {
         Box::pin(async move {
             params.validate().map_err(|_| NotDone::Invalid)?;
+            self.own(params.target.instance_id.as_ref())?;
             self.change(
                 &receipt_id(),
                 "Project memory update",
@@ -264,6 +295,7 @@ impl ProjectSource for ProjectPort {
     ) -> SourceFuture<'_, Result<Answer<ProjectMemoryChange>, NotDone>> {
         Box::pin(async move {
             params.validate().map_err(|_| NotDone::Invalid)?;
+            self.own(params.target.instance_id.as_ref())?;
             self.change(
                 &receipt_id(),
                 "Project memory delete",
@@ -474,7 +506,7 @@ impl View {
                 let source = self.projects.source();
                 self.projects.board.send(source, change);
             }
-            Step::OpenChat { key, session } => {
+            Step::OpenChat { key, session, .. } => {
                 // An action that was not queued leaves the dialog open.
                 if self.send(app, driver, first_chat(key, session)) {
                     self.projects.board.close(app);

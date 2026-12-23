@@ -344,7 +344,7 @@ async fn the_confirmation_is_sent_only_after_a_second_choice() -> TestResult {
     assert!(second.confirmation.as_ref() == Some(&question.confirmation));
     assert!(sent[1].clone().with_confirmation(None) == sent[0]);
 
-    let Step::OpenChat { key, session } = pick(&mut dialog, Pick::OpenChat)? else {
+    let Step::OpenChat { key, session, .. } = pick(&mut dialog, Pick::OpenChat)? else {
         return Err(TestError::Missing("first chat"));
     };
     assert_eq!((key.as_str(), session), ("key-of-the-host", None));
@@ -923,7 +923,7 @@ fn hosted_and_local_results_keep_their_own_words() {
     );
     assert_local(&lost_notice(language, true));
     let params = ProjectMemoryUpdateParams {
-        target: target(&ordinary()),
+        target: target(&ordinary(), None),
         project_id: None,
         expected_revision: 0,
         read_general: None,
@@ -947,4 +947,233 @@ fn hosted_and_local_results_keep_their_own_words() {
     }
     let busy = Sent::not_done(Change::Update(params), NotDone::Busy);
     assert!(busy.notice(language, false).contains("the server is busy"));
+}
+
+/// The text on the screen without line breaks and borders.
+fn words(dialog: &ProjectDialog) -> String {
+    draw(dialog)
+        .replace(['│', '┃'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn garden_assistant() -> TestResult<AssistantInstanceId> {
+    AssistantInstanceId::parse("garden").map_err(ctx("assistant"))
+}
+
+/// The dialog of one assistant with its isolated project on the screen.
+async fn opened_for_assistant(
+    source: &Arc<Script>,
+    view: ProjectMemoryView,
+) -> TestResult<ProjectDialog> {
+    let assistant = garden_assistant()?;
+    source
+        .views
+        .lock()
+        .map_err(|_| TestError::Missing("script"))?
+        .push_back(ProjectMemoryView {
+            instance_id: Some(assistant.clone()),
+            ..view
+        });
+    let (dialog, wanted) = ProjectDialog::project(UiLanguage::English, KEY.to_owned());
+    let mut dialog = dialog.for_assistant(assistant);
+    run(&mut dialog, source, Step::Read(wanted)).await;
+    assert!(matches!(dialog.stage, Stage::Detail));
+    Ok(dialog)
+}
+
+#[tokio::test]
+async fn every_change_names_the_assistant_except_a_decision_about_the_folder() -> TestResult {
+    let own = Some(garden_assistant()?);
+    for assistant in [None, own] {
+        let source = script(Vec::new(), Vec::new());
+        let mut dialog = ProjectDialog::new_project(UiLanguage::English, LABEL);
+        if let Some(assistant) = &assistant {
+            dialog = dialog.for_assistant(assistant.clone());
+        }
+        pick(&mut dialog, Pick::Memory(ProjectMemoryChoice::Isolated))?;
+        pick(&mut dialog, Pick::Continue)?;
+        let Change::Create(params) = to_send(pick(&mut dialog, Pick::Send)?)? else {
+            return Err(TestError::Missing("new project"));
+        };
+        assert!(params.instance_id == assistant);
+
+        let open = async |view: ProjectMemoryView| match &assistant {
+            Some(_) => opened_for_assistant(&source, view).await,
+            None => opened(&source, view).await,
+        };
+        let mut dialog = open(isolated(false, false)?).await?;
+        pick(&mut dialog, Pick::Settings)?;
+        pick(&mut dialog, Pick::ReadGeneral)?;
+        pick(&mut dialog, Pick::Continue)?;
+        let change = to_send(pick(&mut dialog, Pick::Send)?)?;
+        assert!(update(&change)?.target.instance_id == assistant);
+
+        let mut dialog = open(isolated(false, false)?).await?;
+        pick(&mut dialog, Pick::Delete)?;
+        type_text(&mut dialog, LABEL);
+        pick(&mut dialog, Pick::Continue)?;
+        let Change::Delete(params) = to_send(pick(&mut dialog, Pick::Send)?)? else {
+            return Err(TestError::Missing("deletion"));
+        };
+        assert!(params.target.instance_id == assistant);
+
+        // This request has no field for an assistant.
+        let locked = ProjectMemoryView {
+            state: ProjectMemoryState::Locked,
+            settings: None,
+            part_id: None,
+            ..isolated(false, false)?
+        };
+        let mut dialog = open(locked).await?;
+        pick(&mut dialog, Pick::Relink)?;
+        assert_eq!(
+            words(&dialog).contains("for all assistants"),
+            assistant.is_some()
+        );
+        pick(&mut dialog, Pick::Decide(ProjectFolderDecision::Moved))?;
+        let change = to_send(pick(&mut dialog, Pick::Send)?)?;
+        assert!(matches!(change, Change::Relink(_)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_view_of_another_assistant_is_not_shown() -> TestResult {
+    let other = AssistantInstanceId::parse("other").map_err(ctx("assistant"))?;
+    for instance_id in [None, Some(other)] {
+        let source = script(Vec::new(), Vec::new());
+        source
+            .views
+            .lock()
+            .map_err(|_| TestError::Missing("script"))?
+            .push_back(ProjectMemoryView {
+                instance_id,
+                ..isolated(false, false)?
+            });
+        let (dialog, wanted) = ProjectDialog::project(UiLanguage::English, KEY.to_owned());
+        let mut dialog = dialog.for_assistant(garden_assistant()?);
+        run(&mut dialog, &source, Step::Read(wanted)).await;
+        assert!(matches!(dialog.stage, Stage::Unread(_, ReadFault::Failed)));
+        assert!(dialog.detail.is_none() && !words(&dialog).contains(LABEL));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_assistant_has_no_list_and_starts_without_any_right() -> TestResult {
+    let switches = [Pick::ReadGeneral, Pick::ReadProjects, Pick::Released];
+    let mut dialog =
+        ProjectDialog::new_project(UiLanguage::English, "").for_assistant(garden_assistant()?);
+    let screen = words(&dialog);
+    assert!(
+        screen.contains("belongs to this assistant only"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Personal assistants cannot"));
+    assert!(switches.iter().all(|pick| !dialog.picks.contains(pick)));
+    pick(&mut dialog, Pick::Memory(ProjectMemoryChoice::Isolated))?;
+    assert!(switches.iter().all(|pick| dialog.picks.contains(pick)));
+    let draft = &dialog.create;
+    assert!(!draft.read_general && !draft.read_projects && !draft.released);
+    assert!(matches!(pick(&mut dialog, Pick::Back)?, Step::Close));
+
+    let source = script(Vec::new(), Vec::new());
+    let mut dialog = opened_for_assistant(&source, isolated(true, false)?).await?;
+    pick(&mut dialog, Pick::Settings)?;
+    let screen = words(&dialog);
+    assert!(screen.contains("already in the chat stays"), "{screen}");
+    assert!(screen.contains("automatic recall"), "{screen}");
+    pick(&mut dialog, Pick::Back)?;
+    pick(&mut dialog, Pick::Delete)?;
+    let screen = words(&dialog);
+    assert!(screen.contains("stays readable"), "{screen}");
+    assert!(!screen.contains("chats of the project stay"));
+    pick(&mut dialog, Pick::Back)?;
+    assert!(matches!(pick(&mut dialog, Pick::Back)?, Step::Close));
+
+    // An uncertain creation leads to the list only by closing.
+    let mut dialog =
+        ProjectDialog::new_project(UiLanguage::English, LABEL).for_assistant(garden_assistant()?);
+    pick(&mut dialog, Pick::Continue)?;
+    to_send(pick(&mut dialog, Pick::Send)?)?;
+    dialog.lost();
+    assert_eq!(dialog.picks, [Pick::Close]);
+    assert!(words(&dialog).contains("harw attach"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_isolated_new_project_opens_the_conversation_of_the_assistant() -> TestResult {
+    for isolated_memory in [true, false] {
+        let assistant = garden_assistant()?;
+        let memory = if isolated_memory {
+            isolated(false, false)?
+        } else {
+            ordinary()
+        };
+        let source = Arc::new(Script {
+            created: Mutex::new(
+                [ProjectCreateResult::Created {
+                    memory: Box::new(ProjectMemoryView {
+                        instance_id: Some(assistant.clone()),
+                        ..memory
+                    }),
+                    session_id: None,
+                }]
+                .into(),
+            ),
+            ..Script::default()
+        });
+        let mut dialog =
+            ProjectDialog::new_project(UiLanguage::English, LABEL).for_assistant(assistant);
+        if isolated_memory {
+            pick(&mut dialog, Pick::Memory(ProjectMemoryChoice::Isolated))?;
+        }
+        pick(&mut dialog, Pick::Continue)?;
+        let step = pick(&mut dialog, Pick::Send)?;
+        run(&mut dialog, &source, step).await;
+        if isolated_memory {
+            let Step::OpenChat { project, .. } = pick(&mut dialog, Pick::OpenChat)? else {
+                return Err(TestError::Missing("conversation"));
+            };
+            assert!(project == Some(project_id("0a")?));
+        } else {
+            assert_eq!(dialog.picks, [Pick::Close]);
+            assert!(words(&dialog).contains("no conversation of its own"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_notice_of_an_assistant_names_a_place_that_exists_there() -> TestResult {
+    let language = UiLanguage::English;
+    let lost = assistant_lost_notice(language);
+    assert!(lost.contains("may have taken effect") && lost.contains("harw attach"));
+    let change = Change::Delete(ProjectMemoryDeleteParams {
+        target: target(&ordinary(), Some(&garden_assistant()?)),
+        project_id: project_id("0a")?,
+        part_id: PartId::parse(&"0b".repeat(32)).map_err(ctx("part ID"))?,
+        expected_revision: 3,
+        name: LABEL.to_owned(),
+        delete_chats: false,
+        confirmation: None,
+    });
+    let open = Sent::not_done(change.clone(), NotDone::OpenReceipt);
+    assert!(open.assistant_notice(language).contains("harw attach"));
+    let unconfirmed = Sent {
+        change,
+        answer: Ok(Answer {
+            value: Reply::Changed(ProjectMemoryChange::ConfirmationRequired {
+                challenge: challenge(60)?,
+            }),
+            receipt_open: false,
+        }),
+    };
+    let notice = unconfirmed.assistant_notice(language);
+    assert!(notice.contains("was not made") && !notice.contains("/project"));
+    assert!(!notice.contains(LABEL) && !notice.contains(KEY));
+    Ok(())
 }

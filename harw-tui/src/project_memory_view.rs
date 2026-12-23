@@ -13,6 +13,9 @@
 //!
 //! The projects come from a host behind a connection or, for a chat that was
 //! started in the terminal, from this machine. Only the texts differ.
+//!
+//! For a personal assistant every request names that assistant, and the dialog
+//! has no list: the assistant lists its projects itself.
 
 mod present;
 #[cfg(test)]
@@ -29,17 +32,19 @@ use harw_config::UiLanguage;
 use harw_protocol::PortError;
 use harw_protocol::project_memory::{
     MAX_SELECTED_SOURCES, ProjectConfirmation, ProjectCreateParams, ProjectCreateRefusal,
-    ProjectCreateResult, ProjectFolderDecision, ProjectMemoryBadge, ProjectMemoryChallenge,
-    ProjectMemoryChange, ProjectMemoryChoice, ProjectMemoryDeleteParams, ProjectMemoryRelinkParams,
-    ProjectMemorySettings, ProjectMemorySource, ProjectMemorySourcesResult, ProjectMemoryState,
-    ProjectMemoryTarget, ProjectMemoryUpdateParams, ProjectMemoryView, ProjectSourceSelection,
+    ProjectCreateResult, ProjectFolderDecision, ProjectId, ProjectMemoryBadge,
+    ProjectMemoryChallenge, ProjectMemoryChange, ProjectMemoryChoice, ProjectMemoryDeleteParams,
+    ProjectMemoryRelinkParams, ProjectMemorySettings, ProjectMemorySource,
+    ProjectMemorySourcesResult, ProjectMemoryState, ProjectMemoryTarget, ProjectMemoryUpdateParams,
+    ProjectMemoryView, ProjectSourceSelection,
 };
 use harw_protocol::session_wire::{NO_PROJECT_KEY, ProjectsResult};
+use harw_protocol::uia::AssistantInstanceId;
 use harw_types::SessionId;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-pub(crate) use present::lost_notice;
+pub(crate) use present::{assistant_lost_notice, lost_notice};
 
 use crate::app::approval_dialog_key_is_armed;
 use crate::choice_dialog::{ChoiceAction, ChoiceDialog};
@@ -282,6 +287,8 @@ enum Outcome {
         key: String,
         label: String,
         session: Option<SessionId>,
+        /// Only with an isolated memory.
+        project: Option<ProjectId>,
     },
     Applied,
     Refused {
@@ -319,10 +326,12 @@ impl Sent {
         };
         let outcome = match value {
             Reply::Created(ProjectCreateResult::Created { memory, session_id }) => {
+                let isolated = memory.state == ProjectMemoryState::Isolated;
                 Outcome::Created {
                     key: memory.project_key,
                     label: memory.label,
                     session: session_id,
+                    project: memory.project_id.filter(|_| isolated),
                 }
             }
             Reply::Created(ProjectCreateResult::Refused { reason, existing }) => Outcome::Refused {
@@ -373,6 +382,8 @@ pub(crate) enum Step {
     OpenChat {
         key: String,
         session: Option<SessionId>,
+        /// The project whose conversation a personal assistant opens.
+        project: Option<ProjectId>,
     },
 }
 
@@ -515,7 +526,11 @@ impl SettingsDraft {
     }
 
     /// Only what differs from the view that was read. `None`: nothing does.
-    fn params(&self, view: &ProjectMemoryView) -> Option<ProjectMemoryUpdateParams> {
+    fn params(
+        &self,
+        view: &ProjectMemoryView,
+        assistant: Option<&AssistantInstanceId>,
+    ) -> Option<ProjectMemoryUpdateParams> {
         let switch = |wanted: bool, now: fn(&ProjectMemorySettings) -> bool| {
             view.settings
                 .as_ref()
@@ -527,7 +542,7 @@ impl SettingsDraft {
                 .iter()
                 .all(|source| view.selected.contains(source));
         let params = ProjectMemoryUpdateParams {
-            target: target(view),
+            target: target(view, assistant),
             project_id: view.project_id.clone(),
             expected_revision: view.revision,
             read_general: switch(self.read_general, |now| now.read_general),
@@ -548,12 +563,15 @@ impl SettingsDraft {
     }
 }
 
-/// Always the assistant of the connection itself. The host still refuses these
-/// requests for a personal assistant, so the dialog never names one.
-fn target(view: &ProjectMemoryView) -> ProjectMemoryTarget {
+/// Names the personal assistant of the dialog. `None` is the assistant of the
+/// connection itself.
+fn target(
+    view: &ProjectMemoryView,
+    assistant: Option<&AssistantInstanceId>,
+) -> ProjectMemoryTarget {
     ProjectMemoryTarget {
         project_key: view.project_key.clone(),
-        instance_id: None,
+        instance_id: assistant.cloned(),
     }
 }
 
@@ -617,6 +635,8 @@ pub(crate) struct ProjectDialog {
     language: UiLanguage,
     /// Set for projects on this machine; they have texts of their own.
     local: Option<LocalPlace>,
+    /// Set for the projects of one personal assistant. Its dialog has no list.
+    assistant: Option<AssistantInstanceId>,
     stage: Stage,
     note: Option<Note>,
     list: List,
@@ -668,6 +688,7 @@ impl ProjectDialog {
         let mut dialog = Self {
             language,
             local: None,
+            assistant: None,
             stage,
             note: None,
             list: List::default(),
@@ -691,6 +712,13 @@ impl ProjectDialog {
     /// Uses the place of a source on this machine for the texts.
     pub(crate) fn at(mut self, local: Option<LocalPlace>) -> Self {
         self.local = local;
+        self.refresh(None);
+        self
+    }
+
+    /// Reads and changes the memory of this personal assistant.
+    pub(crate) fn for_assistant(mut self, assistant: AssistantInstanceId) -> Self {
+        self.assistant = Some(assistant);
         self.refresh(None);
         self
     }
@@ -763,6 +791,11 @@ impl ProjectDialog {
         }
     }
 
+    /// How a change ended is on the screen.
+    pub(crate) fn shows_result(&self) -> bool {
+        matches!(self.stage, Stage::Result { .. })
+    }
+
     /// Leaves a confirmation whose time is over. Nothing is sent.
     pub(crate) fn tick(&mut self, now: jiff::Timestamp) -> bool {
         let over = matches!(&self.stage, Stage::Confirm(challenge) if challenge.expires_at <= now);
@@ -782,6 +815,12 @@ impl ProjectDialog {
         match loaded.found {
             Found::Fault(fault) => {
                 self.enter(Stage::Unread(loaded.read, fault));
+            }
+            // The view of another assistant is never shown as the one asked for.
+            Found::Project(view, _)
+                if self.assistant.is_some() && view.instance_id != self.assistant =>
+            {
+                self.enter(Stage::Unread(loaded.read, ReadFault::Failed));
             }
             Found::Project(view, sources) => {
                 self.detail = Some(Detail { view, sources });
@@ -978,6 +1017,10 @@ impl ProjectDialog {
     }
 
     fn start(&mut self, read: Read) -> Step {
+        // The assistant shows its list itself.
+        if self.assistant.is_some() && matches!(read, Read::List { .. }) {
+            return Step::Close;
+        }
         self.enter(Stage::Loading(read.clone()));
         Step::Read(read)
     }
@@ -1045,11 +1088,18 @@ impl ProjectDialog {
             Pick::Send => self.send(),
             Pick::OpenChat => match &self.stage {
                 Stage::Result {
-                    outcome: Outcome::Created { key, session, .. },
+                    outcome:
+                        Outcome::Created {
+                            key,
+                            session,
+                            project,
+                            ..
+                        },
                     ..
                 } => Step::OpenChat {
                     key: key.clone(),
                     session: session.clone(),
+                    project: project.clone(),
                 },
                 _ => Step::Ignored,
             },
@@ -1103,7 +1153,7 @@ impl ProjectDialog {
             read_general: draft.isolated && draft.read_general,
             read_projects: draft.isolated && draft.read_projects,
             released: draft.isolated && draft.released,
-            instance_id: None,
+            instance_id: self.assistant.clone(),
             confirmation: None,
         });
         // Only the name can be wrong here.
@@ -1114,7 +1164,7 @@ impl ProjectDialog {
         let (Some(draft), Some(detail)) = (&self.settings, &self.detail) else {
             return Step::Ignored;
         };
-        match draft.params(&detail.view) {
+        match draft.params(&detail.view, self.assistant.as_ref()) {
             Some(params) => self.preview(Change::Update(params), Note::Invalid),
             None => self.remark(Note::NothingToChange),
         }
@@ -1149,7 +1199,7 @@ impl ProjectDialog {
             return Step::Ignored;
         }
         let change = Change::Delete(ProjectMemoryDeleteParams {
-            target: target(view),
+            target: target(view, self.assistant.as_ref()),
             project_id,
             part_id,
             expected_revision: view.revision,

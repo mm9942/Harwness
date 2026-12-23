@@ -14,6 +14,7 @@ mod memory_profile;
 mod notices;
 mod persona_editor;
 mod policy;
+mod projects;
 mod proposals;
 mod provisioning;
 mod remember;
@@ -95,6 +96,7 @@ fn slot(domain: AssistantDomain) -> Slot {
         AssistantDomain::Provisioning => provisioning::SLOT,
         AssistantDomain::Teams => teams::SLOT,
         AssistantDomain::Defense => defense::SLOT,
+        AssistantDomain::Projects => projects::SLOT,
     }
 }
 
@@ -126,7 +128,18 @@ impl Session {
         if !self.offers(domain) {
             return Err(Failure::Unsupported);
         }
-        (slot(domain).run)(self, home, access, operation).await
+        if domain != AssistantDomain::Threads {
+            return (slot(domain).run)(self, home, access, operation).await;
+        }
+        // The thread list knows no projects and would close one on display. A
+        // page that was loaded again learns of the project from the history.
+        let project = self.chat.leave_project();
+        let reads = operation.get("op").and_then(Value::as_str) == Some("open");
+        let reply = (slot(domain).run)(self, home, access, operation).await;
+        if reads && project.is_some() {
+            self.chat.enter(project);
+        }
+        reply
     }
 }
 

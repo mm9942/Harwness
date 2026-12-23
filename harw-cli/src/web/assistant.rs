@@ -517,7 +517,9 @@ impl Session {
                 value
             }),
             "permissions_supported": self.permissions.is_some(),
-            "pending":self.chat.pending_here(), "restored":self.chat.restored(), "exportable":self.chat.exportable(),
+            // `waiting` also counts conversations that are not on display.
+            "pending":self.chat.pending_here(), "waiting":self.chat.pending(),
+            "restored":self.chat.restored(), "exportable":self.chat.exportable(),
             "watching":self.work.watching(), "data":data,
             "inbox_alert_ms":self.unread_watch.remaining_ms(),
         });
@@ -764,7 +766,9 @@ impl Session {
                             .chat
                             .history(&self.client, &self.selection, before)
                             .await?;
-                        if newest {
+                        // The copy finds deleted conversations through the list
+                        // of threads, which has no projects.
+                        if newest && self.chat.project().is_none() {
                             self.keep_offline_copy(home, &page);
                         }
                         Ok(page)

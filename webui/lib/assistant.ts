@@ -79,6 +79,19 @@ export type Threads = {
   writable: boolean; current: string | null; rows: Thread[]; outcome?: string;
   review?: { review: string; valid_ms: number; change: ThreadChange };
 };
+export type ProjectState = "isolated" | "locked" | "deleting" | "deleted" | "unavailable" | "unknown";
+// A project with its own memory. The settings are known exactly while it is isolated.
+export type Project = {
+  project: string; thread: string; label: string; state: ProjectState;
+  settings: { read_general: boolean; read_projects: boolean } | null;
+  pending: boolean;
+};
+// `known` is false until the host has answered. `rows` null is unknown, never an empty list.
+export type Projects = {
+  known: boolean; writable: boolean; rows: Project[] | null;
+  // A project that is no longer listed still has an open receipt.
+  orphaned: boolean; outcome?: string;
+};
 export type Model = { model: string; provider: string; effort?: string };
 export type Settings = {
   current: Model | null;
@@ -126,6 +139,8 @@ export type Session = {
   host: string;
   view: View | null;
   pending: boolean;
+  // An open receipt in any conversation, also in one that is not on display.
+  waiting?: boolean;
   restored?: boolean;
   context_only?: boolean;
   exportable: boolean;
@@ -329,6 +344,54 @@ export function readThreads(data: unknown, previous?: Threads): Threads | undefi
     threads.review = { review, valid_ms, change: readThreadChange(change) };
   }
   return threads;
+}
+
+const projectStates: readonly string[] = ["isolated", "locked", "deleting", "deleted", "unavailable", "unknown"];
+
+// Only the exact form of a conversation in a project with its own memory.
+export function isProjectThread(value: unknown): value is string {
+  return typeof value === "string" && /^project-[0-9a-f]{64}$/.test(value);
+}
+
+// Every answer names the conversation on display. Without `projects` this
+// server has no such function. An unavailable list keeps the former one.
+export function readProjects(data: unknown, previous?: Projects): { projects?: Projects; current: string | null } {
+  const { status, writable, current, rows, orphaned, outcome } = data as Record<string, unknown>;
+  if (current !== null && !threadText(current)) throw Error();
+  if (status === "unsupported") return { current };
+  if (status === "unavailable") {
+    const former: Projects = previous ?? { known: false, writable: false, rows: null, orphaned: false };
+    return { projects: { ...former, outcome: "unavailable" }, current };
+  }
+  if (status !== "view" || typeof writable !== "boolean" || typeof orphaned !== "boolean"
+    || (rows !== null && (!Array.isArray(rows) || rows.length > 64))
+    || (outcome != null && !threadText(outcome))) throw Error();
+  const list = rows === null ? null : (rows as unknown[]).map((value): Project => {
+    const row = value as Project | null;
+    if (!row || !threadText(row.project) || !isProjectThread(row.thread) || !threadText(row.label)
+      || !threadText(row.state) || typeof row.pending !== "boolean"
+      || (row.settings !== null) !== (row.state === "isolated")
+      || (row.settings !== null && (typeof row.settings?.read_general !== "boolean"
+        || typeof row.settings.read_projects !== "boolean"))) throw Error();
+    return { project: row.project, thread: row.thread, label: row.label,
+      state: projectStates.includes(row.state) ? row.state : "unknown",
+      settings: row.settings && { read_general: row.settings.read_general, read_projects: row.settings.read_projects },
+      pending: row.pending };
+  });
+  if (list && (new Set(list.map(row => row.project)).size !== list.length
+    || new Set(list.map(row => row.thread)).size !== list.length)) throw Error();
+  const projects: Projects = { known: true, writable, rows: list, orphaned };
+  if (threadText(outcome)) projects.outcome = outcome;
+  return { projects, current };
+}
+
+// The conversation of a project is on display like a named one, but it is not
+// in the list of threads. On a server without threads the list stays empty.
+export function showThread(threads: Threads | undefined, current: string | null): Threads | undefined {
+  if (!threads) return isProjectThread(current) ? { writable: false, current, rows: [] } : undefined;
+  if (threads.current === current) return threads;
+  if (!threads.rows.length && !isProjectThread(current)) return undefined;
+  return { ...threads, current, outcome: undefined, review: undefined };
 }
 
 export function appendPart(data: unknown, page: History, cursor: string): History {

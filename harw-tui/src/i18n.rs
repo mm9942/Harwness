@@ -56,6 +56,7 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
     ),
     ("uia_proposals", include_str!("locales/uia_proposals.json")),
     ("uia_threads", include_str!("locales/uia_threads.json")),
+    ("uia_projects", include_str!("locales/uia_projects.json")),
     ("uia_local", include_str!("locales/uia_local.json")),
     (
         "uia_transcript",

@@ -644,6 +644,8 @@ struct Chat {
     /// Live view of the selected conversation.
     live: submit::Live,
     threads: Threads,
+    /// Projects of the selected assistant with their own memory.
+    projects: slots::ProjectsState,
     /// The caller manages several servers and takes over a server change.
     servers: bool,
 }
@@ -738,6 +740,7 @@ impl Chat {
             attachments: slots::AttachmentsState::default(),
             live: submit::Live::default(),
             threads: Threads::default(),
+            projects: slots::ProjectsState::default(),
             servers: false,
         })
     }
@@ -822,6 +825,7 @@ impl Chat {
             opened: self.threads.opened.take(),
             ..Threads::default()
         };
+        self.projects.retire();
     }
 
     /// The active named conversation. `None` is the main one.
@@ -1316,6 +1320,15 @@ impl Chat {
                     let choice = TurnChoice::default();
                     Box::pin(self.submit_shown(&text, &review, choice, commands, views)).await
                 }
+                // The facts belong to the general memory.
+                Command::SubmitWithFacts { .. } if self.assistant_projects_shown().is_some() => {
+                    Box::pin(self.assistant_projects_no_facts()).await
+                }
+                Command::SubmitChosen { ref facts, .. }
+                    if !facts.is_empty() && self.assistant_projects_shown().is_some() =>
+                {
+                    Box::pin(self.assistant_projects_no_facts()).await
+                }
                 Command::SubmitWithFacts {
                     text,
                     facts,
@@ -1348,7 +1361,11 @@ impl Chat {
                 command => self.execute(command).await,
             };
             let mut result = match result {
-                Ok(view) => Ok(view),
+                Ok(mut view) => {
+                    // A send ends with a page of its own.
+                    self.assistant_projects_finish(&mut view);
+                    Ok(view)
+                }
                 Err(error) => {
                     self.retire();
                     self.offline_view(asked, error)
@@ -1360,7 +1377,7 @@ impl Chat {
                 .and_then(|view| self.activity_stream(view));
             // A followed job and the live reply share this wait.
             let live = match (&activity, &mut result) {
-                (None, Ok(view)) => self.live_stream(view),
+                (None, Ok(view)) if !self.assistant_projects_blocked() => self.live_stream(view),
                 _ => None,
             };
             if views.send(result).await.is_err() {
@@ -1416,7 +1433,7 @@ impl Chat {
             self.probe_memory_profile().await;
         }
         if !matches!(command, Command::Domain(Domain::Threads(_))) {
-            self.open_threads().await?;
+            self.assistant_projects_reopen().await?;
         }
         if !matches!(
             command,
@@ -1433,7 +1450,7 @@ impl Chat {
         let mut result = match command {
             Command::Open | Command::Directory | Command::Select { .. } | Command::Latest => {
                 if self.require(Capability::ReadConversation).is_ok() {
-                    self.history(None, None, None).await?
+                    self.assistant_projects_latest().await?
                 } else {
                     self.menu()?
                 }
@@ -1462,6 +1479,7 @@ impl Chat {
             } => self.suggest_note(item, review, confirm).await?,
             Command::EditNote(_)
             | Command::PickFact(_)
+            | Command::AskSetup
             | Command::SubmitWithFacts { .. }
             | Command::SubmitChosen { .. }
             | Command::Servers
@@ -1527,6 +1545,7 @@ impl Chat {
             }
             Command::Domain(command) => Box::pin(self.domain(command)).await?,
         };
+        self.assistant_projects_complete(&mut result);
         self.load_attachments(&mut result).await;
         self.load_proposals(&mut result, sent).await;
         self.decorate(&mut result);

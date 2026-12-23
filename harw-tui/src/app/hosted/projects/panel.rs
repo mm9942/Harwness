@@ -2,9 +2,10 @@
 //! [`ProjectSource`].
 //!
 //! The hosted chat and the chat that was started in the terminal share this
-//! part. A read may be dropped halfway. A change is handed to the source
-//! exactly once and never aborted; its end is told once, in the dialog that
-//! waits for it or as a notice.
+//! part. The personal assistant uses only its background work. A read may be
+//! dropped halfway. A change is handed to the source exactly once and never
+//! aborted; its end is told once, in the dialog that waits for it or as a
+//! notice.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -29,7 +30,7 @@ use crate::style::Theme;
 use crate::tui_event::TuiEvent;
 
 /// One background task and its answer.
-pub(in crate::app) struct Job<T> {
+pub(crate) struct Job<T> {
     /// Set for a read, which may be dropped halfway.
     stop: Option<AbortHandle>,
     answer: oneshot::Receiver<T>,
@@ -43,7 +44,7 @@ impl<T> Drop for Job<T> {
     }
 }
 
-pub(in crate::app) enum Polled<T> {
+pub(crate) enum Polled<T> {
     Pending,
     Done(T),
     /// The work ended without an answer.
@@ -51,7 +52,7 @@ pub(in crate::app) enum Polled<T> {
 }
 
 impl<T: Send + 'static> Job<T> {
-    pub(in crate::app) fn read(
+    pub(crate) fn read(
         waker: Option<FrameRequester>,
         work: impl Future<Output = T> + Send + 'static,
     ) -> Self {
@@ -59,7 +60,7 @@ impl<T: Send + 'static> Job<T> {
     }
 
     /// Work that runs to its end even when nobody waits for it any more.
-    fn change(
+    pub(crate) fn change(
         waker: Option<FrameRequester>,
         work: impl Future<Output = T> + Send + 'static,
     ) -> Self {
@@ -84,7 +85,7 @@ impl<T: Send + 'static> Job<T> {
         }
     }
 
-    pub(in crate::app) fn poll(&mut self) -> Polled<T> {
+    pub(crate) fn poll(&mut self) -> Polled<T> {
         match self.answer.try_recv() {
             Ok(value) => Polled::Done(value),
             Err(oneshot::error::TryRecvError::Empty) => Polled::Pending,

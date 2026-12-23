@@ -14,6 +14,7 @@ pub mod memory_profile;
 pub mod notices;
 pub mod persona_editor;
 pub mod policy;
+pub mod projects;
 pub mod proposals;
 pub mod provisioning;
 pub mod remember;
@@ -54,6 +55,7 @@ pub enum Domain {
     Provisioning(provisioning::Action),
     Teams(teams::Action),
     Defense(defense::Action),
+    Projects(projects::Action),
 }
 
 #[cfg(test)]
@@ -126,6 +128,7 @@ mod tests {
             provisioning::title,
             teams::title,
             defense::title,
+            projects::title,
         ];
         for title in titles {
             assert_ne!(title(UiLanguage::English), title(UiLanguage::Japanese));

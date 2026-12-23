@@ -10,17 +10,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_protocol::project_memory::ProjectMemoryState;
 use harw_tui::hosted::personal::slots::live::{LiveEnd, LiveReply};
 use harw_web::assistant::AssistantDomain;
 use harwness_sdk::{
     AssistantConversationV2, AssistantConversationV2Page, AssistantHistoryCursor,
     AssistantHistoryMessage, AssistantHistoryPartCursor, AssistantHistoryRole,
     AssistantHistoryV2Message, AssistantHistoryVisit, AssistantLiveCursor, AssistantLiveEvent,
-    AssistantLiveFrame, AssistantLiveProgress, AssistantLiveQueue, AssistantQueueChoice,
-    AssistantStopOutcome, AssistantSubmissionError, AssistantSubmitOutcome, AssistantSubmitReceipt,
-    AssistantSubmitStatus, AssistantSubmitStop, AssistantSubmitV2Outcome, AssistantThreadChange,
-    AssistantThreadRow, AssistantTurnOptions, AssistantWithdrawOutcome, LiveTurn,
-    PersonalUiaUpdate, ThreadId,
+    AssistantLiveFrame, AssistantLiveProgress, AssistantLiveQueue, AssistantProjectRow,
+    AssistantQueueChoice, AssistantStopOutcome, AssistantSubmissionError, AssistantSubmitOutcome,
+    AssistantSubmitReceipt, AssistantSubmitStatus, AssistantSubmitStop, AssistantSubmitV2Outcome,
+    AssistantThreadChange, AssistantThreadId, AssistantThreadRow, AssistantTurnOptions,
+    AssistantWithdrawOutcome, LiveTurn, PersonalUiaUpdate, ThreadId,
 };
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
@@ -64,12 +65,16 @@ pub(super) struct Chat {
     follow: Option<Arc<Follow>>,
     /// The named conversation on display. `None` is the main one.
     thread: Option<ThreadId>,
+    /// The conversation from which the project on display was opened. `None` is
+    /// the main one.
+    back: Option<ThreadId>,
     /// Position in it. Its cursors end with each visit.
     walk: Option<Walk>,
     /// Receipts of conversations that are not on display.
     resting: HashMap<Option<ThreadId>, Resting>,
     /// What the host listed last. Display and row revisions only.
     pub(super) threads: Threads,
+    pub(super) projects: Projects,
 }
 
 #[derive(Default)]
@@ -107,6 +112,16 @@ impl Threads {
         });
         self.review = None;
     }
+}
+
+/// The projects with their own memory, as the host reported them last.
+#[derive(Default)]
+pub(super) struct Projects {
+    /// `None` is unknown. Only an answered refusal hides the function.
+    pub(super) offered: Option<bool>,
+    pub(super) writable: bool,
+    /// `None` is unknown and never an empty list.
+    pub(super) rows: Option<Vec<AssistantProjectRow>>,
 }
 
 /// One previewed change. The page only gets its handle.
@@ -162,9 +177,26 @@ fn missing_thread(error: &SdkError) -> bool {
     )
 }
 
+/// Only the exact form of a project conversation.
+fn of_project(thread: &ThreadId) -> bool {
+    AssistantThreadId::parse(thread.as_str()).is_ok_and(|thread| thread.project_part().is_some())
+}
+
+/// The host refuses a locked, deleting or unverifiable project like a missing
+/// right. Every command reads the permissions first, so a withdrawn grant is
+/// still found there.
+fn closed(thread: &ThreadId, error: &SdkError) -> bool {
+    missing_thread(error)
+        || (of_project(thread)
+            && matches!(
+                error,
+                SdkError::RemoteCall(harwness_sdk::RemoteCallErrorKind::AuthorityDenied)
+            ))
+}
+
 /// A missing conversation is no withdrawn access and must not end the login.
-fn thread_error(error: SdkError) -> Failure {
-    if missing_thread(&error) || older_server(&error) {
+fn thread_error(thread: &ThreadId, error: SdkError) -> Failure {
+    if closed(thread, &error) || older_server(&error) {
         Failure::Page
     } else {
         page_error(error)
@@ -195,7 +227,7 @@ async fn walk(
     for index in 0..=target {
         let page = match chat.page(Some(thread), cursor.as_ref(), limit()).await {
             Ok(page) => page,
-            Err(error) if missing_thread(&error) => return Ok(None),
+            Err(error) if closed(thread, &error) => return Ok(None),
             Err(error) => return Err(page_error(error)),
         };
         if let Some(shown) = shown.get(index)
@@ -233,6 +265,9 @@ impl Chat {
         if self.thread == thread {
             return;
         }
+        if thread.as_ref().is_some_and(of_project) && self.project().is_none() {
+            self.back = self.thread.clone();
+        }
         let next = self.resting.remove(&thread).unwrap_or_default();
         let former = std::mem::replace(&mut self.thread, thread);
         let rest = Resting {
@@ -245,6 +280,20 @@ impl Chat {
         }
         self.reset_history();
         self.follow = None;
+    }
+
+    /// The conversation on display if it belongs to a project.
+    pub(super) fn project(&self) -> Option<&ThreadId> {
+        self.thread.as_ref().filter(|thread| of_project(thread))
+    }
+
+    /// Back to the conversation from which the project was opened. Returns the
+    /// one that was left.
+    pub(super) fn leave_project(&mut self) -> Option<ThreadId> {
+        let left = self.project()?.clone();
+        let back = self.back.take();
+        self.enter(back);
+        Some(left)
     }
 
     pub(super) fn exportable(&self) -> bool {
@@ -278,6 +327,48 @@ impl Chat {
         self.complete()?;
         self.receipt = None;
         Ok(())
+    }
+
+    /// Like [`Self::acknowledge`], also for a conversation that is not on
+    /// display and may no longer open.
+    pub(super) fn give_up(&mut self, thread: &ThreadId) -> Result<()> {
+        if self.thread.as_ref() == Some(thread) {
+            return self.acknowledge();
+        }
+        let key = Some(thread.clone());
+        let rest = self.resting.get(&key).filter(|rest| rest.pending);
+        if let Some(checkpoint) = &rest.ok_or(Failure::Invalid)?.checkpoint {
+            checkpoint.clear().map_err(|_| Failure::Unknown)?;
+        }
+        self.resting.remove(&key);
+        Ok(())
+    }
+
+    /// Projects that are not on display and have an open receipt.
+    pub(super) fn waiting_projects(&self) -> Vec<ThreadId> {
+        self.resting
+            .iter()
+            .filter(|(_, rest)| rest.pending)
+            .filter_map(|(thread, _)| thread.clone())
+            .filter(of_project)
+            .collect()
+    }
+
+    /// An open receipt in the conversation on display.
+    #[cfg(test)]
+    pub(super) fn open_receipt(&mut self) {
+        self.pending = true;
+    }
+
+    /// The last list says that the memory of the project on display is deleted.
+    /// Kept messages stay readable there, but the host takes no new one.
+    pub(super) fn read_only(&self) -> bool {
+        self.project().is_some_and(|shown| {
+            let mut rows = self.projects.rows.iter().flatten();
+            rows.any(|row| {
+                row.thread.as_str() == shown.as_str() && row.state == ProjectMemoryState::Deleted
+            })
+        })
     }
 
     /// A named conversation takes no files and keeps no receipt for a restart.
@@ -336,25 +427,23 @@ impl Chat {
         selected: &PersonalUiaSelection,
         before: Option<String>,
     ) -> Result<Value> {
-        let before = match self.thread.clone() {
-            None => before,
-            Some(thread) => {
-                let newest = before.is_none();
-                match self
-                    .thread_history(client, selected, &thread, before)
-                    .await?
-                {
-                    Some(page) => return Ok(page),
-                    // The page learns from the missing ID what it now shows.
-                    None if newest => {
-                        self.enter(None);
-                        self.threads.forget(&thread);
-                        None
-                    }
-                    None => return Err(Failure::Page),
-                }
+        while let Some(thread) = self.thread.clone() {
+            let page = self
+                .thread_history(client, selected, &thread, before.clone())
+                .await?;
+            if let Some(page) = page {
+                return Ok(page);
             }
-        };
+            if before.is_some() {
+                return Err(Failure::Page);
+            }
+            // The page learns from the ID in the reply what it now shows. The
+            // way back never leads to a project, so this ends.
+            if self.leave_project().is_none() {
+                self.enter(None);
+                self.threads.forget(&thread);
+            }
+        }
         let (mut page, cursor) = if let Some(handle) = before {
             let page = self.page.as_mut().ok_or(Failure::Page)?;
             if page.older.as_ref().map(|(key, _)| key) != Some(&handle) {
@@ -630,7 +719,7 @@ impl Chat {
         let mut chat = client
             .open_conversation_v2(selected)
             .await
-            .map_err(thread_error)?;
+            .map_err(|error| thread_error(thread, error))?;
         let page = walk(&mut chat, thread, &shown.pages, target)
             .await?
             .ok_or(Failure::Page)?;
@@ -641,7 +730,7 @@ impl Chat {
             let read = chat
                 .history_part(Some(thread), &next)
                 .await
-                .map_err(thread_error)?;
+                .map_err(|error| thread_error(thread, error))?;
             cursor = read.next;
             found = Some(read.message);
         }
@@ -672,6 +761,10 @@ impl Chat {
         }
         if self.refuses(!message.options.attachments.is_empty(), delivery.is_some()) {
             return Ok(json!({"delivery":"thread_unsupported"}));
+        }
+        // The host would answer this like a lost reply. Nothing is sent.
+        if self.read_only() {
+            return Err(Failure::Refresh);
         }
         let seen = self
             .head
@@ -793,7 +886,7 @@ impl Chat {
         let thread = message.options.thread.clone();
         let page = match chat.page(thread.as_ref(), None, limit()).await {
             Ok(page) => page,
-            Err(error) if thread.is_some() && missing_thread(&error) => {
+            Err(error) if thread.as_ref().is_some_and(|thread| closed(thread, &error)) => {
                 return Err(Failure::Refresh);
             }
             Err(error) => return Err(error.into()),
@@ -1896,6 +1989,10 @@ mod tests {
         ThreadId::try_from_str(name).ok()
     }
 
+    fn project(n: u8) -> Option<ThreadId> {
+        thread(&format!("project-{n:064x}"))
+    }
+
     /// A page of the conversation on display, as `history` leaves it.
     fn shown(chat: &mut Chat) {
         let page = blake3::hash(b"page");
@@ -1989,9 +2086,82 @@ mod tests {
             (Transport, Failure::Page),
             (AuthorityRevoked, Failure::Denied),
         ] {
-            let found = thread_error(SdkError::RemoteCall(kind));
-            assert_eq!(found.state(), expected.state());
+            for shown in [thread("first"), project(1)].into_iter().flatten() {
+                let found = thread_error(&shown, SdkError::RemoteCall(kind));
+                assert_eq!(found.state(), expected.state());
+            }
         }
+    }
+
+    #[test]
+    fn a_closed_project_is_no_withdrawn_access() {
+        use harwness_sdk::RemoteCallErrorKind::{
+            AuthorityDenied, AuthorityRevoked, NotFound, Transport,
+        };
+        let found = |shown: Option<ThreadId>, kind| {
+            shown.map(|shown| closed(&shown, &SdkError::RemoteCall(kind)))
+        };
+        for (kind, in_project, in_thread) in [
+            (NotFound, true, true),
+            (AuthorityDenied, true, false),
+            (AuthorityRevoked, false, false),
+            (Transport, false, false),
+        ] {
+            assert_eq!(found(project(1), kind), Some(in_project));
+            assert_eq!(found(thread("first"), kind), Some(in_thread));
+            // A near miss is an ordinary named conversation.
+            assert_eq!(found(thread("project-1"), kind), Some(in_thread));
+        }
+        let denied = |shown: Option<ThreadId>| {
+            let error = SdkError::RemoteCall(AuthorityDenied);
+            shown.map(|shown| thread_error(&shown, error).state())
+        };
+        assert_eq!(denied(project(1)), Some("page_expired"));
+        assert_eq!(denied(thread("first")), Some("withdrawn"));
+    }
+
+    #[test]
+    fn a_project_leads_back_to_the_conversation_before_it() {
+        let mut chat = Chat::default();
+        assert!(chat.project().is_none() && chat.leave_project().is_none());
+        chat.enter(thread("first"));
+        assert!(chat.project().is_none() && chat.leave_project().is_none());
+        assert_eq!(chat.thread(), thread("first").as_ref());
+        chat.enter(project(1));
+        assert_eq!(chat.project(), project(1).as_ref());
+        // From one project to the next the way back stays.
+        chat.enter(project(2));
+        assert_eq!(chat.leave_project(), project(2));
+        assert_eq!(chat.thread(), thread("first").as_ref());
+        chat.enter(None);
+        chat.enter(project(1));
+        assert_eq!(chat.leave_project(), project(1));
+        assert!(chat.thread().is_none());
+    }
+
+    #[test]
+    fn a_project_gives_up_its_receipt_also_when_it_is_closed() {
+        let mut chat = Chat {
+            pending: true,
+            ..Chat::default()
+        };
+        let (Some(first), Some(second)) = (project(1), project(2)) else {
+            panic!("project conversations");
+        };
+        chat.enter(Some(first.clone()));
+        assert!(!chat.pending_here() && chat.waiting_projects().is_empty());
+        chat.pending = true;
+        chat.enter(Some(second.clone()));
+        assert!(!chat.pending_here() && chat.waits(Some(&first)));
+        assert_eq!(chat.waiting_projects(), [first.clone()]);
+        assert!(matches!(chat.give_up(&second), Err(Failure::Invalid)));
+        chat.pending = true;
+        assert!(chat.give_up(&second).is_ok() && !chat.pending_here());
+        assert!(chat.give_up(&first).is_ok() && !chat.waits(Some(&first)));
+        assert!(matches!(chat.give_up(&first), Err(Failure::Invalid)));
+        assert!(chat.waiting_projects().is_empty());
+        // The receipt of the main conversation is still open.
+        assert!(chat.waits(None) && chat.pending());
     }
 
     #[test]

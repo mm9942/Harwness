@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState, type JSX } from "react";
 
 import { personalUiaTitle } from "@/components/ui/PersonalUiaLink";
-import { avatar, usedTool, type Entry, type Session, type View } from "@/lib/assistant";
+import { avatar, isProjectThread, usedTool, type Entry, type Session, type View } from "@/lib/assistant";
 import { ChatComposer } from "../../../(chat)/chat/_components/ChatComposer";
 import { ChatTurnList } from "../../../(chat)/chat/_components/ChatTurnList";
 import { CodeForm } from "./CodeForm";
@@ -262,7 +262,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
         <span className="assistant-presence" data-status={view.availability}>{availability(view)}</span>
         <bdi>{view.instance}</bdi>
         <SlotHeaders {...slotProps} />
-        <button disabled={disabled || session.pending || !!state.threads?.rows.some(row => row.pending)} onClick={() => void run({ action: "discover" })}>UIA wechseln</button>
+        <button disabled={disabled || session.pending || !!session.waiting || !!state.threads?.rows.some(row => row.pending)} onClick={() => void run({ action: "discover" })}>UIA wechseln</button>
       </div>
       {state.alert && <p role="status">Neue ungelesene Nachricht im persönlichen Gespräch.</p>}
       {view.availability !== "available" && <button disabled={disabled} onClick={() => void run({ action: "resume" })}>Verbindung prüfen</button>}
@@ -291,7 +291,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
             setDraft(former => ({ ...former, text }));
             show("chat");
           } }} />}
-        {tab === "manage" && <RecallChoice.Provider value={caps.includes("send_message") ? { facts, toggle } : undefined}>
+        {tab === "manage" && <RecallChoice.Provider value={caps.includes("send_message") && !isProjectThread(conversation) ? { facts, toggle } : undefined}>
           <ManagementPanel view={state.management} host={session.host}
             busy={disabled} pending={session.pending} run={run} dismiss={discardReview}
             extra={<SlotSections {...slotProps} />} />
@@ -389,6 +389,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
                 <DocumentDraft key={busy === "send" ? "sending" : "editing"} {...props} />
               </>}
               disabled={disabled || view.availability !== "available" || !history || session.pending || state.notice === "refresh"
+                || !!state.projects?.rows?.some(row => row.thread === state.threads?.current && row.state === "deleted")
                 || (!named && attachments.blocked)}
               onSubmit={submit} />
             {!named && session.permissions_supported && !session.pending && <label className="assistant-recovery">

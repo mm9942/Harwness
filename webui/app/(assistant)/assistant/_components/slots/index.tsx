@@ -1,4 +1,4 @@
-import type { Session } from "@/lib/assistant";
+import { isProjectThread, type Session } from "@/lib/assistant";
 import { approvals } from "./Approvals";
 import { attachments } from "./Attachments";
 import { chatSettings } from "./ChatSettings";
@@ -11,6 +11,7 @@ import { memoryProfile } from "./MemoryProfile";
 import { notices } from "./Notices";
 import { personaEditor } from "./PersonaEditor";
 import { policy } from "./Policy";
+import { projects } from "./Projects";
 import { proposals } from "./Proposals";
 import { provisioning } from "./Provisioning";
 import { remember } from "./Remember";
@@ -51,6 +52,7 @@ const slots = {
   provisioning,
   teams,
   defense,
+  projects,
 } satisfies Record<string, Slot>;
 
 export type Domain = keyof typeof slots;
@@ -68,17 +70,22 @@ function offered(session: Session): { domain: Domain; slot: Slot }[] {
     .map(domain => ({ domain, slot: slots[domain] }));
 }
 
+// The thread bar does not know the projects, and no copy of them is kept.
+function fits(domain: Domain, state: SlotProps["state"]) {
+  return !isProjectThread(state.threads?.current) || (domain !== "threads" && domain !== "transcript");
+}
+
 export function isOffered(session: Session, domain: Domain) {
   return offered(session).some(slot => slot.domain === domain);
 }
 
 export function slotTabs(session: Session, state: SlotProps["state"]) {
-  return offered(session).flatMap(({ domain, slot }) => slot.tab && (slot.shown?.(state) ?? true) ? [{ domain, ...slot.tab }] : []);
+  return offered(session).flatMap(({ domain, slot }) => slot.tab && fits(domain, state) && (slot.shown?.(state) ?? true) ? [{ domain, ...slot.tab }] : []);
 }
 
 export function SlotHeaders(props: SlotProps) {
   return <>{offered(props.session).map(({ domain, slot: { header: Header } }) =>
-    Header && <Header key={domain} {...props} />)}</>;
+    Header && fits(domain, props.state) && <Header key={domain} {...props} />)}</>;
 }
 
 export function SlotMessages(props: MessageProps) {

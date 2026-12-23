@@ -6,6 +6,9 @@ use super::{
 };
 use harw_config::UiLanguage;
 use harwness_sdk::{
+    AssistantSetupExpiry, AssistantSetupExtendedHealth, AssistantSetupHealthAction as HealthAction,
+    AssistantSetupHealthCheck as HealthCheck, AssistantSetupHealthReason as HealthReason,
+    AssistantSetupHealthRow, AssistantSetupHealthState as HealthState,
     AssistantSetupPlanState as PlanState, AssistantSetupProposal, AssistantSetupStep,
     AssistantSetupStepAction as Action, AssistantSetupStepId as StepId,
     AssistantSetupStepReason as Reason, AssistantSetupStepState as StepState, AssistantSetupSteps,
@@ -16,6 +19,12 @@ use std::time::Instant;
 
 /// Catalog key and English text.
 type Text = (&'static str, &'static str);
+
+/// Approves the setup results for the model, for one device. Text for the
+/// operator of that computer, who replaces the placeholder. The host does not
+/// report whether this was done.
+const QUESTION_APPROVAL: &str =
+    "harw uia memory --device DEVICE setup-disclosure --allow-canonical-readership";
 
 impl Chat {
     pub(super) fn enrolled_owner_candidate(&self) -> bool {
@@ -89,6 +98,17 @@ impl Chat {
             "Shared {time}",
             &[("time", &handoff.handed_off_at.to_string())],
         ));
+        // Findings stay visible above the long list of steps.
+        if let Some(extended) = handoff
+            .health
+            .as_ref()
+            .and_then(|health| health.extended.as_ref())
+        {
+            report
+                .view
+                .rows
+                .extend(health_finding_rows(self.language, extended));
+        }
         if let Some(proposal) = &handoff.proposal {
             report
                 .view
@@ -111,6 +131,7 @@ impl Chat {
                 .filter(|proposal| proposal_command(proposal).is_some())
                 .map(proposed_step);
             self.setup_steps(&mut report, steps, proposed);
+            self.setup_question(&mut report);
         }
         let Some(local) = handoff.health else {
             report.view.rows.push(
@@ -153,6 +174,10 @@ impl Chat {
             };
             report.view.rows.push(format!("{label} · {value}"));
         }
+        report
+            .view
+            .rows
+            .extend(extended_rows(self.language, local.extended.as_ref()));
         report.view.rows.push(
             self.label(
                 "personal.setup_notice",
@@ -165,6 +190,28 @@ impl Chat {
 
     fn setup_text(&self, (key, english): Text) -> &'static str {
         self.label(key, english)
+    }
+
+    /// How to ask the assistant about these results. A host that shares its
+    /// steps answers a message that starts with /setup. The option only
+    /// prepares the text and belongs to the main conversation.
+    fn setup_question(&self, report: &mut Report) {
+        report.json["data"]["setup_question"] = json!({
+            "directive":"/setup", "approval_command":QUESTION_APPROVAL,
+        });
+        report.view.rows.extend(question_rows(self.language));
+        if self.thread().is_none() {
+            report.view.options.insert(
+                0,
+                OptionRow {
+                    label: self
+                        .label("uia_setup_steps.question", "Setup question")
+                        .to_owned(),
+                    command: Command::AskSetup,
+                    confirmation: None,
+                },
+            );
+        }
     }
 
     /// The setup plan of that computer. It offers a new local check, never an
@@ -284,6 +331,95 @@ impl Chat {
             ));
         }
     }
+}
+
+/// Only the warnings and failures of the further checks. No rows never means
+/// that everything is in order.
+fn health_finding_rows(
+    language: UiLanguage,
+    extended: &AssistantSetupExtendedHealth,
+) -> Vec<String> {
+    let label = |(key, english): Text| harw_tui::i18n::tr_for(language, key, english).to_owned();
+    let findings: Vec<String> = extended
+        .rows
+        .iter()
+        .filter(|row| matches!(row.state, HealthState::Warn | HealthState::Fail))
+        .map(|row| health_line(language, row))
+        .collect();
+    if findings.is_empty() {
+        return findings;
+    }
+    let mut rows = vec![label((
+        "uia_setup_steps.health_findings",
+        "Further checks found problems:",
+    ))];
+    rows.extend(findings);
+    rows
+}
+
+/// Every further check of one observation. A command is only text on its own
+/// row for the operator of that computer.
+fn extended_rows(
+    language: UiLanguage,
+    extended: Option<&AssistantSetupExtendedHealth>,
+) -> Vec<String> {
+    let label = |(key, english): Text| harw_tui::i18n::tr_for(language, key, english).to_owned();
+    let Some(extended) = extended else {
+        return vec![label((
+            "uia_setup_steps.health_none",
+            "Further checks: not checked or not shared.",
+        ))];
+    };
+    let mut rows = vec![label(("uia_setup_steps.health_title", "Further checks"))];
+    for row in &extended.rows {
+        rows.push(health_line(language, row));
+        rows.push(format!("  {}", label(health_reason_text(row.reason))));
+        if row.check == HealthCheck::AccessExpiry
+            && let Some(expiry) = extended.expires_within
+        {
+            rows.push(format!("  {}", label(health_expiry_text(expiry))));
+        }
+        if row.check == HealthCheck::Update
+            && let Some(version) = &extended.latest_version
+        {
+            let newer = harw_tui::i18n::tr_args_for(
+                language,
+                "uia_setup_steps.health_latest",
+                "Newer version · {version}",
+                &[("version", version)],
+            );
+            rows.push(format!("  {newer}"));
+        }
+        if let Some(action) = row.next_action() {
+            rows.push(format!("  {}", health_command(action)));
+        }
+    }
+    rows
+}
+
+fn health_line(language: UiLanguage, row: &AssistantSetupHealthRow) -> String {
+    let label = |(key, english): Text| harw_tui::i18n::tr_for(language, key, english).to_owned();
+    format!(
+        "{} · {}",
+        label(health_check_text(row.check)),
+        label(health_state_text(row.state))
+    )
+}
+
+/// The command has its own row, so that it can be copied alone.
+fn question_rows(language: UiLanguage) -> Vec<String> {
+    let label = |(key, english): Text| harw_tui::i18n::tr_for(language, key, english).to_owned();
+    vec![
+        label((
+            "uia_setup_steps.question_hint",
+            "To ask about the setup, start a message in the conversation with /setup.",
+        )),
+        label((
+            "uia_setup_steps.question_approval",
+            "Your assistant's model receives the check results only after you allow it for this device on that computer with this command; until then you see them only in the setup view.",
+        )),
+        QUESTION_APPROVAL.to_owned(),
+    ]
 }
 
 /// The step of the setup plan which the proposal concerns.
@@ -724,6 +860,172 @@ fn action_text(action: Action) -> Text {
     }
 }
 
+fn health_check_text(check: HealthCheck) -> Text {
+    match check {
+        HealthCheck::GatewayService => (
+            "uia_setup_steps.health_check_gateway_service",
+            "Gateway service",
+        ),
+        HealthCheck::LocalListener => (
+            "uia_setup_steps.health_check_local_listener",
+            "Local connections",
+        ),
+        HealthCheck::Update => ("uia_setup_steps.health_check_update", "Updates"),
+        HealthCheck::AccessExpiry => (
+            "uia_setup_steps.health_check_access_expiry",
+            "Access expiry",
+        ),
+        HealthCheck::OnionIdentity => (
+            "uia_setup_steps.health_check_onion_identity",
+            "Private address",
+        ),
+        HealthCheck::Configuration => (
+            "uia_setup_steps.health_check_configuration",
+            "Configuration",
+        ),
+        HealthCheck::SetupSteps => ("uia_setup_steps.health_check_setup_steps", "Setup steps"),
+    }
+}
+
+fn health_state_text(state: HealthState) -> Text {
+    match state {
+        HealthState::Pass => ("uia_setup_steps.health_state_pass", "Passed"),
+        HealthState::Warn => ("uia_setup_steps.health_state_warn", "Warning"),
+        HealthState::Fail => ("uia_setup_steps.health_state_fail", "Failed"),
+        HealthState::Unknown => ("uia_setup_steps.health_state_unknown", "Unknown"),
+        HealthState::Absent => ("uia_setup_steps.health_state_absent", "Not present"),
+    }
+}
+
+fn health_reason_text(reason: HealthReason) -> Text {
+    match reason {
+        HealthReason::Running => ("uia_setup_steps.health_reason_running", "Running."),
+        HealthReason::Stopped => ("uia_setup_steps.health_reason_stopped", "Stopped."),
+        HealthReason::NotInstalled => (
+            "uia_setup_steps.health_reason_not_installed",
+            "Not installed.",
+        ),
+        HealthReason::ForeignService => (
+            "uia_setup_steps.health_reason_foreign_service",
+            "The service belongs to another installation.",
+        ),
+        HealthReason::Listening => (
+            "uia_setup_steps.health_reason_listening",
+            "Accepting connections.",
+        ),
+        HealthReason::NotListening => (
+            "uia_setup_steps.health_reason_not_listening",
+            "Not accepting connections.",
+        ),
+        HealthReason::NotConfigured => (
+            "uia_setup_steps.health_reason_not_configured",
+            "Not set up there.",
+        ),
+        HealthReason::UpToDate => ("uia_setup_steps.health_reason_up_to_date", "Up to date."),
+        HealthReason::UpdateAvailable => (
+            "uia_setup_steps.health_reason_update_available",
+            "A newer version is available.",
+        ),
+        HealthReason::UpdateDismissed => (
+            "uia_setup_steps.health_reason_update_dismissed",
+            "The newer version was dismissed there.",
+        ),
+        HealthReason::NotChecked => (
+            "uia_setup_steps.health_reason_not_checked",
+            "No update check yet.",
+        ),
+        HealthReason::Stale => (
+            "uia_setup_steps.health_reason_stale",
+            "The last update check is too old.",
+        ),
+        HealthReason::OtherChannel => (
+            "uia_setup_steps.health_reason_other_channel",
+            "The last update check was for another release channel.",
+        ),
+        HealthReason::CheckFailed => (
+            "uia_setup_steps.health_reason_check_failed",
+            "The update check failed.",
+        ),
+        HealthReason::NoExpiry => (
+            "uia_setup_steps.health_reason_no_expiry",
+            "No access has an end date.",
+        ),
+        HealthReason::NotSoon => (
+            "uia_setup_steps.health_reason_not_soon",
+            "No access ends soon.",
+        ),
+        HealthReason::ExpiresSoon => (
+            "uia_setup_steps.health_reason_expires_soon",
+            "An access ends soon.",
+        ),
+        HealthReason::Ready => ("uia_setup_steps.health_reason_ready", "Ready."),
+        HealthReason::Managed => (
+            "uia_setup_steps.health_reason_managed",
+            "Managed by the gateway's publication.",
+        ),
+        HealthReason::Incomplete => (
+            "uia_setup_steps.health_reason_incomplete",
+            "The setup is incomplete.",
+        ),
+        HealthReason::Unchanged => ("uia_setup_steps.health_reason_unchanged", "Unchanged."),
+        HealthReason::Drifted => (
+            "uia_setup_steps.health_reason_drifted",
+            "Changed since the approved state.",
+        ),
+        HealthReason::NoPlan => (
+            "uia_setup_steps.health_reason_no_plan",
+            "No setup plan is active.",
+        ),
+        HealthReason::Settled => (
+            "uia_setup_steps.health_reason_settled",
+            "All steps are settled.",
+        ),
+        HealthReason::StepRunning => (
+            "uia_setup_steps.health_reason_step_running",
+            "A step is running.",
+        ),
+        HealthReason::StepFailed => (
+            "uia_setup_steps.health_reason_step_failed",
+            "A step failed.",
+        ),
+        HealthReason::StepUncertain => (
+            "uia_setup_steps.health_reason_step_uncertain",
+            "The result of a step is unknown.",
+        ),
+        HealthReason::Unreadable => (
+            "uia_setup_steps.health_reason_unreadable",
+            "Could not be read.",
+        ),
+    }
+}
+
+fn health_expiry_text(expiry: AssistantSetupExpiry) -> Text {
+    match expiry {
+        AssistantSetupExpiry::Days30 => (
+            "uia_setup_steps.health_expiry_days30",
+            "An access ends within 30 days.",
+        ),
+        AssistantSetupExpiry::Days7 => (
+            "uia_setup_steps.health_expiry_days7",
+            "An access ends within 7 days.",
+        ),
+        AssistantSetupExpiry::Day1 => (
+            "uia_setup_steps.health_expiry_day1",
+            "An access ends within 1 day.",
+        ),
+    }
+}
+
+fn health_command(action: HealthAction) -> &'static str {
+    match action {
+        HealthAction::GatewayStatus => "harw gateway status",
+        HealthAction::UpdateCheck => "harw update --check",
+        HealthAction::DeviceList => "harw device list",
+        HealthAction::SetupStatus => "harw setup status",
+        HealthAction::SetupProgress => "harw setup progress",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,9 +1192,131 @@ mod tests {
     }
 
     #[test]
+    fn a_setup_question_names_its_start_and_a_command_without_identifiers() {
+        for language in [UiLanguage::English, UiLanguage::German] {
+            let rows = question_rows(language);
+            assert_eq!(rows.len(), 3);
+            assert!(rows[0].contains("/setup"));
+            assert!(!rows[1].contains("harw uia"));
+            assert_eq!(
+                rows[2],
+                "harw uia memory --device DEVICE setup-disclosure --allow-canonical-readership"
+            );
+        }
+    }
+
+    #[test]
     fn the_note_belongs_to_the_proposed_step() -> TestResult {
         assert_eq!(proposed_step(&model()?), StepId::SelectModel);
         assert_eq!(proposed_step(&repair(StepId::ToolsMcp)?), StepId::ToolsMcp);
         Ok(())
+    }
+
+    fn health_row(
+        check: HealthCheck,
+        state: HealthState,
+        reason: HealthReason,
+    ) -> AssistantSetupHealthRow {
+        AssistantSetupHealthRow {
+            check,
+            state,
+            reason,
+        }
+    }
+
+    fn further(rows: Vec<AssistantSetupHealthRow>) -> AssistantSetupExtendedHealth {
+        AssistantSetupExtendedHealth {
+            rows,
+            expires_within: None,
+            latest_version: None,
+        }
+    }
+
+    #[test]
+    fn missing_further_checks_are_not_checked() {
+        assert_eq!(
+            extended_rows(UiLanguage::English, None),
+            ["Further checks: not checked or not shared."]
+        );
+        assert_eq!(extended_rows(UiLanguage::German, None).len(), 1);
+    }
+
+    #[test]
+    fn unknown_and_absent_are_neither_a_pass_nor_a_finding() {
+        let extended = further(vec![
+            health_row(
+                HealthCheck::Configuration,
+                HealthState::Unknown,
+                HealthReason::Unreadable,
+            ),
+            health_row(
+                HealthCheck::OnionIdentity,
+                HealthState::Absent,
+                HealthReason::NotConfigured,
+            ),
+        ]);
+        assert_eq!(
+            extended_rows(UiLanguage::English, Some(&extended)),
+            [
+                "Further checks",
+                "Configuration · Unknown",
+                "  Could not be read.",
+                "Private address · Not present",
+                "  Not set up there.",
+            ]
+        );
+        assert!(health_finding_rows(UiLanguage::English, &extended).is_empty());
+    }
+
+    #[test]
+    fn findings_are_repeated_above_and_carry_their_command() {
+        let mut extended = further(vec![
+            health_row(
+                HealthCheck::GatewayService,
+                HealthState::Pass,
+                HealthReason::Running,
+            ),
+            health_row(
+                HealthCheck::Update,
+                HealthState::Warn,
+                HealthReason::UpdateAvailable,
+            ),
+            health_row(
+                HealthCheck::AccessExpiry,
+                HealthState::Fail,
+                HealthReason::ExpiresSoon,
+            ),
+        ]);
+        extended.expires_within = Some(AssistantSetupExpiry::Days7);
+        extended.latest_version = Some("9.9.9".into());
+        assert_eq!(
+            health_finding_rows(UiLanguage::English, &extended),
+            [
+                "Further checks found problems:",
+                "Updates · Warning",
+                "Access expiry · Failed",
+            ]
+        );
+        let shown = extended_rows(UiLanguage::English, Some(&extended));
+        assert_eq!(
+            shown,
+            [
+                "Further checks",
+                "Gateway service · Passed",
+                "  Running.",
+                "Updates · Warning",
+                "  A newer version is available.",
+                "  Newer version · 9.9.9",
+                "  harw update --check",
+                "Access expiry · Failed",
+                "  An access ends soon.",
+                "  An access ends within 7 days.",
+                "  harw device list",
+            ]
+        );
+        assert_eq!(
+            extended_rows(UiLanguage::German, Some(&extended)).len(),
+            shown.len()
+        );
     }
 }

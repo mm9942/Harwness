@@ -84,6 +84,11 @@ impl ProjectDialog {
         self.local.is_some()
     }
 
+    /// The dialog belongs to one personal assistant.
+    fn is_assistant(&self) -> bool {
+        self.assistant.is_some()
+    }
+
     /// The folder that will hold a new project, where it is known.
     fn parent_line(&self) -> Option<String> {
         let parent = self.local.as_ref()?.parent.as_deref()?;
@@ -395,11 +400,19 @@ impl ProjectDialog {
             ));
         }
         details.extend(self.parent_line());
-        details.push(say(
-            language,
-            "project_memory.assistants",
-            "Personal assistants cannot have a project memory here yet.",
-        ));
+        details.push(if self.is_assistant() {
+            say(
+                language,
+                "uia_projects.dialog_own",
+                "This memory belongs to this assistant only. Your other assistants do not use it.",
+            )
+        } else {
+            say(
+                language,
+                "project_memory.assistants",
+                "Personal assistants cannot have a project memory here yet.",
+            )
+        });
         options.extend([self.continue_option(), self.back_option()]);
         let name = tr_args_for(
             language,
@@ -471,6 +484,20 @@ impl ProjectDialog {
                 ));
             }
         }
+        if isolated && self.is_assistant() {
+            details.extend([
+                say(
+                    language,
+                    "uia_projects.dialog_switch_off",
+                    "Turning a switch off stops new reads. What is already in the chat stays there.",
+                ),
+                say(
+                    language,
+                    "uia_projects.dialog_recall",
+                    "The general knowledge is only read while automatic recall is on for this assistant.",
+                ),
+            ]);
+        }
         options.extend(rows.into_iter().enumerate().map(|(index, row)| {
             let mark = toggle_mark(draft.sources.contains(&row.choice));
             let name = source_name(language, row.label.as_deref());
@@ -503,7 +530,7 @@ impl ProjectDialog {
             ]
             .map(|decision| (Pick::Decide(decision), decision_text(language, decision))),
         );
-        let details = vec![
+        let mut details = vec![
             say(
                 language,
                 "project_memory.relink_moved_about",
@@ -525,6 +552,13 @@ impl ProjectDialog {
                 "If the choice does not fit the folder, the server changes nothing.",
             ),
         ];
+        if self.is_assistant() {
+            details.push(say(
+                language,
+                "uia_projects.dialog_relink",
+                "This decision about the folder applies to the project for all assistants.",
+            ));
+        }
         let question = say(
             language,
             "project_memory.ask_relink",
@@ -539,7 +573,7 @@ impl ProjectDialog {
             return self.unread(ReadFault::Failed);
         };
         let mut details = vec![project_line(language, &detail.view.label)];
-        details.extend(delete_lines(language));
+        details.extend(self.delete_lines());
         let mut options = vec![self.back_option()];
         if self.typed == detail.view.label {
             options.push(self.continue_option());
@@ -610,6 +644,26 @@ impl ProjectDialog {
         let creating = matches!(again, Read::List { .. });
         let mut details = Vec::new();
         let options = match outcome {
+            Outcome::Created { label, project, .. } if self.is_assistant() => {
+                details.push(project_line(language, label));
+                let later = say(language, "project_memory.option_later", "Later");
+                let mut options = vec![(Pick::Close, later)];
+                if project.is_some() {
+                    let open = say(
+                        language,
+                        "uia_projects.dialog_open",
+                        "Open the conversation",
+                    );
+                    options.insert(0, (Pick::OpenChat, open));
+                } else {
+                    details.push(say(
+                        language,
+                        "uia_projects.dialog_ordinary",
+                        "This assistant has no conversation of its own in a project with the normal memory.",
+                    ));
+                }
+                options
+            }
             Outcome::Created { label, .. } => {
                 details.push(project_line(language, label));
                 // The running chat stays in its own project.
@@ -650,12 +704,23 @@ impl ProjectDialog {
                 let form = say(language, "project_memory.option_form", "Back to the form");
                 vec![self.close(), (Pick::Form, form)]
             }
+            // Closing leads back to the list of the assistant, which is read
+            // again.
+            _ if creating && self.is_assistant() => vec![self.close()],
             _ => vec![self.again_option(), self.close()],
         };
         if receipt_open && !matches!(outcome, Outcome::Unknown) {
-            details.push(receipt_text(language));
+            details.push(if self.is_assistant() {
+                assistant_receipt_text(language)
+            } else {
+                receipt_text(language)
+            });
         }
-        let text = outcome_text(language, outcome, self.is_local());
+        let text = if self.is_assistant() {
+            assistant_outcome_text(language, outcome)
+        } else {
+            outcome_text(language, outcome, self.is_local())
+        };
         self.page(text, details, options)
     }
 
@@ -697,10 +762,23 @@ impl ProjectDialog {
                     "project_memory.effect_delete",
                     "The isolated memory of this project is deleted.",
                 ));
-                lines.extend(delete_lines(language));
+                lines.extend(self.delete_lines());
                 lines
             }
         }
+    }
+
+    /// What a deletion does not reach and what stays.
+    fn delete_lines(&self) -> [String; 3] {
+        let mut lines = delete_lines(self.language);
+        if self.is_assistant() {
+            lines[1] = say(
+                self.language,
+                "uia_projects.dialog_delete",
+                "The chat of the project stays readable. The assistant starts fresh and no longer knows it.",
+            );
+        }
+        lines
     }
 
     fn changed_project(&self) -> Vec<String> {
@@ -795,6 +873,26 @@ impl Sent {
             }
         }
     }
+
+    /// The same line in the chat of a personal assistant, which has neither
+    /// `/project` nor `/receipts`.
+    pub(crate) fn assistant_notice(self, language: UiLanguage) -> String {
+        match self.end().1 {
+            Ended::Confirm(_) => say(
+                language,
+                "uia_projects.dialog_unconfirmed",
+                "The project change was not made: it needed a confirmation and the dialog was closed. Open the project again to try again.",
+            ),
+            Ended::Outcome(outcome, receipt_open) => {
+                let mut text = assistant_notice_text(language, &outcome);
+                if receipt_open && !matches!(outcome, Outcome::Unknown) {
+                    text.push(' ');
+                    text.push_str(&assistant_receipt_text(language));
+                }
+                text
+            }
+        }
+    }
 }
 
 /// The notice for a change whose work ended without an answer.
@@ -802,12 +900,25 @@ pub(crate) fn lost_notice(language: UiLanguage, local: bool) -> String {
     notice_text(language, &Outcome::Unknown, local)
 }
 
+/// [`lost_notice`] in the chat of a personal assistant.
+pub(crate) fn assistant_lost_notice(language: UiLanguage) -> String {
+    assistant_notice_text(language, &Outcome::Unknown)
+}
+
 fn notice_text(language: UiLanguage, outcome: &Outcome, local: bool) -> String {
+    notice_line(language, &outcome_text(language, outcome, local))
+}
+
+fn assistant_notice_text(language: UiLanguage, outcome: &Outcome) -> String {
+    notice_line(language, &assistant_outcome_text(language, outcome))
+}
+
+fn notice_line(language: UiLanguage, result: &str) -> String {
     tr_args_for(
         language,
         "project_memory.notice",
         "Project change: {result}",
-        &[("result", &outcome_text(language, outcome, local))],
+        &[("result", result)],
     )
 }
 
@@ -996,6 +1107,15 @@ fn receipt_text(language: UiLanguage) -> String {
     )
 }
 
+/// The chat of a personal assistant has no receipts of its own.
+fn assistant_receipt_text(language: UiLanguage) -> String {
+    say(
+        language,
+        "uia_projects.dialog_receipt",
+        "The local receipt is still open. Open the worker with harw attach, see /receipts, then use /review <receipt>.",
+    )
+}
+
 fn note_text(language: UiLanguage, note: Note) -> String {
     let (key, english) = note_line(note);
     say(language, key, english)
@@ -1084,6 +1204,24 @@ fn outcome_text(language: UiLanguage, outcome: &Outcome, local: bool) -> String 
         ),
     };
     say(language, key, english)
+}
+
+/// Like [`outcome_text`], but names where a personal assistant finds the
+/// receipts.
+fn assistant_outcome_text(language: UiLanguage, outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Unknown => say(
+            language,
+            "uia_projects.dialog_unknown",
+            "The answer is missing. The change may have taken effect and is not sent again. Check the list of projects, then open the worker with harw attach and see /receipts and /review <receipt>.",
+        ),
+        Outcome::NotDone(NotDone::OpenReceipt) => say(
+            language,
+            "uia_projects.dialog_open_receipt",
+            "Nothing was sent: another change is still running or its outcome was not reviewed. Open the worker with harw attach, see /receipts, then use /review <receipt>.",
+        ),
+        _ => outcome_text(language, outcome, false),
+    }
 }
 
 fn refusal_text(reason: ProjectCreateRefusal, local: bool) -> (&'static str, &'static str) {

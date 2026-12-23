@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
-  appendPart, directory, isToken, readLifecycle, readPage, readThreads, readTurn,
+  appendPart, directory, isProjectThread, isToken, readLifecycle, readPage, readProjects, readThreads, readTurn, showThread,
   type Action, type Activity, type Cycle, type Entry, type Failure,
-  type History, type Lifecycle, type Session, type Settings, type Threads, type Turn,
+  type History, type Lifecycle, type Projects, type Session, type Settings, type Threads, type Turn,
 } from "@/lib/assistant";
 import { readManagement, type Management } from "@/lib/assistantManagement";
 import { readNotebook, type Notebook } from "@/lib/assistantNotebook";
@@ -39,6 +39,8 @@ export type State = {
   history?: History;
   // The conversations of this assistant. Absent without this function.
   threads?: Threads;
+  // The projects with their own memory. An open one is `threads.current`.
+  projects?: Projects;
   // What the host applied to the newest reply.
   turn?: Turn;
   // Why the last message ended without a reply, as far as it was reported.
@@ -86,6 +88,7 @@ const domainReads: Record<string, readonly string[]> = {
   notices: ["page"],
   persona_editor: ["export", "history", "preview", "renew", "show"],
   policy: ["open", "preview"],
+  projects: ["leave", "list", "open"],
   proposals: ["list", "preview", "status"],
   remember: ["again", "list", "look", "preview", "start"],
   sessions: ["check", "follow", "history", "list", "notices", "open", "preview", "rights"],
@@ -165,6 +168,12 @@ export function useAssistant() {
 
   const run = useCallback(async (action: Action, code?: string, diagnosticLogin = false) => {
     if (task.current && action.action !== "logout") return;
+    // The bridge refuses another choice while any receipt is open. The view
+    // stays, because the receipt can only be cleared there.
+    if (action.action === "discover" && current.current.session?.waiting) {
+      update({ ...current.current, notice: "unknown" });
+      return;
+    }
     const controller = new AbortController();
     task.current?.abort();
     task.current = controller;
@@ -303,12 +312,24 @@ export function useAssistant() {
             }
             // The bridge went back to the main conversation.
             const thread = next.history.thread ?? null;
-            if (next.threads && next.threads.current !== thread) {
+            const former = next.threads?.current ?? null;
+            if (former !== thread && (isProjectThread(former) || isProjectThread(thread))) {
+              // Not a thread that is gone: a project was closed or is still open.
+              next.threads = showThread(next.threads, thread);
+              if (isProjectThread(former) && next.projects) next.projects = { ...next.projects, outcome: "closed" };
+              next.turn = undefined;
+              next.delivery = undefined;
+            } else if (next.threads && former !== thread) {
               next.threads = { ...next.threads, current: thread, outcome: "gone", review: undefined };
               next.turn = undefined;
               next.delivery = undefined;
             }
             next.expanded = !!sent.before;
+            // Asked once after a login or a selection. The answer sets
+            // `projects`, or the function is no longer offered.
+            if (!sent.before && !next.projects && session.permissions_supported && session.domains?.includes("projects")) {
+              command = { action: "domain", domain: "projects", operation: { op: "list" } };
+            }
             break;
           }
           case "history_part":
@@ -320,7 +341,8 @@ export function useAssistant() {
           case "receipt": {
             const { delivery, turn } = data as { delivery: string; turn?: unknown };
             outcome = deliveries.find(name => name === delivery) ?? "unknown";
-            next = { session, threads: next.threads, notice: outcome, turn: outcome === "completed" ? readTurn(turn) : undefined,
+            next = { session, threads: next.threads, projects: next.projects?.known ? next.projects : undefined, notice: outcome,
+              turn: outcome === "completed" ? readTurn(turn) : undefined,
               delivery: sent.action === "send" ? readDelivery(data) : undefined };
             if (readable(session)) command = next.threads ? { action: "history" } : start(session);
             break;
@@ -407,9 +429,15 @@ export function useAssistant() {
             command = { action: "activity" };
             break;
           case "domain":
-            if (sent.domain === "threads") {
+            if (sent.domain === "threads" || sent.domain === "projects") {
               const shown = next.threads?.current ?? null;
-              next.threads = readThreads(data, next.threads);
+              if (sent.domain === "threads") {
+                next.threads = readThreads(data, next.threads);
+              } else {
+                const { projects, current: thread } = readProjects(data, next.projects);
+                next.projects = projects;
+                if (thread !== shown) next.threads = showThread(next.threads, thread);
+              }
               // Nothing of one conversation is shown in another one.
               if ((next.threads?.current ?? null) !== shown) {
                 next.history = undefined;

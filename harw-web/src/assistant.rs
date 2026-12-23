@@ -158,10 +158,11 @@ pub enum AssistantDomain {
     Provisioning,
     Teams,
     Defense,
+    Projects,
 }
 
 impl AssistantDomain {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Live,
         Self::Notices,
         Self::Approvals,
@@ -186,6 +187,7 @@ impl AssistantDomain {
         Self::Provisioning,
         Self::Teams,
         Self::Defense,
+        Self::Projects,
     ];
 }
 
