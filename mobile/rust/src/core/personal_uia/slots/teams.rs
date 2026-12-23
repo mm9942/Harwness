@@ -17,11 +17,12 @@ use {
         AssistantContributionReceipt, AssistantContributionResult, AssistantContributionSpec,
         AssistantContributionState, AssistantCooperationAction, AssistantCooperationChange,
         AssistantCooperationGrant, AssistantCooperationReply, AssistantCooperationRequest,
-        AssistantCooperationResult, AssistantGroup, AssistantGroupBudget, AssistantGroupContent,
-        AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole, AssistantInstanceId,
-        AssistantPermissionsRequest, AssistantRequestGrant, AssistantRequestMode,
-        AssistantResultComparison, AssistantStepEvidence, AssistantStepProposal, AssistantTask,
-        AssistantTaskRecipient,
+        AssistantCooperationResult, AssistantGrantPreview, AssistantGroup, AssistantGroupBudget,
+        AssistantGroupContent, AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole,
+        AssistantInstanceId, AssistantPermissionsRequest, AssistantRequestGrant,
+        AssistantRequestMode, AssistantResultComparison, AssistantSharedItem,
+        AssistantStepEvidence, AssistantStepProposal, AssistantTask, AssistantTaskRecipient,
+        AssistantWishState, AssistantWorkGrant, AssistantWorkWish,
     },
     harw_types::{ContentDigest, WorkId},
     jiff::Timestamp,
@@ -97,6 +98,8 @@ pub enum MobileAskingMode {
     Standing,
     /// Exactly one request.
     OneTask,
+    /// Each request only becomes a proposal that the owner decides about.
+    AskFirst,
 }
 
 /// As far as the host tells it. Allowed does not mean that a request is
@@ -107,6 +110,16 @@ pub enum MobileAskingState {
     UsedUp,
     Expired,
     Withdrawn,
+}
+
+/// What became of work that an assistant proposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileWishState {
+    Open,
+    Accepted,
+    Declined,
+    /// Too old, or its permission has ended.
+    Ended,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -194,6 +207,27 @@ pub struct MobileAskingDraft {
     pub lifetime_secs: Option<u32>,
 }
 
+/// Local entries for one new grant. The selected assistant is the one that
+/// can use it, once.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileWorkGrantDraft {
+    pub recipient: String,
+    pub kind: MobileContributionKind,
+    pub brief: String,
+    /// Step of the plan of the team. None for work outside of any plan.
+    #[uniffi(default = None)]
+    pub step: Option<String>,
+    /// Finished results that the recipient may read too, by their positions on
+    /// the shown contributions of the team.
+    #[uniffi(default = [])]
+    pub results: Vec<u32>,
+    pub max_tokens: u64,
+    pub wall_secs: u32,
+    /// None is until the deadline of the team.
+    #[uniffi(default = None)]
+    pub lifetime_secs: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct MobileTeamContent {
     pub name: String,
@@ -269,6 +303,10 @@ pub struct MobileTeamGrant {
     pub recipient: String,
     pub kind: MobileContributionKind,
     pub step: MobileTeamStep,
+    /// False for work outside of any plan. `step` is then technical and never
+    /// shown.
+    #[uniffi(default = true)]
+    pub has_step: bool,
     /// None is not stated, which is distinct from zero.
     pub max_bytes: Option<u64>,
     pub max_tokens: Option<u64>,
@@ -296,6 +334,9 @@ pub struct MobileContribution {
     pub stale: Option<bool>,
     pub updated_at: Option<String>,
     pub cancellable: bool,
+    /// Its result can be shared in a new grant of its team.
+    #[uniffi(default = false)]
+    pub finished: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -423,10 +464,57 @@ pub struct MobileTeamSharedItem {
     pub bytes: Option<u32>,
 }
 
+/// A finished contribution whose result a new grant shares.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileSharedResult {
+    pub contribution: MobileContribution,
+    pub digest: String,
+}
+
+/// Everything that a new grant would allow, as the host would write it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileGrantPreview {
+    pub team: String,
+    pub issuer: String,
+    pub recipient: String,
+    pub kind: MobileContributionKind,
+    pub brief: String,
+    /// None for work outside of any plan.
+    pub step: Option<MobileTeamStep>,
+    pub max_tokens: u64,
+    pub wall_secs: u32,
+    pub expires_at: String,
+    /// Where the recipient sends all of this.
+    pub provider: String,
+    pub model: String,
+}
+
+/// Work that one assistant proposes to ask another for. It grants and starts
+/// nothing.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileWorkWish {
+    /// Name of the permission that asks the owner first.
+    pub permission: String,
+    pub team: String,
+    pub issuer: String,
+    pub recipient: String,
+    pub kind: MobileContributionKind,
+    /// Untrusted text of the asking assistant, only while the proposal is open.
+    pub brief: Option<String>,
+    pub max_tokens: u64,
+    pub wall_secs: u32,
+    pub asked_at: String,
+    pub expires_at: String,
+    pub state: MobileWishState,
+    /// Only over the asking assistant, and only on a device that may write.
+    #[uniffi(default = false)]
+    pub answerable: bool,
+}
+
 /// Every position refers to the page of the passed review.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileTeamsCommand {
-    /// These six start without a review.
+    /// These six and `Wishes` start without a review.
     Teams {
         archived: bool,
     },
@@ -436,6 +524,8 @@ pub enum MobileTeamsCommand {
     Evidence,
     /// The permissions of all assistants of the owner to ask another one.
     Requests,
+    /// What assistants would like to ask another one for.
+    Wishes,
     /// The other sections for one shown team.
     TeamGrants {
         index: u32,
@@ -506,8 +596,24 @@ pub enum MobileTeamsCommand {
     PreviewWithdraw {
         index: u32,
     },
+    /// The position names the team. None stands for the listed contributions
+    /// of one team, whose positions the results name.
+    PreviewGrant {
+        index: Option<u32>,
+        draft: MobileWorkGrantDraft,
+    },
+    /// The position names a proposal of an assistant.
+    PreviewAccept {
+        index: u32,
+    },
+    PreviewDecline {
+        index: u32,
+    },
     /// Sends exactly the previewed change once.
     Confirm,
+    /// Only after a lost answer to a new grant. It previews exactly the same
+    /// request again and never writes.
+    Recheck,
 }
 
 /// Exactly what the host has reviewed.
@@ -583,6 +689,17 @@ pub enum MobileTeamsChange {
         permission: MobileAskingPermission,
         revision: u64,
     },
+    /// One grant for one use. Its terms are in the preview of the host.
+    CreateGrant {
+        results: Vec<MobileSharedResult>,
+    },
+    /// Lets exactly this work start, once.
+    AcceptWish {
+        wish: MobileWorkWish,
+    },
+    DeclineWish {
+        wish: MobileWorkWish,
+    },
 }
 
 /// Facts of one listed page.
@@ -595,6 +712,13 @@ pub struct MobileTeamsSection {
     pub more: bool,
     /// The list ended at its limit, so older rows may be missing.
     pub limited: bool,
+    /// The listed team, only on its contributions, if the selected assistant
+    /// can get a new grant there.
+    #[uniffi(default = None)]
+    pub grantable: Option<MobileTeam>,
+    /// Permissions that ask the owner first could not be read.
+    #[uniffi(default = false)]
+    pub reduced: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -623,6 +747,10 @@ pub enum MobileTeamsResult {
         rows: Vec<MobileAskingPermission>,
         section: MobileTeamsSection,
     },
+    Wishes {
+        rows: Vec<MobileWorkWish>,
+        section: MobileTeamsSection,
+    },
     /// The contribution is row 0 of this page.
     Receipt {
         receipt: MobileContributionReceipt,
@@ -637,6 +765,8 @@ pub enum MobileTeamsResult {
         /// Open proposals that this change makes void.
         invalidated: u16,
         review_until: String,
+        /// Exactly for a new grant and an accepted proposal.
+        grant: Option<Box<MobileGrantPreview>>,
     },
     TeamSaved {
         team: MobileTeam,
@@ -657,6 +787,19 @@ pub enum MobileTeamsResult {
     },
     RequestsSaved {
         permission: MobileAskingPermission,
+        replay: bool,
+    },
+    /// It starts nothing. The grant is row 0 of this page.
+    GrantCreated {
+        grant: MobileTeamGrant,
+        /// The text that was granted, for the request that uses it.
+        brief: String,
+        replay: bool,
+    },
+    /// Exactly this request created its grant before.
+    GrantExists,
+    WishDeclined {
+        wish: MobileWorkWish,
         replay: bool,
     },
     StepsProposed {
@@ -745,6 +888,8 @@ struct Authority {
 enum Bound {
     Rows(Arc<Shown>),
     Reviewed(Box<Reviewed>),
+    /// A new grant whose answer got lost. It can only be previewed again.
+    Unanswered(Box<Preview>),
 }
 
 #[cfg(feature = "onion")]
@@ -754,6 +899,8 @@ struct Shown {
     checked: Timestamp,
     rows: Rows,
     next: Option<AssistantCooperationAction>,
+    /// The team whose contributions these are, as an earlier page showed it.
+    source: Option<AssistantGroup>,
 }
 
 #[cfg(feature = "onion")]
@@ -764,6 +911,7 @@ enum Rows {
     Proposals(Vec<AssistantStepProposal>),
     Evidence(Vec<AssistantStepEvidence>),
     Requests(Vec<AssistantRequestGrant>),
+    Wishes(Vec<AssistantWorkWish>),
     Comparison {
         answers: Vec<AssistantContribution>,
         critiques: Vec<AssistantCooperationGrant>,
@@ -773,6 +921,7 @@ enum Rows {
 #[cfg(feature = "onion")]
 struct Reviewed {
     change: AssistantCooperationChange,
+    display: MobileTeamsChange,
     review: String,
     review_until: Timestamp,
 }
@@ -802,9 +951,36 @@ fn first(command: &MobileTeamsCommand) -> Option<AssistantCooperationAction> {
         }
         MobileTeamsCommand::Proposals => AssistantCooperationAction::Proposals { group, offset },
         MobileTeamsCommand::Evidence => AssistantCooperationAction::Evidence { group, offset },
-        MobileTeamsCommand::Requests => AssistantCooperationAction::Requests { offset },
+        MobileTeamsCommand::Requests => AssistantCooperationAction::Requests {
+            offset,
+            ask_first: true,
+        },
+        MobileTeamsCommand::Wishes => AssistantCooperationAction::Wishes { offset },
         _ => return None,
     })
+}
+
+/// Forms that a host from before them refuses like a broken message.
+#[cfg(feature = "onion")]
+fn newer(action: &AssistantCooperationAction) -> bool {
+    use AssistantCooperationAction as Action;
+    use AssistantCooperationChange as Change;
+    match action {
+        Action::Requests {
+            offset: 0,
+            ask_first: true,
+        }
+        | Action::Wishes { offset: 0 } => true,
+        Action::Preview { change } => matches!(
+            change,
+            Change::CreateGrant { .. }
+                | Change::AllowRequests {
+                    ask_first: true,
+                    ..
+                }
+        ),
+        _ => false,
+    }
 }
 
 /// The offset and team of a listing, and the same listing from another row on.
@@ -855,11 +1031,15 @@ fn listing(
             });
             (*offset, group.clone(), next)
         }
-        Action::Requests { offset } => (
+        Action::Requests { offset, ask_first } => (
             *offset,
             None,
-            next.map(|offset| Action::Requests { offset }),
+            next.map(|offset| Action::Requests {
+                offset,
+                ask_first: *ask_first,
+            }),
         ),
+        Action::Wishes { offset } => (*offset, None, next.map(|offset| Action::Wishes { offset })),
         Action::Receipt { .. }
         | Action::Compare { .. }
         | Action::Preview { .. }
@@ -936,6 +1116,85 @@ fn covers(row: &AssistantCooperationGrant, artifacts: &[ContentDigest]) -> bool 
             .all(|item| artifacts.contains(&item.digest))
 }
 
+/// The result of a contribution that a new grant can share.
+#[cfg(feature = "onion")]
+fn finished(row: &AssistantContribution) -> Option<&ContentDigest> {
+    row.result.as_ref().filter(|_| {
+        row.state == AssistantContributionState::Completed
+            && row.kind != AssistantContributionKind::VerifyArtifact
+            && row.group.is_some()
+    })
+}
+
+#[cfg(feature = "onion")]
+fn asking_mode(mode: AssistantRequestMode, ask_first: bool) -> MobileAskingMode {
+    if ask_first {
+        MobileAskingMode::AskFirst
+    } else {
+        mode.into()
+    }
+}
+
+#[cfg(feature = "onion")]
+fn shared_items(items: &[AssistantSharedItem]) -> Vec<MobileTeamSharedItem> {
+    items
+        .iter()
+        .map(|item| MobileTeamSharedItem {
+            digest: item.digest.to_string(),
+            bytes: item.bytes,
+        })
+        .collect()
+}
+
+/// The full preview of a grant. For a new one it has to share the text and
+/// then exactly the chosen results in their order.
+#[cfg(feature = "onion")]
+fn granted(
+    found: &AssistantGrantPreview,
+    display: &MobileTeamsChange,
+) -> Result<MobileGrantPreview, Status> {
+    let exact = match display {
+        MobileTeamsChange::CreateGrant { results } => {
+            let others = found.shared.iter().skip(1);
+            others
+                .map(|item| item.digest.to_string())
+                .eq(results.iter().map(|result| result.digest.clone()))
+        }
+        MobileTeamsChange::AcceptWish { .. } => true,
+        _ => false,
+    };
+    if !exact {
+        return Err(Status::Unavailable);
+    }
+    let step = match (
+        &found.project,
+        &found.plan,
+        found.plan_revision,
+        &found.step,
+    ) {
+        (Some(project), Some(plan), Some(plan_revision), Some(step)) => Some(MobileTeamStep {
+            project: project.clone(),
+            plan: plan.clone(),
+            plan_revision,
+            step: step.clone(),
+        }),
+        _ => None,
+    };
+    Ok(MobileGrantPreview {
+        team: found.group.clone(),
+        issuer: found.issuer.as_str().to_owned(),
+        recipient: found.recipient.as_str().to_owned(),
+        kind: found.kind.into(),
+        brief: found.brief.clone(),
+        step,
+        max_tokens: found.max_tokens.get(),
+        wall_secs: found.wall_secs.get(),
+        expires_at: found.expires_at.to_string(),
+        provider: found.recipient_provider.clone(),
+        model: found.recipient_model.clone(),
+    })
+}
+
 #[cfg(feature = "onion")]
 impl MobileTeamDraft {
     fn content(
@@ -996,6 +1255,14 @@ impl Shown {
         })
     }
 
+    /// The team with this name, as far as this page or the one before showed it.
+    fn known(&self, id: &str) -> Option<AssistantGroup> {
+        match &self.rows {
+            Rows::Groups(rows) => rows.iter().find(|row| row.id == id).cloned(),
+            _ => self.source.clone().filter(|row| row.id == id),
+        }
+    }
+
     /// Plan steps belong to the assistant that coordinates the team.
     fn plan(&self, row: &AssistantGroup) -> Option<u64> {
         match row.content.goal {
@@ -1043,6 +1310,12 @@ impl Shown {
     /// over the assistant that asks. An expired one can still be withdrawn.
     fn withdrawable(&self, row: &AssistantRequestGrant) -> bool {
         self.writable && !row.revoked && row.from == self.own
+    }
+
+    /// The host lists the proposals of every assistant, but takes a decision
+    /// only over the one that asks.
+    fn answerable(&self, row: &AssistantWorkWish) -> bool {
+        self.writable && row.state == AssistantWishState::Open && row.from == self.own
     }
 
     fn step(&self, command: MobileTeamsCommand) -> Result<Step, Status> {
@@ -1245,12 +1518,35 @@ impl Shown {
                     expected: row.revision.get(),
                 }
             }
+            MobileTeamsCommand::PreviewGrant { index, draft } => match (index, &self.rows) {
+                (Some(index), Rows::Groups(_)) => self.create(self.active(index)?, &[], draft)?,
+                (None, Rows::Contributions(rows)) => {
+                    let team = self.source.as_ref().ok_or(Status::RefreshRequired)?;
+                    self.create(team, rows, draft)?
+                }
+                _ => return Err(Status::RefreshRequired),
+            },
+            MobileTeamsCommand::PreviewAccept { index } => {
+                let row = self.open_wish(index)?;
+                Change::AcceptWish {
+                    id: row.id.clone(),
+                    expected: row.revision.get(),
+                }
+            }
+            MobileTeamsCommand::PreviewDecline { index } => {
+                let row = self.open_wish(index)?;
+                Change::DeclineWish {
+                    id: row.id.clone(),
+                    expected: row.revision.get(),
+                }
+            }
             MobileTeamsCommand::Teams { .. }
             | MobileTeamsCommand::Grants
             | MobileTeamsCommand::Contributions
             | MobileTeamsCommand::Proposals
             | MobileTeamsCommand::Evidence
             | MobileTeamsCommand::Requests
+            | MobileTeamsCommand::Wishes
             | MobileTeamsCommand::TeamGrants { .. }
             | MobileTeamsCommand::TeamContributions { .. }
             | MobileTeamsCommand::TeamProposals { .. }
@@ -1258,8 +1554,21 @@ impl Shown {
             | MobileTeamsCommand::Next
             | MobileTeamsCommand::Receipt { .. }
             | MobileTeamsCommand::Compare { .. }
-            | MobileTeamsCommand::Confirm => return Err(Status::RefreshRequired),
+            | MobileTeamsCommand::Confirm
+            | MobileTeamsCommand::Recheck => return Err(Status::RefreshRequired),
         })
+    }
+
+    fn open_wish(&self, index: u32) -> Result<&AssistantWorkWish, Status> {
+        let Rows::Wishes(rows) = &self.rows else {
+            return Err(Status::RefreshRequired);
+        };
+        let row = at(rows, index)?;
+        if self.answerable(row) {
+            Ok(row)
+        } else {
+            Err(Status::Denied)
+        }
     }
 
     /// Limits within those of a grant that the selected assistant can use.
@@ -1365,14 +1674,14 @@ impl Shown {
         })
     }
 
-    /// Permission for the selected assistant to ask another member of a shown
-    /// team. The bounds of its numbers are checked with the whole change.
-    fn allow(
+    /// Another member of a shown team, for something that it can be asked for.
+    fn colleague(
         &self,
         row: &AssistantGroup,
-        draft: MobileAskingDraft,
-    ) -> Result<AssistantCooperationChange, Status> {
-        let to = instance(&draft.recipient)?;
+        recipient: &str,
+        kind: MobileContributionKind,
+    ) -> Result<(AssistantInstanceId, AssistantContributionKind), Status> {
+        let to = instance(recipient)?;
         let members = &row.content.members;
         if !self.askable(row)
             || to == self.own
@@ -1380,13 +1689,86 @@ impl Shown {
         {
             return Err(Status::Denied);
         }
-        let purpose = match draft.kind {
-            MobileContributionKind::Analysis => AssistantContributionKind::Analysis,
-            MobileContributionKind::Review => AssistantContributionKind::Review,
+        match kind {
+            MobileContributionKind::Analysis => Ok((to, AssistantContributionKind::Analysis)),
+            MobileContributionKind::Review => Ok((to, AssistantContributionKind::Review)),
             // Nobody can be asked to compare a file.
-            MobileContributionKind::VerifyArtifact => return Err(Status::Denied),
+            MobileContributionKind::VerifyArtifact => Err(Status::Denied),
+        }
+    }
+
+    /// One grant for one use by the selected assistant. `rows` are the shown
+    /// contributions of the team. The other bounds are checked with the whole
+    /// change.
+    fn create(
+        &self,
+        team: &AssistantGroup,
+        rows: &[AssistantContribution],
+        draft: MobileWorkGrantDraft,
+    ) -> Result<AssistantCooperationChange, Status> {
+        let (recipient, kind) = self.colleague(team, &draft.recipient, draft.kind)?;
+        let planned = matches!(team.content.goal, AssistantGroupGoal::Plan { .. });
+        if draft.step.is_some() && !planned {
+            return Err(Status::Denied);
+        }
+        let mut results = Vec::with_capacity(draft.results.len());
+        for index in &draft.results {
+            let row = at(rows, *index)?;
+            // Nobody reviews its own result.
+            let author = kind == AssistantContributionKind::Review && row.recipient == recipient;
+            if finished(row).is_none() || row.group.as_ref() != Some(&team.id) || author {
+                return Err(Status::Denied);
+            }
+            results.push(row.id.clone());
+        }
+        let limit = budget(draft.max_tokens, draft.wall_secs)?;
+        let deadline = team.content.deadline;
+        let expires_at = match draft.lifetime_secs {
+            Some(lifetime) => end(self.checked, lifetime)?.min(deadline),
+            None => deadline,
         };
+        // The time of the check makes a new name for each page, and a repeat
+        // on the same page keeps it.
+        let request_id = named(&(
+            "mobile/teams/grant/v1",
+            &self.own,
+            self.checked,
+            &team.id,
+            &recipient,
+            kind,
+            &draft.brief,
+            &draft.step,
+            &results,
+            limit.max_tokens,
+            limit.wall_secs,
+            expires_at,
+        ))?;
+        Ok(AssistantCooperationChange::CreateGrant {
+            grant: Box::new(AssistantWorkGrant {
+                request_id,
+                group: team.id.clone(),
+                recipient,
+                kind,
+                brief: draft.brief,
+                step: draft.step,
+                results,
+                max_tokens: limit.max_tokens,
+                wall_secs: limit.wall_secs,
+                expires_at,
+            }),
+        })
+    }
+
+    /// Permission for the selected assistant to ask another member of a shown
+    /// team. The bounds of its numbers are checked with the whole change.
+    fn allow(
+        &self,
+        row: &AssistantGroup,
+        draft: MobileAskingDraft,
+    ) -> Result<AssistantCooperationChange, Status> {
+        let (to, purpose) = self.colleague(row, &draft.recipient, draft.kind)?;
         let mode = AssistantRequestMode::from(draft.mode);
+        let ask_first = draft.mode == MobileAskingMode::AskFirst;
         let max_requests = NonZeroU32::new(draft.max_requests).ok_or(Status::Denied)?;
         let max_tokens = NonZeroU64::new(draft.max_tokens).ok_or(Status::Denied)?;
         let expires_at = draft
@@ -1407,6 +1789,7 @@ impl Shown {
             max_requests,
             max_tokens,
             expires_at,
+            ask_first,
         ))?;
         Ok(AssistantCooperationChange::AllowRequests {
             id: format!("ask-{}", &name[..32]),
@@ -1417,7 +1800,8 @@ impl Shown {
             max_requests,
             max_tokens,
             expires_at,
-            daily: mode == AssistantRequestMode::Standing,
+            daily: draft.mode == MobileAskingMode::Standing,
+            ask_first,
         })
     }
 
@@ -1474,7 +1858,7 @@ impl Shown {
                 max_tokens,
                 expires_at,
                 daily,
-                ..
+                ask_first,
             } => MobileTeamsChange::AllowRequests {
                 id: id.clone(),
                 team: group.clone(),
@@ -1482,7 +1866,7 @@ impl Shown {
                 issuer: self.own.as_str().to_owned(),
                 recipient: to.as_str().to_owned(),
                 kind: (*purpose).into(),
-                mode: (*mode).into(),
+                mode: asking_mode(*mode, *ask_first),
                 max_requests: max_requests.get(),
                 max_tokens: max_tokens.get(),
                 expires_at: expires_at.map(|end| end.to_string()),
@@ -1565,7 +1949,59 @@ impl Shown {
                     .iter()
                     .try_fold(0_u64, |sum, to| sum.checked_add(to.wall_secs.get().into())),
             },
+            Change::CreateGrant { grant } => {
+                let rows: &[AssistantContribution] = match &self.rows {
+                    Rows::Contributions(rows) => rows,
+                    _ => &[],
+                };
+                MobileTeamsChange::CreateGrant {
+                    results: grant
+                        .results
+                        .iter()
+                        .map(|id| {
+                            let row = rows.iter().find(|row| row.id == *id);
+                            let row = row.ok_or(Status::RefreshRequired)?;
+                            let digest = finished(row).ok_or(Status::RefreshRequired)?;
+                            Ok(MobileSharedResult {
+                                contribution: row.into(),
+                                digest: digest.to_string(),
+                            })
+                        })
+                        .collect::<Result<_, Status>>()?,
+                }
+            }
+            Change::AcceptWish { id, .. } => MobileTeamsChange::AcceptWish {
+                wish: self.shown_wish(id)?,
+            },
+            Change::DeclineWish { id, .. } => MobileTeamsChange::DeclineWish {
+                wish: self.shown_wish(id)?,
+            },
         })
+    }
+
+    fn shown_wish(&self, id: &str) -> Result<MobileWorkWish, Status> {
+        let Rows::Wishes(rows) = &self.rows else {
+            return Err(Status::RefreshRequired);
+        };
+        let row = rows.iter().find(|row| row.id == id);
+        Ok(self.wish(row.ok_or(Status::RefreshRequired)?))
+    }
+
+    fn wish(&self, row: &AssistantWorkWish) -> MobileWorkWish {
+        MobileWorkWish {
+            permission: row.permission.clone(),
+            team: row.group.clone(),
+            issuer: row.from.as_str().to_owned(),
+            recipient: row.to.as_str().to_owned(),
+            kind: row.purpose.into(),
+            brief: row.brief.clone(),
+            max_tokens: row.max_tokens.get(),
+            wall_secs: row.wall_secs.get(),
+            asked_at: row.asked_at.to_string(),
+            expires_at: row.expires_at.to_string(),
+            state: row.state.into(),
+            answerable: self.answerable(row),
+        }
     }
 
     fn team(&self, row: &AssistantGroup) -> MobileTeam {
@@ -1599,7 +2035,7 @@ impl Shown {
             issuer: row.from.as_str().to_owned(),
             recipient: row.to.as_str().to_owned(),
             kind: row.purpose.into(),
-            mode: row.mode.into(),
+            mode: asking_mode(row.mode, row.ask_first),
             max_requests: row.max_requests.get(),
             max_tokens: row.max_tokens.get(),
             expires_at: row.expires_at.map(|end| end.to_string()),
@@ -1622,6 +2058,7 @@ impl Shown {
                 plan_revision: row.plan_revision,
                 step: row.step.clone(),
             },
+            has_step: row.has_step(),
             max_bytes: row.max_bytes,
             max_tokens: row.max_tokens,
             wall_secs: row.wall_secs,
@@ -1720,6 +2157,10 @@ impl Shown {
                 rows: rows.iter().map(|row| self.asking(row)).collect(),
                 section,
             },
+            Rows::Wishes(rows) => MobileTeamsResult::Wishes {
+                rows: rows.iter().map(|row| self.wish(row)).collect(),
+                section,
+            },
             Rows::Comparison { .. } => return None,
         })
     }
@@ -1735,6 +2176,7 @@ impl Rows {
             Self::Proposals(rows) => rows.len(),
             Self::Evidence(rows) => rows.len(),
             Self::Requests(rows) => rows.len(),
+            Self::Wishes(rows) => rows.len(),
             Self::Comparison { answers, .. } => answers.len(),
         }
     }
@@ -1758,6 +2200,8 @@ fn project(
     preview: Option<Preview>,
     before: Option<Arc<Shown>>,
 ) -> Result<Projected, Status> {
+    use AssistantCooperationAction as Action;
+    use AssistantCooperationChange as Change;
     use AssistantCooperationResult as Outcome;
     let expires = reply.expires_at;
     let answer = |result| Projected {
@@ -1772,6 +2216,7 @@ fn project(
         checked: reply.checked_at,
         rows: Rows::Groups(Vec::new()),
         next: None,
+        source: None,
     };
     let (rows, next) = match reply.result {
         Outcome::Groups { rows, next_offset } => (Rows::Groups(rows), next_offset),
@@ -1780,6 +2225,7 @@ fn project(
         Outcome::Proposals { rows, next_offset } => (Rows::Proposals(rows), next_offset),
         Outcome::Evidence { rows, next_offset } => (Rows::Evidence(rows), next_offset),
         Outcome::Requests { rows, next_offset } => (Rows::Requests(rows), next_offset),
+        Outcome::Wishes { rows, next_offset } => (Rows::Wishes(rows), next_offset),
         Outcome::Receipt { receipt } => {
             let result = MobileTeamsResult::Receipt {
                 receipt: (&*receipt).into(),
@@ -1813,21 +2259,49 @@ fn project(
             invalidated,
         } => {
             let (change, display) = preview.ok_or(Status::Unavailable)?;
+            // These two are never confirmed without the whole grant.
+            if matches!(
+                display,
+                MobileTeamsChange::CreateGrant { .. } | MobileTeamsChange::AcceptWish { .. }
+            ) {
+                return Err(Status::Unavailable);
+            }
             return Ok(Projected {
                 result: MobileTeamsResult::Review {
-                    change: display,
-                    shared: shared
-                        .iter()
-                        .map(|item| MobileTeamSharedItem {
-                            digest: item.digest.to_string(),
-                            bytes: item.bytes,
-                        })
-                        .collect(),
+                    change: display.clone(),
+                    shared: shared_items(&shared),
                     invalidated,
                     review_until: review_until.to_string(),
+                    grant: None,
                 },
                 next: Some(Bound::Reviewed(Box::new(Reviewed {
                     change,
+                    display,
+                    review,
+                    review_until,
+                }))),
+                back: before.map(Bound::Rows),
+                expires: expires.min(review_until),
+            });
+        }
+        Outcome::GrantReview {
+            review,
+            review_until,
+            preview: found,
+        } => {
+            let (change, display) = preview.ok_or(Status::Unavailable)?;
+            let grant = granted(&found, &display)?;
+            return Ok(Projected {
+                result: MobileTeamsResult::Review {
+                    change: display.clone(),
+                    shared: shared_items(&found.shared),
+                    invalidated: 0,
+                    review_until: review_until.to_string(),
+                    grant: Some(Box::new(grant)),
+                },
+                next: Some(Bound::Reviewed(Box::new(Reviewed {
+                    change,
+                    display,
                     review,
                     review_until,
                 }))),
@@ -1894,8 +2368,56 @@ fn project(
                 plan_revision,
             }));
         }
+        // A new grant has no entry that could be gone. A revision is the one of
+        // the grant that this request created before.
+        Outcome::Conflict { current_revision }
+            if matches!(
+                action,
+                Action::Preview {
+                    change: Change::CreateGrant { .. }
+                } | Action::Apply {
+                    change: Change::CreateGrant { .. },
+                    ..
+                }
+            ) =>
+        {
+            return Ok(if current_revision.is_some() {
+                answer(MobileTeamsResult::GrantExists)
+            } else {
+                Projected {
+                    next: before.map(Bound::Rows),
+                    ..answer(MobileTeamsResult::Protected)
+                }
+            });
+        }
         Outcome::Conflict { current_revision } => {
             return Ok(answer(MobileTeamsResult::Conflict { current_revision }));
+        }
+        // The new grant can be used without another listing.
+        Outcome::GrantCreated { grant, replay } => {
+            let Action::Apply {
+                change: Change::CreateGrant { grant: terms },
+                ..
+            } = action
+            else {
+                return Err(Status::Unavailable);
+            };
+            let result = MobileTeamsResult::GrantCreated {
+                grant: shown.grant(&grant),
+                brief: terms.brief.clone(),
+                replay,
+            };
+            shown.rows = Rows::Grants(vec![grant]);
+            return Ok(Projected {
+                next: Some(Bound::Rows(Arc::new(shown))),
+                ..answer(result)
+            });
+        }
+        Outcome::WishDeclined { wish, replay } => {
+            return Ok(answer(MobileTeamsResult::WishDeclined {
+                wish: shown.wish(&wish),
+                replay,
+            }));
         }
         Outcome::RequestsSaved { grant, replay } => {
             return Ok(answer(MobileTeamsResult::RequestsSaved {
@@ -1905,12 +2427,24 @@ fn project(
         }
     };
     let (offset, team, following) = listing(action, next).ok_or(Status::Unavailable)?;
+    if let (Action::Contributions { .. }, Some(id), Some(before)) = (action, &team, &before) {
+        shown.source = before.known(id);
+    }
+    let grantable = shown.source.as_ref().filter(|row| shown.askable(row));
     let section = MobileTeamsSection {
         team,
         writable: shown.writable,
         more: following.is_some(),
         limited: following.is_none()
             && usize::from(offset) + rows.len() >= usize::from(ASSISTANT_COOPERATION_ROWS),
+        grantable: grantable.map(|row| shown.team(row)),
+        reduced: matches!(
+            action,
+            Action::Requests {
+                ask_first: false,
+                ..
+            }
+        ),
     };
     shown.rows = rows;
     shown.next = following;
@@ -1967,6 +2501,25 @@ impl MobilePersonalUiaVisit {
                 state,
             })),
         })
+    }
+
+    /// The request for one action, checked before anything is sent.
+    fn asked(
+        &self,
+        grant_revision: NonZeroU64,
+        sharing_revision: Option<NonZeroU64>,
+        action: &AssistantCooperationAction,
+    ) -> Result<AssistantCooperationRequest, Status> {
+        let request = AssistantCooperationRequest {
+            instance: self.reader.expected.clone(),
+            definition: self.definition.clone(),
+            config_revision: self.config_revision,
+            grant_revision,
+            sharing_revision,
+            action: action.clone(),
+        };
+        request.validate().map_err(|_| Status::Denied)?;
+        Ok(request)
     }
 
     async fn teams_permission(&self, started: Instant) -> Result<(NonZeroU64, Instant), Status> {
@@ -2042,18 +2595,50 @@ impl MobilePersonalUiaVisit {
                         }
                         let Reviewed {
                             change,
+                            display,
                             review,
                             review_until,
                         } = *reviewed;
+                        // Only a new grant can be asked for again.
+                        let preview =
+                            matches!(change, AssistantCooperationChange::CreateGrant { .. })
+                                .then(|| (change.clone(), display));
                         let step = Step {
                             action: AssistantCooperationAction::Apply {
                                 change,
                                 review,
                                 review_until,
                             },
-                            preview: None,
+                            preview,
                         };
                         (saved.grant, Some(saved.sharing), saved.until, step, None)
+                    }
+                    // The same request keeps its name, so the host tells
+                    // whether its grant exists. This never writes.
+                    Bound::Unanswered(preview) => {
+                        if command != MobileTeamsCommand::Recheck {
+                            return Err(Status::RefreshRequired);
+                        }
+                        let (grant, until) = match self.teams_permission(started).await {
+                            Ok(permitted) => permitted,
+                            Err(status @ (Status::Busy | Status::Unavailable)) => {
+                                let lost = Bound::Unanswered(preview);
+                                let same = self.hold(saved.grant, saved.sharing, saved.until, lost);
+                                return Ok(page(status, None, Some(same)));
+                            }
+                            Err(status) => return Err(status),
+                        };
+                        if grant != saved.grant {
+                            return Err(Status::RefreshRequired);
+                        }
+                        let (change, display) = *preview;
+                        let step = Step {
+                            action: AssistantCooperationAction::Preview {
+                                change: change.clone(),
+                            },
+                            preview: Some((change, display)),
+                        };
+                        (grant, Some(saved.sharing), until, step, None)
                     }
                     Bound::Rows(shown) => {
                         let step = match shown.step(command) {
@@ -2085,21 +2670,45 @@ impl MobilePersonalUiaVisit {
             }
             Some(_) => return Err(Status::RefreshRequired),
         };
-        let Step { action, preview } = step;
+        let Step {
+            mut action,
+            preview,
+        } = step;
         let writing = action.writes();
-        let request = AssistantCooperationRequest {
-            instance: self.reader.expected.clone(),
-            definition: self.definition.clone(),
-            config_revision: self.config_revision,
-            grant_revision,
-            sharing_revision,
-            action: action.clone(),
-        };
-        request.validate().map_err(|_| Status::Denied)?;
-        let reply = match self
+        // Without rows this is the new grant whose answer can get lost.
+        let lost = before.is_none().then(|| preview.clone()).flatten();
+        let request = self.asked(grant_revision, sharing_revision, &action)?;
+        let mut answer = self
             .exchange_cooperation(request, (writing, Some(until)))
-            .await
+            .await;
+        // A host from before a new form refuses it, which looks exactly like a
+        // lost read. One read in a form that every host knows tells them
+        // apart. Both only read, and no change is ever repeated.
+        if matches!(answer, Err(Status::Unavailable))
+            && !writing
+            && lost.is_none()
+            && newer(&action)
         {
+            let plain = AssistantCooperationAction::Requests {
+                offset: 0,
+                ask_first: false,
+            };
+            let request = self.asked(grant_revision, sharing_revision, &plain)?;
+            let known = self
+                .exchange_cooperation(request, (false, Some(until)))
+                .await;
+            match known {
+                Ok(reply) if matches!(action, AssistantCooperationAction::Requests { .. }) => {
+                    action = plain;
+                    answer = Ok(reply);
+                }
+                Ok(_) => answer = Err(Status::Unsupported),
+                // Such a host names a missing release only in the known form.
+                Err(Status::Revoked) => answer = Err(Status::Revoked),
+                Err(_) => {}
+            }
+        }
+        let reply = match answer {
             Ok(reply) => reply,
             Err(status) => match failed(status, writing, sharing_revision.is_some()) {
                 Failed::NotReleased => {
@@ -2107,16 +2716,23 @@ impl MobilePersonalUiaVisit {
                     return Ok(page(Status::Ready, missing, None));
                 }
                 Failed::Status(status) => {
-                    // A read that did not arrive leaves the rows usable.
-                    return match (before, sharing_revision) {
-                        (Some(rows), Some(sharing))
-                            if matches!(status, Status::Busy | Status::Unavailable) =>
-                        {
-                            let same = self.hold(grant_revision, sharing, until, Bound::Rows(rows));
-                            Ok(page(status, None, Some(same)))
+                    let unreached = matches!(status, Status::Busy | Status::Unavailable);
+                    let state = match (lost, before) {
+                        (Some(preview), _) if unreached || status == Status::Unconfirmed => {
+                            Bound::Unanswered(Box::new(preview))
                         }
-                        _ => Err(status),
+                        // A read that did not arrive leaves the rows usable, and
+                        // so does a form that this host does not know.
+                        (_, Some(rows))
+                            if unreached || (status == Status::Unsupported && newer(&action)) =>
+                        {
+                            Bound::Rows(rows)
+                        }
+                        _ => return Err(status),
                     };
+                    let sharing = sharing_revision.ok_or(status)?;
+                    let same = self.hold(grant_revision, sharing, until, state);
+                    return Ok(page(status, None, Some(same)));
                 }
             },
         };
@@ -2129,14 +2745,23 @@ impl MobilePersonalUiaVisit {
         } = project(reply, own.clone(), &action, preview, before)?;
         let valid_for_millis = valid_interval(checked_at, expires).min(LEASE_MILLIS);
         let until = started + Duration::from_millis(valid_for_millis);
-        if Instant::now() >= until || !self.reader.current() {
-            return Err(if writing {
+        let bind = |state| self.hold(grant_revision, sharing, until, state);
+        let current = self.reader.current();
+        if Instant::now() >= until || !current {
+            let status = if writing {
                 Status::Unconfirmed
             } else {
                 Status::RefreshRequired
-            });
+            };
+            // An answer that came too late counts as lost.
+            return match lost {
+                Some(preview) if writing && current => {
+                    let same = bind(Bound::Unanswered(Box::new(preview)));
+                    Ok(page(status, None, Some(same)))
+                }
+                _ => Err(status),
+            };
         }
-        let bind = |state| self.hold(grant_revision, sharing, until, state);
         Ok(MobileTeamsPage {
             status: Status::Ready,
             valid_for_millis,
@@ -2207,6 +2832,15 @@ shown_as!(
 );
 #[cfg(feature = "onion")]
 shown_as!(AssistantRequestMode, MobileAskingMode, Standing, OneTask);
+#[cfg(feature = "onion")]
+shown_as!(
+    AssistantWishState,
+    MobileWishState,
+    Open,
+    Accepted,
+    Declined,
+    Ended
+);
 
 #[cfg(feature = "onion")]
 impl From<MobileTeamRole> for AssistantGroupRole {
@@ -2222,7 +2856,8 @@ impl From<MobileTeamRole> for AssistantGroupRole {
 impl From<MobileAskingMode> for AssistantRequestMode {
     fn from(mode: MobileAskingMode) -> Self {
         match mode {
-            MobileAskingMode::Standing => Self::Standing,
+            // Asking the owner first is a separate mark on the wire.
+            MobileAskingMode::Standing | MobileAskingMode::AskFirst => Self::Standing,
             MobileAskingMode::OneTask => Self::OneTask,
         }
     }
@@ -2293,6 +2928,7 @@ impl From<&AssistantContribution> for MobileContribution {
             stale: item.stale,
             updated_at: item.updated_at.map(|time| time.to_string()),
             cancellable: item.can_cancel,
+            finished: finished(item).is_some(),
         }
     }
 }
@@ -2397,6 +3033,7 @@ mod tests {
             checked: Timestamp::from_millisecond(7_000_900)?,
             rows,
             next: None,
+            source: None,
         })
     }
 
@@ -2958,10 +3595,525 @@ mod tests {
             Some((
                 0,
                 None,
-                Some(AssistantCooperationAction::Requests { offset: 8 })
+                Some(AssistantCooperationAction::Requests {
+                    offset: 8,
+                    ask_first: true,
+                })
             ))
         ));
         assert!(matches!(listing(&action, None), Some((0, None, None))));
+        Ok(())
+    }
+
+    #[test]
+    fn a_permission_that_asks_the_owner_first_stays_apart_from_a_daily_one() -> TestResult {
+        let teams = shown(Rows::Groups(vec![group()?]))?;
+        let first_asked = |max_requests| {
+            allow(MobileAskingDraft {
+                mode: MobileAskingMode::AskFirst,
+                max_requests,
+                ..asking()
+            })
+        };
+        let step = teams.step(first_asked(3)).map_err(|_| "allow")?;
+        let Some((
+            AssistantCooperationChange::AllowRequests {
+                id,
+                mode: AssistantRequestMode::Standing,
+                daily: false,
+                ask_first: true,
+                ..
+            },
+            MobileTeamsChange::AllowRequests {
+                mode: MobileAskingMode::AskFirst,
+                daily: false,
+                ..
+            },
+        )) = step.preview
+        else {
+            return Err("preview".into());
+        };
+        assert!(matches!(
+            teams.change(allow(asking())),
+            Ok(AssistantCooperationChange::AllowRequests { id: other, ask_first: false, .. })
+                if other != id
+        ));
+        for refused in [1, 101] {
+            let refused = teams.step(first_asked(refused));
+            assert_eq!(refused.err(), Some(Status::Denied));
+        }
+        let mut row = permission("one", false)?;
+        assert_eq!(teams.asking(&row).mode, MobileAskingMode::Standing);
+        row.ask_first = true;
+        assert_eq!(teams.asking(&row).mode, MobileAskingMode::AskFirst);
+        Ok(())
+    }
+
+    fn granting() -> MobileWorkGrantDraft {
+        MobileWorkGrantDraft {
+            recipient: "two".into(),
+            kind: MobileContributionKind::Analysis,
+            brief: "Compare both routes".into(),
+            step: None,
+            results: Vec::new(),
+            max_tokens: 400,
+            wall_secs: 600,
+            lifetime_secs: Some(60),
+        }
+    }
+
+    fn on_team(draft: MobileWorkGrantDraft) -> MobileTeamsCommand {
+        MobileTeamsCommand::PreviewGrant {
+            index: Some(0),
+            draft,
+        }
+    }
+
+    fn on_results(results: Vec<u32>) -> MobileTeamsCommand {
+        MobileTeamsCommand::PreviewGrant {
+            index: None,
+            draft: MobileWorkGrantDraft {
+                results,
+                ..granting()
+            },
+        }
+    }
+
+    fn new_grant(page: &Shown, command: MobileTeamsCommand) -> TestResult<AssistantWorkGrant> {
+        match page.change(command).map_err(|_| "grant")? {
+            AssistantCooperationChange::CreateGrant { grant } => Ok(*grant),
+            _ => Err("grant".into()),
+        }
+    }
+
+    /// A finished contribution of the shown team.
+    fn done(id: &str, recipient: &str) -> TestResult<AssistantContribution> {
+        Ok(serde_json::from_value(json!({
+            "id":id.repeat(32), "revision":4, "group":"travel", "issuer":"one",
+            "recipient":recipient, "kind":"analysis", "state":"completed",
+            "result":id.repeat(32), "can_cancel":false,
+        }))?)
+    }
+
+    #[test]
+    fn a_new_grant_keeps_its_name_on_one_page_and_ends_with_the_team() -> TestResult {
+        let mut teams = shown(Rows::Groups(vec![group()?]))?;
+        let planned = MobileWorkGrantDraft {
+            step: Some("routes".into()),
+            ..granting()
+        };
+        let found = new_grant(&teams, on_team(planned))?;
+        assert!(found.group == "travel" && found.recipient.as_str() == "two");
+        assert!(found.kind == AssistantContributionKind::Analysis);
+        assert!(found.brief == "Compare both routes" && found.results.is_empty());
+        assert_eq!(found.step.as_deref(), Some("routes"));
+        assert_eq!((found.max_tokens.get(), found.wall_secs.get()), (400, 600));
+        assert_eq!(found.expires_at, Timestamp::from_second(7_060)?);
+        for lifetime_secs in [None, Some(86_400)] {
+            let draft = MobileWorkGrantDraft {
+                lifetime_secs,
+                ..granting()
+            };
+            let long = new_grant(&teams, on_team(draft))?;
+            assert_eq!(long.expires_at, Timestamp::from_second(9_000)?);
+        }
+        let step = teams.step(on_team(granting())).map_err(|_| "grant")?;
+        assert!(matches!(
+            step.preview,
+            Some((_, MobileTeamsChange::CreateGrant { results })) if results.is_empty()
+        ));
+        let plain = new_grant(&teams, on_team(granting()))?;
+        assert_eq!(plain.request_id.len(), 64);
+        assert!(plain == new_grant(&teams, on_team(granting()))?);
+        assert_ne!(plain.request_id, found.request_id);
+        teams.checked = Timestamp::from_second(7_010)?;
+        let later = new_grant(&teams, on_team(granting()))?;
+        assert_ne!(plain.request_id, later.request_id);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_grant_is_refused_outside_of_its_bounds() -> TestResult {
+        let teams = shown(Rows::Groups(vec![group()?]))?;
+        for draft in [
+            MobileWorkGrantDraft {
+                recipient: "one".into(),
+                ..granting()
+            },
+            MobileWorkGrantDraft {
+                recipient: "three".into(),
+                ..granting()
+            },
+            MobileWorkGrantDraft {
+                kind: MobileContributionKind::VerifyArtifact,
+                ..granting()
+            },
+            MobileWorkGrantDraft {
+                brief: "a".repeat(4_097),
+                ..granting()
+            },
+            MobileWorkGrantDraft {
+                max_tokens: 1_000_001,
+                ..granting()
+            },
+            MobileWorkGrantDraft {
+                max_tokens: 0,
+                ..granting()
+            },
+            MobileWorkGrantDraft {
+                wall_secs: 3_601,
+                ..granting()
+            },
+            MobileWorkGrantDraft {
+                lifetime_secs: Some(0),
+                ..granting()
+            },
+        ] {
+            assert_eq!(teams.step(on_team(draft)).err(), Some(Status::Denied));
+        }
+        let mut unplanned = group()?;
+        unplanned.content.goal = AssistantGroupGoal::Text {
+            text: "Plan the trip".into(),
+        };
+        let unplanned = shown(Rows::Groups(vec![unplanned]))?;
+        assert!(unplanned.step(on_team(granting())).is_ok());
+        let step = on_team(MobileWorkGrantDraft {
+            step: Some("routes".into()),
+            ..granting()
+        });
+        assert_eq!(unplanned.step(step).err(), Some(Status::Denied));
+
+        let mut archived = group()?;
+        archived.archived = true;
+        let archived = shown(Rows::Groups(vec![archived]))?;
+        let mut late = shown(Rows::Groups(vec![group()?]))?;
+        late.checked = Timestamp::from_second(9_000)?;
+        let mut read_only = shown(Rows::Groups(vec![group()?]))?;
+        read_only.writable = false;
+        for page in [archived, late, read_only] {
+            let refused = page.step(on_team(granting()));
+            assert_eq!(refused.err(), Some(Status::Denied));
+        }
+        // A team page shows no results.
+        let results = on_team(MobileWorkGrantDraft {
+            results: vec![0],
+            ..granting()
+        });
+        assert_eq!(teams.step(results).err(), Some(Status::RefreshRequired));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_grant_shares_only_finished_results_of_its_team() -> TestResult {
+        let mut foreign = done("ef", "two")?;
+        foreign.group = Some("other".into());
+        let rows = vec![
+            done("ab", "two")?,
+            done("ac", "three")?,
+            contribution(false)?,
+            foreign,
+        ];
+        let mut page = shown(Rows::Contributions(rows))?;
+        // Without the row of the team nothing says who belongs to it.
+        let unnamed = page.step(on_results(Vec::new()));
+        assert_eq!(unnamed.err(), Some(Status::RefreshRequired));
+        page.source = Some(group()?);
+        let step = page.step(on_results(vec![1, 0])).map_err(|_| "grant")?;
+        let Some((
+            AssistantCooperationChange::CreateGrant { grant },
+            MobileTeamsChange::CreateGrant { results },
+        )) = step.preview
+        else {
+            return Err("preview".into());
+        };
+        assert_eq!(grant.results, ["ac".repeat(32), "ab".repeat(32)]);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].digest, "ac".repeat(32));
+        assert!(results[0].contribution.recipient == "three" && results[0].contribution.finished);
+        assert!(!MobileContribution::from(&contribution(false)?).finished);
+        for refused in [vec![2], vec![3], vec![0, 0]] {
+            let refused = page.step(on_results(refused));
+            assert_eq!(refused.err(), Some(Status::Denied));
+        }
+        let outside = page.step(on_results(vec![4]));
+        assert_eq!(outside.err(), Some(Status::RefreshRequired));
+        // Nobody reviews its own result.
+        let review = |results| MobileTeamsCommand::PreviewGrant {
+            index: None,
+            draft: MobileWorkGrantDraft {
+                kind: MobileContributionKind::Review,
+                results,
+                ..granting()
+            },
+        };
+        assert_eq!(page.step(review(vec![0])).err(), Some(Status::Denied));
+        assert!(page.step(review(vec![1])).is_ok());
+        Ok(())
+    }
+
+    fn previewed() -> TestResult<serde_json::Value> {
+        Ok(json!({
+            "group":"travel", "issuer":"one", "recipient":"two", "kind":"analysis",
+            "brief":"Compare both routes",
+            "shared":[
+                {"digest":"12".repeat(32), "bytes":19},
+                {"digest":"ab".repeat(32), "bytes":6},
+                {"digest":"ac".repeat(32), "bytes":0},
+            ],
+            "max_tokens":400, "wall_secs":600, "expires_at":Timestamp::from_second(8_000)?,
+            "recipient_provider":"provider", "recipient_model":"model",
+        }))
+    }
+
+    #[test]
+    fn a_new_grant_is_shown_only_with_exactly_the_chosen_results() -> TestResult {
+        let chosen = |ids: &[&str]| -> TestResult<MobileTeamsChange> {
+            let results = ids
+                .iter()
+                .map(|id| {
+                    Ok(MobileSharedResult {
+                        contribution: (&done(id, "two")?).into(),
+                        digest: id.repeat(32),
+                    })
+                })
+                .collect::<TestResult<Vec<_>>>()?;
+            Ok(MobileTeamsChange::CreateGrant { results })
+        };
+        let found: AssistantGrantPreview = serde_json::from_value(previewed()?)?;
+        let grant = granted(&found, &chosen(&["ab", "ac"])?).map_err(|_| "granted")?;
+        assert_eq!(
+            (grant.provider.as_str(), grant.model.as_str()),
+            ("provider", "model")
+        );
+        assert_eq!((grant.max_tokens, grant.wall_secs), (400, 600));
+        assert!(grant.step.is_none());
+        for other in [
+            chosen(&[])?,
+            chosen(&["ab"])?,
+            chosen(&["ac", "ab"])?,
+            chosen(&["ab", "ac", "ad"])?,
+            MobileTeamsChange::Archive {
+                id: "travel".into(),
+                revision: 5,
+            },
+        ] {
+            assert_eq!(granted(&found, &other).err(), Some(Status::Unavailable));
+        }
+        let mut planned = previewed()?;
+        planned["project"] = json!("p");
+        planned["plan"] = json!("plan");
+        planned["plan_revision"] = json!(2);
+        planned["step"] = json!("routes");
+        let planned: AssistantGrantPreview = serde_json::from_value(planned)?;
+        let grant = granted(&planned, &chosen(&["ab", "ac"])?).map_err(|_| "granted")?;
+        let step = grant.step.ok_or("step")?;
+        assert_eq!((step.step.as_str(), step.plan_revision), ("routes", 2));
+        Ok(())
+    }
+
+    fn reply(result: AssistantCooperationResult) -> TestResult<AssistantCooperationReply> {
+        Ok(serde_json::from_value(json!({
+            "instance":{
+                "key":{
+                    "scope":{
+                        "issuer":"issuer", "issuer_key_fingerprint":vec![1_u8; 32],
+                        "tenant":"t", "user_id":"account",
+                    },
+                    "instance_id":"one",
+                },
+                "coordinator":{"node":"host", "key_fingerprint":vec![2_u8; 32], "epoch":1},
+            },
+            "definition":{"id":"fixture", "revision":1, "digest":"ab".repeat(32)},
+            "config_revision":5, "grant_revision":2, "sharing_revision":7,
+            "checked_at":Timestamp::from_second(7_000)?,
+            "expires_at":Timestamp::from_second(7_090)?,
+            "writable":true, "result":result,
+        }))?)
+    }
+
+    #[test]
+    fn a_new_grant_is_usable_at_once_and_an_existing_one_is_named() -> TestResult {
+        use AssistantCooperationAction as Action;
+        use AssistantCooperationResult as Outcome;
+        let own = AssistantInstanceId::parse("one")?;
+        let teams = Arc::new(shown(Rows::Groups(vec![group()?]))?);
+        let action = Action::Contributions {
+            group: Some("travel".into()),
+            offset: 0,
+        };
+        let listed = reply(Outcome::Contributions {
+            rows: vec![done("ab", "two")?],
+            next_offset: None,
+        })?;
+        let listed = project(listed, own.clone(), &action, None, Some(teams));
+        let listed = listed.map_err(|_| "contributions")?;
+        let MobileTeamsResult::Contributions { section, .. } = listed.result else {
+            return Err("contributions".into());
+        };
+        assert!(section.grantable.is_some_and(|row| row.id == "travel"));
+        let Some(Bound::Rows(page)) = listed.next else {
+            return Err("rows".into());
+        };
+        let step = page.step(on_results(vec![0])).map_err(|_| "grant")?;
+        let (change, display) = step.preview.ok_or("preview")?;
+        // An ordinary review never stands for the whole grant.
+        let short = reply(Outcome::Review {
+            review: "ab".repeat(32),
+            review_until: Timestamp::from_second(7_060)?,
+            shared: Vec::new(),
+            invalidated: 0,
+        })?;
+        let preview = Some((change.clone(), display));
+        let short = project(short, own.clone(), &step.action, preview, None);
+        assert_eq!(short.err(), Some(Status::Unavailable));
+        for (current_revision, expected) in [
+            (Some(1), MobileTeamsResult::GrantExists),
+            (None, MobileTeamsResult::Protected),
+        ] {
+            let answer = reply(Outcome::Conflict { current_revision })?;
+            let answer = project(answer, own.clone(), &step.action, None, None);
+            assert_eq!(answer.map_err(|_| "conflict")?.result, expected);
+        }
+        let apply = Action::Apply {
+            change,
+            review: "ab".repeat(32),
+            review_until: Timestamp::from_second(7_060)?,
+        };
+        let created = reply(Outcome::GrantCreated {
+            grant: grant()?,
+            replay: false,
+        })?;
+        let created = project(created, own, &apply, None, None).map_err(|_| "created")?;
+        assert!(matches!(
+            created.result,
+            MobileTeamsResult::GrantCreated { brief, .. } if brief == "Compare both routes"
+        ));
+        let Some(Bound::Rows(page)) = created.next else {
+            return Err("grant".into());
+        };
+        assert!(page.step(request(500, Some(60))).is_ok());
+        Ok(())
+    }
+
+    fn proposed(from: &str, state: &str) -> TestResult<AssistantWorkWish> {
+        let to = if from == "two" { "one" } else { "two" };
+        let mut row = json!({
+            "id":"34".repeat(32), "revision":6, "permission":"reviews", "group":"travel",
+            "from":from, "to":to, "purpose":"review", "max_tokens":400, "wall_secs":900,
+            "asked_at":Timestamp::from_second(6_000)?,
+            "expires_at":Timestamp::from_second(9_000)?, "state":state,
+        });
+        if state == "open" {
+            row["brief"] = json!("Look at the routes");
+        }
+        Ok(serde_json::from_value(row)?)
+    }
+
+    #[test]
+    fn only_an_open_proposal_of_this_assistant_is_answered() -> TestResult {
+        let accept = MobileTeamsCommand::PreviewAccept { index: 0 };
+        let decline = MobileTeamsCommand::PreviewDecline { index: 0 };
+        let page = shown(Rows::Wishes(vec![proposed("one", "open")?]))?;
+        let step = page.step(accept.clone()).map_err(|_| "accept")?;
+        assert!(matches!(
+            step.preview,
+            Some((
+                AssistantCooperationChange::AcceptWish { id, expected: 6 },
+                MobileTeamsChange::AcceptWish { wish },
+            )) if id == "34".repeat(32) && wish.answerable
+                && wish.brief.as_deref() == Some("Look at the routes")
+        ));
+        let step = page.step(decline.clone()).map_err(|_| "decline")?;
+        assert!(matches!(
+            step.preview,
+            Some((
+                AssistantCooperationChange::DeclineWish { expected: 6, .. },
+                MobileTeamsChange::DeclineWish { .. },
+            ))
+        ));
+        let mut read_only = shown(Rows::Wishes(vec![proposed("one", "open")?]))?;
+        read_only.writable = false;
+        let mut pages = vec![
+            read_only,
+            shown(Rows::Wishes(vec![proposed("two", "open")?]))?,
+        ];
+        for state in ["accepted", "declined", "ended"] {
+            pages.push(shown(Rows::Wishes(vec![proposed("one", state)?]))?);
+        }
+        for page in pages {
+            for command in [accept.clone(), decline.clone()] {
+                assert_eq!(page.step(command).err(), Some(Status::Denied));
+            }
+            let Rows::Wishes(rows) = &page.rows else {
+                return Err("rows".into());
+            };
+            let row = page.wish(&rows[0]);
+            assert!(!row.answerable);
+            assert_eq!(row.brief.is_some(), row.state == MobileWishState::Open);
+        }
+        let teams = shown(Rows::Groups(vec![group()?]))?;
+        assert_eq!(teams.step(accept).err(), Some(Status::RefreshRequired));
+        let action = first(&MobileTeamsCommand::Wishes).ok_or("wishes")?;
+        assert!(matches!(
+            listing(&action, Some(4)),
+            Some((
+                0,
+                None,
+                Some(AssistantCooperationAction::Wishes { offset: 4 })
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_newer_forms_are_told_apart_from_a_lost_read() -> TestResult {
+        use AssistantCooperationAction as Action;
+        let teams = shown(Rows::Groups(vec![group()?]))?;
+        let ask_first = allow(MobileAskingDraft {
+            mode: MobileAskingMode::AskFirst,
+            ..asking()
+        });
+        let previewed = |command| -> TestResult<AssistantCooperationChange> {
+            Ok(teams.change(command).map_err(|_| "change")?)
+        };
+        for command in [on_team(granting()), ask_first] {
+            let change = previewed(command)?;
+            assert!(newer(&Action::Preview {
+                change: change.clone()
+            }));
+            // A change is never sent a second time.
+            assert!(!newer(&Action::Apply {
+                change,
+                review: "ab".repeat(32),
+                review_until: Timestamp::from_second(7_060)?,
+            }));
+        }
+        for (offset, ask_first, expected) in [(0, true, true), (8, true, false), (0, false, false)]
+        {
+            assert_eq!(newer(&Action::Requests { offset, ask_first }), expected);
+        }
+        assert!(newer(&Action::Wishes { offset: 0 }));
+        assert!(!newer(&Action::Wishes { offset: 4 }));
+        let archive = previewed(MobileTeamsCommand::PreviewArchive { index: 0 })?;
+        for change in [previewed(allow(asking()))?, archive] {
+            assert!(!newer(&Action::Preview { change }));
+        }
+        assert!(!newer(&Action::Grants {
+            group: None,
+            offset: 0
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn work_without_a_plan_names_no_step() -> TestResult {
+        let page = shown(Rows::Grants(Vec::new()))?;
+        assert!(page.grant(&grant()?).has_step);
+        let mut free = grant()?;
+        free.plan = "uia-work".into();
+        assert!(page.grant(&free).has_step);
+        free.project = "uia-work-x".into();
+        assert!(!page.grant(&free).has_step);
         Ok(())
     }
 

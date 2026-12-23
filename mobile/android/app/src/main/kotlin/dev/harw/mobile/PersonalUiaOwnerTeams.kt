@@ -97,6 +97,11 @@ private val teamDigest = Regex("[A-Fa-f0-9]{64}")
 private val teamSpans = listOf(DAY, 7u * DAY, 30u * DAY, 90u * DAY, 365u * DAY)
 private val requestSpans = listOf(HOUR, 6u * HOUR, DAY, 7u * DAY, 30u * DAY)
 
+/** After these only another section tells what became of the change. */
+private val teamsUnsettled = setOf(
+    R.string.uia_teams_grant_unconfirmed, R.string.uia_teams_grant_unsettled, R.string.uia_teams_wish_unconfirmed,
+)
+
 internal fun teamRoleLabel(role: TeamRole): Int = when (role) {
     TeamRole.CONTRIBUTOR -> R.string.uia_teams_role_contributor
     TeamRole.REVIEWER -> R.string.uia_teams_role_reviewer
@@ -148,6 +153,7 @@ internal fun teamAskStateLabel(state: AskState): Int = when (state) {
 private fun teamAskModeLabel(mode: AskMode): Int = when (mode) {
     AskMode.STANDING -> R.string.uia_teams_ask_mode_standing
     AskMode.ONE_TASK -> R.string.uia_teams_ask_mode_one
+    AskMode.ASK_FIRST -> R.string.uia_teams_ask_mode_first
 }
 
 /** A daily permission counts over any 24 hours. */
@@ -200,7 +206,7 @@ internal fun teamTaskValid(draft: TaskDraft, rows: Map<UInt, Grant>): Boolean {
 internal fun teamAskValid(draft: AskDraft, row: Team, own: String): Boolean =
     draft.recipient != own && row.content.members.any { it.instance == draft.recipient } &&
         draft.kind != Kind.VERIFY_ARTIFACT && when (draft.mode) {
-            AskMode.STANDING -> draft.maxRequests in 2u..ASK_REQUESTS
+            AskMode.STANDING, AskMode.ASK_FIRST -> draft.maxRequests in 2u..ASK_REQUESTS
             AskMode.ONE_TASK -> draft.maxRequests == 1u
         } && draft.maxTokens in 1uL..ASK_TOKENS && draft.lifetimeSecs != 0u
 
@@ -231,7 +237,14 @@ internal fun teamTasks(rows: List<Grant>): List<List<UInt>> = rows.withIndex()
     .filter { group -> group.map { it.value.recipient }.distinct().size > 1 }
     .map { group -> group.map { it.index.toUInt() } }
 
-private sealed interface TeamsForm
+/** Forms that a server from before them refuses. */
+private fun Command.newer(): Boolean = when (this) {
+    is Command.PreviewGrant, Command.Wishes -> true
+    is Command.PreviewAllow -> draft.mode == AskMode.ASK_FIRST
+    else -> false
+}
+
+internal sealed interface TeamsForm
 
 /** Entries for a new team or for the shown row at [index]. */
 private class TeamEntries(val index: UInt?, val row: Team?, own: String) : TeamsForm {
@@ -279,8 +292,8 @@ private class TeamEntries(val index: UInt?, val row: Team?, own: String) : Teams
     }
 }
 
-private class RequestEntries(val index: UInt, val grant: Grant) : TeamsForm {
-    var brief by mutableStateOf("")
+private class RequestEntries(val index: UInt, val grant: Grant, text: String = "") : TeamsForm {
+    var brief by mutableStateOf(text)
     var criteria by mutableStateOf("")
     var dependencies by mutableStateOf("")
     var artifacts by mutableStateOf("")
@@ -355,7 +368,7 @@ private class AskEntries(val index: UInt, val row: Team, val own: String) : Team
         val draft = AskDraft(
             recipient = recipient, kind = kind, mode = mode,
             maxRequests = when (mode) {
-                AskMode.STANDING -> requests.trim().toUIntOrNull() ?: return null
+                AskMode.STANDING, AskMode.ASK_FIRST -> requests.trim().toUIntOrNull() ?: return null
                 AskMode.ONE_TASK -> 1u
             },
             maxTokens = tokens.trim().toULongOrNull() ?: return null, lifetimeSecs = lifetime,
@@ -384,6 +397,8 @@ private class TeamsWindow {
     var running by mutableStateOf<Job?>(null)
     var writing by mutableStateOf(false)
     var discard by mutableStateOf(false)
+    /** [token] can only ask again about the new grant whose answer got lost. */
+    var unanswered by mutableStateOf(false)
     var own by mutableStateOf("")
     /** Assistants seen on any page of this dialog. */
     var people by mutableStateOf(emptySet<String>())
@@ -400,6 +415,13 @@ private class TeamsWindow {
         old?.token?.close()
     }
 
+    /** Only the repeated preview of a new grant whose answer got lost has nothing behind it. Leaving it
+     * settles nothing about that grant, so the way to the grants stays open. */
+    fun leavePreview(text: Int?) {
+        closePreview()
+        notice = if (shown == null) R.string.uia_teams_grant_unconfirmed else text
+    }
+
     fun holds(handle: Token) = token === handle || preview?.token === handle
 
     fun clear() {
@@ -409,6 +431,7 @@ private class TeamsWindow {
         recent = false
         form = null
         discard = false
+        unanswered = false
     }
 }
 
@@ -418,6 +441,8 @@ private fun Outcome.people(): Set<String> = when (this) {
     is Outcome.Contributions -> rows.flatMap { listOf(it.issuer, it.recipient) }.toSet()
     is Outcome.Proposals -> rows.map { it.recipient }.toSet()
     is Outcome.Requests -> rows.flatMap { listOf(it.issuer, it.recipient) }.toSet()
+    is Outcome.Wishes -> rows.flatMap { listOf(it.issuer, it.recipient) }.toSet()
+    is Outcome.GrantCreated -> setOf(grant.issuer, grant.recipient)
     is Outcome.Comparison -> comparison.rows.map { it.contribution.recipient }.toSet() + comparison.issuer
     else -> emptySet()
 }
@@ -503,6 +528,7 @@ internal fun PersonalUiaOwnerTeams(
         exchange(window, command, token, write = false) { reply, started ->
             val result = reply.result
             window.own = reply.instance ?: window.own
+            if (reply.status == Status.READY) window.unanswered = false
             when (val status = reply.status) {
                 Status.READY -> when (result) {
                     is Outcome.Review -> {
@@ -519,6 +545,8 @@ internal fun PersonalUiaOwnerTeams(
                         window.notice = when {
                             result == Outcome.Invalid -> R.string.uia_teams_invalid
                             command is Command.PreviewAllow -> R.string.uia_teams_ask_protected
+                            command is Command.PreviewGrant || command is Command.PreviewAccept -> R.string.uia_teams_grant_protected
+                            command == Command.Recheck -> R.string.uia_teams_grant_unsettled
                             else -> R.string.uia_teams_protected
                         }
                         window.replaceToken(reply.review)
@@ -545,18 +573,20 @@ internal fun PersonalUiaOwnerTeams(
                     onRetire(managementNotice(status, null))
                 } else {
                     window.clear()
-                    window.notice = R.string.uia_teams_changed
+                    window.notice =
+                        if (command == Command.Recheck) R.string.uia_teams_grant_unsettled else R.string.uia_teams_changed
                 }
                 // The entries stay if the host was only not reachable.
                 else -> {
                     window.notice = when {
-                        status == Status.UNSUPPORTED -> R.string.uia_teams_not_offered
+                        status == Status.UNSUPPORTED ->
+                            if (command.newer()) R.string.uia_teams_feature_missing else R.string.uia_teams_not_offered
                         // Work without a comparable task is refused in the same way.
                         status == Status.UNAVAILABLE && command is Command.Compare -> R.string.uia_teams_compare_unavailable
                         else -> managementNotice(status, null)
                     }
                     if (reply.review == null) {
-                        val text = window.notice
+                        val text = if (command == Command.Recheck) R.string.uia_teams_grant_unsettled else window.notice
                         window.clear()
                         window.notice = text
                     } else {
@@ -567,7 +597,8 @@ internal fun PersonalUiaOwnerTeams(
         }
     }
 
-    /** Sent once. Only a fresh read may follow, or the comparison of an assigned task. */
+    /** Sent once. Only a fresh read may follow, or a step on the assigned task or the new grant. After a lost
+     * answer to a new grant the owner can ask for exactly the same preview again. */
     fun confirm(window: TeamsWindow, preview: TeamsPreview) {
         if (active !== window || window.running != null || window.preview !== preview || preview.remaining() == 0L ||
             !idle() || !current() || !canChange()) return
@@ -579,15 +610,29 @@ internal fun PersonalUiaOwnerTeams(
             when (reply.status) {
                 Status.READY -> if (result == null) {
                     window.notice = R.string.uia_teams_unconfirmed
+                } else if (result == Outcome.Protected && preview.result.grant != null) {
+                    window.notice = R.string.uia_teams_grant_protected
                 } else {
                     window.shown = result
                     window.recent = true
-                    if (result is Outcome.TaskAssigned) window.replaceToken(reply.review)
+                    window.people += result.people()
+                    if (result is Outcome.TaskAssigned || result is Outcome.GrantCreated) window.replaceToken(reply.review)
                 }
                 // These answers came before anything was sent.
                 Status.REFRESH_REQUIRED -> window.notice = R.string.uia_teams_changed
                 Status.UNSUPPORTED -> window.notice = R.string.uia_teams_not_offered
-                else -> window.notice = R.string.uia_teams_unconfirmed
+                else -> {
+                    val review = reply.review
+                    window.notice = when (preview.result.change) {
+                        is Change.CreateGrant -> R.string.uia_teams_grant_unconfirmed
+                        is Change.AcceptWish, is Change.DeclineWish -> R.string.uia_teams_wish_unconfirmed
+                        else -> R.string.uia_teams_unconfirmed
+                    }
+                    if (review != null) {
+                        window.replaceToken(review)
+                        window.unanswered = true
+                    }
+                }
             }
         }
     }
@@ -611,8 +656,7 @@ internal fun PersonalUiaOwnerTeams(
         while (window.preview === preview) {
             remaining = preview.remaining()
             if (remaining <= 0L) {
-                window.closePreview()
-                window.notice = R.string.uia_notes_expired
+                window.leavePreview(R.string.uia_notes_expired)
                 break
             }
             delay(minOf(1_000L, remaining))
@@ -628,7 +672,7 @@ internal fun PersonalUiaOwnerTeams(
             window.writing -> return
             window.running != null -> close()
             window.discard -> window.discard = false
-            window.preview != null -> window.closePreview()
+            window.preview != null -> window.leavePreview(window.notice)
             window.form is CoordinatorEntries -> window.form = null
             window.form != null -> window.discard = true
             else -> close()
@@ -661,6 +705,7 @@ internal fun PersonalUiaOwnerTeams(
                             Text(name, style = MaterialTheme.typography.titleMedium)
                             Text(stringResource(R.string.personal_uia_settings_coordinator, coordinator))
                             window.notice?.let { Text(stringResource(it)) }
+                            if (window.notice == R.string.uia_teams_grant_protected) ShareTeams(entry, window.own)
                             when {
                                 window.running != null -> Text(stringResource(
                                     if (window.writing) R.string.uia_notes_writing else R.string.uia_management_check,
@@ -674,11 +719,18 @@ internal fun PersonalUiaOwnerTeams(
                                 form is RequestEntries -> RequestFields(form, window.own)
                                 form is TaskEntries -> TaskFields(form, window.own)
                                 form is AskEntries -> AskFields(form)
+                                form is GrantEntries -> GrantFields(form)
                                 form is CoordinatorEntries -> CoordinatorChoices(form, actions)
                                 shown != null -> {
                                     if (!window.recent) Text(stringResource(R.string.uia_teams_old))
                                     if (!canChange()) Text(stringResource(R.string.uia_management_pending))
                                     TeamsAnswer(shown, entry, actions)
+                                }
+                                window.unanswered || window.notice in teamsUnsettled -> {
+                                    if (window.unanswered) Action(R.string.uia_teams_grant_recheck, actions.rows) {
+                                        actions.step(Command.Recheck)
+                                    }
+                                    Sections(actions)
                                 }
                                 else -> Unit
                             }
@@ -721,6 +773,12 @@ internal fun PersonalUiaOwnerTeams(
                             Text(stringResource(R.string.uia_teams_check))
                         }
                     }
+                    form is GrantEntries -> {
+                        val command = form.command()
+                        Button(enabled = command != null && actions.change, onClick = { command?.let(actions.step) }) {
+                            Text(stringResource(R.string.uia_teams_check))
+                        }
+                    }
                     form != null -> Unit
                     else -> TextButton(enabled = ready, onClick = { actions.open(Command.Teams(archived = false)) }) {
                         Text(stringResource(R.string.uia_teams_reload))
@@ -737,20 +795,20 @@ internal fun PersonalUiaOwnerTeams(
     }
 }
 
-private class TeamsActions(
+internal class TeamsActions(
     val own: String, val enabled: Boolean, val rows: Boolean, val change: Boolean,
     val open: (Command) -> Unit, val step: (Command) -> Unit, val edit: (TeamsForm) -> Unit,
 )
 
 @Composable
-private fun personText(person: String, own: String): String =
+internal fun personText(person: String, own: String): String =
     if (person == own) stringResource(R.string.uia_teams_own, person) else person
 
 @Composable
 private fun amountText(value: ULong?): String = value?.toString() ?: stringResource(R.string.uia_teams_unknown)
 
 @Composable
-private fun Action(label: Int, enabled: Boolean, onClick: () -> Unit) {
+internal fun Action(label: Int, enabled: Boolean, onClick: () -> Unit) {
     TextButton(enabled = enabled, onClick = onClick) { Text(stringResource(label)) }
 }
 
@@ -802,6 +860,12 @@ private fun TeamsAnswer(result: Outcome, entry: PersonalUiaEntry, actions: Teams
                     actions.step(Command.PreviewCancel(index.toUInt()))
                 }
             }
+            result.section.grantable?.let { team ->
+                Action(R.string.uia_teams_grant_from_results, actions.change) {
+                    val finished = result.rows.withIndex().filter { it.value.finished }
+                    actions.edit(GrantEntries(null, team, actions.own, finished.associate { it.index.toUInt() to it.value }))
+                }
+            }
             SectionFoot(result.section, entry, actions)
             Sections(actions)
         }
@@ -828,6 +892,7 @@ private fun TeamsAnswer(result: Outcome, entry: PersonalUiaEntry, actions: Teams
             val section = result.section
             SectionHead(R.string.uia_teams_all_asks, section, result.rows.isEmpty(), R.string.uia_teams_no_asks)
             Text(stringResource(R.string.uia_teams_ask_hint))
+            if (section.reduced) Text(stringResource(R.string.uia_teams_ask_reduced))
             result.rows.forEachIndexed { index, row ->
                 HorizontalDivider()
                 AskFacts(row, actions.own)
@@ -837,6 +902,14 @@ private fun TeamsAnswer(result: Outcome, entry: PersonalUiaEntry, actions: Teams
                     Text(stringResource(R.string.uia_teams_ask_foreign, row.issuer))
                 }
             }
+            SectionFoot(section, entry, actions)
+            Sections(actions)
+        }
+        is Outcome.Wishes -> {
+            val section = result.section
+            SectionHead(R.string.uia_teams_all_wishes, section, result.rows.isEmpty(), R.string.uia_teams_no_wishes)
+            Text(stringResource(R.string.uia_teams_wish_hint))
+            result.rows.forEachIndexed { index, row -> WishRow(index.toUInt(), row, section.writable, actions) }
             SectionFoot(section, entry, actions)
             Sections(actions)
         }
@@ -884,6 +957,26 @@ private fun TeamsAnswer(result: Outcome, entry: PersonalUiaEntry, actions: Teams
             SavedText(result.replay)
             AskFacts(result.permission, actions.own)
             Action(R.string.uia_teams_all_asks, actions.enabled) { actions.open(Command.Requests) }
+        }
+        is Outcome.GrantCreated -> {
+            val grant = result.grant
+            SavedText(result.replay)
+            GrantFacts(grant, actions.own)
+            Text(stringResource(R.string.uia_teams_grant_starts_nothing))
+            // The new grant is row 0 of this page.
+            if (grant.requestable) Action(R.string.uia_teams_request, actions.change) {
+                actions.edit(RequestEntries(0u, grant, result.brief))
+            }
+        }
+        Outcome.GrantExists -> {
+            Text(stringResource(R.string.uia_teams_grant_exists))
+            Action(R.string.uia_teams_all_grants, actions.enabled) { actions.open(Command.Grants) }
+        }
+        is Outcome.WishDeclined -> {
+            SavedText(result.replay)
+            WishFacts(result.wish, actions.own)
+            Text(stringResource(R.string.uia_teams_wish_declined_hint))
+            Action(R.string.uia_teams_all_wishes, actions.enabled) { actions.open(Command.Wishes) }
         }
         is Outcome.StepsProposed -> Text(stringResource(R.string.uia_teams_steps_proposed, result.count.toString()))
         is Outcome.EvidenceLinked ->
@@ -950,6 +1043,7 @@ private fun Sections(actions: TeamsActions) {
         Action(R.string.uia_teams_all_proposals, actions.enabled) { actions.open(Command.Proposals) }
         Action(R.string.uia_teams_all_evidence, actions.enabled) { actions.open(Command.Evidence) }
         Action(R.string.uia_teams_all_asks, actions.enabled) { actions.open(Command.Requests) }
+        Action(R.string.uia_teams_all_wishes, actions.enabled) { actions.open(Command.Wishes) }
     }
 }
 
@@ -975,6 +1069,9 @@ private fun TeamRow(index: UInt, row: Team, actions: TeamsActions) {
         }
         if (row.askable) Action(R.string.uia_teams_ask_allow, actions.change) {
             actions.edit(AskEntries(index, row, actions.own))
+        }
+        if (row.askable) Action(R.string.uia_teams_grant_new, actions.change) {
+            actions.edit(GrantEntries(index, row, actions.own, emptyMap()))
         }
     }
     teamAskBlockedLabel(row, actions.own)?.let { Text(stringResource(it)) }
@@ -1008,7 +1105,7 @@ private fun LimitFacts(tokens: ULong, seconds: UInt, deadline: String) {
 }
 
 @Composable
-private fun StepFacts(step: PlanStep) {
+internal fun StepFacts(step: PlanStep) {
     Text(stringResource(R.string.uia_teams_step_line, step.step, step.plan, step.planRevision.toString(), step.project))
 }
 
@@ -1018,25 +1115,34 @@ private fun GrantFacts(row: Grant, own: String) {
     if (row.revoked) Text(stringResource(R.string.uia_teams_revoked))
     Text(stringResource(R.string.uia_teams_parties_line, personText(row.issuer, own), personText(row.recipient, own)))
     Text(stringResource(teamKindLabel(row.kind)))
-    StepFacts(row.step)
+    GrantStep(row)
     Text(stringResource(
         R.string.uia_teams_grant_limits, amountText(row.maxBytes), amountText(row.maxTokens), amountText(row.wallSecs),
     ))
     Text(stringResource(R.string.uia_teams_expires_line, personalUiaTimestamp(row.expiresAt)))
 }
 
+/** Work outside of any plan has only a technical step, which is never shown. */
+@Composable
+private fun GrantStep(row: Grant) {
+    if (row.hasStep) StepFacts(row.step) else Text(stringResource(R.string.uia_teams_no_step))
+}
+
 @Composable
 private fun AskFacts(row: Ask, own: String) {
     val used = row.used
+    val first = row.mode == AskMode.ASK_FIRST
     Text(stringResource(R.string.uia_teams_ask_name, row.id))
     Text(stringResource(teamAskStateLabel(row.state)))
+    if (first) Text(stringResource(teamAskModeLabel(row.mode)))
     AskTerms(
         issuer = row.issuer, recipient = row.recipient, team = row.team, kind = row.kind, mode = row.mode,
         maxRequests = row.maxRequests, maxTokens = row.maxTokens, expiresAt = row.expiresAt,
         open = row.state == AskState.ALLOWED || row.state == AskState.USED_UP, own = own, daily = row.daily,
     )
     Text(stringResource(
-        teamAskUsedLabel(row.daily), if (used == null) stringResource(R.string.uia_teams_unknown) else used.toString(),
+        if (first) R.string.uia_teams_ask_used_first else teamAskUsedLabel(row.daily),
+        if (used == null) stringResource(R.string.uia_teams_unknown) else used.toString(),
     ))
 }
 
@@ -1050,6 +1156,8 @@ private fun AskTerms(
     Text(stringResource(R.string.uia_teams_team_id_line, team))
     Text(stringResource(R.string.uia_teams_ask_purpose, stringResource(teamKindLabel(kind))))
     Text(when {
+        mode == AskMode.ASK_FIRST ->
+            stringResource(R.string.uia_teams_ask_limits_first, maxRequests.toString(), maxTokens.toString())
         daily -> stringResource(R.string.uia_teams_ask_limits_daily, maxRequests.toString(), maxTokens.toString())
         mode == AskMode.STANDING ->
             stringResource(R.string.uia_teams_ask_limits, maxRequests.toString(), maxTokens.toString())
@@ -1282,12 +1390,32 @@ private fun ChangeSummary(review: Outcome.Review, own: String) {
                 mode = change.mode, maxRequests = change.maxRequests, maxTokens = change.maxTokens,
                 expiresAt = change.expiresAt, open = true, own = own, daily = change.daily,
             )
-            Text(stringResource(teamAskUsesLabel(change.daily)))
+            Text(stringResource(
+                if (change.mode == AskMode.ASK_FIRST) R.string.uia_teams_ask_uses_first else teamAskUsesLabel(change.daily),
+            ))
         }
         is Change.WithdrawRequests -> {
             Text(stringResource(R.string.uia_teams_do_ask_withdraw, change.revision.toString()))
             AskFacts(change.permission, own)
             Text(stringResource(R.string.uia_teams_ask_withdraw_hint))
+            if (change.permission.mode == AskMode.ASK_FIRST) Text(stringResource(R.string.uia_teams_ask_withdraw_first))
+        }
+        is Change.CreateGrant -> {
+            review.grant?.let { grant ->
+                Text(stringResource(R.string.uia_teams_do_grant, grant.team))
+                GrantPreviewFacts(grant, review.shared, change.results, own, proposed = false)
+            }
+            Text(stringResource(R.string.uia_teams_grant_starts_nothing))
+        }
+        is Change.AcceptWish -> {
+            Text(stringResource(R.string.uia_teams_do_accept, change.wish.team))
+            review.grant?.let { GrantPreviewFacts(it, review.shared, emptyList(), own, proposed = true) }
+            Text(stringResource(R.string.uia_teams_wish_starts))
+        }
+        is Change.DeclineWish -> {
+            Text(stringResource(R.string.uia_teams_do_decline, change.wish.team))
+            WishFacts(change.wish, own)
+            Text(stringResource(R.string.uia_teams_wish_declined_hint))
         }
     }
     if (review.invalidated > 0u) Text(stringResource(R.string.uia_teams_invalidated, review.invalidated.toString()))
@@ -1301,11 +1429,7 @@ private fun SharedFacts(review: Outcome.Review, title: Int) {
         return
     }
     Text(stringResource(title))
-    review.shared.forEach { item ->
-        val bytes = item.bytes
-        Text(if (bytes == null) stringResource(R.string.uia_teams_shared_unknown, item.digest)
-            else stringResource(R.string.uia_teams_shared_item, item.digest, bytes.toString()))
-    }
+    review.shared.forEach { SharedItemText(it) }
 }
 
 @Composable
@@ -1447,7 +1571,7 @@ private fun TaskFields(form: TaskEntries, own: String) {
     form.parts.forEach { part ->
         HorizontalDivider()
         FilterChip(selected = part.chosen, onClick = { form.turn(part) }, label = { Text(personText(part.grant.recipient, own)) })
-        StepFacts(part.grant.step)
+        GrantStep(part.grant)
         Text(stringResource(
             R.string.uia_teams_grant_limits, amountText(part.grant.maxBytes), amountText(part.grant.maxTokens),
             amountText(part.grant.wallSecs),
@@ -1493,12 +1617,56 @@ private fun AskFields(form: AskEntries) {
             FilterChip(selected = form.mode == mode, onClick = { form.mode = mode }, label = { Text(stringResource(teamAskModeLabel(mode))) })
         }
     }
-    if (form.mode == AskMode.STANDING) Entry(form.requests, R.string.uia_teams_ask_field_requests, 3,
+    if (form.mode == AskMode.ASK_FIRST) Text(stringResource(R.string.uia_teams_ask_first_hint))
+    if (form.mode != AskMode.ONE_TASK) Entry(form.requests, R.string.uia_teams_ask_field_requests, 3,
         valid = (form.requests.trim().toUIntOrNull() ?: 0u) in 2u..ASK_REQUESTS, keyboard = KeyboardType.Number) { form.requests = it }
     Entry(form.tokens, R.string.uia_teams_ask_field_tokens, 7,
         valid = (form.tokens.trim().toULongOrNull() ?: 0uL) in 1uL..ASK_TOKENS, keyboard = KeyboardType.Number) { form.tokens = it }
     LifetimeChoice(teamSpans, R.string.uia_teams_ask_until_withdrawn, form.lifetime) { form.lifetime = it }
     Text(stringResource(if (form.lifetime == null) R.string.uia_teams_ask_stands else R.string.uia_teams_ask_ends))
+    if (form.command() == null) Text(stringResource(R.string.uia_teams_incomplete))
+}
+
+@Composable
+private fun GrantFields(form: GrantEntries) {
+    Text(stringResource(R.string.uia_teams_form_grant, form.row.id))
+    Text(stringResource(R.string.uia_teams_grant_starts_nothing))
+    Text(stringResource(R.string.uia_teams_grant_pick), style = MaterialTheme.typography.titleSmall)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        form.recipients.forEach { person ->
+            FilterChip(selected = form.recipient == person, onClick = { form.recipient = person }, label = { Text(person) })
+        }
+    }
+    Text(stringResource(R.string.uia_teams_ask_pick_kind), style = MaterialTheme.typography.titleSmall)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf(Kind.ANALYSIS, Kind.REVIEW).forEach { kind ->
+            FilterChip(selected = form.kind == kind, onClick = { form.kind = kind }, label = { Text(stringResource(teamKindLabel(kind))) })
+        }
+    }
+    Entry(form.brief, R.string.uia_teams_field_brief, TEAM_BRIEF_BYTES,
+        valid = validOwnerText(form.brief, TEAM_BRIEF_BYTES, multiline = true), lines = 4) { form.brief = it }
+    if (form.planned) Entry(form.step, R.string.uia_teams_grant_field_step, TEAM_ID_LENGTH,
+        valid = teamName.matches(form.step.trim())) { form.step = it }
+    Text(stringResource(R.string.uia_teams_grant_results), style = MaterialTheme.typography.titleSmall)
+    if (form.index != null) Text(stringResource(R.string.uia_teams_grant_results_hint)) else {
+        val offered = form.offered()
+        val picked = form.picked()
+        if (offered.isEmpty()) Text(stringResource(R.string.uia_teams_no_entries))
+        offered.forEach { (position, row) ->
+            val chosen = position in picked
+            val updated = row.updatedAt
+            FilterChip(selected = chosen, enabled = chosen || picked.size < GRANT_RESULTS, onClick = { form.turn(position) }, label = {
+                Text(stringResource(R.string.uia_teams_grant_shared_result, personText(row.recipient, form.own), stringResource(teamKindLabel(row.kind))))
+            })
+            row.step?.let { Text(stringResource(R.string.uia_teams_step_name_line, it), style = MaterialTheme.typography.bodySmall) }
+            if (updated != null) Text(stringResource(R.string.uia_teams_updated_line, personalUiaTimestamp(updated)),
+                style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    LimitFields(form.tokens, form.seconds, { form.tokens = it }, { form.seconds = it })
+    Text(stringResource(R.string.uia_teams_grant_bounds, GRANT_TOKENS.toString(), GRANT_SECONDS.toString()),
+        style = MaterialTheme.typography.bodySmall)
+    LifetimeChoice(requestSpans, R.string.uia_teams_grant_until_team, form.lifetime) { form.lifetime = it }
     if (form.command() == null) Text(stringResource(R.string.uia_teams_incomplete))
 }
 

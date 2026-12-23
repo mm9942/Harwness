@@ -10,21 +10,23 @@ use std::{
 };
 
 use harw_protocol::uia::{
-    AssistantContributionResult, AssistantRequestGrant, AssistantRequestMode,
-    AssistantResultComparison, AssistantStepEvidence, AssistantStepProposal, AssistantTask,
-    AssistantTaskOutcome, AssistantTaskRecipient,
+    AssistantContributionResult, AssistantGrantPreview, AssistantRequestGrant,
+    AssistantRequestMode, AssistantResultComparison, AssistantStepEvidence, AssistantStepProposal,
+    AssistantTask, AssistantTaskOutcome, AssistantTaskRecipient, AssistantWishState,
+    AssistantWorkGrant, AssistantWorkWish,
 };
 use harw_tui::hosted::HostedConnector as _;
 use harw_types::{ContentDigest, WorkId};
 use harwness_sdk::{
     ASSISTANT_COOPERATION_ROWS, AssistantBlockedReason, AssistantContribution,
     AssistantContributionKind as Kind, AssistantContributionReceipt, AssistantContributionSpec,
-    AssistantCooperationAction as Call, AssistantCooperationChange as Change,
-    AssistantCooperationGrant as Grant, AssistantCooperationReply as Reply,
-    AssistantCooperationRequest, AssistantCooperationResult as Outcome, AssistantGroup as Group,
-    AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal, AssistantGroupMember,
-    AssistantGroupRole, AssistantInstanceId, RemoteCallErrorKind, RemoteConnectErrorKind,
-    RemoteConnectStage, RolloverFailure, SdkError,
+    AssistantContributionState, AssistantCooperationAction as Call,
+    AssistantCooperationChange as Change, AssistantCooperationGrant as Grant,
+    AssistantCooperationReply as Reply, AssistantCooperationRequest,
+    AssistantCooperationResult as Outcome, AssistantGroup as Group, AssistantGroupBudget,
+    AssistantGroupContent, AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole,
+    AssistantInstanceId, RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage,
+    RolloverFailure, SdkError,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -82,12 +84,15 @@ struct Visit {
     checked: Timestamp,
     own: AssistantInstanceId,
     people: Vec<Person>,
-    /// The rows of the page and after them those of the last comparison.
+    /// The rows of the page and after them those of the last comparison or the
+    /// results listed for a new grant.
     rows: Vec<(String, Row)>,
     /// How many of the rows belong to the page.
     listed: usize,
     /// The following page of the same section.
     next: Option<Call>,
+    /// The following page of the results listed for a new grant.
+    results: Option<Call>,
 }
 
 struct Person {
@@ -103,6 +108,7 @@ enum Row {
     Proposal(Box<AssistantStepProposal>),
     Evidence(AssistantStepEvidence),
     Permission(AssistantRequestGrant),
+    Wished(Box<AssistantWorkWish>),
 }
 
 /// One host preview. It is sent at most once.
@@ -135,6 +141,12 @@ enum Operation {
     Compare {
         row: String,
     },
+    /// Finished results of one shown team that a new grant can share.
+    Results {
+        row: String,
+        /// Append the following page instead of starting again.
+        next: bool,
+    },
     Preview {
         change: Wish,
     },
@@ -155,6 +167,8 @@ enum Section {
     Evidence,
     /// Permissions to ask, always of all teams.
     Permissions,
+    /// Work that assistants propose, always of all teams.
+    Wishes,
 }
 
 /// A change in the words of the browser. Counts are decimal strings, because
@@ -224,8 +238,33 @@ enum Wish {
         max_tokens: String,
         /// Without a duration it stands until it is withdrawn.
         lifetime_secs: Option<u32>,
+        /// Each request only becomes a proposal.
+        #[serde(default)]
+        ask_first: bool,
     },
     Withdraw {
+        row: String,
+    },
+    /// Let a member of a shown team do one piece of work once. Starts nothing.
+    Grant {
+        row: String,
+        member: String,
+        work: Kind,
+        brief: String,
+        /// Only for a team that works on a plan.
+        step: Option<String>,
+        /// Shown contributions whose results the member may read too.
+        results: Vec<String>,
+        max_tokens: String,
+        wall_secs: u32,
+        /// Without a duration as long as the team.
+        lifetime_secs: Option<u32>,
+    },
+    /// Do the proposed work once.
+    Accept {
+        row: String,
+    },
+    Decline {
         row: String,
     },
 }
@@ -284,11 +323,14 @@ impl Wish {
             | Self::Approve { .. }
             | Self::Propose { .. }
             | Self::Link { .. }
-            | Self::Allow { .. } => true,
+            | Self::Allow { .. }
+            | Self::Grant { .. }
+            | Self::Accept { .. } => true,
             Self::Archive { .. }
             | Self::Revoke { .. }
             | Self::Cancel { .. }
-            | Self::Withdraw { .. } => false,
+            | Self::Withdraw { .. }
+            | Self::Decline { .. } => false,
         }
     }
 }
@@ -357,7 +399,7 @@ async fn handle(
             if group.is_some()
                 && matches!(
                     section,
-                    Section::Teams | Section::Archived | Section::Permissions
+                    Section::Teams | Section::Archived | Section::Permissions | Section::Wishes
                 )
             {
                 return Err(Failure::Invalid);
@@ -374,6 +416,7 @@ async fn handle(
         }
         Operation::Receipt { row } => receipt(session, home, &row).await,
         Operation::Compare { row } => compare(session, home, &row).await,
+        Operation::Results { row, next } => results(session, home, &row, next).await,
         Operation::Preview { change } => preview(session, home, &change).await,
         Operation::Apply { review, change } => {
             let proposal = proposal.ok_or(Failure::Review)?;
@@ -397,7 +440,11 @@ fn first(section: Section, group: Option<String>) -> Call {
         Section::Contributions => Call::Contributions { group, offset },
         Section::Proposals => Call::Proposals { group, offset },
         Section::Evidence => Call::Evidence { group, offset },
-        Section::Permissions => Call::Requests { offset },
+        Section::Permissions => Call::Requests {
+            offset,
+            ask_first: true,
+        },
+        Section::Wishes => Call::Wishes { offset },
     }
 }
 
@@ -424,7 +471,11 @@ fn at(call: &Call, offset: u16) -> Option<Call> {
             group: group.clone(),
             offset,
         },
-        Call::Requests { .. } => Call::Requests { offset },
+        Call::Requests { ask_first, .. } => Call::Requests {
+            offset,
+            ask_first: *ask_first,
+        },
+        Call::Wishes { .. } => Call::Wishes { offset },
         Call::Receipt { .. } | Call::Compare { .. } | Call::Preview { .. } | Call::Apply { .. } => {
             return None;
         }
@@ -482,6 +533,33 @@ fn incomparable(action: &Call, error: &SdkError) -> bool {
             SdkError::RemoteCall(RemoteCallErrorKind::NotFound)
         )
     )
+}
+
+/// An older host cannot read these calls and answers with a plain protocol
+/// error. The same error on any other call says nothing of that kind, and after
+/// a sent change it leaves the outcome open.
+fn newer(action: &Call, error: &SdkError) -> bool {
+    let added = matches!(
+        action,
+        Call::Requests {
+            ask_first: true,
+            ..
+        } | Call::Wishes { .. }
+            | Call::Preview {
+                change: Change::CreateGrant { .. }
+                    | Change::AcceptWish { .. }
+                    | Change::DeclineWish { .. }
+                    | Change::AllowRequests {
+                        ask_first: true,
+                        ..
+                    },
+            }
+    );
+    added && matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+}
+
+fn unsupported() -> Value {
+    json!({"status":"unsupported"})
 }
 
 fn uncertain() -> Value {
@@ -553,6 +631,9 @@ async fn exchange(
         Err(_) if writing => return Ok(Answer::Status(uncertain())),
         Err(error) if incomparable(&request.action, &error) => {
             return Ok(Answer::Status(json!({"status":"no_comparison"})));
+        }
+        Err(error) if newer(&request.action, &error) => {
+            return Ok(Answer::Status(unsupported()));
         }
         Err(error) => {
             return refused(session, error, share.is_some())
@@ -638,10 +719,23 @@ fn people(session: &Session) -> Vec<Person> {
 async fn page(
     session: &mut Session,
     home: &Path,
-    call: Call,
+    mut call: Call,
     share: Option<NonZeroU64>,
 ) -> Result<Value> {
-    let (reply, start) = match exchange(session, home, share, call.clone(), None).await? {
+    let mut answer = exchange(session, home, share, call.clone(), None).await?;
+    let first = Call::Requests {
+        offset: 0,
+        ask_first: true,
+    };
+    // An older host still lists its own kinds of permissions.
+    if call == first && matches!(&answer, Answer::Status(status) if *status == unsupported()) {
+        call = Call::Requests {
+            offset: 0,
+            ask_first: false,
+        };
+        answer = exchange(session, home, share, call.clone(), None).await?;
+    }
+    let (reply, start) = match answer {
         Answer::Reply(reply, start) => (*reply, start),
         Answer::Status(status) => return Ok(status),
     };
@@ -680,6 +774,13 @@ async fn page(
             rows.into_iter().map(Row::Permission).collect(),
             next_offset,
         ),
+        Outcome::Wishes { rows, next_offset } => (
+            "wishes",
+            rows.into_iter()
+                .map(|row| Row::Wished(Box::new(row)))
+                .collect(),
+            next_offset,
+        ),
         _ => return Err(Failure::Changed),
     };
     let own = session
@@ -696,7 +797,7 @@ async fn page(
         | Call::Contributions { group, offset }
         | Call::Proposals { group, offset }
         | Call::Evidence { group, offset } => (*offset, false, group.clone()),
-        Call::Requests { offset } => (*offset, false, None),
+        Call::Requests { offset, .. } | Call::Wishes { offset } => (*offset, false, None),
         Call::Receipt { .. } | Call::Compare { .. } | Call::Preview { .. } | Call::Apply { .. } => {
             return Err(Failure::Changed);
         }
@@ -711,6 +812,7 @@ async fn page(
         rows: Vec::with_capacity(rows.len()),
         listed: rows.len(),
         next: next.and_then(|offset| at(&call, offset)),
+        results: None,
     };
     for row in rows {
         // A former assistant of a team stays nameable in its own draft.
@@ -738,7 +840,7 @@ async fn page(
         .collect();
     let limited = visit.next.is_none()
         && usize::from(offset) + visit.rows.len() >= usize::from(ASSISTANT_COOPERATION_ROWS);
-    let data = json!({
+    let mut data = json!({
         "status":"page", "section":section, "archived":archived, "team":group,
         "writable":visit.writable, "valid_ms":millis(until),
         "rows":shown, "more":visit.next.is_some(), "limited":limited,
@@ -746,6 +848,9 @@ async fn page(
             "person":person.handle, "name":person.name, "own":person.instance == visit.own,
         })).collect::<Vec<_>>(),
     });
+    if let Call::Requests { ask_first, .. } = &call {
+        data["ask_first_supported"] = json!(ask_first);
+    }
     session.teams.visit = Some(visit);
     Ok(data)
 }
@@ -815,6 +920,50 @@ async fn compare(session: &mut Session, home: &Path, row: &str) -> Result<Value>
     Ok(data)
 }
 
+/// Lists finished results for the draft of a new grant. The page and its time
+/// stay, and its rows can still be named.
+async fn results(session: &mut Session, home: &Path, row: &str, next: bool) -> Result<Value> {
+    let grant = grant_revision(session)?;
+    let Some(mut visit) = session.teams.visit.take().filter(|v| v.grant == grant) else {
+        return Ok(changed());
+    };
+    let group = match visit.row(row) {
+        Some(Row::Group(row)) if visit.asking(row) == "ready" => row.id.clone(),
+        _ => return Err(Failure::Invalid),
+    };
+    let action = if next {
+        visit
+            .results
+            .take()
+            .filter(|call| {
+                matches!(call, Call::Contributions { group: Some(listed), .. } if *listed == group)
+            })
+            .ok_or(Failure::Invalid)?
+    } else {
+        first(Section::Contributions, Some(group.clone()))
+    };
+    let answer = exchange(session, home, Some(visit.share), action.clone(), None).await?;
+    let (reply, start) = match answer {
+        Answer::Reply(reply, start) => (*reply, start),
+        Answer::Status(status) => return Ok(status),
+    };
+    let until = deadline(session, &reply, reply.expires_at, start)?;
+    let Outcome::Contributions { rows, next_offset } = reply.result else {
+        return Err(Failure::Changed);
+    };
+    if !next {
+        visit.rows.truncate(visit.listed);
+    }
+    let shown = visit.offered(&group, rows)?;
+    visit.results = next_offset.and_then(|offset| at(&action, offset));
+    let data = json!({
+        "status":"results", "rows":shown, "more":visit.results.is_some(),
+        "valid_ms":millis(until),
+    });
+    session.teams.visit = Some(visit);
+    Ok(data)
+}
+
 async fn preview(session: &mut Session, home: &Path, wish: &Wish) -> Result<Value> {
     // Kept only if the form can go on. Otherwise the view opens again.
     let grant = grant_revision(session)?;
@@ -833,15 +982,33 @@ async fn preview(session: &mut Session, home: &Path, wish: &Wish) -> Result<Valu
     };
     let (reply, start) = match exchange(session, home, Some(visit.share), action, None).await? {
         Answer::Reply(reply, start) => (*reply, start),
-        Answer::Status(status) => return Ok(status),
+        Answer::Status(status) => {
+            // Nothing changed, so the page stays usable.
+            if status == unsupported() {
+                session.teams.visit = Some(visit);
+            }
+            return Ok(status);
+        }
     };
-    let (review, review_until, shared, invalidated) = match &reply.result {
+    let whole = grants_work(&change);
+    let (review, review_until, shared, invalidated, granted) = match &reply.result {
         Outcome::Review {
             review,
             review_until,
             shared,
             invalidated,
-        } => (review.clone(), *review_until, shared, *invalidated),
+        } if !whole => (review.clone(), *review_until, shared, *invalidated, None),
+        Outcome::GrantReview {
+            review,
+            review_until,
+            preview,
+        } if whole => (
+            review.clone(),
+            *review_until,
+            &preview.shared,
+            0,
+            Some(preview.as_ref()),
+        ),
         result => {
             let answer = visit.outcome(result);
             if matches!(result, Outcome::Protected {}) {
@@ -855,6 +1022,7 @@ async fn preview(session: &mut Session, home: &Path, wish: &Wish) -> Result<Valu
     let handle = token()?;
     let device = wish.needs_device();
     if device {
+        let limits = granted.map_or_else(String::new, limits);
         let label = session.selection.presentation().ok_or(Failure::Changed)?;
         session
             .binding
@@ -863,7 +1031,7 @@ async fn preview(session: &mut Session, home: &Path, wish: &Wish) -> Result<Valu
                 vec![pairing::Review {
                     id: handle.clone(),
                     summary: format!(
-                        "UIA {} · {} · Prüfsumme {}",
+                        "UIA {} · {}{limits} · Prüfsumme {}",
                         label.instance.key.instance_id.as_str(),
                         summary(&change),
                         digest.to_hex()
@@ -872,7 +1040,7 @@ async fn preview(session: &mut Session, home: &Path, wish: &Wish) -> Result<Valu
             )
             .map_err(|_| Failure::Review)?;
     }
-    let data = json!({
+    let mut data = json!({
         "status":"review", "review":handle, "device":device,
         "change":visit.show_change(&change),
         "shared":shared.iter().map(|item| json!({
@@ -882,6 +1050,9 @@ async fn preview(session: &mut Session, home: &Path, wish: &Wish) -> Result<Valu
         "invalidated":invalidated, "review_until":review_until.to_string(),
         "fingerprint":digest.to_hex().to_string(), "valid_ms":millis(until),
     });
+    if let Some(granted) = granted {
+        data["grant"] = visit.show_preview(granted);
+    }
     session.teams.proposal = Some(Proposal {
         handle,
         digest,
@@ -946,13 +1117,27 @@ async fn apply(
     {
         Answer::Reply(reply, _) => {
             let mut answer = visit.outcome(&reply.result)?;
-            if let Outcome::TaskAssigned { rows, .. } = reply.result {
-                visit.assigned(rows, &mut answer);
-                session.teams.visit = Some(visit);
+            match reply.result {
+                Outcome::TaskAssigned { rows, .. } => {
+                    visit.assigned(rows, &mut answer);
+                    session.teams.visit = Some(visit);
+                }
+                Outcome::GrantCreated { grant, .. } => {
+                    visit.granted(grant, &mut answer);
+                    session.teams.visit = Some(visit);
+                }
+                _ => {}
             }
             Ok(answer)
         }
-        Answer::Status(status) => Ok(status),
+        Answer::Status(status) => {
+            // The unchanged page names the same grant again, so that a new
+            // preview shows whether it exists.
+            if matches!(wish, Wish::Grant { .. }) && status == uncertain() {
+                session.teams.visit = Some(visit);
+            }
+            Ok(status)
+        }
     }
 }
 
@@ -1025,13 +1210,42 @@ fn summary(change: &Change) -> String {
             max_requests,
             max_tokens,
             expires_at,
+            ask_first,
             ..
         } => format!(
-            "Team, Anfragen zwischen Assistenten erlauben: höchstens {max_requests} · je {max_tokens} Tokens · bis {}",
+            "Team, {} zwischen Assistenten erlauben: höchstens {max_requests} · je {max_tokens} Tokens · bis {}",
+            if *ask_first {
+                "Vorschläge"
+            } else {
+                "Anfragen"
+            },
             expires_at.map_or_else(|| "zum Zurückziehen".to_owned(), |end| end.to_string())
         ),
         Change::WithdrawRequests { .. } => "Team, Erlaubnis für Anfragen zurückziehen".to_owned(),
+        // The limits of these two come from the preview of the host.
+        Change::CreateGrant { .. } => "Team, Freigabe für eine Arbeit erstellen".to_owned(),
+        Change::AcceptWish { .. } => "Team, Vorschlag annehmen".to_owned(),
+        Change::DeclineWish { .. } => "Team, Vorschlag ablehnen".to_owned(),
     }
+}
+
+/// The host previews the whole work of these changes.
+fn grants_work(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::CreateGrant { .. } | Change::AcceptWish { .. }
+    )
+}
+
+/// Counts, limits and end of a previewed grant for the enrolled device.
+fn limits(preview: &AssistantGrantPreview) -> String {
+    format!(
+        ": geteilte Inhalte {} · Tokens {} · Sekunden {} · bis {}",
+        preview.shared.len(),
+        preview.max_tokens,
+        preview.wall_secs,
+        preview.expires_at
+    )
 }
 
 /// Tokens and seconds of all assistants of a task. The wider type always holds
@@ -1115,6 +1329,15 @@ fn approvable(row: &AssistantStepProposal, writable: bool) -> bool {
         && row.blocked == Some(AssistantBlockedReason::AwaitingApproval)
 }
 
+/// A finished result of this team that a new grant can share. The recipient of
+/// the contribution is the author of its result.
+fn shareable(group: &str, row: &AssistantContribution) -> bool {
+    row.group.as_deref() == Some(group)
+        && row.state == AssistantContributionState::Completed
+        && row.result.is_some()
+        && row.kind != Kind::VerifyArtifact
+}
+
 impl Visit {
     fn row(&self, handle: &str) -> Option<&Row> {
         self.rows
@@ -1175,6 +1398,11 @@ impl Visit {
     /// The host withdraws a permission only over the assistant that may ask.
     fn withdrawable(&self, row: &AssistantRequestGrant) -> bool {
         self.writable && !row.revoked && row.from == self.own
+    }
+
+    /// The host takes an answer only over the assistant that proposes the work.
+    fn answerable(&self, row: &AssistantWorkWish) -> bool {
+        self.writable && row.state == AssistantWishState::Open && row.from == self.own
     }
 
     fn named(&self, handle: &str) -> Result<AssistantInstanceId> {
@@ -1327,6 +1555,7 @@ impl Visit {
                 max_requests,
                 max_tokens,
                 lifetime_secs,
+                ask_first,
             } => {
                 let row = group(row)?;
                 let to = self.named(member)?;
@@ -1334,6 +1563,7 @@ impl Visit {
                 if self.asking(row) != "ready"
                     || to == self.own
                     || !members.iter().any(|member| member.instance == to)
+                    || (*ask_first && *mode != AssistantRequestMode::Standing)
                 {
                     return Err(Failure::Invalid);
                 }
@@ -1351,6 +1581,7 @@ impl Visit {
                     &to,
                     purpose,
                     mode,
+                    ask_first,
                     max_requests,
                     max_tokens,
                     expires_at,
@@ -1365,9 +1596,89 @@ impl Visit {
                     max_requests,
                     max_tokens,
                     expires_at,
-                    daily: *mode == AssistantRequestMode::Standing,
+                    daily: *mode == AssistantRequestMode::Standing && !ask_first,
+                    ask_first: *ask_first,
                 }
             }
+            Wish::Grant {
+                row,
+                member,
+                work,
+                brief,
+                step,
+                results,
+                max_tokens,
+                wall_secs,
+                lifetime_secs,
+            } => {
+                let row = group(row)?;
+                let recipient = self.named(member)?;
+                let content = &row.content;
+                let planned = matches!(content.goal, AssistantGroupGoal::Plan { .. });
+                if self.asking(row) != "ready"
+                    || recipient == self.own
+                    || !content
+                        .members
+                        .iter()
+                        .any(|member| member.instance == recipient)
+                    || (step.is_some() && !planned)
+                {
+                    return Err(Failure::Invalid);
+                }
+                let mut shared: Vec<String> = Vec::with_capacity(results.len());
+                for handle in results {
+                    match self.row(handle) {
+                        // Nobody checks an own result.
+                        Some(Row::Contribution(done))
+                            if shareable(&row.id, done)
+                                && !shared.contains(&done.id)
+                                && (*work != Kind::Review || done.recipient != recipient) =>
+                        {
+                            shared.push(done.id.clone());
+                        }
+                        _ => return Err(Failure::Invalid),
+                    }
+                }
+                let limit = budget(max_tokens, *wall_secs)?;
+                let expires_at = match lifetime_secs {
+                    Some(lifetime) => end(self.checked, *lifetime)?.min(content.deadline),
+                    None => content.deadline,
+                };
+                let mut grant = AssistantWorkGrant {
+                    request_id: String::new(),
+                    group: row.id.clone(),
+                    recipient,
+                    kind: *work,
+                    brief: brief.clone(),
+                    step: step.clone(),
+                    results: shared,
+                    max_tokens: limit.max_tokens,
+                    wall_secs: limit.wall_secs,
+                    expires_at,
+                };
+                // The same draft always names the same grant, also after a lost
+                // answer. With the time of its page a later one gets a new one.
+                grant.request_id = hashed(&("web/teams/grant/v1", self.checked, &grant))?
+                    .to_hex()
+                    .to_string();
+                Change::CreateGrant {
+                    grant: Box::new(grant),
+                }
+            }
+            Wish::Accept { row } => match self.row(row) {
+                Some(Row::Wished(row)) if self.answerable(row) => Change::AcceptWish {
+                    id: row.id.clone(),
+                    expected: row.revision.get(),
+                },
+                _ => return Err(Failure::Invalid),
+            },
+            Wish::Decline { row } => match self.row(row) {
+                Some(Row::Wished(row)) if self.answerable(row) => Change::DeclineWish {
+                    id: row.id.clone(),
+                    expected: row.revision.get(),
+                },
+                _ => return Err(Failure::Invalid),
+            },
             Wish::Request {
                 row,
                 brief,
@@ -1475,9 +1786,7 @@ impl Visit {
     /// The accepted parts of a task replace the rows of the page, because
     /// their grants are used now. A part without a row cannot be opened here.
     fn assigned(&mut self, rows: Vec<AssistantTaskOutcome>, answer: &mut Value) {
-        self.rows.clear();
-        self.listed = 0;
-        self.next = None;
+        self.clear();
         for (index, row) in rows.into_iter().enumerate() {
             if let (Some(row), Ok(handle)) = (row.contribution, token()) {
                 answer["answers"][index]["row"] = json!(handle);
@@ -1486,9 +1795,47 @@ impl Visit {
         }
     }
 
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.listed = 0;
+        self.next = None;
+        self.results = None;
+    }
+
+    /// The new grant replaces the rows of the page, so that a request can name
+    /// it. Without a row it is only shown.
+    fn granted(&mut self, grant: Grant, answer: &mut Value) {
+        self.clear();
+        if let Ok(handle) = token() {
+            answer["grant"]["row"] = json!(handle);
+            self.rows.push((handle, Row::Grant(grant)));
+        }
+    }
+
+    /// Names the results of this team that a new grant can share. A result that
+    /// moved to a later page is not listed again.
+    fn offered(&mut self, group: &str, rows: Vec<AssistantContribution>) -> Result<Vec<Value>> {
+        let mut shown = Vec::with_capacity(rows.len());
+        for row in rows {
+            let known = self.rows[self.listed..].iter().any(
+                |(_, listed)| matches!(listed, Row::Contribution(listed) if listed.id == row.id),
+            );
+            if known || !shareable(group, &row) {
+                continue;
+            }
+            let handle = token()?;
+            let mut value = self.show_contribution(&row);
+            value["row"] = json!(handle);
+            shown.push(value);
+            self.rows.push((handle, Row::Contribution(row)));
+        }
+        Ok(shown)
+    }
+
     /// Names the rows and critique grants of a comparison and shows it.
     fn compared(&mut self, found: &AssistantResultComparison) -> Result<Value> {
         self.rows.truncate(self.listed);
+        self.results = None;
         let mut rows = Vec::with_capacity(found.rows.len());
         for row in &found.rows {
             let handle = token()?;
@@ -1578,12 +1925,64 @@ impl Visit {
             "max_tokens":row.max_tokens.to_string(),
             // Null is unknown, which is not zero.
             "used":row.used,
-            "daily":row.daily,
+            "daily":row.daily, "ask_first":row.ask_first,
             // Null stands until it is withdrawn.
             "expires_at":row.expires_at.map(|end| end.to_string()),
             "revoked":row.revoked,
             "expired":row.expires_at.is_some_and(|end| end <= self.checked),
             "withdrawable":self.withdrawable(row),
+        })
+    }
+
+    /// The text comes from an assistant. The page marks it as unverified.
+    fn show_wish(&self, row: &AssistantWorkWish) -> Value {
+        json!({
+            "permission":row.permission, "revision":row.revision.to_string(), "team":row.group,
+            "issuer":self.who(&row.from), "recipient":self.who(&row.to), "kind":row.purpose,
+            // Null after an answer or the end.
+            "brief":row.brief,
+            "max_tokens":row.max_tokens.to_string(), "wall_secs":row.wall_secs.to_string(),
+            "asked_at":row.asked_at.to_string(), "expires_at":row.expires_at.to_string(),
+            "state":row.state, "contribution":row.contribution.is_some(),
+            "can_answer":self.answerable(row),
+        })
+    }
+
+    /// Everything that a new grant or an accepted proposal allows.
+    fn show_preview(&self, preview: &AssistantGrantPreview) -> Value {
+        json!({
+            "team":preview.group, "issuer":self.who(&preview.issuer),
+            "recipient":self.who(&preview.recipient), "kind":preview.kind,
+            "brief":preview.brief,
+            // Together null for work without a plan step.
+            "project":preview.project, "plan":preview.plan,
+            "plan_revision":count(preview.plan_revision), "step":preview.step,
+            // First the text, then the chosen results in their order.
+            "shared":preview.shared.iter().map(|item| json!({
+                "digest":item.digest, "bytes":item.bytes,
+            })).collect::<Vec<_>>(),
+            "max_tokens":preview.max_tokens.to_string(),
+            "wall_secs":preview.wall_secs.to_string(),
+            "expires_at":preview.expires_at.to_string(),
+            "provider":preview.recipient_provider, "model":preview.recipient_model,
+        })
+    }
+
+    fn show_grant(&self, row: &Grant) -> Value {
+        // Without a plan step the technical plan names say nothing.
+        let step = row.has_step();
+        json!({
+            "team":row.team, "issuer":self.who(&row.issuer),
+            "recipient":self.who(&row.recipient), "kind":row.kind,
+            "project":step.then_some(&row.project), "plan":step.then_some(&row.plan),
+            "plan_revision":step.then(|| row.plan_revision.to_string()),
+            "step":step.then_some(&row.step),
+            "max_bytes":count(row.max_bytes), "max_tokens":count(row.max_tokens),
+            "wall_secs":count(row.wall_secs), "expires_at":row.expires_at.to_string(),
+            // Empty if the host does not name them.
+            "artifacts":row.artifacts.iter().map(|item| item.digest).collect::<Vec<_>>(),
+            "revoked":row.revoked, "revocable":row.can_revoke,
+            "requestable":self.requestable(row),
         })
     }
 
@@ -1626,18 +2025,7 @@ impl Visit {
     fn show(&self, row: &Row) -> Value {
         match row {
             Row::Group(row) => self.show_group(row),
-            Row::Grant(row) => json!({
-                "team":row.team, "issuer":self.who(&row.issuer),
-                "recipient":self.who(&row.recipient), "kind":row.kind,
-                "project":row.project, "plan":row.plan,
-                "plan_revision":row.plan_revision.to_string(), "step":row.step,
-                "max_bytes":count(row.max_bytes), "max_tokens":count(row.max_tokens),
-                "wall_secs":count(row.wall_secs), "expires_at":row.expires_at.to_string(),
-                // Empty if the host does not name them.
-                "artifacts":row.artifacts.iter().map(|item| item.digest).collect::<Vec<_>>(),
-                "revoked":row.revoked, "revocable":row.can_revoke,
-                "requestable":self.requestable(row),
-            }),
+            Row::Grant(row) => self.show_grant(row),
             Row::Contribution(row) => self.show_contribution(row),
             Row::Proposal(row) => json!({
                 "team":row.group, "recipient":self.who(&row.participant), "kind":row.kind,
@@ -1653,6 +2041,7 @@ impl Visit {
                 "result":row.result, "linked":row.linked, "stale":row.stale,
             }),
             Row::Permission(row) => self.show_permission(row),
+            Row::Wished(row) => self.show_wish(row),
         }
     }
 
@@ -1689,7 +2078,8 @@ impl Visit {
                 });
                 json!({
                     "kind":"revoke", "revision":expected.to_string(),
-                    "team":grant.map(|row| &row.team), "step":grant.map(|row| &row.step),
+                    "team":grant.map(|row| &row.team),
+                    "step":grant.filter(|row| row.has_step()).map(|row| &row.step),
                     "issuer":grant.map(|row| self.who(&row.issuer)),
                     "recipient":grant.map(|row| self.who(&row.recipient)),
                 })
@@ -1757,13 +2147,13 @@ impl Visit {
                 max_tokens,
                 expires_at,
                 daily,
-                ..
+                ask_first,
             } => json!({
                 "kind":"allow_requests", "id":id, "team":group, "issuer":self.who(&self.own),
                 "recipient":self.who(to), "purpose":purpose, "mode":mode,
                 "max_requests":max_requests, "max_tokens":max_tokens.to_string(),
                 "expires_at":expires_at.map(|end| end.to_string()),
-                "daily":daily,
+                "daily":daily, "ask_first":ask_first,
             }),
             Change::WithdrawRequests { id, expected } => {
                 let row = self.rows.iter().find_map(|(_, row)| match row {
@@ -1777,7 +2167,35 @@ impl Visit {
                     "recipient":row.map(|row| self.who(&row.to)),
                 })
             }
+            // The preview of the host shows everything else.
+            Change::CreateGrant { grant } => json!({
+                "kind":"create_grant", "team":grant.group,
+                "recipient":self.who(&grant.recipient), "work":grant.kind,
+                "results":grant.results.iter().map(|id| {
+                    self.rows.iter().find_map(|(_, row)| match row {
+                        Row::Contribution(row) if row.id == *id => {
+                            Some(self.show_contribution(row))
+                        }
+                        _ => None,
+                    })
+                }).collect::<Vec<_>>(),
+            }),
+            Change::AcceptWish { id, expected } => self.show_answer("accept_wish", id, *expected),
+            Change::DeclineWish { id, expected } => self.show_answer("decline_wish", id, *expected),
         }
+    }
+
+    fn show_answer(&self, kind: &str, id: &str, expected: u64) -> Value {
+        let row = self.rows.iter().find_map(|(_, row)| match row {
+            Row::Wished(row) if row.id == id => Some(row),
+            _ => None,
+        });
+        json!({
+            "kind":kind, "revision":expected.to_string(),
+            "team":row.map(|row| &row.group), "purpose":row.map(|row| row.purpose),
+            "issuer":row.map(|row| self.who(&row.from)),
+            "recipient":row.map(|row| self.who(&row.to)),
+        })
     }
 
     /// Final answers of the host.
@@ -1820,6 +2238,14 @@ impl Visit {
                 "status":"saved", "what":"requests", "replay":replay,
                 "permission":self.show_permission(grant),
             }),
+            Outcome::GrantCreated { grant, replay } => {
+                let mut shown = self.show_grant(grant);
+                shown["row"] = Value::Null;
+                json!({"status":"saved", "what":"created", "replay":replay, "grant":shown})
+            }
+            Outcome::WishDeclined { replay, .. } => {
+                json!({"status":"saved", "what":"declined", "replay":replay})
+            }
             // Null means that the entry no longer exists.
             Outcome::Conflict { current_revision } => {
                 json!({"status":"conflict", "current_revision":count(*current_revision)})
@@ -1833,7 +2259,9 @@ impl Visit {
             | Outcome::Proposals { .. }
             | Outcome::Evidence { .. }
             | Outcome::Requests { .. }
-            | Outcome::Review { .. } => return Err(Failure::Changed),
+            | Outcome::Wishes { .. }
+            | Outcome::Review { .. }
+            | Outcome::GrantReview { .. } => return Err(Failure::Changed),
         })
     }
 }
@@ -1906,6 +2334,7 @@ mod tests {
                 .map(|(handle, row)| (handle.to_owned(), row))
                 .collect(),
             next: None,
+            results: None,
         })
     }
 
@@ -1954,6 +2383,34 @@ mod tests {
         })
     }
 
+    fn work(member: &str, results: &[&str]) -> Value {
+        json!({
+            "kind":"grant", "row":"g", "member":member, "work":"analysis",
+            "brief":"Compare both routes", "step":null, "results":results,
+            "max_tokens":"400", "wall_secs":60, "lifetime_secs":60,
+        })
+    }
+
+    /// A finished contribution by this assistant in the shown team.
+    fn finished(id: &str, author: &str) -> TestResult<AssistantContribution> {
+        let mut row = contribution(false)?;
+        row.id = id.repeat(32);
+        row.group = Some("travel".into());
+        row.recipient = AssistantInstanceId::parse(author)?;
+        row.state = AssistantContributionState::Completed;
+        row.result = Some(serde_json::from_value(json!("12".repeat(32)))?);
+        Ok(row)
+    }
+
+    fn wished(from: &str, state: &str) -> TestResult<Row> {
+        Ok(Row::Wished(serde_json::from_value(json!({
+            "id":"ef".repeat(32), "revision":2, "permission":"reviews", "group":"travel",
+            "from":from, "to":"two", "purpose":"analysis", "brief":"Private words",
+            "max_tokens":400, "wall_secs":60, "asked_at":Timestamp::from_second(10)?,
+            "expires_at":Timestamp::from_second(8_000)?, "state":state,
+        }))?))
+    }
+
     fn permission(from: &str, revoked: bool, used: Option<u32>) -> TestResult<Row> {
         Ok(Row::Permission(serde_json::from_value(json!({
             "id":"reviews", "revision":3, "group":"travel", "from":from, "to":"two",
@@ -1991,6 +2448,9 @@ mod tests {
             (with("cancel"), false),
             (allow("p2", "standing", 5, Value::Null), true),
             (with("withdraw"), false),
+            (work("two", &[]), true),
+            (with("accept"), true),
+            (with("decline"), false),
         ] {
             let apply = json!({"op":"apply", "review":"r", "change":change});
             assert!(
@@ -2020,6 +2480,10 @@ mod tests {
             json!({"op":"preview", "change":{"kind":"grant", "row":"g"}}),
             json!({"op":"preview", "change":{"kind":"create", "form":{"name":"x"}}}),
             json!({"op":"preview", "change":{"kind":"withdraw", "row":"g", "expected":"1"}}),
+            json!({"op":"preview", "change":{"kind":"accept", "row":"g", "expected":"1"}}),
+            json!({"op":"preview", "change":{"kind":"decline", "wish":"ef"}}),
+            json!({"op":"results", "group":"travel", "next":false}),
+            json!({"op":"results", "row":"g", "next":false, "offset":4}),
         ] {
             assert!(serde_json::from_value::<Operation>(operation).is_err());
         }
@@ -2027,6 +2491,10 @@ mod tests {
         let mut named = allow("p2", "standing", 5, Value::Null);
         assert!(serde_json::from_value::<Wish>(named.clone()).is_ok());
         named["id"] = json!("x");
+        assert!(serde_json::from_value::<Wish>(named).is_err());
+        let mut named = work("p2", &[]);
+        assert!(serde_json::from_value::<Wish>(named.clone()).is_ok());
+        named["request_id"] = json!("x");
         assert!(serde_json::from_value::<Wish>(named).is_err());
         let section = json!({"op":"section", "section":"grants", "team":"t"});
         assert!(serde_json::from_value::<Operation>(section).is_ok());
@@ -2294,6 +2762,21 @@ mod tests {
         assert_eq!(shown["daily"], json!(true));
         assert!(summary(&change).ends_with("bis zum Zurückziehen"));
 
+        // Asking first is its own mode of a standing permission.
+        let mut first = wish();
+        first["ask_first"] = json!(true);
+        let change = planned(&page, first.clone())?.ok_or("ask first")?;
+        assert!(matches!(
+            &change,
+            Change::AllowRequests { daily: false, ask_first: true, id: other, .. } if other != id
+        ));
+        let shown = page.show_change(&change);
+        assert_eq!(shown["ask_first"], json!(true));
+        assert_eq!(shown["daily"], json!(false));
+        first["mode"] = json!("one_task");
+        first["max_requests"] = json!(1);
+        assert!(planned(&page, first)?.is_none());
+
         let limited = planned(&page, allow("p2", "one_task", 1, json!(60)))?;
         assert!(matches!(
             limited,
@@ -2367,6 +2850,7 @@ mod tests {
             assert_eq!(shown["withdrawable"], json!(offered));
             assert_eq!(shown["used"], Value::Null);
             assert_eq!(shown["daily"], json!(false));
+            assert_eq!(shown["ask_first"], json!(false));
             assert_eq!(shown["expires_at"], Value::Null);
             let change = planned(&page, json!({"kind":"withdraw", "row":"g"}))?;
             assert_eq!(change.is_some(), offered);
@@ -2392,6 +2876,221 @@ mod tests {
         assert!(planned(&page, wrong)?.is_none());
         let page = visit(vec![("g", Row::Group(group()?))])?;
         assert!(planned(&page, json!({"kind":"withdraw", "row":"g"}))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_grant_names_only_shown_people_and_results() -> TestResult {
+        let mut other = finished("a2", "two")?;
+        other.group = Some("other".into());
+        let mut page = visit(vec![
+            ("g", Row::Group(group()?)),
+            ("done", Row::Contribution(finished("a1", "two")?)),
+            ("other", Row::Contribution(other)),
+            ("open", Row::Contribution(contribution(false)?)),
+        ])?;
+        let change = planned(&page, work("p2", &["done"]))?.ok_or("grant")?;
+        let Change::CreateGrant { grant } = &change else {
+            return Err("grant".into());
+        };
+        assert_eq!(grant.request_id.len(), 64);
+        assert_eq!(grant.results, ["a1".repeat(32)]);
+        assert_eq!(grant.expires_at, Timestamp::from_second(7_060)?);
+        assert!(planned(&page, work("p2", &["done"]))?.is_some_and(|again| again == change));
+        let shown = page.show_change(&change);
+        assert_eq!(shown["results"][0]["recipient"]["name"], json!("TWO"));
+        // The enrolled device gets no name and no text.
+        let text = summary(&change);
+        assert!(!text.contains("TWO") && !text.contains("routes") && !text.contains("travel"));
+
+        // Never longer than the team.
+        for lifetime in [json!(86_400), Value::Null] {
+            let mut wish = work("p2", &[]);
+            wish["lifetime_secs"] = lifetime;
+            assert!(matches!(
+                planned(&page, wish)?,
+                Some(Change::CreateGrant { grant })
+                    if grant.expires_at == Timestamp::from_second(9_000)?
+            ));
+        }
+        let with = |key: &str, value: Value| {
+            let mut wish = work("p2", &["done"]);
+            wish[key] = value;
+            wish
+        };
+        for refused in [
+            work("p1", &[]),
+            work("p9", &[]),
+            work("p2", &["done", "done"]),
+            work("p2", &["other"]),
+            work("p2", &["open"]),
+            work("p2", &["missing"]),
+            work("p2", &["g"]),
+            // Nobody checks an own result.
+            with("work", json!("review")),
+            with("work", json!("verify_artifact")),
+            // The goal is a text, so there are no steps.
+            with("step", json!("routes")),
+            with("brief", json!("")),
+            with("max_tokens", json!("1000001")),
+            with("wall_secs", json!(3_601)),
+        ] {
+            assert!(planned(&page, refused.clone())?.is_none(), "{refused}");
+        }
+
+        // The page of a later read names a new grant.
+        page.checked = Timestamp::from_second(7_001)?;
+        assert!(matches!(
+            planned(&page, work("p2", &["done"]))?,
+            Some(Change::CreateGrant { grant: later }) if later.request_id != grant.request_id
+        ));
+        page.writable = false;
+        assert!(planned(&page, work("p2", &[]))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn listed_results_keep_the_page_and_repeat_nothing() -> TestResult {
+        let mut page = visit(vec![("g", Row::Group(group()?))])?;
+        let mut silent = finished("a3", "two")?;
+        silent.result = None;
+        let rows = vec![finished("a1", "two")?, silent, contribution(false)?];
+        let shown = page.offered("travel", rows).map_err(|_| "results")?;
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0]["updated_at"], Value::Null);
+        let handle = shown[0]["row"].as_str().ok_or("row")?;
+        assert!(planned(&page, work("p2", &[handle]))?.is_some());
+        let rows = vec![finished("a1", "two")?, finished("a2", "two")?];
+        let shown = page.offered("travel", rows).map_err(|_| "results")?;
+        assert_eq!(shown.len(), 1);
+        assert!(page.row("g").is_some() && page.row(handle).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_created_grant_can_be_requested_but_starts_nothing() -> TestResult {
+        let mut page = visit(vec![("g", Row::Group(group()?))])?;
+        let mut created = grant()?;
+        created.project = "uia-work-1".into();
+        created.plan = "uia-work".into();
+        created.step = "technical-name".into();
+        let result = Outcome::GrantCreated {
+            grant: created.clone(),
+            replay: false,
+        };
+        let mut answer = page.outcome(&result).map_err(|_| "answer")?;
+        assert_eq!(answer["what"], json!("created"));
+        assert_eq!(answer["grant"]["row"], Value::Null);
+        page.granted(created, &mut answer);
+        let handle = answer["grant"]["row"].as_str().ok_or("row")?;
+        assert!(page.row("g").is_none());
+        assert_eq!(answer["grant"]["requestable"], json!(true));
+        for name in ["project", "plan", "plan_revision", "step"] {
+            assert_eq!(answer["grant"][name], Value::Null);
+        }
+        let mut wish = request("500", json!(60));
+        wish["row"] = json!(handle);
+        assert!(matches!(
+            planned(&page, wish)?,
+            Some(Change::RequestContribution { .. })
+        ));
+        let revoke = planned(&page, json!({"kind":"revoke", "row":handle}))?.ok_or("revoke")?;
+        assert_eq!(page.show_change(&revoke)["step"], Value::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn a_grant_is_shown_whole_but_named_only_by_its_limits() -> TestResult {
+        let page = visit(vec![("g", Row::Group(group()?))])?;
+        let preview: AssistantGrantPreview = serde_json::from_value(json!({
+            "group":"travel", "issuer":"one", "recipient":"two", "kind":"analysis",
+            "brief":"Private words", "shared":[{"digest":"12".repeat(32), "bytes":13}],
+            "max_tokens":400, "wall_secs":60, "expires_at":Timestamp::from_second(8_000)?,
+            "recipient_provider":"example-provider", "recipient_model":"example-model",
+        }))?;
+        let shown = page.show_preview(&preview);
+        assert_eq!(shown["brief"], json!("Private words"));
+        assert_eq!(shown["shared"][0]["bytes"], json!(13));
+        assert_eq!(shown["provider"], json!("example-provider"));
+        assert_eq!(shown["model"], json!("example-model"));
+        assert_eq!(shown["step"], Value::Null);
+        let text = limits(&preview);
+        assert!(text.contains("geteilte Inhalte 1") && text.contains("Tokens 400"));
+        for private in ["Private", "TWO", "two", "travel", "12121212", "example"] {
+            assert!(!text.contains(private), "{private}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_open_proposal_of_the_selected_assistant_is_answered() -> TestResult {
+        for (from, state, writable, offered) in [
+            ("one", "open", true, true),
+            ("one", "accepted", true, false),
+            ("one", "declined", true, false),
+            ("one", "ended", true, false),
+            ("three", "open", true, false),
+            ("one", "open", false, false),
+        ] {
+            let mut page = visit(vec![("w", wished(from, state)?)])?;
+            page.writable = writable;
+            let shown = page.show(&page.rows[0].1);
+            assert_eq!(shown["can_answer"], json!(offered));
+            assert_eq!(shown["state"], json!(state));
+            assert_eq!(shown["contribution"], json!(false));
+            for kind in ["accept", "decline"] {
+                let change = planned(&page, json!({"kind":kind, "row":"w"}))?;
+                assert_eq!(change.is_some(), offered, "{from} {state}");
+                let Some(change) = change else { continue };
+                assert!(!summary(&change).contains("Private"));
+                let shown = page.show_change(&change);
+                assert_eq!(shown["kind"], json!(format!("{kind}_wish")));
+                assert_eq!(shown["revision"], json!("2"));
+                assert_eq!(shown["recipient"]["name"], json!("TWO"));
+            }
+        }
+        // A proposal is no grant, and a grant is no proposal.
+        let page = visit(vec![("g", Row::Grant(grant()?))])?;
+        assert!(planned(&page, json!({"kind":"accept", "row":"g"}))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_new_read_or_preview_can_be_unsupported() -> TestResult {
+        let page = visit(vec![("g", Row::Group(group()?))])?;
+        let change = planned(&page, work("p2", &[]))?.ok_or("grant")?;
+        let archive = planned(&page, json!({"kind":"archive", "row":"g"}))?.ok_or("archive")?;
+        let apply = Call::Apply {
+            change: change.clone(),
+            review: "ef".repeat(32),
+            review_until: Timestamp::from_second(8_000)?,
+        };
+        let requests = first(Section::Permissions, None);
+        let older = Call::Requests {
+            offset: 0,
+            ask_first: false,
+        };
+        // Further pages keep the way of the first one.
+        assert!(at(&older, 4).is_some_and(|call| !matches!(
+            call,
+            Call::Requests {
+                ask_first: true,
+                ..
+            }
+        )));
+        for (action, expected) in [
+            (requests, true),
+            (first(Section::Wishes, None), true),
+            (Call::Preview { change }, true),
+            (older, false),
+            (Call::Preview { change: archive }, false),
+            (apply, false),
+        ] {
+            let error = SdkError::RemoteCall(RemoteCallErrorKind::Protocol);
+            assert_eq!(newer(&action, &error), expected);
+            let error = SdkError::RemoteCall(RemoteCallErrorKind::Transport);
+            assert!(!newer(&action, &error));
+        }
         Ok(())
     }
 

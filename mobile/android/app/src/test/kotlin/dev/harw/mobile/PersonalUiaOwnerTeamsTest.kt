@@ -46,6 +46,9 @@ class PersonalUiaOwnerTeamsTest {
         assertFalse(valid(draft.copy(kind = Kind.VERIFY_ARTIFACT)))
         assertTrue(valid(draft.copy(lifetimeSecs = 60u)))
         assertFalse(valid(draft.copy(lifetimeSecs = 0u)))
+        val first = draft.copy(mode = Mode.ASK_FIRST)
+        for (requests in listOf(2u, 100u)) assertTrue(valid(first.copy(maxRequests = requests)))
+        for (requests in listOf(0u, 1u, 101u)) assertFalse(valid(first.copy(maxRequests = requests)))
     }
 
     @Test

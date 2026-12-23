@@ -1,13 +1,15 @@
 //! Teams that work with the assistant. Every page is one host read. A draft is
-//! plain local data, and only a host preview makes one change confirmable.
+//! plain local data, and only a host preview makes one change confirmable. Only
+//! the choice of finished results reads a list for a draft.
 //! Nothing is sent twice, and texts of other assistants stay unverified data.
 
 use std::{num::NonZeroU64, time::Instant};
 
 use harw_config::UiLanguage;
 use harw_protocol::uia::{
-    AssistantContributionResult, AssistantRequestGrant, AssistantRequestMode,
-    AssistantResultComparison, AssistantStepEvidence, AssistantStepProposal, AssistantTaskOutcome,
+    AssistantContributionResult, AssistantGrantPreview, AssistantRequestGrant,
+    AssistantRequestMode, AssistantResultComparison, AssistantStepEvidence, AssistantStepProposal,
+    AssistantTaskOutcome, AssistantWishState, AssistantWorkWish,
 };
 use harw_tui::{
     hosted::personal::{
@@ -15,9 +17,9 @@ use harw_tui::{
         slots::{
             Domain,
             teams::{
-                Action, AskEnd, AskForm, CoordinatorForm, Field, Form, GroupForm, Input,
-                RequestForm, TaskForm, ask_refusal, blocked, field, kind, outcome, request_mode,
-                role, state, title,
+                Action, AskEnd, AskForm, CoordinatorForm, Field, Form, GRANT_RESULTS, GrantForm,
+                GroupForm, Input, RequestForm, TaskForm, ask_refusal, blocked, field, kind,
+                outcome, role, scope, state, title, wish_state,
             },
         },
     },
@@ -63,12 +65,17 @@ enum Refusal {
     Changed,
     /// Nothing can be compared with this contribution.
     NoComparison,
+    /// The server is older than this function.
+    Unsupported,
 }
 
 enum Answer {
     /// The reply, the start of the call and the token of the next page.
     Reply(Box<Reply>, Instant, String),
     Refused(Refusal),
+    /// A new grant was sent, and its answer is lost. The host knows the same
+    /// request again, so the owner can check it.
+    Unconfirmed,
 }
 
 /// Only the refusal of the session itself means a missing function. A refused
@@ -108,6 +115,30 @@ fn incomparable(action: &Call, error: &SdkError) -> Option<Refusal> {
         )
     )
     .then_some(Refusal::NoComparison)
+}
+
+/// An older host cannot read these calls and answers with a plain protocol
+/// error. The same error on any other call says nothing of that kind, and after
+/// a sent change it leaves the outcome open.
+fn unsupported(error: &SdkError, action: &Call) -> Option<Refusal> {
+    let newer = matches!(
+        action,
+        Call::Requests {
+            ask_first: true,
+            ..
+        } | Call::Wishes { .. }
+            | Call::Preview {
+                change: Change::CreateGrant { .. }
+                    | Change::AcceptWish { .. }
+                    | Change::DeclineWish { .. }
+                    | Change::AllowRequests {
+                        ask_first: true,
+                        ..
+                    },
+            }
+    );
+    (newer && matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol)))
+        .then_some(Refusal::Unsupported)
 }
 
 /// Binds a page and its rows to the exact selection, grant and release.
@@ -225,6 +256,7 @@ fn change(form: &Form) -> Result<Option<Change>, String> {
                 to,
                 form.purpose,
                 form.mode,
+                form.ask_first,
                 max_requests,
                 max_tokens,
                 expires_at,
@@ -238,7 +270,21 @@ fn change(form: &Form) -> Result<Option<Change>, String> {
                 max_requests,
                 max_tokens,
                 expires_at,
-                daily: form.mode == AssistantRequestMode::Standing,
+                daily: form.mode == AssistantRequestMode::Standing && !form.ask_first,
+                ask_first: form.ask_first,
+            }
+        }
+        Form::Grant(form) => {
+            let Some(mut grant) = form.terms(String::new()).filter(|_| form.picking.is_none())
+            else {
+                return Ok(None);
+            };
+            // One draft always names the same grant, also after a lost answer.
+            // With the time of its page a later draft gets a new one.
+            grant.request_id =
+                digest(&("harw.cli.personal.teams.grant.v1", form.checked(), &grant))?;
+            Change::CreateGrant {
+                grant: Box::new(grant),
             }
         }
         // Each member is its own change, see `coordinators`.
@@ -259,6 +305,14 @@ struct Context<'a> {
 }
 
 type Shown = (Vec<String>, Vec<OptionRow>);
+
+/// Lets this device change teams. The owner confirms it on the server.
+fn manage_command(device: &str, own: &AssistantInstanceId) -> String {
+    format!(
+        "harw uia team --device {device} share --instance {} --access manage",
+        own.as_str()
+    )
+}
 
 fn offer(label: String, action: Action) -> OptionRow {
     OptionRow {
@@ -494,7 +548,34 @@ impl Context<'_> {
     /// The permissions of every team, because the host lists them together.
     fn asks_open(&self) -> OptionRow {
         let label = self.text("uia_teams.asks_open", "Permissions to ask other assistants");
-        self.call(label.into(), Call::Requests { offset: 0 }, None)
+        let page = Call::Requests {
+            offset: 0,
+            ask_first: true,
+        };
+        self.call(label.into(), page, None)
+    }
+
+    /// The proposals of every team, because the host lists them together.
+    fn wishes_open(&self) -> OptionRow {
+        let label = self.text("uia_teams.wishes_open", "Proposals of assistants");
+        self.call(label.into(), Call::Wishes { offset: 0 }, None)
+    }
+
+    fn grants_open(&self, group: &str) -> OptionRow {
+        let label = self.text("uia_teams.open_grants", "Grants of this team");
+        let page = Call::Grants {
+            group: Some(group.to_owned()),
+            offset: 0,
+        };
+        self.call(label.into(), page, None)
+    }
+
+    fn limited(&self) -> String {
+        self.text(
+            "uia_teams.limited",
+            "The list ends at its limit. Older entries may be missing.",
+        )
+        .into()
     }
 
     fn asks_read_only(&self) -> [String; 2] {
@@ -504,11 +585,7 @@ impl Context<'_> {
                 "This device can only view. To allow or withdraw requests, run this on the server and confirm the preview:",
             )
             .into(),
-            format!(
-                "  harw uia team --device {} share --instance {} --access manage",
-                self.device,
-                self.own.as_str()
-            ),
+            format!("  {}", manage_command(self.device, self.own)),
         ]
     }
 
@@ -542,6 +619,7 @@ impl Context<'_> {
         }
         options.extend(self.sections(None));
         options.push(self.asks_open());
+        options.push(self.wishes_open());
         let label = if archived {
             self.text("uia_teams.hide_archived", "Hide archived teams")
         } else {
@@ -563,6 +641,7 @@ impl Context<'_> {
         let mut text = self.group(row);
         let mut options = self.sections(Some(&row.id));
         options.push(self.asks_open());
+        options.push(self.wishes_open());
         if self.writable && !row.archived {
             options.extend(self.team_changes(row));
         }
@@ -576,6 +655,19 @@ impl Context<'_> {
                     ),
                 ),
                 Err(reason) => text.push(ask_refusal(self.language, reason).into()),
+            }
+            // The same reasons as above also prevent a grant.
+            if let Ok(form) = GrantForm::new(row, self.own, self.checked) {
+                options.push(
+                    self.draft(
+                        self.text(
+                            "uia_teams.grant_new",
+                            "Create a grant for one piece of work",
+                        )
+                        .into(),
+                        Form::Grant(form),
+                    ),
+                );
             }
         } else {
             text.extend(self.asks_read_only());
@@ -643,27 +735,27 @@ impl Context<'_> {
         options
     }
 
-    fn grants(&self, rows: &[Grant], next: Option<u16>, group: Option<&str>) -> Shown {
-        let (mut text, mut options) = (Vec::new(), Vec::new());
-        if rows.is_empty() {
-            text.push(self.text("uia_teams.no_grants", "No grants.").into());
+    /// One grant. Without a plan step its technical plan names say nothing.
+    fn grant(&self, row: &Grant) -> Vec<String> {
+        let mut head = format!(
+            "{} · {} → {} · {}",
+            row.team,
+            self.assistant(&row.issuer),
+            self.assistant(&row.recipient),
+            kind(self.language, row.kind)
+        );
+        if row.revoked {
+            head.push_str(" · ");
+            head.push_str(self.text("uia_teams.revoked", "revoked"));
         }
-        for (index, row) in rows.iter().enumerate() {
-            let number = (index + 1).to_string();
-            let mut head = format!(
-                "{number} · {} · {} → {} · {}",
-                row.team,
-                self.assistant(&row.issuer),
-                self.assistant(&row.recipient),
-                kind(self.language, row.kind)
-            );
-            if row.revoked {
-                head.push_str(" · ");
-                head.push_str(self.text("uia_teams.revoked", "revoked"));
-            }
-            text.push(head);
-            text.push(self.step(&row.project, &row.plan, row.plan_revision, &row.step));
-            text.push(self.with(
+        vec![
+            head,
+            if row.has_step() {
+                self.step(&row.project, &row.plan, row.plan_revision, &row.step)
+            } else {
+                self.stepless()
+            },
+            self.with(
                 "uia_teams.grant_limits",
                 "  At most: bytes {bytes}, tokens {tokens}, seconds {seconds}",
                 &[
@@ -671,12 +763,26 @@ impl Context<'_> {
                     ("tokens", &self.number(row.max_tokens)),
                     ("seconds", &self.number(row.wall_secs)),
                 ],
-            ));
-            text.push(self.with(
-                "uia_teams.expires_line",
-                "  Valid until: {time}",
-                &[("time", &row.expires_at.to_string())],
-            ));
+            ),
+            self.ask_end(Some(row.expires_at)),
+        ]
+    }
+
+    fn stepless(&self) -> String {
+        self.text("uia_teams.grant_free", "  Without a plan step")
+            .into()
+    }
+
+    fn grants(&self, rows: &[Grant], next: Option<u16>, group: Option<&str>) -> Shown {
+        let (mut text, mut options) = (Vec::new(), Vec::new());
+        if rows.is_empty() {
+            text.push(self.text("uia_teams.no_grants", "No grants.").into());
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let number = (index + 1).to_string();
+            let mut lines = self.grant(row);
+            lines[0].insert_str(0, &format!("{number} · "));
+            text.extend(lines);
             if requestable(row, self.own, self.writable)
                 && let Some(form) = RequestForm::new(row, self.checked)
             {
@@ -690,6 +796,16 @@ impl Context<'_> {
                 ));
             }
             if row.can_revoke {
+                let mut about = format!(
+                    "{} · {} → {}",
+                    row.team,
+                    row.issuer.as_str(),
+                    row.recipient.as_str()
+                );
+                if row.has_step() {
+                    about.push_str(" · ");
+                    about.push_str(&row.step);
+                }
                 options.push(self.preview(
                     self.with(
                         "uia_teams.revoke",
@@ -700,13 +816,7 @@ impl Context<'_> {
                         id: row.id.clone(),
                         expected: row.revision.get(),
                     },
-                    format!(
-                        "{} · {} → {} · {}",
-                        row.team,
-                        row.issuer.as_str(),
-                        row.recipient.as_str(),
-                        row.step
-                    ),
+                    about,
                 ));
             }
         }
@@ -753,7 +863,7 @@ impl Context<'_> {
                 "  Name: {id}, revision {revision}",
                 &[("id", &row.id), ("revision", &row.revision.to_string())],
             ),
-            self.ask_mode(row.mode),
+            self.ask_mode(row.mode, row.ask_first),
             self.with(
                 "uia_teams.asks_used_line",
                 "  Requests: {used} of at most {count}, tokens for each at most {tokens}",
@@ -764,7 +874,7 @@ impl Context<'_> {
                 ],
             ),
         ];
-        if row.daily {
+        if row.daily || row.ask_first {
             lines.push(
                 self.text(
                     "uia_teams.asks_daily_line",
@@ -777,11 +887,11 @@ impl Context<'_> {
         lines
     }
 
-    fn ask_mode(&self, mode: AssistantRequestMode) -> String {
+    fn ask_mode(&self, mode: AssistantRequestMode, ask_first: bool) -> String {
         self.with(
             "uia_teams.ask_mode",
             "  Scope: {mode}",
-            &[("mode", request_mode(self.language, mode))],
+            &[("mode", scope(self.language, mode, ask_first))],
         )
     }
 
@@ -828,6 +938,14 @@ impl Context<'_> {
         )
     }
 
+    fn ask_wishes(&self, count: &str) -> String {
+        self.with(
+            "uia_teams.ask_wishes",
+            "Each request only becomes a proposal, at most {count} in any 24 hours. Nothing starts until you accept one.",
+            &[("count", count)],
+        )
+    }
+
     fn asks_hint(&self) -> String {
         self.text(
             "uia_teams.asks_hint",
@@ -838,7 +956,12 @@ impl Context<'_> {
 
     /// All permissions of the owner. The host withdraws one only over the
     /// assistant that may ask.
-    fn requests(&self, rows: &[AssistantRequestGrant], next: Option<u16>) -> Shown {
+    fn requests(
+        &self,
+        rows: &[AssistantRequestGrant],
+        next: Option<u16>,
+        ask_first: bool,
+    ) -> Shown {
         let (mut text, mut options) = (Vec::new(), Vec::new());
         if rows.is_empty() {
             text.push(
@@ -888,9 +1011,123 @@ impl Context<'_> {
         if !self.writable {
             text.extend(self.asks_read_only());
         }
-        options.extend(self.more(next, |offset| Call::Requests { offset }));
+        options.extend(self.more(next, |offset| Call::Requests { offset, ask_first }));
         options.push(self.reload());
         (text, options)
+    }
+
+    /// Work that assistants propose. The text of each one is foreign, and the
+    /// host takes an answer only over the assistant that proposes it.
+    fn wishes(&self, rows: &[AssistantWorkWish], next: Option<u16>) -> Shown {
+        let mut text = vec![
+            self.text(
+                "uia_teams.wishes_hint",
+                "A proposal starts nothing until you accept it. Its text comes from an assistant and is unverified.",
+            )
+            .to_owned(),
+        ];
+        let mut options = Vec::new();
+        if rows.is_empty() {
+            text.push(self.text("uia_teams.wishes_none", "No proposals.").into());
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let number = (index + 1).to_string();
+            text.push(format!(
+                "{number} · {} · {} → {} · {} · {}",
+                row.group,
+                self.assistant(&row.from),
+                self.assistant(&row.to),
+                kind(self.language, row.purpose),
+                wish_state(self.language, row.state)
+            ));
+            text.push(self.limits(row.max_tokens.get(), row.wall_secs.get().into()));
+            text.push(self.with(
+                "uia_teams.wish_asked_line",
+                "  Proposed at: {time}",
+                &[("time", &row.asked_at.to_string())],
+            ));
+            text.push(self.with(
+                "uia_teams.wish_ends_line",
+                "  Can be accepted until: {time}",
+                &[("time", &row.expires_at.to_string())],
+            ));
+            text.push(self.with(
+                "uia_teams.wish_permission_line",
+                "  Permission: {id}",
+                &[("id", &row.permission)],
+            ));
+            if let Some(brief) = &row.brief {
+                text.push(self.wish_text(&row.from));
+                indented(&mut text, brief);
+            }
+            if let Some(contribution) = &row.contribution {
+                options.push(self.call(
+                    self.with(
+                        "uia_teams.wish_receipt",
+                        "Open the work of proposal {number}",
+                        &[("number", &number)],
+                    ),
+                    Call::Receipt {
+                        contribution: contribution.clone(),
+                    },
+                    None,
+                ));
+            }
+            if row.state != AssistantWishState::Open {
+                continue;
+            }
+            if row.from != *self.own {
+                text.push(self.with(
+                    "uia_teams.wish_foreign",
+                    "  To answer it, first select {member}.",
+                    &[("member", row.from.as_str())],
+                ));
+            } else if self.writable {
+                let about = format!(
+                    "{} · {} → {} · {}",
+                    row.group,
+                    row.from.as_str(),
+                    row.to.as_str(),
+                    kind(self.language, row.purpose)
+                );
+                let (id, expected) = (row.id.clone(), row.revision.get());
+                options.push(self.preview(
+                    self.with(
+                        "uia_teams.wish_accept",
+                        "Accept proposal {number}",
+                        &[("number", &number)],
+                    ),
+                    Change::AcceptWish {
+                        id: id.clone(),
+                        expected,
+                    },
+                    about.clone(),
+                ));
+                options.push(self.preview(
+                    self.with(
+                        "uia_teams.wish_decline",
+                        "Decline proposal {number}",
+                        &[("number", &number)],
+                    ),
+                    Change::DeclineWish { id, expected },
+                    about,
+                ));
+            }
+        }
+        if !self.writable {
+            text.extend(self.asks_read_only());
+        }
+        options.extend(self.more(next, |offset| Call::Wishes { offset }));
+        options.push(self.reload());
+        (text, options)
+    }
+
+    fn wish_text(&self, from: &AssistantInstanceId) -> String {
+        self.with(
+            "uia_teams.wish_text",
+            "Unverified text of {member}:",
+            &[("member", &self.assistant(from))],
+        )
     }
 
     fn step(&self, project: &str, plan: &str, revision: u64, step: &str) -> String {
@@ -1594,7 +1831,7 @@ impl Context<'_> {
                 max_tokens,
                 expires_at,
                 daily,
-                ..
+                ask_first,
             } => vec![
                 self.with(
                     "uia_teams.do_allow_requests",
@@ -1613,14 +1850,21 @@ impl Context<'_> {
                     &[("member", &self.assistant(self.own))],
                 ),
                 self.ask_purpose(*purpose),
-                self.ask_mode(*mode),
+                self.ask_mode(*mode, *ask_first),
                 self.ask_end(*expires_at),
-                if *daily {
+                if *ask_first {
+                    self.ask_wishes(&max_requests.to_string())
+                } else if *daily {
                     self.ask_daily(&max_requests.to_string())
                 } else {
                     self.ask_grants()
                 },
-                if *daily {
+                if *ask_first {
+                    self.text(
+                        "uia_teams.ask_shares_first",
+                        "Only an accepted proposal goes to the other assistant and its model. The answer enters the conversation of this assistant.",
+                    )
+                } else if *daily {
                     self.text(
                         "uia_teams.ask_shares_daily",
                         "The other assistant and its model get only the question, unless a grant with content is used. The answer enters the conversation of this assistant.",
@@ -1645,8 +1889,149 @@ impl Context<'_> {
                     "No new request is possible afterwards. Work already accepted under a separate grant goes on.",
                 )
                 .into(),
+                self.text(
+                    "uia_teams.withdraw_wishes",
+                    "Open proposals under this permission end too.",
+                )
+                .into(),
+            ],
+            Change::CreateGrant { grant } => vec![
+                self.with(
+                    "uia_teams.do_create_grant",
+                    "Create a grant for {member} in team {id}: {kind}",
+                    &[
+                        ("member", &self.assistant(&grant.recipient)),
+                        ("id", &grant.group),
+                        ("kind", kind(self.language, grant.kind)),
+                    ],
+                ),
+                self.with(
+                    "uia_teams.request_id",
+                    "  Request {id}",
+                    &[("id", &grant.request_id)],
+                ),
+                self.starts_nothing(),
+            ],
+            Change::AcceptWish { id, expected } => vec![
+                self.with(
+                    "uia_teams.do_accept_wish",
+                    "Accept proposal {id}, revision {revision}",
+                    &[("id", id), ("revision", &revision(expected))],
+                ),
+                self.text(
+                    "uia_teams.accept_hint",
+                    "Exactly this work then starts once.",
+                )
+                .into(),
+            ],
+            Change::DeclineWish { id, expected } => vec![
+                self.with(
+                    "uia_teams.do_decline_wish",
+                    "Decline proposal {id}, revision {revision}",
+                    &[("id", id), ("revision", &revision(expected))],
+                ),
+                self.text(
+                    "uia_teams.decline_hint",
+                    "Nothing starts, and the text is removed.",
+                )
+                .into(),
             ],
         }
+    }
+
+    fn starts_nothing(&self) -> String {
+        self.text(
+            "uia_teams.grant_starts_nothing",
+            "A new grant starts nothing. It can be used once.",
+        )
+        .into()
+    }
+
+    /// Everything that a new grant or an accepted proposal allows, as the host
+    /// would write it.
+    fn grant_summary(
+        &self,
+        change: &Change,
+        preview: &AssistantGrantPreview,
+        review_until: Timestamp,
+    ) -> Vec<String> {
+        let mut rows = self.describe(change);
+        rows.push(format!(
+            "  {} · {} → {} · {}",
+            preview.group,
+            self.assistant(&preview.issuer),
+            self.assistant(&preview.recipient),
+            kind(self.language, preview.kind)
+        ));
+        rows.push(
+            match (
+                &preview.project,
+                &preview.plan,
+                preview.plan_revision,
+                &preview.step,
+            ) {
+                (Some(project), Some(plan), Some(revision), Some(step)) => {
+                    self.step(project, plan, revision, step)
+                }
+                _ => self.stepless(),
+            },
+        );
+        let results: &[String] = if let Change::CreateGrant { grant } = change {
+            rows.push(format!("{}:", field(self.language, Field::Brief)));
+            &grant.results
+        } else {
+            rows.push(self.wish_text(&preview.issuer));
+            &[]
+        };
+        indented(&mut rows, &preview.brief);
+        rows.push(
+            self.text(
+                "uia_teams.grant_shares",
+                "The recipient can then read all of this:",
+            )
+            .into(),
+        );
+        // The first item is the text, and the results follow in their order.
+        for (index, item) in preview.shared.iter().enumerate() {
+            let digest = item.digest.to_string();
+            let bytes = self.number(item.bytes.map(u64::from));
+            rows.push(match index.checked_sub(1) {
+                None => self.with(
+                    "uia_teams.grant_shared_text",
+                    "  The text above: {digest}, bytes: {bytes}",
+                    &[("digest", &digest), ("bytes", &bytes)],
+                ),
+                Some(at) => self.with(
+                    "uia_teams.grant_shared_result",
+                    "  Result of contribution {id}: {digest}, bytes: {bytes}",
+                    &[
+                        ("id", results.get(at).map_or("—", String::as_str)),
+                        ("digest", &digest),
+                        ("bytes", &bytes),
+                    ],
+                ),
+            });
+        }
+        rows.push(self.with(
+            "uia_teams.grant_model_line",
+            "  It goes to the model of the recipient: provider {provider}, model {model}",
+            &[
+                ("provider", &preview.recipient_provider),
+                ("model", &preview.recipient_model),
+            ],
+        ));
+        rows.push(self.limits(preview.max_tokens.get(), preview.wall_secs.get().into()));
+        rows.push(self.ask_end(Some(preview.expires_at)));
+        rows.push(self.review_until(review_until));
+        rows
+    }
+
+    fn review_until(&self, time: Timestamp) -> String {
+        self.with(
+            "uia_teams.review_until",
+            "This review ends at {time}",
+            &[("time", &time.to_string())],
+        )
     }
 
     /// Everything that the one confirmation covers.
@@ -1706,11 +2091,7 @@ impl Context<'_> {
                 &[("count", &invalidated.to_string())],
             ));
         }
-        rows.push(self.with(
-            "uia_teams.review_until",
-            "This review ends at {time}",
-            &[("time", &review_until.to_string())],
-        ));
+        rows.push(self.review_until(review_until));
         rows
     }
 
@@ -1755,6 +2136,26 @@ impl Context<'_> {
                 rows.extend(self.permission(grant));
                 rows
             }
+            Outcome::GrantCreated { grant, replay } => {
+                let mut rows = vec![if *replay {
+                    saved(replay)
+                } else {
+                    self.text("uia_teams.grant_created", "The grant is created.")
+                        .into()
+                }];
+                rows.extend(self.grant(grant));
+                rows.push(self.starts_nothing());
+                rows
+            }
+            Outcome::WishDeclined { wish, replay } => vec![if *replay {
+                saved(replay)
+            } else {
+                self.with(
+                    "uia_teams.wish_declined",
+                    "Proposal {id} is declined. Nothing was started.",
+                    &[("id", &wish.id)],
+                )
+            }],
             Outcome::StepsProposed { proposals, .. } => vec![self.with(
                 "uia_teams.steps_proposed",
                 "Open suggestions for this plan revision: {count}",
@@ -1800,8 +2201,110 @@ impl Context<'_> {
             | Outcome::Proposals { .. }
             | Outcome::Evidence { .. }
             | Outcome::Requests { .. }
-            | Outcome::Review { .. } => return None,
+            | Outcome::Wishes { .. }
+            | Outcome::Review { .. }
+            | Outcome::GrantReview { .. } => return None,
         })
+    }
+
+    /// Answers about a new grant and about proposals that need more than a new
+    /// read of the teams. None for every other answer.
+    fn granted(&self, change: &Change, result: &Outcome) -> Option<Shown> {
+        match (change, result) {
+            (Change::CreateGrant { grant: asked }, Outcome::GrantCreated { grant, .. }) => {
+                let mut options = vec![self.grants_open(&asked.group)];
+                // Only a draft. The owner checks and sends it.
+                if requestable(grant, self.own, self.writable)
+                    && let Some(mut form) = RequestForm::new(grant, self.checked)
+                {
+                    form.brief.clone_from(&asked.brief);
+                    let label = self.text(
+                        "uia_teams.grant_request_now",
+                        "Request this work with the new grant",
+                    );
+                    options.insert(0, self.draft(label.into(), Form::Request(form)));
+                }
+                options.push(self.reload());
+                Some((self.answered(result)?, options))
+            }
+            (Change::CreateGrant { .. } | Change::AcceptWish { .. }, Outcome::Protected {}) => {
+                let text = vec![
+                    self.text(
+                        "uia_teams.grant_protected",
+                        "Not changed. The server does not allow this work. Both assistants must be active members of a current team, and the recipient needs its own model. The step, the results, the limits and the end must fit the team.",
+                    )
+                    .into(),
+                    self.text(
+                        "uia_teams.grant_reconfirm",
+                        "If this device was released before this version, run this on the server again and confirm it:",
+                    )
+                    .into(),
+                    format!("  {}", manage_command(self.device, self.own)),
+                ];
+                Some((text, vec![self.reload()]))
+            }
+            (
+                Change::CreateGrant { grant },
+                Outcome::Conflict {
+                    current_revision: Some(_),
+                },
+            ) => {
+                let text = self.text(
+                    "uia_teams.grant_exists",
+                    "This grant exists already. Nothing changed.",
+                );
+                let options = vec![self.grants_open(&grant.group), self.reload()];
+                Some((vec![text.into()], options))
+            }
+            (
+                Change::CreateGrant { grant },
+                Outcome::Conflict {
+                    current_revision: None,
+                },
+            ) => {
+                let text = self.text(
+                    "uia_teams.grant_moved",
+                    "The state has changed. No grant was created.",
+                );
+                let options = vec![
+                    self.grant_retry(change),
+                    self.grants_open(&grant.group),
+                    self.reload(),
+                ];
+                Some((vec![text.into()], options))
+            }
+            (Change::AcceptWish { .. } | Change::DeclineWish { .. }, Outcome::Conflict { .. })
+            | (Change::DeclineWish { .. }, Outcome::WishDeclined { .. }) => Some((
+                self.answered(result)?,
+                vec![self.wishes_open(), self.reload()],
+            )),
+            _ => None,
+        }
+    }
+
+    /// A new preview of exactly the same grant. The owner confirms it again.
+    fn grant_retry(&self, change: &Change) -> OptionRow {
+        let label = self.text("uia_teams.grant_retry", "Check the same grant again");
+        let action = Call::Preview {
+            change: change.clone(),
+        };
+        self.call(label.into(), action, None)
+    }
+
+    /// The answer to a new grant is lost. The grants of the team or a new
+    /// preview show whether it exists. Nothing is sent again by itself.
+    fn unconfirmed(&self, change: &Change) -> Shown {
+        let lost = self.text(
+            "personal.review_lost",
+            "Change unconfirmed. Reopen the current status before any retry.",
+        );
+        let mut options = Vec::new();
+        if let Change::CreateGrant { grant } = change {
+            options.push(self.grants_open(&grant.group));
+            options.push(self.grant_retry(change));
+        }
+        options.push(self.reload());
+        (vec![lost.into()], options)
     }
 
     fn input(&self, form: &Form, entry: Field) -> OptionRow {
@@ -2082,7 +2585,7 @@ impl Context<'_> {
                 ],
             ),
             self.ask_purpose(form.purpose),
-            self.ask_mode(form.mode),
+            self.ask_mode(form.mode, form.ask_first),
         ];
         self.values(&whole, &fields, &mut text);
         let open = self.text(
@@ -2103,9 +2606,11 @@ impl Context<'_> {
         };
         match (form.mode, form.requests()) {
             (AssistantRequestMode::OneTask, _) => text.push(self.ask_grants()),
-            (AssistantRequestMode::Standing, Some(count)) => {
-                text.push(self.ask_daily(&count.to_string()));
-            }
+            (AssistantRequestMode::Standing, Some(count)) => text.push(if form.ask_first {
+                self.ask_wishes(&count.to_string())
+            } else {
+                self.ask_daily(&count.to_string())
+            }),
             // Without a number there is nothing true to say yet.
             (AssistantRequestMode::Standing, None) => {}
         }
@@ -2135,7 +2640,7 @@ impl Context<'_> {
             self.with(
                 "uia_teams.ask_turn_mode",
                 "Change the scope: {mode}",
-                &[("mode", request_mode(self.language, form.mode))],
+                &[("mode", scope(self.language, form.mode, form.ask_first))],
             ),
             Form::Ask(form.clone().turn_mode()),
         ));
@@ -2150,6 +2655,170 @@ impl Context<'_> {
             "Change the end: {time}",
             &[("time", time)],
         )
+    }
+
+    /// A new grant for one piece of work of another assistant.
+    fn grant_form(&self, form: &GrantForm, ready: bool) -> Shown {
+        let whole = Form::Grant(form.clone());
+        let member = form.recipient().map_or_else(
+            || self.text("uia_teams.unknown", "unknown").to_owned(),
+            |to| self.assistant(to),
+        );
+        let mut fields = vec![Field::WorkText, Field::WorkTokens, Field::WorkTime];
+        if form.planned {
+            fields.insert(1, Field::Step);
+        }
+        let mut text = vec![
+            self.with(
+                "uia_teams.form_grant",
+                "Draft for a grant for one piece of work of {member} in team {id}. Nothing is created yet.",
+                &[("member", &member), ("id", form.group())],
+            ),
+            self.starts_nothing(),
+            self.ask_purpose(form.kind),
+        ];
+        self.values(&whole, &fields, &mut text);
+        // Without an end the draft stays incomplete until another one is chosen.
+        let turn_end = match form.end() {
+            Some(time) => {
+                text.push(self.ask_end(Some(time)));
+                if form.lifetime.is_none() {
+                    self.text(
+                        "uia_teams.grant_until_team",
+                        "Change the end: at the deadline of the team",
+                    )
+                    .to_owned()
+                } else {
+                    self.ask_end_at(&time.to_string())
+                }
+            }
+            None => self.ask_end_at(self.text("uia_teams.unknown", "unknown")),
+        };
+        let mut picks = Vec::new();
+        for (at, result) in form.results.iter().enumerate() {
+            let number = (at + 1).to_string();
+            text.push(self.result_line(&number, &result.author, result.kind, result.updated_at));
+            picks.push(self.draft(
+                self.with(
+                    "uia_teams.grant_leave_out",
+                    "Leave out result {number}",
+                    &[("number", &number)],
+                ),
+                Form::Grant(form.clone().leave_out(at)),
+            ));
+        }
+        if form.results.len() < GRANT_RESULTS {
+            let mut picking = form.clone();
+            picking.picking = Some(0);
+            picks.push(self.draft(self.grant_pick(), Form::Grant(picking)));
+        }
+        if form.own_result() {
+            text.push(
+                self.text(
+                    "uia_teams.grant_own_result",
+                    "The recipient cannot check its own result. Leave that result out or choose another assistant or purpose.",
+                )
+                .into(),
+            );
+        }
+        let mut options = Vec::new();
+        options.extend(self.check(&whole, ready, &mut text));
+        options.extend(fields.iter().map(|entry| self.input(&whole, *entry)));
+        if form.may_turn() {
+            options.push(self.draft(
+                self.with(
+                    "uia_teams.ask_turn_member",
+                    "Choose the next assistant. Now: {member}",
+                    &[("member", &member)],
+                ),
+                Form::Grant(form.clone().turn_recipient()),
+            ));
+        }
+        options.push(self.draft(
+            self.with(
+                "uia_teams.ask_turn_purpose",
+                "Change the purpose: {kind}",
+                &[("kind", kind(self.language, form.kind))],
+            ),
+            Form::Grant(form.clone().turn_kind()),
+        ));
+        options.push(self.draft(turn_end, Form::Grant(form.clone().turn_end())));
+        options.extend(picks);
+        options.push(self.discard());
+        (text, options)
+    }
+
+    fn grant_pick(&self) -> String {
+        self.text(
+            "uia_teams.grant_pick",
+            "Also share a finished result of this team",
+        )
+        .into()
+    }
+
+    fn result_line(
+        &self,
+        number: &str,
+        author: &AssistantInstanceId,
+        done: Kind,
+        updated_at: Option<Timestamp>,
+    ) -> String {
+        let time = updated_at.map_or_else(
+            || self.text("uia_teams.unknown", "unknown").to_owned(),
+            |time| time.to_string(),
+        );
+        self.with(
+            "uia_teams.grant_result_line",
+            "Result {number}: {kind} by {member}, last change {time}",
+            &[
+                ("number", number),
+                ("kind", kind(self.language, done)),
+                ("member", &self.assistant(author)),
+                ("time", &time),
+            ],
+        )
+    }
+
+    /// Only the results of one page that this draft could share.
+    fn results(
+        &self,
+        form: &GrantForm,
+        rows: &[AssistantContribution],
+        next: Option<u16>,
+    ) -> Shown {
+        let fitting = rows.iter().filter(|row| form.accepts(row));
+        let mut options: Vec<_> = fitting
+            .enumerate()
+            .map(|(at, row)| {
+                let number = (at + 1).to_string();
+                self.draft(
+                    self.result_line(&number, &row.recipient, row.kind, row.updated_at),
+                    Form::Grant(form.clone().share(row)),
+                )
+            })
+            .collect();
+        let text = if options.is_empty() {
+            self.text(
+                "uia_teams.grant_pick_none",
+                "No finished result on this page can be shared with this grant.",
+            )
+            .into()
+        } else {
+            self.grant_pick()
+        };
+        if next.is_some() {
+            let mut later = form.clone();
+            later.picking = next;
+            let label = self.text("uia_teams.next_page", "Next page");
+            options.push(self.draft(label.into(), Form::Grant(later)));
+        }
+        let mut back = form.clone();
+        back.picking = None;
+        options.push(self.draft(
+            self.text("uia_teams.back_form", "Back to the draft").into(),
+            Form::Grant(back),
+        ));
+        (vec![text], options)
     }
 
     fn listed_hint(&self) -> String {
@@ -2370,8 +3039,19 @@ impl Chat {
         Ok(report)
     }
 
-    /// A draft keeps the permission time and sends nothing.
-    async fn teams_form(&self, form: &Form, review: &str, ready: bool) -> Result<Report, String> {
+    /// A draft changes nothing. It keeps the permission time, unless it lists
+    /// members or results to choose from.
+    async fn teams_form(
+        &mut self,
+        form: &Form,
+        review: &str,
+        ready: bool,
+    ) -> Result<Report, String> {
+        if let Form::Grant(form) = form
+            && let Some(offset) = form.picking
+        {
+            return self.teams_results(form, offset, review).await;
+        }
         let known = match form {
             Form::Group(form) if form.adding => self.directory().await?,
             _ => Vec::new(),
@@ -2384,9 +3064,69 @@ impl Chat {
             Form::Request(form) => context.request_form(form, ready),
             Form::Task(form) => context.task_form(form, ready),
             Form::Ask(form) => context.ask_form(form, ready),
+            Form::Grant(form) => context.grant_form(form, ready),
             Form::Coordinator(form) => context.coordinators(form),
         };
         self.teams_page(json!({ "status": "draft" }), shown)
+    }
+
+    /// One page of finished results for a draft. This is a plain read.
+    async fn teams_results(
+        &mut self,
+        form: &GrantForm,
+        offset: u16,
+        review: &str,
+    ) -> Result<Report, String> {
+        let action = Call::Contributions {
+            group: Some(form.group().to_owned()),
+            offset,
+        };
+        let answer = self.teams_send(action.clone(), Some(review), None).await?;
+        let (reply, start, review) = match answer {
+            Answer::Reply(reply, start, review) => (*reply, start, review),
+            Answer::Refused(refusal) => return self.teams_refused(&refusal),
+            Answer::Unconfirmed => return Err(CHANGED.into()),
+        };
+        self.teams_lease(start, &reply, reply.expires_at)?;
+        let Outcome::Contributions { rows, next_offset } = &reply.result else {
+            return Err(UNAVAILABLE.into());
+        };
+        let own = self.teams_own()?;
+        let context = self.teams_context(&own, &review, true, Timestamp::UNIX_EPOCH);
+        let mut shown = context.results(form, rows, *next_offset);
+        if at_limit(&action, &reply.result) {
+            shown.0.push(context.limited());
+        }
+        self.teams_page(json!({ "status": "draft" }), shown)
+    }
+
+    /// Only pages with host data shorten the view.
+    fn teams_lease(
+        &mut self,
+        start: Instant,
+        reply: &Reply,
+        end: Timestamp,
+    ) -> Result<Instant, String> {
+        let until = projection_deadline(start, reply.checked_at, end)?;
+        let until = self.valid_until.map_or(until, |lease| lease.min(until));
+        self.valid_until = Some(until);
+        Ok(until)
+    }
+
+    /// A change without a readable answer stays unconfirmed. Only a new grant
+    /// has a page of its own, because the host knows its request again.
+    async fn teams_lost(&self, action: &Call, failure: &'static str) -> Result<Answer, String> {
+        let created = matches!(
+            action,
+            Call::Apply {
+                change: Change::CreateGrant { .. },
+                ..
+            }
+        );
+        if created && self.verify().await.is_ok() && self.selected().is_ok() {
+            return Ok(Answer::Unconfirmed);
+        }
+        Err(failure.into())
     }
 
     /// One request. A lost change is reported as unconfirmed and never
@@ -2441,62 +3181,96 @@ impl Chat {
             Ok(Err(error)) if !writes => {
                 let refused = refusal(&error, sharing_revision.is_some())
                     .or_else(|| incomparable(&request.action, &error))
+                    .or_else(|| unsupported(&error, &request.action))
                     .ok_or(failure)?;
                 self.verify().await?;
                 return Ok(Answer::Refused(refused));
             }
-            _ => return Err(failure.into()),
+            _ => return self.teams_lost(&request.action, failure).await,
         };
-        self.verify().await.map_err(|_| failure)?;
-        self.require_grant(reply.grant_revision)
-            .map_err(|_| failure)?;
-        reply.validate_for(&request).map_err(|_| failure)?;
-        projection_deadline(start, reply.checked_at, reply.expires_at).map_err(|_| failure)?;
-        let review = token(
-            self.store.binding(),
-            &selection,
-            grant,
-            reply.sharing_revision,
-        )
-        .map_err(|_| failure)?;
-        Ok(Answer::Reply(Box::new(reply), start, review))
+        let checked = async {
+            self.verify().await?;
+            self.require_grant(reply.grant_revision)?;
+            reply.validate_for(&request).map_err(|_| failure)?;
+            projection_deadline(start, reply.checked_at, reply.expires_at)?;
+            token(
+                self.store.binding(),
+                &selection,
+                grant,
+                reply.sharing_revision,
+            )
+        };
+        let checked = checked.await;
+        match checked {
+            Ok(review) => Ok(Answer::Reply(Box::new(reply), start, review)),
+            Err(_) => self.teams_lost(&request.action, failure).await,
+        }
     }
 
     async fn teams_call(
         &mut self,
-        action: Call,
+        mut action: Call,
         review: Option<String>,
         about: Option<String>,
         until: Option<Instant>,
     ) -> Result<Report, String> {
-        let answer = self
+        let mut answer = self
             .teams_send(action.clone(), review.as_deref(), until)
             .await?;
+        // An older host still lists its own kinds of permissions.
+        let older = matches!(
+            (&answer, &action),
+            (
+                Answer::Refused(Refusal::Unsupported),
+                Call::Requests {
+                    offset: 0,
+                    ask_first: true
+                }
+            )
+        );
+        if older {
+            action = Call::Requests {
+                offset: 0,
+                ask_first: false,
+            };
+            answer = self
+                .teams_send(action.clone(), review.as_deref(), until)
+                .await?;
+        }
         let (reply, start, review) = match answer {
             Answer::Reply(reply, start, review) => (*reply, start, review),
             Answer::Refused(refusal) => return self.teams_refused(&refusal),
+            Answer::Unconfirmed => {
+                let (Call::Apply { change, .. }, Some(review)) = (&action, &review) else {
+                    return Err(UNAVAILABLE.into());
+                };
+                let own = self.teams_own()?;
+                let shown = self
+                    .teams_context(&own, review, true, Timestamp::UNIX_EPOCH)
+                    .unconfirmed(change);
+                return self.teams_page(json!({ "status": "unconfirmed" }), shown);
+            }
         };
-        // Only pages with host data shorten the view.
         let end = match &reply.result {
-            Outcome::Review { review_until, .. } => reply.expires_at.min(*review_until),
+            Outcome::Review { review_until, .. } | Outcome::GrantReview { review_until, .. } => {
+                reply.expires_at.min(*review_until)
+            }
             _ => reply.expires_at,
         };
-        let until = projection_deadline(start, reply.checked_at, end)?;
-        let until = self.valid_until.map_or(until, |lease| lease.min(until));
-        self.valid_until = Some(until);
+        let until = self.teams_lease(start, &reply, end)?;
         let own = self.teams_own()?;
         let context = self.teams_context(&own, &review, reply.writable, reply.checked_at);
         let mut shown =
             teams_shown(&context, &action, &reply.result, about, until).ok_or(UNAVAILABLE)?;
         if at_limit(&action, &reply.result) {
-            shown.0.push(
-                context
-                    .text(
-                        "uia_teams.limited",
-                        "The list ends at its limit. Older entries may be missing.",
-                    )
-                    .into(),
+            shown.0.push(context.limited());
+        }
+        if older {
+            let note = context.text(
+                "uia_teams.first_unsupported",
+                "This server does not know permissions with “Ask me each time” yet.",
             );
+            shown.0.push(note.into());
         }
         self.teams_page(
             json!({
@@ -2548,11 +3322,20 @@ impl Chat {
                     .into(),
                 ],
             ),
+            Refusal::Unsupported => (
+                "unsupported",
+                vec![
+                    self.label(
+                        "uia_teams.unsupported",
+                        "This is not available on this server.",
+                    )
+                    .into(),
+                ],
+            ),
             Refusal::NotShared => {
-                let command = format!(
-                    "harw uia team --device {} share --instance {} --access manage",
+                let command = manage_command(
                     self.source.enrollment.local.node_id().as_str(),
-                    self.selected()?.instance.key.instance_id.as_str()
+                    &self.selected()?.instance.key.instance_id,
                 );
                 (
                     "not_shared",
@@ -2575,6 +3358,42 @@ impl Chat {
         };
         self.teams_page(json!({ "status": status }), (rows, vec![again]))
     }
+}
+
+/// Whether the host has to preview the whole work instead of the change alone.
+fn grants_work(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::CreateGrant { .. } | Change::AcceptWish { .. }
+    )
+}
+
+/// The whole summary, and one row that applies exactly this reviewed change.
+fn confirmable(
+    context: &Context<'_>,
+    change: &Change,
+    (review, review_until): (&str, Timestamp),
+    about: Option<String>,
+    until: Instant,
+    summary: Vec<String>,
+) -> Shown {
+    let apply = OptionRow {
+        label: context
+            .text("uia_teams.apply", "Carry out this change")
+            .into(),
+        confirmation: Some(summary.join("\n")),
+        command: Command::Domain(Domain::Teams(Action::Call {
+            action: Box::new(Call::Apply {
+                change: change.clone(),
+                review: review.to_owned(),
+                review_until,
+            }),
+            review: Some(context.review.to_owned()),
+            about,
+            until: Some(until),
+        })),
+    };
+    (summary, vec![apply, context.discard()])
 }
 
 /// The page for one reply. None if the reply does not answer the request.
@@ -2601,8 +3420,11 @@ fn teams_shown(
         (Call::Evidence { group, .. }, Outcome::Evidence { rows, next_offset }) => {
             context.evidence(rows, *next_offset, group.as_deref())
         }
-        (Call::Requests { .. }, Outcome::Requests { rows, next_offset }) => {
-            context.requests(rows, *next_offset)
+        (Call::Requests { ask_first, .. }, Outcome::Requests { rows, next_offset }) => {
+            context.requests(rows, *next_offset, *ask_first)
+        }
+        (Call::Wishes { .. }, Outcome::Wishes { rows, next_offset }) => {
+            context.wishes(rows, *next_offset)
         }
         (Call::Receipt { .. }, Outcome::Receipt { receipt }) => context.receipt(receipt),
         (Call::Compare { .. }, Outcome::Comparison { comparison }) => {
@@ -2616,7 +3438,7 @@ fn teams_shown(
                 shared,
                 invalidated,
             },
-        ) => {
+        ) if !grants_work(change) => {
             let summary = context.summary(
                 change,
                 about.as_deref(),
@@ -2624,23 +3446,20 @@ fn teams_shown(
                 *invalidated,
                 *review_until,
             );
-            let apply = OptionRow {
-                label: context
-                    .text("uia_teams.apply", "Carry out this change")
-                    .into(),
-                confirmation: Some(summary.join("\n")),
-                command: Command::Domain(Domain::Teams(Action::Call {
-                    action: Box::new(Call::Apply {
-                        change: change.clone(),
-                        review: review.clone(),
-                        review_until: *review_until,
-                    }),
-                    review: Some(context.review.to_owned()),
-                    about,
-                    until: Some(until),
-                })),
-            };
-            (summary, vec![apply, context.discard()])
+            let reviewed = (review.as_str(), *review_until);
+            confirmable(context, change, reviewed, about, until, summary)
+        }
+        (
+            Call::Preview { change },
+            Outcome::GrantReview {
+                review,
+                review_until,
+                preview,
+            },
+        ) if grants_work(change) => {
+            let summary = context.grant_summary(change, preview, *review_until);
+            let reviewed = (review.as_str(), *review_until);
+            confirmable(context, change, reviewed, about, until, summary)
         }
         (
             Call::Preview {
@@ -2658,7 +3477,10 @@ fn teams_shown(
             );
             (vec![text.into()], vec![context.reload()])
         }
-        (Call::Preview { .. } | Call::Apply { .. }, result) => {
+        (Call::Preview { change } | Call::Apply { change, .. }, result) => {
+            if let Some(shown) = context.granted(change, result) {
+                return Some(shown);
+            }
             let text = context.answered(result)?;
             let mut options = Vec::new();
             if let Outcome::TaskAssigned { rows, .. } = result {
@@ -2690,7 +3512,10 @@ fn at_limit(action: &Call, result: &Outcome) -> bool {
         (Call::Evidence { offset, .. }, Outcome::Evidence { rows, next_offset }) => {
             (offset, rows.len(), next_offset)
         }
-        (Call::Requests { offset }, Outcome::Requests { rows, next_offset }) => {
+        (Call::Requests { offset, .. }, Outcome::Requests { rows, next_offset }) => {
+            (offset, rows.len(), next_offset)
+        }
+        (Call::Wishes { offset }, Outcome::Wishes { rows, next_offset }) => {
             (offset, rows.len(), next_offset)
         }
         _ => return false,
@@ -2860,8 +3685,8 @@ mod tests {
             text.iter()
                 .any(|row| row.contains("tokens unknown, seconds 0"))
         );
-        // Editing, another coordinator and a permission to ask.
-        assert_eq!(drafts(&options), 3);
+        // Editing, another coordinator, a permission to ask and a grant.
+        assert_eq!(drafts(&options), 4);
         assert!(matches!(
             previews(options).as_slice(),
             [
@@ -2937,7 +3762,10 @@ mod tests {
         let one = id("one")?;
         let mut ended = permission("one", false, Some(0))?;
         ended.expires_at = Some(Timestamp::UNIX_EPOCH);
-        let action = Call::Requests { offset: 0 };
+        let action = Call::Requests {
+            offset: 0,
+            ask_first: true,
+        };
         for (row, writable, offered, reason) in [
             (permission("one", false, None)?, true, true, "given"),
             // An ended one can still be withdrawn.
@@ -3271,6 +4099,351 @@ mod tests {
         let newer = answer(Some(9)).ok_or("newer")?;
         assert!(newer[0].contains('9'));
         assert_ne!(Some(newer), answer(None));
+        Ok(())
+    }
+
+    /// The reads that these rows would send.
+    fn calls(options: &[OptionRow]) -> Vec<Call> {
+        options
+            .iter()
+            .filter_map(|row| match &row.command {
+                Command::Domain(Domain::Teams(Action::Call { action, .. })) => {
+                    Some((**action).clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn work(checked: Timestamp) -> TestResult<GrantForm> {
+        let form = GrantForm::new(&group("one")?, &id("one")?, checked);
+        Ok(form.map_err(|_| "a grant is possible")?)
+    }
+
+    fn written(form: GrantForm) -> TestResult<Form> {
+        Ok(Form::Grant(form)
+            .with(Field::WorkText, "Compare both routes")
+            .and_then(|form| form.with(Field::WorkTokens, "400"))
+            .and_then(|form| form.with(Field::WorkTime, "60"))
+            .ok_or("entries")?)
+    }
+
+    fn created(form: &Form) -> TestResult<Change> {
+        Ok(change(form)?.ok_or("complete")?)
+    }
+
+    fn free_grant() -> TestResult<Grant> {
+        let mut free = grant(true)?;
+        free.project = format!("uia-work-{}", "1".repeat(8));
+        free.plan = "uia-work".into();
+        free.step = "technical-name".into();
+        Ok(free)
+    }
+
+    #[test]
+    fn the_same_grant_keeps_its_request_until_a_later_page() -> TestResult {
+        let first = work(Timestamp::UNIX_EPOCH)?;
+        assert!(change(&Form::Grant(first.clone()))?.is_none());
+        let name = |form: GrantForm| -> TestResult<String> {
+            let asked = created(&written(form)?)?;
+            asked.validate()?;
+            match asked {
+                Change::CreateGrant { grant } if grant.recipient.as_str() == "two" => {
+                    Ok(grant.request_id)
+                }
+                _ => Err("grant".into()),
+            }
+        };
+        let known = name(first.clone())?;
+        assert_eq!(known, name(first.clone())?);
+        assert_ne!(known, name(first.clone().turn_kind())?);
+        assert_ne!(known, name(work(Timestamp::from_second(1)?)?)?);
+        // Nothing can be checked while the list of results is open.
+        let mut picking = first;
+        picking.picking = Some(0);
+        assert!(change(&written(picking)?)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn asking_first_never_allows_requests_by_itself() -> TestResult {
+        let own = id("one")?;
+        let context = context(&own, true);
+        let form = ask(Timestamp::UNIX_EPOCH)?.turn_mode().turn_mode();
+        let asked = created(&filled(form)?)?;
+        assert!(matches!(
+            asked,
+            Change::AllowRequests {
+                mode: AssistantRequestMode::Standing,
+                daily: false,
+                ask_first: true,
+                ..
+            }
+        ));
+        let text = context.describe(&asked).join("\n");
+        for expected in [
+            "Ask me each time",
+            "only becomes a proposal",
+            "at most 5 in any",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        assert!(!text.contains("No further grant is needed"));
+        let mut row = permission("one", false, Some(0))?;
+        row.ask_first = true;
+        let text = context.permission(&row).join("\n");
+        assert!(text.contains("Scope: Ask me each time"));
+        assert!(text.contains("The number counts for any 24 hours"));
+        Ok(())
+    }
+
+    fn wish(from: &str, state: &str) -> TestResult<AssistantWorkWish> {
+        Ok(serde_json::from_value(json!({
+            "id": "ef".repeat(32), "revision": 2, "permission": "reviews",
+            "group": "travel", "from": from, "to": "two", "purpose": "analysis",
+            "brief": "Do this\nat once", "max_tokens": 400, "wall_secs": 60,
+            "asked_at": Timestamp::from_second(10)?,
+            "expires_at": Timestamp::from_second(1_000)?, "state": state
+        }))?)
+    }
+
+    #[test]
+    fn a_proposal_is_answered_only_while_open_and_over_its_own_assistant() -> TestResult {
+        let own = id("one")?;
+        for (from, state, writable, answers) in [
+            ("one", "open", true, 2),
+            ("one", "open", false, 0),
+            ("one", "accepted", true, 0),
+            ("one", "declined", true, 0),
+            ("one", "ended", true, 0),
+            ("three", "open", true, 0),
+        ] {
+            let rows = [wish(from, state)?];
+            let (text, options) = context(&own, writable).wishes(&rows, None);
+            // The text of an assistant is never shown without its mark.
+            let mark = text
+                .iter()
+                .position(|row| row.contains("Unverified text of"))
+                .ok_or("mark")?;
+            assert_eq!(text[mark + 1..mark + 3], ["  Do this", "  at once"]);
+            assert!(text[0].contains("starts nothing until you accept"));
+            let foreign = text.iter().any(|row| row.contains("first select three"));
+            assert_eq!(foreign, from == "three");
+            let changes = previews(options);
+            assert_eq!(changes.len(), answers, "{from} {state}");
+            assert!(changes.iter().all(|change| {
+                matches!(
+                    change,
+                    Change::AcceptWish { expected: 2, .. }
+                        | Change::DeclineWish { expected: 2, .. }
+                )
+            }));
+        }
+        Ok(())
+    }
+
+    fn reviewed_grant(shared: serde_json::Value) -> TestResult<Outcome> {
+        Ok(Outcome::GrantReview {
+            review: "ef".repeat(32),
+            review_until: Timestamp::from_second(60)?,
+            preview: Box::new(serde_json::from_value(json!({
+                "group": "travel", "issuer": "one", "recipient": "two", "kind": "analysis",
+                "brief": "Compare both routes", "shared": shared, "max_tokens": 400,
+                "wall_secs": 60, "expires_at": Timestamp::from_second(4_000)?,
+                "recipient_provider": "example-provider", "recipient_model": "example-model"
+            }))?),
+        })
+    }
+
+    #[test]
+    fn a_new_grant_is_confirmed_with_everything_it_shares() -> TestResult {
+        let own = id("one")?;
+        let context = context(&own, true);
+        let mut result = contribution(false)?;
+        result.group = Some("travel".into());
+        result.state = State::Completed;
+        result.result = Some(serde_json::from_value(json!("34".repeat(32)))?);
+        let form = work(Timestamp::UNIX_EPOCH)?.share(&result);
+        let change = created(&written(form)?)?;
+        let action = Call::Preview {
+            change: change.clone(),
+        };
+        let review = reviewed_grant(json!([
+            {"digest": "12".repeat(32), "bytes": 19}, {"digest": "34".repeat(32)}
+        ]))?;
+        let until = Instant::now();
+        let (text, options) =
+            teams_shown(&context, &action, &review, None, until).ok_or("review")?;
+        let applies: Vec<_> = options
+            .iter()
+            .filter(|row| {
+                matches!(&row.command,
+                    Command::Domain(Domain::Teams(Action::Call { action, until: Some(_), .. }))
+                        if matches!(&**action,
+                            Call::Apply { change: sent, .. } if *sent == change))
+            })
+            .collect();
+        assert_eq!(applies.len(), 1);
+        assert_eq!(calls(&options).len(), 1);
+        let summary = applies[0].confirmation.as_deref().ok_or("summary")?;
+        assert_eq!(summary, text.join("\n"));
+        for expected in [
+            "Compare both routes".to_owned(),
+            "12".repeat(32),
+            "bytes: 19".into(),
+            // The second item is the chosen result, and its size is unknown.
+            format!("{}: {}, bytes: unknown", "cd".repeat(32), "34".repeat(32)),
+            "example-provider".into(),
+            "example-model".into(),
+            "400".into(),
+            "60".into(),
+            Timestamp::from_second(4_000)?.to_string(),
+            "Without a plan step".into(),
+            "starts nothing".into(),
+        ] {
+            assert!(summary.contains(&expected), "{expected}");
+        }
+        // A plain review never confirms a grant.
+        let plain = Outcome::Review {
+            review: "ef".repeat(32),
+            review_until: Timestamp::from_second(60)?,
+            shared: Vec::new(),
+            invalidated: 0,
+        };
+        assert!(teams_shown(&context, &action, &plain, None, until).is_none());
+        let other = Call::Preview {
+            change: created(&request("Compare both routes")?)?,
+        };
+        assert!(teams_shown(&context, &other, &review, None, until).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_accepted_proposal_is_confirmed_with_its_unverified_text() -> TestResult {
+        let own = id("one")?;
+        let context = context(&own, true);
+        let action = Call::Preview {
+            change: Change::AcceptWish {
+                id: "ef".repeat(32),
+                expected: 2,
+            },
+        };
+        let review = reviewed_grant(json!([{"digest": "12".repeat(32), "bytes": 19}]))?;
+        let (text, _) =
+            teams_shown(&context, &action, &review, None, Instant::now()).ok_or("review")?;
+        let mark = text
+            .iter()
+            .position(|row| row.contains("Unverified text of one"))
+            .ok_or("mark")?;
+        assert_eq!(text[mark + 1], "  Compare both routes");
+        assert!(text.iter().any(|row| row.contains("then starts once")));
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_about_a_grant_never_sends_it_again() -> TestResult {
+        let own = id("one")?;
+        let context = context(&own, true);
+        let change = created(&written(work(Timestamp::UNIX_EPOCH)?)?)?;
+        let action = Call::Apply {
+            change: change.clone(),
+            review: "ef".repeat(32),
+            review_until: Timestamp::from_second(60)?,
+        };
+        let shown = |result: &Outcome| teams_shown(&context, &action, result, None, Instant::now());
+        let applies = |options: &[OptionRow]| {
+            let sent = calls(options);
+            sent.iter().any(|call| matches!(call, Call::Apply { .. }))
+        };
+
+        let answer = Outcome::GrantCreated {
+            grant: free_grant()?,
+            replay: false,
+        };
+        let (text, options) = shown(&answer).ok_or("created")?;
+        assert!(text.iter().any(|row| row.contains("starts nothing")));
+        assert!(!applies(&options));
+        // The offered request is only a draft with the text of the grant.
+        let draft = options.iter().find_map(|row| match &row.command {
+            Command::Domain(Domain::Teams(Action::Form { form, check, .. })) => {
+                (!check).then_some(form)
+            }
+            _ => None,
+        });
+        assert!(matches!(
+            draft.map(|form| &**form),
+            Some(Form::Request(form)) if form.brief == "Compare both routes"
+        ));
+
+        let (text, options) = shown(&Outcome::Protected {}).ok_or("protected")?;
+        assert!(text.contains(
+            &"  harw uia team --device phone share --instance one --access manage".to_owned()
+        ));
+        assert!(!applies(&options));
+
+        let conflict = |current_revision| shown(&Outcome::Conflict { current_revision });
+        let (text, options) = conflict(Some(1)).ok_or("exists")?;
+        assert!(text[0].contains("exists already"));
+        assert!(previews(options).is_empty());
+        let (text, options) = conflict(None).ok_or("moved")?;
+        assert!(text[0].contains("No grant was created"));
+        assert!(!applies(&options));
+        assert!(previews(options) == [change.clone()]);
+
+        // After a lost answer the same grant can be checked, never applied.
+        let (_, options) = context.unconfirmed(&change);
+        assert!(!applies(&options));
+        assert!(previews(options) == [change]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_grant_without_a_step_hides_its_technical_plan() -> TestResult {
+        let own = id("one")?;
+        let free = free_grant()?;
+        assert!(!free.has_step());
+        let (text, options) = context(&own, true).grants(&[free], None, None);
+        assert!(text.contains(&"  Without a plan step".to_owned()));
+        assert!(!text.iter().any(|row| row.contains("technical-name")));
+        assert!(!options.iter().any(|row| {
+            matches!(&row.command,
+                Command::Domain(Domain::Teams(Action::Call { about: Some(about), .. }))
+                    if about.contains("technical-name"))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_new_read_or_preview_can_be_unsupported() -> TestResult {
+        let change = created(&written(work(Timestamp::UNIX_EPOCH)?)?)?;
+        let requests = |ask_first| Call::Requests {
+            offset: 0,
+            ask_first,
+        };
+        let preview = Call::Preview {
+            change: change.clone(),
+        };
+        let apply = Call::Apply {
+            change,
+            review: "ef".repeat(32),
+            review_until: Timestamp::from_second(60)?,
+        };
+        let older = Call::Preview {
+            change: created(&request("Compare both routes")?)?,
+        };
+        for (action, newer) in [
+            (requests(true), true),
+            (Call::Wishes { offset: 0 }, true),
+            (preview, true),
+            (requests(false), false),
+            (older, false),
+            (apply, false),
+        ] {
+            let error = SdkError::RemoteCall(RemoteCallErrorKind::Protocol);
+            assert_eq!(unsupported(&error, &action).is_some(), newer);
+            let error = SdkError::RemoteCall(RemoteCallErrorKind::Transport);
+            assert!(unsupported(&error, &action).is_none());
+        }
         Ok(())
     }
 }
