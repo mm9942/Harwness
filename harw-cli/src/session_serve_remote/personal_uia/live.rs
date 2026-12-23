@@ -2306,6 +2306,16 @@ mod tests {
             Some(PersonalTurnPurpose::Plan)
         );
         assert_eq!(choose("/persona --purpose=execute it", &[Wire::Plan]), None);
+        assert_eq!(
+            choose("/setup why?", &[Wire::Plan]),
+            Some(PersonalTurnPurpose::Setup)
+        );
+        // Without a question, or only named by the peer, nothing is asked.
+        assert_eq!(choose("/setup", &[]), Some(PersonalTurnPurpose::Converse));
+        assert_eq!(
+            choose("hi", &[Wire::Setup]),
+            Some(PersonalTurnPurpose::Converse)
+        );
         for directed in ["/persona hi", "/recall tea hi", "/recall+persona tea hi"] {
             assert_eq!(
                 choose(directed, &[Wire::Plan]),

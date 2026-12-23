@@ -7,7 +7,9 @@ use crate::{
     AssistantSetupProjection, AssistantSetupProvider,
 };
 use harw_protocol::uia::{
-    AssistantPresentationSnapshot, AssistantSetupHandoff, AssistantSetupRequest,
+    AssistantPresentationSnapshot, AssistantSetupExtendedHealth, AssistantSetupHandoff,
+    AssistantSetupHealth, AssistantSetupHealthCheck, AssistantSetupHealthReason,
+    AssistantSetupHealthRow, AssistantSetupHealthState, AssistantSetupRequest,
 };
 use jiff::Timestamp;
 use std::{sync::atomic::AtomicBool, task::Poll};
@@ -60,7 +62,23 @@ impl AssistantSetupProvider for Provider {
             handoff: Some(AssistantSetupHandoff {
                 handed_off_at: Timestamp::UNIX_EPOCH,
                 steps: None,
-                health: None,
+                health: Some(AssistantSetupHealth {
+                    observed_at: Timestamp::UNIX_EPOCH,
+                    local_configuration_valid: true,
+                    auth_file_private: true,
+                    local_storage_ready: true,
+                    configured_model_available: true,
+                    configured_uia_installed: true,
+                    extended: Some(AssistantSetupExtendedHealth {
+                        rows: vec![AssistantSetupHealthRow {
+                            check: AssistantSetupHealthCheck::GatewayService,
+                            state: AssistantSetupHealthState::Pass,
+                            reason: AssistantSetupHealthReason::Running,
+                        }],
+                        expires_within: None,
+                        latest_version: None,
+                    }),
+                }),
                 proposal: Some(harw_protocol::uia::AssistantSetupProposal::SelectUia {
                     expires_at: Timestamp::from_second(Timestamp::now().as_second() + 120)
                         .map_err(|_| HostError::Revoked)?,
@@ -133,7 +151,16 @@ async fn setup_requires_selected_enrollment_and_grant_through_final_write() -> T
     assert_eq!(reader.calls.load(Ordering::Acquire), 0);
     let (result, guard) = phone.persistent_uia_setup(request.clone()).await?;
     result.validate_for(&request)?;
-    assert!(result.handoff.ok_or("handoff")?.proposal.is_none());
+    let handoff = result.handoff.ok_or("handoff")?;
+    assert!(handoff.proposal.is_none());
+    // This peer does not know the further checks. The basic ones still arrive.
+    assert!(handoff.health.ok_or("health")?.extended.is_none());
+    let mut stepped = request.clone();
+    stepped.include_steps = true;
+    let (known, _) = phone.persistent_uia_setup(stepped.clone()).await?;
+    known.validate_for(&stepped)?;
+    let health = known.handoff.and_then(|item| item.health).ok_or("health")?;
+    assert!(health.extended.is_some());
     let mut sends = 0;
     let mut transmit = || {
         sends += 1;
