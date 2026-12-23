@@ -196,6 +196,7 @@ fn row(
         runs: Vec::new(),
         anchor: None,
         detached: None,
+        requests: Vec::new(),
     })
 }
 

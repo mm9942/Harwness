@@ -641,10 +641,7 @@ fn edit(item: MobilePersonaEdit) -> Result<AssistantPersonaFieldEdit, Stop> {
 
 /// The host expects text without a byte order mark and with plain line ends.
 #[cfg(feature = "onion")]
-fn import(
-    document: MobilePersonaDocument,
-    bytes: Vec<u8>,
-) -> Result<AssistantPersonaChange, Stop> {
+fn import(document: MobilePersonaDocument, bytes: Vec<u8>) -> Result<AssistantPersonaChange, Stop> {
     if bytes.len() > ASSISTANT_PERSONA_DOCUMENT_BYTES {
         return Err(Stop::Refused(MobilePersonaRefusal::TooLarge, None));
     }
@@ -696,7 +693,9 @@ fn invalid(request: &AssistantPersonaEditorRequest) -> Stop {
         | AssistantPersonaChange::ImportMarkdown { .. } => {
             Stop::Refused(MobilePersonaRefusal::UnsupportedImport, None)
         }
-        AssistantPersonaChange::Restore { .. } => Status::Denied.into(),
+        AssistantPersonaChange::Restore { .. } | AssistantPersonaChange::Learning { .. } => {
+            Status::Denied.into()
+        }
     }
 }
 
@@ -840,6 +839,7 @@ fn project(
             },
             None,
         ),
+        Host::Learning { .. } | Host::LearningReview { .. } => return Err(Status::Unavailable),
         Host::Conflict {} => (Shown::Changed, None),
         Host::Protected {} => (Shown::Protected, None),
     })
@@ -1079,12 +1079,7 @@ impl MobilePersonalUiaVisit {
     }
 
     /// Keeps a confirmed change without an answer for its retry.
-    fn persona_open(
-        &self,
-        started: Instant,
-        status: Status,
-        open: Authority,
-    ) -> MobilePersonaPage {
+    fn persona_open(&self, started: Instant, status: Status, open: Authority) -> MobilePersonaPage {
         let sent = matches!(open.state, Bound::Open { sent: true, .. });
         let valid = if sent {
             0
@@ -1625,8 +1620,7 @@ mod tests {
                 {"field": "humor", "origin": "unset"},
             ],
         }))?;
-        let (shown, next) =
-            project(view, 0, Some("command".into()), None).map_err(|_| "view")?;
+        let (shown, next) = project(view, 0, Some("command".into()), None).map_err(|_| "view")?;
         let MobilePersonaResult::View {
             revision: 0,
             fields,

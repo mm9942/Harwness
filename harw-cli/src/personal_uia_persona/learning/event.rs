@@ -1,8 +1,9 @@
 //! Reconcile one owner-selected committed event. Generated text, peer reports,
 //! uncommitted messages and private fact stores are never event sources.
 //!
-//! The daily look back can only propose a note here. The text is a guess of the
-//! model, so an Owner device must accept it before it counts.
+//! The daily look back proposes a note here. The text is a guess of the model,
+//! so an Owner device must accept it before it counts. Only a field with a live
+//! automatic mode takes it over at once, and only from the owner's own messages.
 
 use harw_memory::facts::Sensitivity;
 use harw_protocol::uia::{AssistantCapability, AssistantOwnerWorkReference};
@@ -19,7 +20,10 @@ use harw_session_host::{
 use harw_session_store::TranscriptStore;
 use harw_types::{SessionId, ThreadId, WorkId};
 
-use super::*;
+use super::{
+    state::{NoteMode, note_mode_binding},
+    *,
+};
 
 pub(super) fn directive(
     policy: Policy,
@@ -483,6 +487,7 @@ impl Context<'_> {
                 }));
             }
             let (base, config) = installed_persona_base(self.home, self.target, self.record)?;
+            let base = base.governed_by(&self.snapshot.fields);
             let verdict = if reject { Verdict::Rejected } else { Self::gate(&self.snapshot, event, &base, policy)? };
             let route = if use_model {
                 let route = processor(&config, self.directory, self.record)?;
@@ -543,28 +548,45 @@ impl Context<'_> {
 }
 
 /// Lessons have their own fixed texts and are never written by a model.
-const FIXED_TEXTS: &str = "lessons_learned";
+pub(super) const FIXED_TEXTS: &str = "lessons_learned";
 const REFLECTED: &str = "Proposed by the daily look back. It is a guess of the model.";
+const TAKEN_OVER: &str =
+    "Taken over automatically from your own messages. It is a guess of the model.";
+
+/// The preference that this field describes in free words.
+pub(super) fn described_preference(field: &str) -> Option<PreferenceField> {
+    match field {
+        "personality_profile" => Some(PreferenceField::SelfDescription),
+        "cooperation_preferences" => Some(PreferenceField::CommunicationStyle),
+        _ => None,
+    }
+}
 
 /// Whether the owner fixed the preference that this field describes.
 fn fixed_by_owner(snapshot: &Snapshot, state: &State, field: &str) -> bool {
-    let preference = match field {
-        "personality_profile" => PreferenceField::SelfDescription,
-        "cooperation_preferences" => PreferenceField::CommunicationStyle,
-        _ => return false,
-    };
-    state.pins.contains(&preference) || snapshot.fields.owner().owns(preference)
+    described_preference(field).is_some_and(|preference| {
+        state.pins.contains(&preference) || snapshot.fields.owner().owns(preference)
+    })
 }
 
-/// The built-in fields for which a device may propose a note now.
+/// The fields for which a device may propose a note now. The name of a field
+/// that the owner defined is private, so it is offered only while the owner
+/// keeps its automatic mode.
 fn open_fields(
     base: &PersonalPersonaProjection,
     snapshot: &Snapshot,
     state: &State,
-) -> Vec<(&'static str, FieldSpec)> {
+    (binding, now): (ContentDigest, Timestamp),
+) -> Vec<(String, FieldSpec)> {
     if state.paused {
         return Vec::new();
     }
+    let owned = state.owner_fields().iter().filter(|(field, spec)| {
+        spec.update == ClaimUpdate::Review
+            && spec.sensitivity != Sensitivity::Sensitive
+            && base.permits_automatic_notes(spec.subject)
+            && state.note_mode(field, binding, now).is_some()
+    });
     BUILT_IN
         .into_iter()
         .filter(|(field, spec)| {
@@ -574,6 +596,8 @@ fn open_fields(
                 && base.permits_notes(spec.subject)
                 && !fixed_by_owner(snapshot, state, field)
         })
+        .map(|(field, spec)| (field.to_owned(), spec))
+        .chain(owned.map(|(field, spec)| (field.clone(), *spec)))
         .collect()
 }
 
@@ -605,39 +629,111 @@ fn reflected(
     }
 }
 
-/// Why a proposed note is there or not. Only `proposed` waits for a review.
+/// Why a proposed note is there or not. Only `proposed` waits for a review,
+/// and only `accepted` took effect without one.
 const PROPOSED: &str = "proposed";
+const ACCEPTED: &str = "accepted";
 const DUPLICATE: &str = "duplicate";
 const NO_ROOM: &str = "no_room";
 const FIELD_CLOSED: &str = "field_closed";
 const UNSUPPORTED: &str = "unsupported";
 const SCREENED: &str = "screened";
 
-/// Add one proposal. A note that is already there is never changed, so a
-/// repeated call stores nothing twice. The caller drops the state unless a
-/// note was added.
+/// Why this note is not stored. A note that is already there is never changed,
+/// so a repeated call stores nothing twice.
+fn settled(
+    state: &State,
+    claim: &Claim,
+    spec: &FieldSpec,
+    now: Timestamp,
+) -> Result<Option<&'static str>, HostError> {
+    let id = claim.id().map_err(|_| HostError::Revoked)?;
+    Ok(
+        match state.claims().get(&id).filter(|known| !known.expired(now)) {
+            Some(known) if known.state == ClaimState::Proposed => Some(PROPOSED),
+            Some(_) => Some(DUPLICATE),
+            None => match claim.admitted(spec) {
+                Ok(()) => None,
+                Err(ClaimRefusal::Terms) => Some(UNSUPPORTED),
+                Err(ClaimRefusal::Text | ClaimRefusal::Screened) => Some(SCREENED),
+            },
+        },
+    )
+}
+
+/// Add one proposal. The caller drops the state unless a note was added.
 fn add_reflected(
     state: &mut State,
     claim: Claim,
     spec: &FieldSpec,
     now: Timestamp,
 ) -> Result<(&'static str, bool), HostError> {
-    let id = claim.id().map_err(|_| HostError::Revoked)?;
-    match state.claims().get(&id).filter(|known| !known.expired(now)) {
-        Some(known) if known.state == ClaimState::Proposed => return Ok((PROPOSED, false)),
-        Some(_) => return Ok((DUPLICATE, false)),
-        None => {}
-    }
-    match claim.admitted(spec) {
-        Ok(()) => {}
-        Err(ClaimRefusal::Terms) => return Ok((UNSUPPORTED, false)),
-        Err(ClaimRefusal::Text | ClaimRefusal::Screened) => return Ok((SCREENED, false)),
+    if let Some(outcome) = settled(state, &claim, spec, now)? {
+        return Ok((outcome, false));
     }
     if state.put_claim(claim, now)? {
         Ok((PROPOSED, true))
     } else {
         Ok((NO_ROOM, false))
     }
+}
+
+/// Take one note over under the mode of its field. It stays a guess with low
+/// confidence and says where it comes from. The mode decides who may read it.
+fn add_automatic(
+    state: &mut State,
+    claim: Claim,
+    spec: &FieldSpec,
+    mode: NoteMode,
+    now: Timestamp,
+) -> Result<(&'static str, bool), HostError> {
+    let claim = Claim {
+        reason: TAKEN_OVER.to_owned(),
+        state: ClaimState::Active,
+        destination: mode.destination,
+        sensitivity: mode.sensitivity,
+        ..claim
+    };
+    if let Some(outcome) = settled(state, &claim, spec, now)? {
+        return Ok((outcome, false));
+    }
+    if state.take_over(claim, now)? {
+        Ok((ACCEPTED, true))
+    } else {
+        Ok((NO_ROOM, false))
+    }
+}
+
+/// The mode under which evidence of this kind takes effect at once. A work
+/// result never does.
+fn taking_over(
+    base: &PersonalPersonaProjection,
+    state: &State,
+    (field, spec): (&str, &FieldSpec),
+    (messages, works): (usize, usize),
+    (binding, now): (ContentDigest, Timestamp),
+) -> Option<NoteMode> {
+    if messages == 0
+        || works > 0
+        || field == FIXED_TEXTS
+        || !base.permits_automatic_notes(spec.subject)
+    {
+        return None;
+    }
+    state.note_mode(field, binding, now)
+}
+
+/// Whether a note that no owner has reviewed cites a message that was excluded
+/// later. A reviewed note stays, as learned values do.
+pub(super) fn automatic_source_closed(
+    instance: &File,
+    state: &State,
+    id: &ContentDigest,
+    claim: &Claim,
+) -> bool {
+    state.is_automatic(id)
+        && conversation::cited_messages(claim)
+            .any(|message| conversation::kept_out_anywhere(instance, message))
 }
 
 impl Target {
@@ -648,18 +744,21 @@ impl Target {
         home: &Path,
         directory: &File,
         record: &PersonalUiaRecord,
-    ) -> Result<Vec<(&'static str, u16)>, HostError> {
+    ) -> Result<Vec<(String, u16)>, HostError> {
         let (snapshot, state) = store::load_learning(directory, record)?;
         let (base, _) = installed_persona_base(home, self, record)?;
-        Ok(open_fields(&base, &snapshot, &state)
+        let base = base.governed_by(&snapshot.fields);
+        let modes = (note_mode_binding(record)?, Timestamp::now());
+        Ok(open_fields(&base, &snapshot, &state, modes)
             .into_iter()
             .map(|(field, spec)| (field, spec.max_chars))
             .collect())
     }
 
     /// Propose one note of a look back with its verified sources, each message
-    /// with its conversation. The answer is a fixed reason, and `proposed` means
-    /// that the note waits for review.
+    /// with its conversation. The answer is a fixed reason. `proposed` means
+    /// that the note waits for review, `accepted` that the automatic mode of
+    /// its field took it over.
     pub(crate) fn propose_reflected(
         &self,
         home: &Path,
@@ -703,7 +802,9 @@ impl Target {
             crate::personal_uia_cycle::require_local_writer(self)?;
             let send = self.current_send_grant()?;
             let (base, _) = installed_persona_base(home, self, record)?;
-            let Some((field, spec)) = open_fields(&base, &ctx.snapshot, &ctx.state)
+            let base = base.governed_by(&ctx.snapshot.fields);
+            let modes = (note_mode_binding(record)?, Timestamp::now());
+            let Some((field, spec)) = open_fields(&base, &ctx.snapshot, &ctx.state, modes)
                 .into_iter()
                 .find(|(name, _)| *name == field)
             else {
@@ -732,14 +833,22 @@ impl Target {
                         }),
                 )
                 .collect();
-            let claim = reflected((field, spec), text, sources, at);
+            let claim = reflected((field.as_str(), spec), text, sources, at);
+            let evidence = (turns.len(), works.len());
+            let mode = taking_over(&base, &ctx.state, (field.as_str(), &spec), evidence, modes);
+            // The mode must also last until the note is stored.
+            let live = || teach() && mode.is_none_or(|mode| Timestamp::now() < mode.expires_at);
             self.with_current_recall_grant(&send, || {
                 let receipt = claim.id().map_err(|_| HostError::Revoked)?;
                 let mut next = ctx.state.clone();
-                let (outcome, added) = add_reflected(&mut next, claim, &spec, Timestamp::now())?;
+                let now = Timestamp::now();
+                let (outcome, added) = match mode {
+                    Some(mode) => add_automatic(&mut next, claim, &spec, mode, now)?,
+                    None => add_reflected(&mut next, claim, &spec, now)?,
+                };
                 if added {
                     // A message or its conversation may be excluded meanwhile.
-                    ctx.write_guarded(next, ctx.snapshot.fields.clone(), receipt, &teach)?;
+                    ctx.write_guarded(next, ctx.snapshot.fields.clone(), receipt, &live)?;
                 }
                 Ok(outcome)
             })
@@ -1029,6 +1138,202 @@ mod tests {
         let claim = reflected(("strengths", spec), secret, vec![work()], now);
         let screened = add_reflected(&mut State::default(), claim, &spec, now)?;
         assert_eq!(screened, (SCREENED, false));
+        Ok(())
+    }
+
+    fn mode(now: Timestamp, remaining: u16) -> Result<NoteMode, Box<dyn std::error::Error>> {
+        Ok(NoteMode {
+            binding: ContentDigest::of(b"binding"),
+            expires_at: now.checked_add(SignedDuration::from_secs(3600))?,
+            remaining,
+            destination: Destination::Owner,
+            sensitivity: Sensitivity::Normal,
+        })
+    }
+
+    /// The definition as it is under this learning rule of the owner.
+    fn ruled(choice: &str) -> Result<PersonalPersonaProjection, Box<dyn std::error::Error>> {
+        let base = PersonalPersonaProjection::compile_local(
+            r#"
+schema = "harwness.agent/v1"
+id = "user.agent.local@1"
+version = "1.0.0"
+role = "user-interface"
+specialization = "terminal-ui"
+name = "Sage"
+[persona.identity]
+gender = "female"
+"#,
+        )?
+        .ok_or("projection")?;
+        let edits = serde_json::from_str::<PersonalPersonaOverrides>(&format!(
+            r#"{{"learning_choice":{choice}}}"#
+        ))?;
+        Ok(base.governed_by(&edits))
+    }
+
+    const AUTOMATIC: &str = r#"{"mode":"allowlisted-automatic","automatic_fields":["interests"]}"#;
+
+    #[test]
+    fn a_mode_takes_a_note_over_as_an_attributed_guess_and_pays_for_it() -> TestResult {
+        let now = Timestamp::now();
+        let field = "current_focus";
+        let spec = spec(field)?;
+        let claim = |text: &str| -> Result<Claim, Box<dyn std::error::Error>> {
+            Ok(reflected((field, spec), text, vec![message("one")?], now))
+        };
+        let mode = mode(now, 2)?;
+        let mut state = State::default();
+        // Without a stored mode nothing is taken over.
+        assert!(matches!(
+            add_automatic(
+                &mut state.clone(),
+                claim("Plans a garden.")?,
+                &spec,
+                mode,
+                now
+            ),
+            Err(HostError::Revoked)
+        ));
+        state.set_note_mode(field, mode);
+        let added = add_automatic(&mut state, claim("Plans a garden.")?, &spec, mode, now)?;
+        assert_eq!(added, (ACCEPTED, true));
+        let id = claim("Plans a garden.")?.id()?;
+        let stored = &state.claims()[&id];
+        assert!(stored.state == ClaimState::Active && stored.guess());
+        assert!(stored.confidence == Some(Confidence::Low) && stored.reason == TAKEN_OVER);
+        assert!(stored.destination == Destination::Owner);
+        assert!(stored.sensitivity == Sensitivity::Normal);
+        assert!(state.is_automatic(&id));
+        let left = state.note_mode(field, mode.binding, now).ok_or("mode")?;
+        assert_eq!(left.remaining, 1);
+
+        // A known note is never changed and costs nothing.
+        let before = state.clone();
+        let known = add_automatic(&mut state, claim("Plans a garden.")?, &spec, mode, now)?;
+        assert_eq!(known, (DUPLICATE, false));
+        assert!(state == before);
+        let mut waiting = State::default();
+        waiting.set_note_mode(field, mode);
+        assert!(add_reflected(&mut waiting, claim("Plans a garden.")?, &spec, now)?.1);
+        let known = add_automatic(&mut waiting, claim("Plans a garden.")?, &spec, mode, now)?;
+        assert_eq!(known, (PROPOSED, false));
+        assert!(!waiting.is_automatic(&id));
+
+        // The last unit is used up, then the mode is over.
+        assert!(add_automatic(&mut state, claim("Learns to sail.")?, &spec, mode, now)?.1);
+        assert!(state.note_mode(field, mode.binding, now).is_none());
+        assert!(matches!(
+            add_automatic(&mut state.clone(), claim("Paints.")?, &spec, mode, now),
+            Err(HostError::Revoked)
+        ));
+
+        // A full field takes nothing over.
+        assert!(add_reflected(&mut state, claim("Paints the fence.")?, &spec, now)?.1);
+        state.set_note_mode(field, mode);
+        let full = add_automatic(&mut state, claim("Writes a book.")?, &spec, mode, now)?;
+        assert_eq!(full, (NO_ROOM, false));
+        assert_eq!(
+            state
+                .note_mode(field, mode.binding, now)
+                .map(|mode| mode.remaining),
+            Some(2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_live_mode_and_own_messages_take_a_note_over() -> TestResult {
+        let now = Timestamp::now();
+        let field = "current_focus";
+        let spec = &spec(field)?;
+        let mode = mode(now, 2)?;
+        let mut state = State::default();
+        state.set_note_mode(field, mode);
+        state.set_note_mode(FIXED_TEXTS, mode);
+        let base = ruled(AUTOMATIC)?;
+        let at = (mode.binding, now);
+        assert!(taking_over(&base, &state, (field, spec), (1, 0), at) == Some(mode));
+        for (evidence, at) in [
+            ((0, 0), at),
+            ((1, 1), at),
+            ((0, 1), at),
+            ((1, 0), (ContentDigest::of(b"other"), now)),
+            ((1, 0), (mode.binding, mode.expires_at)),
+        ] {
+            assert!(taking_over(&base, &state, (field, spec), evidence, at).is_none());
+        }
+        assert!(taking_over(&base, &state, (FIXED_TEXTS, spec), (1, 0), at).is_none());
+        for choice in [r#"{"mode":"proposals"}"#, r#"{"mode":"off"}"#] {
+            let base = ruled(choice)?;
+            assert!(taking_over(&base, &state, (field, spec), (1, 0), at).is_none());
+        }
+        state.set_note_mode(
+            field,
+            NoteMode {
+                remaining: 0,
+                ..mode
+            },
+        );
+        assert!(taking_over(&base, &state, (field, spec), (1, 0), at).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_own_field_is_offered_only_with_its_automatic_mode() -> TestResult {
+        let now = Timestamp::now();
+        let mode = mode(now, 2)?;
+        let at = (mode.binding, now);
+        let snapshot = Snapshot::default();
+        let mut state = State::default();
+        let own = "own_travel";
+        assert!(state.add_field(own, spec("shared_history")?)?);
+        let base = ruled(AUTOMATIC)?;
+        let offers = |base: &PersonalPersonaProjection, state: &State| {
+            open_fields(base, &snapshot, state, at)
+                .iter()
+                .any(|(field, _)| field == own)
+        };
+        assert!(!offers(&base, &state));
+        state.set_note_mode(own, mode);
+        assert!(offers(&base, &state));
+        assert!(!offers(&ruled(r#"{"mode":"proposals"}"#)?, &state));
+        state.paused = true;
+        assert!(!offers(&base, &state));
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_that_is_excluded_later_closes_only_an_automatic_note() -> TestResult {
+        let folder = private_fixture_dir()?;
+        let (record, dir) = (&fixture()?, &open_private(folder.path())?);
+        let now = Timestamp::now();
+        let field = "current_focus";
+        let spec = spec(field)?;
+        let mode = mode(now, 2)?;
+        let mut state = State::default();
+        state.set_note_mode(field, mode);
+        let claim = reflected((field, spec), "Plans a garden.", vec![message("one")?], now);
+        let id = claim.id()?;
+        assert!(add_automatic(&mut state, claim, &spec, mode, now)?.1);
+        let closed = |state: &State| {
+            state
+                .claims()
+                .get(&id)
+                .is_some_and(|claim| automatic_source_closed(dir, state, &id, claim))
+        };
+        assert!(!closed(&state));
+        conversation::exclude_message(
+            dir,
+            &record.instance,
+            None,
+            &ItemId::try_from_str("one")?,
+            &|| true,
+        )?;
+        assert!(closed(&state));
+        // After a review the note is the owner's decision.
+        state.release_claim(id, Destination::Owner, Sensitivity::Normal)?;
+        assert!(!closed(&state));
         Ok(())
     }
 

@@ -745,7 +745,12 @@ fn standings(
 }
 
 /// One new fact with the exact text of a note.
-fn promotion(space: &str, fact: &str, mutation: &str, confirm: Option<&str>) -> SpaceArgs {
+pub(super) fn promotion(
+    space: &str,
+    fact: &str,
+    mutation: &str,
+    confirm: Option<&str>,
+) -> SpaceArgs {
     SpaceArgs {
         mode: Mode::Hosted,
         mutation_id: Some(mutation.to_owned()),

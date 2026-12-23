@@ -11,12 +11,15 @@ use std::{
     time::Instant,
 };
 
+use harw_agent_dsl::persona::{EvolutionMode, LearnedField, PersonaEvolution};
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
 use harw_protocol::{
     PortError,
     uia::{
-        AssistantInstanceRef, AssistantLearningAction as Action, AssistantLearningReply as Reply,
-        AssistantLearningRequest as Request, AssistantLearningResult as ResultRow,
+        AssistantInstanceRef, AssistantLearnedField, AssistantLearningAction as Action,
+        AssistantLearningReply as Reply, AssistantLearningRequest as Request,
+        AssistantLearningResult as ResultRow, AssistantPersonaLearning,
+        AssistantPersonaLearningMode,
     },
 };
 use harw_session_host::{
@@ -38,6 +41,50 @@ use crate::{
     session_serve_remote::personal_uia::load_profile,
 };
 use tickets::{Deadline, Tickets};
+
+/// The learning rule that the owner chose in the persona editor. A field that
+/// can never learn without a review is dropped. The check of the persona
+/// fields then refuses a list that is left empty.
+pub(crate) fn learning_from_wire(
+    choice: Option<AssistantPersonaLearning>,
+) -> Option<PersonaEvolution> {
+    choice.map(|choice| PersonaEvolution {
+        mode: match choice.mode {
+            AssistantPersonaLearningMode::Off => EvolutionMode::Off,
+            AssistantPersonaLearningMode::Proposals => EvolutionMode::Proposals,
+            AssistantPersonaLearningMode::Automatic => EvolutionMode::AllowlistedAutomatic,
+        },
+        automatic_fields: choice
+            .automatic_fields
+            .into_iter()
+            .filter_map(|field| match field {
+                AssistantLearnedField::CommunicationStyle => Some(LearnedField::CommunicationStyle),
+                AssistantLearnedField::Interests => Some(LearnedField::Interests),
+                AssistantLearnedField::SelfDescription | AssistantLearnedField::WorkingStyle => {
+                    None
+                }
+            })
+            .collect(),
+    })
+}
+
+pub(crate) fn learning_to_wire(rule: &PersonaEvolution) -> AssistantPersonaLearning {
+    AssistantPersonaLearning {
+        mode: match rule.mode {
+            EvolutionMode::Off => AssistantPersonaLearningMode::Off,
+            EvolutionMode::Proposals => AssistantPersonaLearningMode::Proposals,
+            EvolutionMode::AllowlistedAutomatic => AssistantPersonaLearningMode::Automatic,
+        },
+        automatic_fields: rule
+            .automatic_fields
+            .iter()
+            .map(|field| match field {
+                LearnedField::CommunicationStyle => AssistantLearnedField::CommunicationStyle,
+                LearnedField::Interests => AssistantLearnedField::Interests,
+            })
+            .collect(),
+    }
+}
 
 pub(super) fn approval(
     profile: &str,
@@ -251,6 +298,7 @@ impl AssistantLearningProvider for Fleet {
             return Err(HostError::Revoked);
         }
         let (base, _) = installed_profile_base(&source.home, &source.profile, record)?;
+        let base = base.governed_by(&snapshot.fields);
         let review = Review {
             source,
             admission,

@@ -6191,6 +6191,18 @@
     "vi": "Không còn chỗ cho ghi chú hoặc trường khác.",
     "hi": "एक और नोट या फ़ील्ड के लिए जगह नहीं है।"
   },
+  "personal.note_mode_not_permitted": {
+    "en": "The learning rule of this assistant does not allow automatic notes for this field. Choose the automatic learning mode first.",
+    "de": "Die Lernregel dieses Assistenten erlaubt für dieses Feld keine automatischen Notizen. Wähle zuerst den automatischen Lernmodus.",
+    "es": "La regla de aprendizaje de este asistente no permite notas automáticas en este campo. Elige primero el modo de aprendizaje automático.",
+    "fr": "La règle d’apprentissage de cet assistant n’autorise pas les notes automatiques pour ce champ. Choisissez d’abord le mode d’apprentissage automatique.",
+    "pt": "A regra de aprendizagem deste assistente não permite notas automáticas neste campo. Escolha primeiro o modo de aprendizagem automático.",
+    "ja": "このアシスタントの学習ルールでは、この項目の自動メモは許可されていません。先に自動学習モードを選んでください。",
+    "zh-CN": "此助手的学习规则不允许在该字段使用自动笔记。请先选择自动学习模式。",
+    "ko": "이 어시스턴트의 학습 규칙은 이 항목의 자동 메모를 허용하지 않습니다. 먼저 자동 학습 모드를 선택하세요.",
+    "vi": "Quy tắc học của trợ lý này không cho phép ghi chú tự động cho trường này. Trước tiên hãy chọn chế độ học tự động.",
+    "hi": "इस सहायक का सीखने का नियम इस फ़ील्ड के लिए स्वचालित नोट की अनुमति नहीं देता। पहले स्वचालित सीखने का मोड चुनें।"
+  },
   "personal.inspect_stage_attached": {
     "en": "session attached",
     "de": "Sitzung verbunden",

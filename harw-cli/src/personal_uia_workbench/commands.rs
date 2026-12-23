@@ -24,9 +24,9 @@ use harw_memory::{
     routing::federation::{RecordSelector, WorkRecordRef},
 };
 use harw_ops::workbench::agenda::{
-    Action, Binding, Control, Entry, LinkChoice, MAX_ACTIVE, MAX_WAKES_PER_DAY, MAX_WEB_BYTES,
-    MAX_WEB_PER_DAY, MemoryPick, Notification, Observation, Plan, Question, SetupScope, Status,
-    WEB_TIMEOUT_SECS,
+    Action, Agenda, Binding, Control, Entry, LinkChoice, MAX_ACTIVE, MAX_WAKES_PER_DAY,
+    MAX_WEB_BYTES, MAX_WEB_PER_DAY, MemoryPick, Notification, Observation, Plan, Question,
+    RunRefusal, SetupScope, Status, WEB_TIMEOUT_SECS,
 };
 use harw_protocol::uia::{
     AssistantOwnerWorkReference, AssistantWatchSource, AssistantWatchStatus,
@@ -52,7 +52,7 @@ use crate::{
 use super::{
     Owner, Session, denied, digest, jobs,
     links::{self, Sight},
-    research, scheduler,
+    planning, research, scheduler,
     store::{MAX_DEVICES, State},
     unavailable, wake, with_owner,
 };
@@ -546,6 +546,20 @@ enum Command {
     Resume(Exact),
     /// Beendet einen Termin und sperrt einen laufenden Versuch gegen Veröffentlichung.
     Cancel(Exact),
+    /// Führt einen gespeicherten Termin jetzt einmal zusätzlich aus.
+    ///
+    /// Die regulären Zeitpunkte bleiben unverändert. Der Lauf zählt zur genehmigten Anzahl, danach
+    /// muss also noch mindestens ein regulärer Lauf übrig sein. Eine Reihe endet dadurch einen
+    /// regulären Lauf früher. Ein einmaliger Termin hat keinen weiteren. Ein pausierter Termin
+    /// bleibt pausiert.
+    RunNow {
+        #[command(flatten)]
+        exact: Exact,
+        /// Eigene Kennung dieses Laufs. Dieselbe Kennung startet nie einen zweiten Lauf. Ohne
+        /// Angabe gilt eine Kennung aus der Revision.
+        #[arg(long, value_name = "ID")]
+        request: Option<String>,
+    },
     /// Verschiebt eine noch ausstehende Erinnerung innerhalb der bestätigten Frist.
     Snooze {
         #[command(flatten)]
@@ -643,7 +657,17 @@ pub(super) async fn execute(
             "Die unveränderte Originalnachricht aus einer privaten Datei über stdin übergeben.",
         ));
     }
-    let report = local_command(home, target, args.command, stdin)?;
+    let requested = match &args.command {
+        Command::RunNow { exact, .. } => Some(id(&exact.id)?),
+        _ => None,
+    };
+    let mut report = local_command(home, target, args.command, stdin)?;
+    // The request is stored first. If this process ends now, the gateway runs
+    // it. A repeated command whose run is finished has nothing left to start.
+    if let Some(schedule) = requested.filter(|_| report["state"] == "requested") {
+        let results = scheduler::run_due(home, target, None, Some(&schedule)).await?;
+        report["results"] = json!(results);
+    }
     Ok(json!({"version": 1, "instance": args.instance, "device": args.device, "result": report}))
 }
 
@@ -815,7 +839,7 @@ fn dispatch(
             let note = session.state.notes.get(&key).ok_or(HostError::NotFound)?;
             let linked = session.state.agenda.entries.iter().filter(|row| row.plan.source.id == key)
                 .map(|row| json!({"id": row.plan.id, "status": row.status, "kind": kind(&row.plan.action),
-                    "next_due": row.next_due, "detached": row.detached.as_ref().map(|kept| kept.at),
+                    "next_due": row.regular_due(), "detached": row.detached.as_ref().map(|kept| kept.at),
                     "source_revision": row.plan.source.revision, "this_device": row.binding == binding,
                     "source_forgotten": row.source_forgotten(&session.state.notes)}))
                 .collect::<Vec<_>>();
@@ -1225,9 +1249,11 @@ fn dispatch(
                 .map(|row| json!({
                     "id": row.plan.id, "source": row.plan.source, "revision": row.revision, "status": row.status,
                     "action": row.plan.action, "expires_at": row.plan.expires_at, "time_zone": row.plan.timezone,
-                    "next_due": row.next_due, "reserved": row.reservation, "runs": row.runs.len(),
+                    "next_due": row.regular_due(), "reserved": row.reservation, "runs": row.runs.len(),
                     "last": row.runs.last(), "recurrence": row.plan.recurrence,
-                    "quiet_hours": row.plan.quiet_hours, "anchor": row.anchor,
+                    "quiet_hours": row.plan.quiet_hours, "run_requested": row.run_requested(),
+                    "anchor": row.requests.iter().find_map(|request| request.regular)
+                        .map_or(row.anchor, |regular| regular.anchor),
                     "waiting_websites": session.state.agenda.pending_domains(&row.plan.id),
                 })).collect::<Vec<_>>();
             Ok(json!({"schedules": rows}))
@@ -1239,6 +1265,9 @@ fn dispatch(
         Command::Pause(exact) => control(owner, session, &binding, exact, Control::Pause),
         Command::Resume(exact) => control(owner, session, &binding, exact, Control::Resume),
         Command::Cancel(exact) => control(owner, session, &binding, exact, Control::Cancel),
+        Command::RunNow { exact, request } => {
+            run_now(owner, session, &binding, &exact, request.as_deref())
+        }
         Command::Snooze { exact, until } => control(
             owner,
             session,
@@ -1444,6 +1473,8 @@ fn sharing(
             "can_check_pin_and_archive_owner_notes":next == Access::Edit,
             "can_delete_owner_notes":next == Access::Edit,
             "can_edit_research_topics":next == Access::Edit,
+            "can_link_owner_notes_and_topics":next == Access::Edit,
+            "can_turn_owner_notes_into_facts_or_tasks_with_the_separate_memory_or_planning_release":next == Access::Edit,
             "can_stop_or_keep_schedules_of_this_enrollment_when_their_note_changes":next == Access::Edit,
             "revokes_schedule_controls_and_their_pending_reminders":session.state.scheduling.iter().any(|grant|&grant.binding==binding),
             "ends_watches_created_through_this_device":session.state.watches.iter().any(|watch|watch.granted && &watch.binding==binding),
@@ -1785,7 +1816,7 @@ fn applied(
                 .linked(key)
                 .map(|row| {
                     let due = row
-                        .next_due
+                        .regular_due()
                         .map_or_else(|| "ohne nächsten Termin".to_owned(), |at| at.to_string());
                     format!(
                         "{} ({}, {due})",
@@ -1872,32 +1903,99 @@ fn linked_from(state: &State, note: &WorkId) -> Vec<Value> {
         .collect()
 }
 
+/// Where a note becomes a fact or a task: the local owner or one released
+/// device. Each checks its own rights at every call.
+pub(super) trait Desk {
+    fn scope(&self) -> ContentDigest;
+
+    /// Preview or write one new fact.
+    fn remember(
+        &self,
+        pick: &MemoryPick,
+        text: &str,
+        mutation: &str,
+        confirm: Option<&str>,
+    ) -> Result<Value, HostError>;
+
+    /// Preview or add one draft task.
+    fn task(
+        &self,
+        grant: &planning::Grant,
+        note: &NoteRef,
+        objective: &str,
+        confirm: bool,
+    ) -> Result<Converted, HostError>;
+}
+
+impl Desk for Owner<'_> {
+    fn scope(&self) -> ContentDigest {
+        self.scope
+    }
+
+    fn remember(
+        &self,
+        pick: &MemoryPick,
+        text: &str,
+        mutation: &str,
+        confirm: Option<&str>,
+    ) -> Result<Value, HostError> {
+        self.target.promote_note(
+            self.home,
+            self.dir,
+            self.record,
+            (self.grant.revision, self.grant.expires_at),
+            (pick.space.as_str(), pick.fact.as_str()),
+            text,
+            mutation,
+            confirm,
+        )
+    }
+
+    fn task(
+        &self,
+        grant: &planning::Grant,
+        note: &NoteRef,
+        objective: &str,
+        confirm: bool,
+    ) -> Result<Converted, HostError> {
+        let added = grant.add_task(self, note, objective, confirm)?;
+        Ok(Converted {
+            target: added.target,
+            revision: added.revision,
+            pin: Some(added.pin),
+            existing: added.existing,
+            review: added.review.to_string(),
+        })
+    }
+}
+
 /// What a note becomes. It never becomes a goal.
-enum Becomes {
+pub(super) enum Becomes {
     Fact(MemoryPick),
     /// The own wording of the task, if the owner gave one.
     Task(Option<String>),
 }
 
 /// One exact note revision whose text may leave the notebook.
-struct Origin {
-    note: NoteRef,
+pub(super) struct Origin {
+    pub(super) note: NoteRef,
     title: Option<String>,
     text: Zeroizing<String>,
     /// Without this only an already finished conversion is answered.
-    latest: bool,
+    pub(super) latest: bool,
 }
 
 impl Origin {
     fn new(state: &State, exact: &Exact) -> Result<Self, HostError> {
+        Self::at(state, &exact.id, exact.revision)
+    }
+
+    pub(super) fn at(state: &State, name: &str, revision: u64) -> Result<Self, HostError> {
         let changed = || denied("Aktive Notizrevision prüfen.");
-        let note = state
-            .notes
-            .get(&id(&exact.id)?)
-            .ok_or(HostError::NotFound)?;
+        let note = state.notes.get(&id(name)?).ok_or(HostError::NotFound)?;
         let rows = || note.history.iter().chain([&note.current]);
         let row = rows()
-            .find(|row| row.revision == exact.revision)
+            .find(|row| row.revision == revision)
             .filter(|row| !row.archived)
             .ok_or_else(changed)?;
         let content = row.content.as_ref().ok_or_else(changed)?;
@@ -1930,48 +2028,40 @@ impl Origin {
 }
 
 /// The new entry as previewed, created or found.
-struct Converted {
-    target: LinkTarget,
-    revision: u64,
-    pin: Option<ContentDigest>,
+pub(super) struct Converted {
+    pub(super) target: LinkTarget,
+    pub(super) revision: u64,
+    pub(super) pin: Option<ContentDigest>,
     /// An earlier call already created it, and this one changed nothing.
-    existing: bool,
+    pub(super) existing: bool,
     /// Names the exact effect for the confirmation.
-    review: String,
+    pub(super) review: String,
 }
 
 impl Becomes {
     /// Preview the effect without `confirm`, otherwise run it once. Both take
     /// the ordinary path of their store with all its rights.
-    fn run(
+    pub(super) fn run(
         &self,
-        owner: &Owner<'_>,
+        desk: &dyn Desk,
         state: &State,
         binding: &Binding,
         origin: &Origin,
         confirm: Option<&str>,
     ) -> Result<Converted, HostError> {
         match self {
-            Self::Fact(MemoryPick { space, fact }) => {
+            Self::Fact(pick) => {
+                let MemoryPick { space, fact } = pick;
                 let name = digest(&(
                     "harw.personal-uia.note-fact/v1",
-                    owner.scope,
+                    desk.scope(),
                     &origin.note,
                     space,
                     fact,
                 ))?
                 .to_string();
                 let mutation = format!("note-{}", name.get(..32).ok_or_else(unavailable)?);
-                let reply = owner.target.promote_note(
-                    owner.home,
-                    owner.dir,
-                    owner.record,
-                    (owner.grant.revision, owner.grant.expires_at),
-                    (space.as_str(), fact.as_str()),
-                    &origin.text,
-                    &mutation,
-                    confirm,
-                )?;
+                let reply = desk.remember(pick, &origin.text, &mutation, confirm)?;
                 Ok(Converted {
                     target: LinkTarget::Memory {
                         space: space.clone(),
@@ -1995,14 +2085,7 @@ impl Becomes {
                         denied("Zuerst einen Plan mit planning --plan --access edit freigeben.")
                     })?;
                 let objective = origin.objective(own.as_deref());
-                let added = grant.add_task(owner, &origin.note, objective, confirm.is_some())?;
-                Ok(Converted {
-                    target: added.target,
-                    revision: added.revision,
-                    pin: Some(added.pin),
-                    existing: added.existing,
-                    review: added.review.to_string(),
-                })
+                desk.task(grant, &origin.note, objective, confirm.is_some())
             }
         }
     }
@@ -2021,7 +2104,7 @@ impl Becomes {
         }
     }
 
-    fn unfinished(&self) -> HostError {
+    pub(super) fn unfinished(&self) -> HostError {
         HostError::Storage(
             match self {
                 Self::Fact(_) => {
@@ -2237,7 +2320,7 @@ fn schedule(
         }
         return Ok(
             json!({"state": existing.status, "replay": true, "revision": existing.revision,
-            "id": existing.plan.id, "next_due": existing.next_due}),
+            "id": existing.plan.id, "next_due": existing.regular_due()}),
         );
     }
     if let Action::PersonaAnniversary { calendar_year, .. } = &plan.action
@@ -2539,7 +2622,7 @@ fn cancel_series(
             .filter(|row| open(row))
             .map(|row| {
                 json!({"id": row.plan.id, "revision": row.revision,
-                    "source": row.plan.source, "next_due": row.next_due})
+                    "source": row.plan.source, "next_due": row.regular_due()})
             })
             .collect::<Vec<_>>();
         return Ok(json!({"state": "preview", "confirmation": token, "schedules": rows}));
@@ -2599,11 +2682,91 @@ fn control(
         jobs::cancel(owner, row)?;
         row.suppress_pending();
     }
-    row.control(exact.revision, operation, Timestamp::now())
-        .map_err(denied)?;
-    let result = json!({"id": row.plan.id, "revision": row.revision, "status": row.status, "next_due": row.next_due});
+    let key = row.plan.id.clone();
+    adjust(
+        &mut session.state.agenda,
+        &key,
+        exact.revision,
+        operation,
+        Timestamp::now(),
+    )
+    .map_err(denied)?;
+    let row = owned(session, binding, &exact.id)?;
+    let result = json!({"id": row.plan.id, "revision": row.revision, "status": row.status, "next_due": row.regular_due()});
     session.save(owner.grant.expires_at)?;
     Ok(result)
+}
+
+/// Change one schedule. A pause withdraws a requested run, so the unfinished
+/// progress of its topic research goes with it. Otherwise that progress would
+/// use up the regular date. The owner's answers about websites stay.
+pub(super) fn adjust(
+    agenda: &mut Agenda,
+    id: &WorkId,
+    expected: u64,
+    operation: Control,
+    now: Timestamp,
+) -> Result<(), &'static str> {
+    let row = agenda.find_mut(id).ok_or("Termin nicht gefunden.")?;
+    let withdrawn = matches!(operation, Control::Pause) && row.run_requested();
+    row.control(expected, operation, now)?;
+    if withdrawn {
+        agenda.drop_survey(id);
+    }
+    Ok(())
+}
+
+/// Store the request for one additional run under the standing approval. The
+/// due pass executes it like every other run, so no budget, pause or fence is
+/// passed by here.
+fn run_now(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    binding: &Binding,
+    exact: &Exact,
+    request: Option<&str>,
+) -> Result<Value, HostError> {
+    let key = id(&exact.id)?;
+    let request = match request {
+        Some(name) => id(name)?,
+        None => id(&format!("run-{}", exact.revision))?,
+    };
+    let row = owned(session, binding, &exact.id)?;
+    if row.approval != owner.approval(binding, &row.plan)? {
+        return Err(HostError::Revoked);
+    }
+    links::refresh(owner, session)?;
+    let new = session
+        .state
+        .agenda
+        .request_run(
+            &key,
+            binding,
+            &session.state.notes,
+            &request,
+            exact.revision,
+            Timestamp::now(),
+        )
+        .map_err(|refusal| match refusal {
+            RunRefusal::Conflict => denied(
+                "Der Termin wurde geändert, oder diese Kennung gehört zu einem anderen Lauf.",
+            ),
+            RunRefusal::Refused(reason) => denied(reason),
+        })?;
+    if new {
+        session.save(owner.grant.expires_at)?;
+    }
+    let row = owned(session, binding, &exact.id)?;
+    let known = row.requests.iter().find(|known| known.id == request);
+    let state = match known {
+        Some(known) if known.regular.is_some() => "requested",
+        Some(known) if known.run.is_some() => "finished",
+        _ => "withdrawn",
+    };
+    Ok(
+        json!({"id": row.plan.id, "revision": row.revision, "request": request, "state": state,
+        "next_due": row.regular_due(), "replay": !new}),
+    )
 }
 
 #[cfg(test)]
@@ -2614,7 +2777,6 @@ mod link_tests {
     use super::*;
     use clap::Parser;
     use harw_knowledge::workbench::assistant::{AssistantScope, Notebook};
-    use harw_ops::workbench::agenda::Agenda;
     use harw_types::DeviceId;
     use jiff::SignedDuration;
 
@@ -2770,6 +2932,7 @@ mod link_tests {
             &["pause"][..],
             &["resume"],
             &["cancel"],
+            &["run-now"],
             &["link", "--note", "other", "--topic"],
         ] {
             assert!(!accepted(tail), "{tail:?}");

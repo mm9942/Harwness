@@ -18,7 +18,7 @@ use crate::{
 use harw_knowledge::workbench::assistant::{Author, NoteRef, Notebook};
 use harw_ops::workbench::agenda::{
     Action as Task, Binding, Delta, Entry, MAX_ACTIVE, MAX_OCCURRENCES, MAX_REMINDER_BYTES,
-    MAX_WEB_PER_DAY, Plan, Question, Recurrence, RecurrenceEnd, RecurrenceRule, Status,
+    MAX_WEB_PER_DAY, Plan, Question, Recurrence, RecurrenceEnd, RecurrenceRule, RunRefusal, Status,
 };
 use harw_protocol::uia::{
     ASSISTANT_AUTOMATION_PAGE as PAGE, ASSISTANT_DOMAIN_REVIEW_SECS,
@@ -42,7 +42,9 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::{
-    Fleet, Opened, Snapshot, Source, State, Witness, notebook, scheduling::busy, standing_approval,
+    Fleet, Opened, Snapshot, Source, State, Witness, notebook,
+    scheduling::{busy, occupied},
+    standing_approval,
 };
 
 type Projection = (AssistantAutomationReply, Box<dyn AssistantNotebookWitness>);
@@ -93,14 +95,17 @@ fn manages(access: &Access, action: &Task) -> bool {
     }
 }
 
-/// What the rights exclude before any schedule is read. An edit or resume
-/// does not name its kind, so `stage` checks that against the stored row.
+/// What the rights exclude before any schedule is read. An edit, a resume or
+/// a requested run does not name its kind, so that is checked against the
+/// stored row.
 fn permitted(access: &Access, change: &Change) -> bool {
     match change {
         Change::CreateReminder { .. } => access.reminders,
         Change::CreateResearch { .. } | Change::DecideDomain { .. } => access.research,
         Change::Edit { edit, .. } if edit.url.is_some() || edit.term.is_some() => access.research,
-        Change::Edit { .. } | Change::Resume { .. } => access.reminders || access.research,
+        Change::Edit { .. } | Change::Resume { .. } | Change::RunNow { .. } => {
+            access.reminders || access.research
+        }
     }
 }
 
@@ -631,7 +636,8 @@ fn row(
     let controlled = manages(access, &plan.action) && !busy;
     let last = entry.runs.last();
     let note = plan.source.id.as_str();
-    let pending_domains = if status == Label::Scheduled && !busy {
+    // A requested run waits for its answers like a regular one.
+    let pending_domains = if status == Label::Scheduled && !occupied(entry) {
         state
             .agenda
             .pending_domains(&plan.id)
@@ -647,7 +653,8 @@ fn row(
         kind,
         status,
         timing: timing(plan).ok_or(HostError::Revoked)?,
-        next_due: entry.next_due.filter(|_| status.active()),
+        // A requested run moves no regular date.
+        next_due: entry.regular_due().filter(|_| status.active()),
         runs: u16::try_from(entry.runs.len()).map_err(|_| HostError::Revoked)?,
         last_run_at: last.map(|run| run.completed_at),
         last_change: last.and_then(|run| match run.delta {
@@ -795,6 +802,8 @@ fn egress(plan: &Plan, course: &Course) -> Result<Option<AssistantResearchEgress
 
 struct Staged {
     row: Row,
+    /// The stored notebook has this change already. Nothing is saved again.
+    replay: bool,
     next: Vec<Timestamp>,
     message: Option<String>,
     research: Option<AssistantResearchEgress>,
@@ -816,7 +825,7 @@ fn stage(
 ) -> Result<Staged, RejectedChange> {
     let id = WorkId::try_from_str(change.id()).map_err(|_| RejectedChange::Protected)?;
     let mut deadline = limit;
-    let course = match change {
+    let mut course = match change {
         Change::CreateReminder { source, timing, .. } => {
             let request = (source, timing, Task::Reminder);
             create(state, scope, binding, &id, request, now, limit, authorize)?
@@ -851,13 +860,16 @@ fn stage(
             commit(state, scope, binding, plan, &course, status)?;
             if renewed && let Some(entry) = state.agenda.find_mut(&id) {
                 // Findings about another source or term are not comparable.
-                // `Entry::finish` compares only runs reserved since then.
+                // `Entry::finish` compares only runs reserved since then, and
+                // `Entry::runs_left` counts only those for a last date.
                 entry.approved_at = now;
             }
             course
         }
-        // Only `Source::decided` answers this.
-        Change::DecideDomain { .. } => return Err(RejectedChange::Protected),
+        // Only `decided` and `run_now` answer these.
+        Change::DecideDomain { .. } | Change::RunNow { .. } => {
+            return Err(RejectedChange::Protected);
+        }
         Change::Resume {
             expected,
             expires_at,
@@ -885,6 +897,10 @@ fn stage(
         .chain((course.anchor > now).then_some(course.anchor))
         .fold(deadline, Timestamp::min);
     let entry = state.agenda.find(&id).ok_or(RejectedChange::Conflict)?;
+    // An earlier requested run took the place of the last date.
+    if entry.requests.iter().any(|request| request.run.is_some()) {
+        course.next.truncate(entry.runs_left().max(1));
+    }
     let message = match &entry.plan.action {
         Task::Reminder => Some(
             state
@@ -898,10 +914,117 @@ fn stage(
     };
     Ok(Staged {
         row: row(state, entry, access, now, limit).map_err(|_| RejectedChange::Protected)?,
+        replay: false,
         message,
         research: egress(&entry.plan, &course)?,
         next: course.next,
         deadline,
+    })
+}
+
+/// One run of a stored schedule beside its regular dates, with the same
+/// approval, budgets and scheduler as those. This only stores the request, the
+/// next pass of the scheduler runs it. A known request is answered before
+/// `current`, which refuses a schedule in use. Its review is not needed again,
+/// because it starts nothing.
+#[allow(clippy::too_many_arguments)]
+fn run_now(
+    state: &mut State,
+    scope: ContentDigest,
+    binding: &Binding,
+    access: &Access,
+    change: &Change,
+    apply: bool,
+    now: Timestamp,
+    limit: Timestamp,
+    authorize: &dyn Fn(&str) -> bool,
+) -> Result<Staged, RejectedChange> {
+    let Change::RunNow {
+        id,
+        expected,
+        request,
+    } = change
+    else {
+        return Err(RejectedChange::Protected);
+    };
+    let id = WorkId::try_from_str(id).map_err(|_| RejectedChange::Protected)?;
+    let request = WorkId::try_from_str(request).map_err(|_| RejectedChange::Protected)?;
+    let entry = state
+        .agenda
+        .find(&id)
+        .filter(|entry| &entry.binding == binding)
+        .ok_or(RejectedChange::Protected)?;
+    if !manages(access, &entry.plan.action)
+        || entry.approval
+            != standing_approval(scope, binding, &entry.plan)
+                .map_err(|_| RejectedChange::Protected)?
+    {
+        return Err(RejectedChange::Protected);
+    }
+    if let Some(known) = entry.requests.iter().find(|known| known.id == request) {
+        // A preview would announce a run that this ID can never start.
+        if !apply || expected.checked_add(1) != Some(known.revision) {
+            return Err(RejectedChange::Conflict);
+        }
+        return Ok(Staged {
+            row: row(state, entry, access, now, limit).map_err(|_| RejectedChange::Protected)?,
+            replay: true,
+            next: Vec::new(),
+            message: None,
+            research: None,
+            deadline: limit,
+        });
+    }
+    let entry = current(state, scope, binding, access, &id, *expected)?;
+    if entry.plan.expires_at > limit || !approved_source(&entry.plan.action, authorize) {
+        return Err(RejectedChange::Protected);
+    }
+    state
+        .agenda
+        .request_run(&id, binding, &state.notes, &request, *expected, now)
+        .map_err(|refusal| match refusal {
+            RunRefusal::Conflict => RejectedChange::Conflict,
+            RunRefusal::Refused(_) => RejectedChange::Protected,
+        })?;
+    let entry = state.agenda.find(&id).ok_or(RejectedChange::Conflict)?;
+    let regular = entry.regular_due().ok_or(RejectedChange::Protected)?;
+    let message = match &entry.plan.action {
+        Task::Reminder => Some(
+            entry
+                .source_text(&state.notes)
+                .filter(|text| text.len() <= MAX_REMINDER_BYTES)
+                .ok_or(RejectedChange::Protected)?
+                .to_owned(),
+        ),
+        _ => None,
+    };
+    let course = Course {
+        anchor: regular,
+        next: Vec::new(),
+        left: entry.runs_left(),
+        total: usize::from(entry.plan.max_runs()),
+    };
+    let mut research = egress(&entry.plan, &course)?;
+    if let Some(network) = &mut research {
+        // The requested check comes on top of the regular ones of a day.
+        let daily = usize::from(network.daily_requests.get())
+            .saturating_add(1)
+            .min(course.left)
+            .min(MAX_WEB_PER_DAY);
+        network.daily_requests = u16::try_from(daily)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or(RejectedChange::Protected)?;
+    }
+    Ok(Staged {
+        // The row names neither the request nor its time, because both
+        // reviews must see the same one.
+        row: row(state, entry, access, now, limit).map_err(|_| RejectedChange::Protected)?,
+        replay: false,
+        next: course.next,
+        message,
+        research,
+        deadline: limit.min(entry.plan.expires_at).min(regular),
     })
 }
 
@@ -959,7 +1082,7 @@ fn create(
 
 /// The own schedule at the reviewed revision. A foreign ID and a missing one
 /// give the same answer.
-fn current<'a>(
+fn known<'a>(
     state: &'a State,
     scope: ContentDigest,
     binding: &Binding,
@@ -975,9 +1098,7 @@ fn current<'a>(
     if entry.revision != expected {
         return Err(RejectedChange::Conflict);
     }
-    // Reservations, jobs and publications belong to the local scheduler.
-    if busy(entry)
-        || !manages(access, &entry.plan.action)
+    if !manages(access, &entry.plan.action)
         || entry.approval
             != standing_approval(scope, binding, &entry.plan)
                 .map_err(|_| RejectedChange::Protected)?
@@ -987,7 +1108,24 @@ fn current<'a>(
     Ok(entry)
 }
 
-/// The edited plan, its dates and whether it observes something else.
+/// As `known`, for a change of the schedule itself. Reservations, jobs and
+/// publications belong to the local scheduler, like an open requested run.
+fn current<'a>(
+    state: &'a State,
+    scope: ContentDigest,
+    binding: &Binding,
+    access: &Access,
+    id: &WorkId,
+    expected: u64,
+) -> Result<&'a Entry, RejectedChange> {
+    let entry = known(state, scope, binding, access, id, expected)?;
+    if busy(entry) {
+        return Err(RejectedChange::Protected);
+    }
+    Ok(entry)
+}
+
+/// The edited plan, its dates and whether its runs count and compare anew.
 fn edited(
     state: &State,
     entry: &Entry,
@@ -1039,6 +1177,9 @@ fn edited(
         .ok_or(RejectedChange::Protected)?;
     if edit.timing.is_some() {
         budget(&mut plan, course.total).ok_or(RejectedChange::Protected)?;
+        // A reminder starts with the new dates. Only research has a stored
+        // number, which includes its earlier runs.
+        renewed |= !plan.research();
     }
     Ok((plan, course, renewed))
 }
@@ -1089,63 +1230,66 @@ fn list(state: &mut State, binding: &Binding, id: &WorkId) -> Result<(), Rejecte
     Ok(())
 }
 
+/// The owner's answer about one website that a topic research waits for. Also
+/// a requested run waits for it, so only a running step or an unpublished
+/// result excludes the answer. The row names no next date, because the run
+/// goes on with the next pass and both reviews must see the same row.
+#[allow(clippy::too_many_arguments)]
+fn decided(
+    state: &mut State,
+    scope: ContentDigest,
+    binding: &Binding,
+    access: &Access,
+    change: &Change,
+    now: Timestamp,
+    limit: Timestamp,
+    sources: &dyn Fn() -> Result<ContentDigest, HostError>,
+) -> Result<Staged, RejectedChange> {
+    let Change::DecideDomain {
+        id,
+        expected,
+        host,
+        allow,
+    } = change
+    else {
+        return Err(RejectedChange::Protected);
+    };
+    let id = WorkId::try_from_str(id).map_err(|_| RejectedChange::Protected)?;
+    let entry = known(state, scope, binding, access, &id, *expected)?;
+    if occupied(entry) || entry.status != Status::Scheduled {
+        return Err(RejectedChange::Protected);
+    }
+    let deadline = state
+        .agenda
+        .survey(&id)
+        .and_then(|run| run.parked.as_ref())
+        .map(|parked| parked.until.min(entry.plan.expires_at).min(limit))
+        .ok_or(RejectedChange::Protected)?;
+    let sources = sources().map_err(|_| RejectedChange::Protected)?;
+    state
+        .agenda
+        .decide_domain(&id, host, *allow, sources, Some(binding.digest), now)
+        .map_err(|_| RejectedChange::Protected)?;
+    let entry = state.agenda.find(&id).ok_or(RejectedChange::Conflict)?;
+    let mut row = row(state, entry, access, now, limit).map_err(|_| RejectedChange::Protected)?;
+    row.next_due = None;
+    Ok(Staged {
+        row,
+        replay: false,
+        next: Vec::new(),
+        message: None,
+        research: None,
+        deadline,
+    })
+}
+
 impl Source {
-    /// The owner's answer about one website that a topic research waits for.
-    /// The row names no next date, because the run goes on with the next pass
-    /// and both reviews must see the same row.
-    #[allow(clippy::too_many_arguments)]
-    fn decided(
-        &self,
-        state: &mut State,
-        scope: ContentDigest,
-        binding: &Binding,
-        access: &Access,
-        record: &PersonalUiaRecord,
-        change: &Change,
-        now: Timestamp,
-        limit: Timestamp,
-    ) -> Result<Staged, RejectedChange> {
-        let protected = |_| RejectedChange::Protected;
-        let Change::DecideDomain {
-            id,
-            expected,
-            host,
-            allow,
-        } = change
-        else {
-            return Err(RejectedChange::Protected);
-        };
-        let id = WorkId::try_from_str(id).map_err(|_| RejectedChange::Protected)?;
-        let entry = current(state, scope, binding, access, &id, *expected)?;
-        if entry.status != Status::Scheduled {
-            return Err(RejectedChange::Protected);
-        }
-        let deadline = state
-            .agenda
-            .survey(&id)
-            .and_then(|run| run.parked.as_ref())
-            .map(|parked| parked.until.min(entry.plan.expires_at).min(limit))
-            .ok_or(RejectedChange::Protected)?;
+    /// The source list that an answer about a website belongs to.
+    fn sources(&self, record: &PersonalUiaRecord) -> Result<ContentDigest, HostError> {
         let directory = open_private(&self.remote.join(STORE).join("catalog"))
-            .map_err(|_| RejectedChange::Protected)?;
-        let catalog = PersonalUiaCatalog::from_directory(directory).map_err(protected)?;
-        let policy = personal_uia_policy::current(&catalog, record);
-        let sources = pipeline::sources_digest(&policy).map_err(|_| RejectedChange::Protected)?;
-        state
-            .agenda
-            .decide_domain(&id, host, *allow, sources, Some(binding.digest), now)
-            .map_err(|_| RejectedChange::Protected)?;
-        let entry = state.agenda.find(&id).ok_or(RejectedChange::Conflict)?;
-        let mut row =
-            row(state, entry, access, now, limit).map_err(|_| RejectedChange::Protected)?;
-        row.next_due = None;
-        Ok(Staged {
-            row,
-            next: Vec::new(),
-            message: None,
-            research: None,
-            deadline,
-        })
+            .map_err(|_| HostError::Revoked)?;
+        let catalog = PersonalUiaCatalog::from_directory(directory)?;
+        pipeline::sources_digest(&personal_uia_policy::current(&catalog, record))
     }
 
     fn automation(
@@ -1235,19 +1379,12 @@ impl Source {
                     .iter()
                     .find(|entry| entry.binding == binding && entry.plan.id.as_str() == id)
                     .map(|entry| entry.revision);
-                let staged = if matches!(change, Change::DecideDomain { .. }) {
-                    self.decided(
-                        &mut session.state,
-                        scope,
-                        &binding,
-                        &access,
-                        record,
-                        change,
-                        checked_at,
-                        expires_at,
-                    )
-                } else {
-                    stage(
+                let authorize = |url: &str| {
+                    research::authorize(&self.home, &self.profile, url)
+                        .is_ok_and(|checked| checked.as_url().as_str() == url)
+                };
+                let staged = match change {
+                    Change::DecideDomain { .. } => decided(
                         &mut session.state,
                         scope,
                         &binding,
@@ -1255,17 +1392,39 @@ impl Source {
                         change,
                         checked_at,
                         expires_at,
-                        &|url| {
-                            research::authorize(&self.home, &self.profile, url)
-                                .is_ok_and(|checked| checked.as_url().as_str() == url)
-                        },
-                    )
+                        &|| self.sources(record),
+                    ),
+                    Change::RunNow { .. } => run_now(
+                        &mut session.state,
+                        scope,
+                        &binding,
+                        &access,
+                        change,
+                        matches!(request.action, Action::Apply { .. }),
+                        checked_at,
+                        expires_at,
+                        &authorize,
+                    ),
+                    _ => stage(
+                        &mut session.state,
+                        scope,
+                        &binding,
+                        &access,
+                        change,
+                        checked_at,
+                        expires_at,
+                        &authorize,
+                    ),
                 };
                 match staged {
                     Err(RejectedChange::Protected) => Reply::Protected { id },
                     Err(RejectedChange::Conflict) => Reply::Conflict {
                         id,
                         current_revision,
+                    },
+                    Ok(staged) if staged.replay => Reply::Applied {
+                        row: Box::new(staged.row),
+                        replay: true,
                     },
                     Ok(staged) => {
                         let deadline = checked_at
@@ -1342,6 +1501,7 @@ impl Source {
             .map_err(|_| HostError::Revoked)?;
         // Every other answer leaves the stored notebook as it is.
         let deadline = match (&reply.result, &request.action) {
+            (Reply::Applied { replay: true, .. }, Action::Apply { .. }) => None,
             (Reply::Applied { .. }, Action::Apply { review_until, .. }) => Some(*review_until),
             (Reply::Applied { .. }, _) => return Err(HostError::Revoked),
             (Reply::Saved { replay: false, .. }, _) => Some(expires_at),
@@ -1421,10 +1581,15 @@ pub(crate) fn automation_fixture(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{scheduling::Grant, store::Sharing};
+    use super::super::super::{commands::adjust, scheduling::Grant, store::Sharing};
     use super::*;
-    use harw_knowledge::workbench::assistant::{AssistantScope, NoteChange, NoteContent};
-    use harw_ops::workbench::agenda::{Agenda, Gap, Notification, Observation, Reservation, Run};
+    use harw_knowledge::workbench::{
+        assistant::{AssistantScope, NoteChange, NoteContent},
+        topic::{TopicChange, TopicContent},
+    };
+    use harw_ops::workbench::agenda::{
+        Agenda, Control, Gap, Notification, Observation, Parked, ResearchProgress, Reservation, Run,
+    };
     use harw_types::DeviceId;
     use std::num::NonZeroU64;
 
@@ -1452,6 +1617,8 @@ mod tests {
         pub(super) now: Timestamp,
         pub(super) limit: Timestamp,
         access: Access,
+        /// The network policy admits no source any more.
+        revoked: bool,
     }
 
     pub(super) fn work(id: &str) -> TestResult<WorkId> {
@@ -1523,6 +1690,7 @@ mod tests {
                 now,
                 limit: at("2027-06-01T00:00:00Z")?,
                 access: BOTH,
+                revoked: false,
             })
         }
 
@@ -1537,6 +1705,118 @@ mod tests {
                 self.limit,
                 &|url| url.starts_with("https://example.org/"),
             )
+        }
+
+        fn request(&mut self, change: &Change, apply: bool) -> Result<Staged, RejectedChange> {
+            let revoked = self.revoked;
+            run_now(
+                &mut self.state,
+                self.scope,
+                &self.binding,
+                &self.access,
+                change,
+                apply,
+                self.now,
+                self.limit,
+                &|url| !revoked && url.starts_with("https://example.org/"),
+            )
+        }
+
+        fn answer(&mut self, host: &str) -> Result<Staged, RejectedChange> {
+            decided(
+                &mut self.state,
+                self.scope,
+                &self.binding,
+                &self.access,
+                &Change::DecideDomain {
+                    id: "offers".into(),
+                    expected: 2,
+                    host: host.into(),
+                    allow: true,
+                },
+                self.now,
+                self.limit,
+                &|| Ok(ContentDigest::of(b"no list")),
+            )
+        }
+
+        /// A daily topic research that the owner set up for this device.
+        fn survey(&mut self) -> TestResult {
+            let topic = work("offers")?;
+            let content = TopicContent {
+                title: "Offers".into(),
+                objective: "Find the best one".into(),
+                questions: Vec::new(),
+                hypotheses: Vec::new(),
+                baseline: None,
+                gaps: Vec::new(),
+                next_review_at: None,
+                stopping: Vec::new(),
+            };
+            let save = TopicChange::Save { content };
+            self.state.notes.change_topic(&topic, 0, save, self.now)?;
+            let source = self
+                .state
+                .notes
+                .get(&work("news")?)
+                .and_then(|note| note.source())
+                .ok_or("source")?;
+            let plan = Plan {
+                id: topic.clone(),
+                source,
+                action: Task::Survey {
+                    topic,
+                    search_host: "html.duckduckgo.com".into(),
+                    processor: ContentDigest::of(b"route"),
+                    only_changes: true,
+                    records: Vec::new(),
+                },
+                due_at: at("2027-03-02T08:00:00Z")?,
+                timezone: "UTC".into(),
+                expires_at: at("2027-03-20T00:00:00Z")?,
+                recurrence: Some(Recurrence {
+                    rule: RecurrenceRule::Daily {},
+                    wall_time: Time::new(8, 0, 0, 0)?,
+                    timezone: "UTC".into(),
+                    end: RecurrenceEnd::Count { runs: 4 },
+                    jitter_seconds: 0,
+                }),
+                quiet_hours: None,
+            };
+            let approval = standing_approval(self.scope, &self.binding, &plan)?;
+            self.state.agenda.register(
+                plan,
+                &self.state.notes,
+                self.binding.clone(),
+                approval,
+                self.now,
+                self.limit,
+            )?;
+            Ok(())
+        }
+
+        /// The research waits for the owner because of these websites.
+        fn park(&mut self, hosts: &[&str]) -> TestResult {
+            let id = work("offers")?;
+            let until = self
+                .state
+                .agenda
+                .park_limit(&id, self.now)
+                .ok_or("no time to ask")?;
+            let approval = self.entry("offers")?.approval;
+            let mut progress = ResearchProgress::new(id.clone(), approval, self.now, self.now);
+            progress.parked = Some(Parked {
+                hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+                decided: Vec::new(),
+                message: "May I read this?".into(),
+                notice: work("notice")?,
+                asked: false,
+                created_at: self.now,
+                until,
+            });
+            self.state.agenda.set_survey(progress)?;
+            self.state.agenda.park(&id)?;
+            Ok(())
         }
 
         pub(super) fn accept(&mut self, change: &Change) -> TestResult<Staged> {
@@ -1669,6 +1949,313 @@ mod tests {
 
     const fn count(runs: u16) -> AssistantRecurrenceEnd {
         AssistantRecurrenceEnd::Count { runs }
+    }
+
+    fn run(id: &str, expected: u64, request: &str) -> Change {
+        Change::RunNow {
+            id: id.into(),
+            expected,
+            request: request.into(),
+        }
+    }
+
+    #[test]
+    fn a_requested_run_keeps_the_regular_date_and_starts_once() -> TestResult {
+        let timing = daily(count(4), "2027-03-20T00:00:00Z")?;
+        let mut preview = Case::new()?;
+        let mut case = Case::new()?;
+        for case in [&mut preview, &mut case] {
+            case.accept(&reminder(timing.clone()))?;
+        }
+        let regular = at("2027-03-02T08:00:00Z")?;
+        let change = run("one", 1, "first");
+        let first = preview
+            .request(&change, false)
+            .map_err(|_| "preview refused")?;
+        case.now = at("2027-03-01T10:31:00Z")?;
+        let second = case.request(&change, true).map_err(|_| "run refused")?;
+        assert!(first.row == second.row && !second.replay);
+        assert_eq!(first.message.as_deref(), Some("Buy a ticket."));
+        assert!(first.next.is_empty() && first.research.is_none());
+        assert_eq!(second.deadline, regular);
+        assert!(second.row.busy && !second.row.can_edit && !second.row.can_resume);
+        assert_eq!(second.row.next_due, Some(regular));
+        assert_eq!(second.row.revision, 2);
+        let now = case.now.checked_add(SignedDuration::from_secs(1))?;
+        let entry = case.entry("one")?;
+        assert!(entry.due(now) && entry.anchor == entry.next_due);
+
+        // The same ID is known at once and after the run.
+        let stored = serde_json::to_vec(&case.state.agenda)?;
+        let again = case.request(&change, true).map_err(|_| "replay refused")?;
+        assert!(again.replay && again.row == second.row);
+        for (change, apply) in [
+            (run("one", 1, "first"), false),
+            (run("one", 2, "first"), true),
+            (run("one", 1, "second"), true),
+        ] {
+            assert!(matches!(
+                case.request(&change, apply),
+                Err(RejectedChange::Conflict)
+            ));
+        }
+        // One request at a time.
+        assert!(matches!(
+            case.request(&run("one", 2, "second"), true),
+            Err(RejectedChange::Protected)
+        ));
+        assert_eq!(serde_json::to_vec(&case.state.agenda)?, stored);
+
+        let state = &mut case.state;
+        let reservation = state
+            .agenda
+            .reserve(&work("one")?, &case.binding, &state.notes, now)?
+            .ok_or("reservation")?;
+        let entry = case.entry("one")?;
+        entry.finish(reservation, work("run")?, now, Observation::Reminder, now)?;
+        assert_eq!(entry.runs.len(), 1);
+        assert_eq!(entry.next_due, Some(regular));
+        assert_eq!(entry.anchor, Some(regular));
+        for run in &mut entry.runs {
+            run.inbox = Notification::Published;
+        }
+        let again = case.request(&change, true).map_err(|_| "replay refused")?;
+        assert!(again.replay && !again.row.busy && again.row.revision == 3);
+        assert_eq!(case.entry("one")?.runs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_is_refused_unless_the_schedule_is_free_and_has_one_left() -> TestResult {
+        let refused = |case: &mut Case, id: &str| {
+            matches!(
+                case.request(&run(id, 1, "first"), true),
+                Err(RejectedChange::Protected)
+            )
+        };
+        let series = || -> TestResult<Case> {
+            let mut case = Case::new()?;
+            case.accept(&reminder(daily(count(3), "2027-03-20T00:00:00Z")?))?;
+            Ok(case)
+        };
+        let mut case = series()?;
+        case.entry("one")?.status = Status::Paused;
+        assert!(refused(&mut case, "one"));
+        assert!(case.entry("one")?.requests.is_empty());
+
+        let mut case = series()?;
+        case.complete("one", 1)?;
+        let entry = case.entry("one")?;
+        entry.runs[0].inbox = Notification::Pending;
+        assert!(refused(&mut case, "one"));
+
+        // The run would take the place of the last regular one.
+        let mut case = series()?;
+        case.complete("one", 2)?;
+        assert!(refused(&mut case, "one"));
+        let mut case = Case::new()?;
+        case.accept(&reminder(once()?))?;
+        assert!(refused(&mut case, "one"));
+
+        let mut case = series()?;
+        case.access = RESEARCH;
+        assert!(refused(&mut case, "one"));
+        case.access = BOTH;
+        case.limit = at("2027-03-10T00:00:00Z")?;
+        assert!(refused(&mut case, "one"));
+        assert!(refused(&mut case, "none"));
+        case.limit = at("2027-06-01T00:00:00Z")?;
+        case.entry("one")?.binding.enrollment = 2;
+        assert!(refused(&mut case, "one"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_requested_research_shows_one_more_request() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&research(Timing::Interval {
+            first_due: at("2027-03-01T11:00:00Z")?,
+            time_zone: "UTC".into(),
+            seconds: 86_400,
+            max_runs: 5,
+            expires_at: at("2027-03-20T00:00:00Z")?,
+        }))?;
+        let staged = case
+            .request(&run("watch", 1, "first"), false)
+            .map_err(|_| "run refused")?;
+        let network = staged.research.ok_or("egress")?;
+        assert_eq!(network.daily_requests.get(), 2);
+        assert_eq!(network.url, PAGE_URL);
+        assert!(staged.message.is_none());
+
+        let mut case = Case::new()?;
+        case.accept(&research(hourly("2027-03-01T11:00:00Z", 5)?))?;
+        case.access = REMINDERS;
+        assert!(matches!(
+            case.request(&run("watch", 1, "first"), false),
+            Err(RejectedChange::Protected)
+        ));
+        case.access = RESEARCH;
+        case.revoked = true;
+        assert!(matches!(
+            case.request(&run("watch", 1, "first"), false),
+            Err(RejectedChange::Protected)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pause_withdraws_an_open_request_but_keeps_its_id() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&reminder(daily(count(4), "2027-03-20T00:00:00Z")?))?;
+        let change = run("one", 1, "first");
+        case.request(&change, true).map_err(|_| "run refused")?;
+        let now = case.now;
+        let entry = case.entry("one")?;
+        entry.control(2, Control::Pause, now)?;
+        assert_eq!(entry.next_due, Some(at("2027-03-02T08:00:00Z")?));
+        assert!(!entry.run_requested());
+        let again = case.request(&change, true).map_err(|_| "replay refused")?;
+        assert!(again.replay && again.row.status == Label::Paused);
+        assert!(case.entry("one")?.runs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_requested_topic_research_takes_answers_about_websites() -> TestResult {
+        let mut case = Case::new()?;
+        case.survey()?;
+        case.request(&run("offers", 1, "first"), true)
+            .map_err(|_| "run refused")?;
+        assert!(case.shown("offers")?.pending_domains.is_empty());
+        let hosts = ["a.example.org", "b.example.org"];
+        case.park(&hosts)?;
+        let regular = at("2027-03-02T08:00:00Z")?;
+        let shown = case.shown("offers")?;
+        assert!(shown.busy && !shown.can_edit && !shown.can_resume);
+        assert_eq!(shown.pending_domains, hosts);
+        assert_eq!(shown.next_due, Some(regular));
+
+        // A running step still belongs to the scheduler alone.
+        let now = case.now;
+        case.entry("offers")?.reservation = Some(Reservation {
+            due_at: now,
+            reserved_at: now,
+            revision: 2,
+        });
+        assert!(case.shown("offers")?.pending_domains.is_empty());
+        assert!(matches!(
+            case.answer(hosts[0]),
+            Err(RejectedChange::Protected)
+        ));
+        case.entry("offers")?.reservation = None;
+
+        for (host, open) in [(hosts[0], &hosts[1..]), (hosts[1], &hosts[2..])] {
+            assert!(!case.entry("offers")?.due(now));
+            let staged = case.answer(host).map_err(|_| "answer refused")?;
+            assert!(staged.row.busy && !staged.replay);
+            assert_eq!(staged.row.revision, 2);
+            assert_eq!(staged.row.pending_domains, open);
+        }
+        // The same run goes on, and the regular date still waits behind it.
+        let entry = case.entry("offers")?;
+        assert!(entry.due(now) && entry.run_requested());
+        assert_eq!(entry.regular_due(), Some(regular));
+        // A requested run lets the device change nothing else.
+        assert!(case.protected(&resume("offers", 2, None)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pause_drops_the_research_of_a_requested_run_before_the_regular_date() -> TestResult {
+        let mut case = Case::new()?;
+        case.survey()?;
+        case.request(&run("offers", 1, "first"), true)
+            .map_err(|_| "run refused")?;
+        case.park(&["a.example.org", "b.example.org"])?;
+        case.answer("a.example.org").map_err(|_| "answer refused")?;
+        let (id, now) = (work("offers")?, case.now);
+        let list = ContentDigest::of(b"no list");
+        let regular = Some(at("2027-03-02T08:00:00Z")?);
+        for (expected, operation) in [(2, Control::Pause), (3, Control::Resume)] {
+            adjust(&mut case.state.agenda, &id, expected, operation, now)?;
+            let agenda = &mut case.state.agenda;
+            // The regular date starts a new run instead of the withdrawn one.
+            assert!(agenda.survey(&id).is_none());
+            assert!(agenda.pending_domains(&id).is_empty());
+            assert!(
+                agenda
+                    .decide_domain(&id, "b.example.org", true, list, None, now)
+                    .is_err()
+            );
+            // The first answer still counts for it.
+            assert_eq!(agenda.domain_decisions(&id, list).count(), 1);
+            let entry = case.entry("offers")?;
+            assert!(!entry.run_requested() && !entry.due(now));
+            assert_eq!((entry.next_due, entry.anchor), (regular, regular));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pause_keeps_the_research_of_a_regular_run() -> TestResult {
+        let mut case = Case::new()?;
+        case.survey()?;
+        case.now = at("2027-03-02T08:00:00Z")?;
+        case.park(&["a.example.org"])?;
+        let (id, now) = (work("offers")?, case.now);
+        adjust(&mut case.state.agenda, &id, 1, Control::Pause, now)?;
+        assert_eq!(case.state.agenda.pending_domains(&id), ["a.example.org"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_requested_run_takes_the_place_of_the_last_date() -> TestResult {
+        let until = |date: &str| -> TestResult<Timing> {
+            let end = AssistantRecurrenceEnd::Until {
+                date: date.parse()?,
+            };
+            daily(end, "2027-03-20T00:00:00Z")
+        };
+        let mut case = Case::new()?;
+        // Three dates, from March 2 to March 4.
+        case.accept(&reminder(until("2027-03-04")?))?;
+        case.request(&run("one", 1, "first"), true)
+            .map_err(|_| "run refused")?;
+        case.now = case.now.checked_add(SignedDuration::from_secs(1))?;
+        let now = case.now;
+        let state = &mut case.state;
+        let reservation = state
+            .agenda
+            .reserve(&work("one")?, &case.binding, &state.notes, now)?
+            .ok_or("reservation")?;
+        let entry = case.entry("one")?;
+        entry.finish(reservation, work("run")?, now, Observation::Reminder, now)?;
+        for run in &mut entry.runs {
+            run.inbox = Notification::Published;
+        }
+        assert_eq!(entry.runs_left(), 2);
+        // A change without new dates shows only the two that still run.
+        let keep = AssistantAutomationEdit {
+            source: Some(source("trip")),
+            ..KEEP
+        };
+        let staged = case.accept(&edit("one", 3, keep))?;
+        assert_eq!(
+            staged.next,
+            [at("2027-03-02T08:00:00Z")?, at("2027-03-03T08:00:00Z")?]
+        );
+        assert_eq!(case.entry("one")?.runs_left(), 2);
+        // New dates are a new approval, which counts its own runs.
+        case.now = case.now.checked_add(SignedDuration::from_secs(1))?;
+        let retimed = AssistantAutomationEdit {
+            timing: Some(until("2027-03-05")?),
+            ..KEEP
+        };
+        let staged = case.accept(&edit("one", 4, retimed))?;
+        assert_eq!(staged.next.len(), 3);
+        assert_eq!(case.entry("one")?.runs_left(), 4);
+        Ok(())
     }
 
     #[test]

@@ -9,7 +9,7 @@ mod work;
 #[cfg(test)]
 pub(crate) use automation::automation_fixture;
 #[cfg(test)]
-pub(crate) use notebook::workbench_fixture;
+pub(crate) use notebook::{notebook2_fixture, workbench_fixture};
 #[cfg(test)]
 pub(crate) use planning::planning_fixture;
 #[cfg(test)]

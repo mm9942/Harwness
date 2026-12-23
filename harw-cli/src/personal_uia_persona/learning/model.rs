@@ -231,10 +231,9 @@ impl Target {
         binding: ContentDigest,
     ) -> Result<LookBackJob, HostError> {
         self.require_new_work()?;
-        let (row, token) =
-            running_job(record, Timestamp::now(), Some(LOOK_BACK_TOKENS), |_| {
-                Ok(look_back_input(binding))
-            })?;
+        let (row, token) = running_job(record, Timestamp::now(), Some(LOOK_BACK_TOKENS), |_| {
+            Ok(look_back_input(binding))
+        })?;
         JobStore::new(&self.instance_dir())
             .admit(&row)
             .map_err(|_| HostError::Revoked)?;
@@ -384,6 +383,7 @@ impl Pending {
                     return Err(HostError::Revoked);
                 }
                 let (base, config) = installed_persona_base(home, target, record)?;
+                let base = base.governed_by(&ctx.snapshot.fields);
                 if !base.permits_learning(self.event.slot.field, false)
                     || processor(&config, directory, record)? != self.route
                 {
@@ -510,6 +510,7 @@ pub(super) fn recover(
         );
     }
     let (base, config) = installed_persona_base(ctx.home, ctx.target, ctx.record)?;
+    let base = base.governed_by(&ctx.snapshot.fields);
     let current = reservation.generation == ctx.state.generation
         && ctx.snapshot.revision == known.before
         && reservation.epoch == ctx.epoch

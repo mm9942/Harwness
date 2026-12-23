@@ -152,6 +152,14 @@ pub enum NoteChange {
     Unlink {
         index: usize,
     },
+    /// As `Unlink`, for a caller that names the link itself. The host resolves
+    /// the position. It is not part of the receipt, so a repeated command is
+    /// still answered after the link is gone.
+    UnlinkNamed {
+        #[serde(skip)]
+        index: Option<usize>,
+        named: ContentDigest,
+    },
     Delete,
 }
 
@@ -355,6 +363,11 @@ impl Notebook {
                     .map_err(|reason| invalid_input(reason.into()))?;
             }
             NoteChange::Unlink { index } => {
+                link::remove(&mut note.links, index)
+                    .map_err(|reason| invalid_input(reason.into()))?;
+            }
+            NoteChange::UnlinkNamed { index, .. } => {
+                let index = index.ok_or_else(|| invalid_input("Unbekannte Verknüpfung.".into()))?;
                 link::remove(&mut note.links, index)
                     .map_err(|reason| invalid_input(reason.into()))?;
             }

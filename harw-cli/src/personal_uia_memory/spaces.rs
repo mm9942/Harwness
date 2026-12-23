@@ -8,7 +8,7 @@ pub(crate) use backup::{
     WholeMemory, check_whole_memory, export_whole_memory, restore_whole_memory, whole_memory,
 };
 mod clients;
-pub(crate) use clients::install_memory;
+pub(crate) use clients::{fact_shown, install_memory, promote_note_for};
 pub(crate) mod ending;
 mod inference;
 mod learning;

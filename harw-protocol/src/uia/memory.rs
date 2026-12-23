@@ -1003,7 +1003,7 @@ pub struct AssistantMemoryRequest {
     pub action: AssistantMemoryAction,
 }
 
-fn name(label: &str) -> bool {
+pub(super) fn name(label: &str) -> bool {
     (1..=60).contains(&label.len())
         && !label.starts_with('-')
         && label

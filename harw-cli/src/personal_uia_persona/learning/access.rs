@@ -39,6 +39,7 @@ impl Context<'_> {
 
     fn access(&self) -> Result<ReviewAccess, HostError> {
         let (base, config) = installed_persona_base(self.home, self.target, self.record)?;
+        let base = base.governed_by(&self.snapshot.fields);
         let mut access = ReviewAccess {
             persona: true,
             controls: true,

@@ -120,7 +120,7 @@ impl Source {
                 ),
                 revision: entry.revision,
                 approved_at: entry.approved_at,
-                next_due: entry.next_due,
+                next_due: entry.regular_due(),
                 reserved_at: entry.reservation.as_ref().map(|row| row.reserved_at),
                 runs: entry
                     .runs

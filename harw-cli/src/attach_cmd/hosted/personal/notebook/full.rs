@@ -561,6 +561,9 @@ impl Chat {
                     self.archive_label(*archived)
                 )
             }
+            Edit::Link { .. } | Edit::Unlink { .. } | Edit::Remember { .. } | Edit::Task { .. } => {
+                format!("{} · v{revision}", change.id)
+            }
         }];
         if !schedules.is_empty() {
             rows.push(

@@ -554,6 +554,9 @@ impl Pending {
             },
             Edit::Pin { pinned } => View::Pin { pinned: *pinned },
             Edit::Delete {} => View::Delete,
+            Edit::Link { .. } | Edit::Unlink { .. } | Edit::Remember { .. } | Edit::Task { .. } => {
+                return Err(Status::Unavailable);
+            }
         })
     }
 

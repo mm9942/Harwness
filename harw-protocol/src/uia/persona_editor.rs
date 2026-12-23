@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use super::{
     AssistantInstanceRef, DefinitionRef, UiaProtocolError, is_safe_display_name,
     learning_control::{
-        ASSISTANT_LEARNING_MAX_SLOTS, AssistantLearnedValue, AssistantLearningSlot,
+        ASSISTANT_LEARNING_MAX_SLOTS, AssistantLearnedField, AssistantLearnedValue,
+        AssistantLearningSlot,
     },
     safe_text,
     submit_wire::valid_request_id,
@@ -282,6 +283,46 @@ pub(super) fn edits_valid(edits: &[AssistantPersonaFieldEdit]) -> bool {
         })
 }
 
+/// How far this assistant may adapt itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantPersonaLearningMode {
+    Off,
+    /// Every change waits for the owner.
+    Proposals,
+    /// The listed fields may also learn without a review. Each one still
+    /// needs its own permission.
+    Automatic,
+}
+
+/// The learning rule of the persona. It is no persona text and reaches no
+/// model.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantPersonaLearning {
+    pub mode: AssistantPersonaLearningMode,
+    /// Only with `Automatic`, and then never empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automatic_fields: Vec<AssistantLearnedField>,
+}
+
+impl AssistantPersonaLearning {
+    fn valid(&self) -> bool {
+        (self.mode == AssistantPersonaLearningMode::Automatic) == !self.automatic_fields.is_empty()
+            && learning_fields_valid(&self.automatic_fields)
+    }
+}
+
+/// Only these two fields can ever learn without a review.
+fn learning_fields_valid(fields: &[AssistantLearnedField]) -> bool {
+    fields.iter().enumerate().all(|(i, field)| {
+        matches!(
+            field,
+            AssistantLearnedField::CommunicationStyle | AssistantLearnedField::Interests
+        ) && !fields[..i].contains(field)
+    })
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantPersonaChange {
@@ -300,6 +341,12 @@ pub enum AssistantPersonaChange {
         personality: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
+    },
+    /// Choose the learning rule. None returns to the installed definition.
+    /// An older host refuses it as an invalid request.
+    Learning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<AssistantPersonaLearning>,
     },
 }
 
@@ -323,6 +370,9 @@ impl AssistantPersonaChange {
                     && documents.iter().map(|text| text.len()).sum::<usize>()
                         <= ASSISTANT_PERSONA_DOCUMENT_BYTES
             }
+            Self::Learning { choice } => {
+                choice.as_ref().is_none_or(AssistantPersonaLearning::valid)
+            }
         }
     }
 
@@ -332,6 +382,11 @@ impl AssistantPersonaChange {
 
     fn restores(&self) -> bool {
         matches!(self, Self::Restore { .. })
+    }
+
+    /// It has its own review, so that no older client can meet it.
+    fn learns(&self) -> bool {
+        matches!(self, Self::Learning { .. })
     }
 }
 
@@ -361,6 +416,9 @@ pub enum AssistantPersonaEditorAction {
         share_name: bool,
     },
     Export {},
+    /// The learning rule and what can be chosen. An older host refuses it as
+    /// an invalid request.
+    ShowLearning {},
 }
 
 impl AssistantPersonaEditorAction {
@@ -386,7 +444,7 @@ impl AssistantPersonaEditorRequest {
         self.instance.validate()?;
         self.definition.validate()?;
         let valid = match &self.action {
-            A::Show {} | A::Export {} => true,
+            A::Show {} | A::Export {} | A::ShowLearning {} => true,
             A::History { before } => *before != Some(0),
             A::Preview { expected, change } => *expected < u64::MAX && change.valid(*expected),
             A::Apply {
@@ -669,6 +727,28 @@ pub enum AssistantPersonaEditorResult {
     Conflict {},
     /// This device may read but not write here.
     Protected {},
+    Learning {
+        /// The choice of the owner. None follows the installed definition.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chosen: Option<AssistantPersonaLearning>,
+        /// The rule of the installed definition.
+        inherited: AssistantPersonaLearning,
+        /// False means that the definition forbids learning. No choice
+        /// changes that.
+        enabled: bool,
+        /// Fields that an automatic choice can list.
+        selectable: Vec<AssistantLearnedField>,
+    },
+    /// The effect of a learning choice. Every automatic permission that was
+    /// given before ends with it.
+    LearningReview {
+        review: String,
+        review_until: Timestamp,
+        previous: AssistantPersonaLearning,
+        next: AssistantPersonaLearning,
+        /// The definition decides again.
+        inherits: bool,
+    },
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -740,7 +820,7 @@ impl AssistantPersonaEditorReply {
                     unmapped,
                     unmapped_more,
                 },
-            ) => {
+            ) if !change.learns() => {
                 self.writable
                     && self.persona_revision == *expected
                     && token(review)
@@ -756,6 +836,42 @@ impl AssistantPersonaEditorReply {
                     && (change.imports() || (unmapped.is_empty() && !*unmapped_more))
                     && unmapped.len() <= MAX_UNMAPPED
                     && unmapped.iter().all(AssistantPersonaUnmapped::valid)
+            }
+            (
+                A::ShowLearning {},
+                R::Learning {
+                    chosen,
+                    inherited,
+                    selectable,
+                    ..
+                },
+            ) => {
+                chosen.as_ref().is_none_or(AssistantPersonaLearning::valid)
+                    && inherited.valid()
+                    && learning_fields_valid(selectable)
+            }
+            (
+                A::Preview {
+                    expected,
+                    change: AssistantPersonaChange::Learning { choice },
+                },
+                R::LearningReview {
+                    review,
+                    review_until,
+                    previous,
+                    next,
+                    inherits,
+                },
+            ) => {
+                self.writable
+                    && self.persona_revision == *expected
+                    && token(review)
+                    && fresh(self.checked_at, *review_until)
+                    && *review_until <= self.expires_at
+                    && previous.valid()
+                    && next.valid()
+                    && *inherits == choice.is_none()
+                    && choice.as_ref().is_none_or(|choice| choice == next)
             }
             (
                 A::Apply {
@@ -975,6 +1091,107 @@ mod tests {
                 answer
             );
         }
+        Ok(())
+    }
+
+    fn learning(choice: Value) -> Value {
+        json!({"kind":"learning","choice":choice})
+    }
+
+    fn automatic() -> Value {
+        json!({"mode":"automatic","automatic_fields":["interests"]})
+    }
+
+    fn learning_review(next: Value, inherits: bool) -> Value {
+        json!({"kind":"learning_review","review":"cd".repeat(32),
+               "review_until":"2026-01-02T10:01:00Z","previous":{"mode":"proposals"},
+               "next":next,"inherits":inherits})
+    }
+
+    #[test]
+    fn a_learning_choice_round_trips_with_its_exact_bytes() -> TestResult {
+        let shown = json!({"kind":"learning","chosen":automatic(),
+                           "inherited":{"mode":"proposals"},"enabled":true,
+                           "selectable":["communication_style","interests"]});
+        let mut confirmed = apply(3);
+        confirmed["action"]["change"] = learning(automatic());
+        for (sent, answer) in [
+            (request(json!({"kind":"show_learning"})), reply(3, shown)),
+            (
+                preview(3, learning(automatic())),
+                reply(3, learning_review(automatic(), false)),
+            ),
+            (
+                preview(3, json!({"kind":"learning"})),
+                reply(3, learning_review(json!({"mode":"off"}), true)),
+            ),
+            (confirmed, reply(4, applied(4, false))),
+            (
+                preview(3, learning(automatic())),
+                reply(3, json!({"kind":"refused","reason":"not_supported"})),
+            ),
+        ] {
+            let typed: AssistantPersonaEditorRequest =
+                serde_json::from_value(sent.clone()).map_err(ctx("request"))?;
+            assert_eq!(
+                serde_json::to_value(&typed).map_err(ctx("encode request"))?,
+                sent
+            );
+            let bound: AssistantPersonaEditorReply =
+                serde_json::from_value(answer.clone()).map_err(ctx("reply"))?;
+            bound.validate_for(&typed).map_err(ctx("valid reply"))?;
+            assert_eq!(
+                serde_json::to_value(&bound).map_err(ctx("encode reply"))?,
+                answer
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_learning_names_its_allowed_fields() -> TestResult {
+        for choice in [
+            json!({"mode":"off"}),
+            json!({"mode":"proposals"}),
+            automatic(),
+            json!({"mode":"automatic","automatic_fields":["interests","communication_style"]}),
+        ] {
+            assert!(valid(preview(3, learning(choice)))?);
+        }
+        for choice in [
+            json!({"mode":"automatic"}),
+            json!({"mode":"off","automatic_fields":["interests"]}),
+            json!({"mode":"proposals","automatic_fields":["interests"]}),
+            json!({"mode":"automatic","automatic_fields":["interests","interests"]}),
+            json!({"mode":"automatic","automatic_fields":["self_description"]}),
+            json!({"mode":"automatic","automatic_fields":["working_style"]}),
+        ] {
+            assert!(!valid(preview(3, learning(choice)))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_learning_review_belongs_only_to_a_learning_choice() -> TestResult {
+        let own = preview(3, learning(automatic()));
+        assert!(!accepts(own.clone(), reply(3, review()))?);
+        assert!(!accepts(
+            preview(3, set_name("Mira")),
+            reply(3, learning_review(automatic(), false))
+        )?);
+        for wrong in [
+            learning_review(json!({"mode":"off"}), false),
+            learning_review(automatic(), true),
+        ] {
+            assert!(!accepts(own.clone(), reply(3, wrong))?);
+        }
+        let mut closed = reply(3, learning_review(automatic(), false));
+        closed["writable"] = json!(false);
+        assert!(!accepts(own.clone(), closed)?);
+        assert!(!accepts(
+            own,
+            reply(4, learning_review(automatic(), false))
+        )?);
         Ok(())
     }
 
@@ -1285,9 +1502,7 @@ mod tests {
         let text = json!({"kind":"text","text":"Freundin"});
         let show = request(json!({"kind":"show"}));
         let view = |rows: Value| reply(3, json!({"kind":"view","fields":rows}));
-        let row = |field: &str, language: &str, value: &Value| {
-            json!({"field":field,"language":language,"origin":"owner","value":value})
-        };
+        let row = |field: &str, language: &str, value: &Value| json!({"field":field,"language":language,"origin":"owner","value":value});
         let general = json!({"field":"pronouns","origin":"owner","value":labels});
         assert!(accepts(
             show.clone(),
@@ -1301,7 +1516,10 @@ mod tests {
         )?);
         let long = format!("de{}", "-abcdefgh".repeat(4));
         for wrong in [
-            json!([row("pronouns", "de", &labels), row("pronouns", "DE", &labels)]),
+            json!([
+                row("pronouns", "de", &labels),
+                row("pronouns", "DE", &labels)
+            ]),
             json!([row("humor", "de", &text)]),
             json!([row("name", "de", &text)]),
             json!([row("pronouns", "auto", &labels)]),
@@ -1318,9 +1536,8 @@ mod tests {
             review["name_becomes_visible"] = json!(false);
             reply(3, review)
         };
-        let change = |field: &str, language: &str| {
-            json!({"field":field,"language":language,"current":text})
-        };
+        let change =
+            |field: &str, language: &str| json!({"field":field,"language":language,"current":text});
         let ask = preview(3, json!({"kind":"import_toml","text":"[persona]\n"}));
         assert!(accepts(
             ask.clone(),
@@ -1331,7 +1548,10 @@ mod tests {
             ]))
         )?);
         for wrong in [
-            json!([change("form_of_address", "de"), change("form_of_address", "De")]),
+            json!([
+                change("form_of_address", "de"),
+                change("form_of_address", "De")
+            ]),
             json!([change("humor", "de")]),
         ] {
             assert!(!accepts(ask.clone(), changed(wrong))?);

@@ -1,6 +1,7 @@
 //! Catalog of the descriptive note fields. The built-in set is closed. The
 //! owner can add fields of the same kind within fixed limits. A field carries
-//! no permission and has no automatic mode.
+//! no permission. Its automatic mode is a reviewed setting of one instance and
+//! never a part of the field.
 
 use harw_memory::facts::Sensitivity;
 use jiff::{SignedDuration, Timestamp};
@@ -24,7 +25,8 @@ pub enum ClaimSubject {
     Interaction,
 }
 
-/// Who may write into a field. Only an Owner device ever makes a note active.
+/// Who may write into a field. Only an Owner device makes a note active, or an
+/// automatic mode that it reviewed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimUpdate {
@@ -246,7 +248,15 @@ mod tests {
             assert!(owner_field_id(id), "{id}");
         }
         let over = format!("{longest}a");
-        for id in ["travel", "own_", "own_A", "own_a-b", "own_é", "", over.as_str()] {
+        for id in [
+            "travel",
+            "own_",
+            "own_A",
+            "own_a-b",
+            "own_é",
+            "",
+            over.as_str(),
+        ] {
             assert!(!owner_field_id(id), "{id}");
         }
     }

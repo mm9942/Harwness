@@ -341,9 +341,9 @@ impl Conversation<'_> {
     }
 
     /// Drop what still waits from this named conversation. The other ones, the
-    /// gaps and the accepted notes stay. A proposed note names only its
-    /// message, so the transcript decides. If that cannot be read, every
-    /// proposed note from a conversation goes.
+    /// gaps and the notes the owner reviewed stay. A proposed or automatic note
+    /// names only its message, so the transcript decides. If that cannot be
+    /// read, every such note from a conversation goes.
     pub(super) fn discard(
         &self,
         thread: &AssistantThreadId,
@@ -355,7 +355,10 @@ impl Conversation<'_> {
         let proposed: Vec<(ContentDigest, Vec<ItemId>)> = state
             .claims()
             .iter()
-            .filter(|(_, claim)| claim.state == ClaimState::Proposed && claim.from_conversation())
+            .filter(|(id, claim)| {
+                (claim.state == ClaimState::Proposed || state.is_automatic(id))
+                    && claim.from_conversation()
+            })
             .map(|(id, claim)| (*id, cited_messages(claim).cloned().collect()))
             .collect();
         let wanted: HashSet<ItemId> = proposed

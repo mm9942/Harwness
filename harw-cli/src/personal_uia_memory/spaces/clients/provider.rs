@@ -7,6 +7,7 @@ use std::{collections::HashMap, sync::Arc};
 use super::*;
 use crate::{
     personal_uia_grant::require_delegate_owner,
+    personal_uia_memory::read_fact_body,
     personal_uia_workbench::setup::{Source, identity},
 };
 use harw_protocol::{PortError, uia::AssistantInstanceRef};
@@ -66,6 +67,117 @@ fn current(
     }
     source.current()?;
     require_delegate_owner(&source.remote, member)
+}
+
+fn device_context<'a>(
+    source: &'a Source,
+    record: &'a PersonalUiaRecord,
+    member: &'a VerifiedUserMembership,
+    grant: (NonZeroU64, Timestamp),
+) -> Context<'a> {
+    Context {
+        home: &source.home,
+        instance: &source.directory,
+        owner: MemoryOwner::Installed {
+            catalog: record,
+            member,
+        },
+        identity: Identity::from_member(member),
+        send: None,
+        device_grant: Some(grant),
+        processor: None,
+        source_epoch: Some(source.instance.coordinator.epoch),
+        now: Timestamp::now(),
+    }
+}
+
+/// Read the store under the live release of this device. This never creates a
+/// store.
+fn enrolled<T>(
+    source: &Source,
+    context: &Context<'_>,
+    record: &PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+    grant: (NonZeroU64, Timestamp),
+    read: impl FnOnce(&Enrollment, &State) -> T,
+) -> Result<T, HostError> {
+    let binding = digest(&(source.profile.as_str(), source.identity, record))?;
+    let namespace = Namespace::new(record, member, Mode::Hosted)?;
+    let mut store = store::Store::existing(context.instance, &namespace, false)?;
+    let state = store.read()?;
+    let enrollment = state
+        .clients
+        .get(&context.identity.slot()?)
+        .ok_or(HostError::Revoked)?;
+    if context.now >= grant.1 || !enrollment.stands(context, binding, grant.0, grant.1) {
+        return Err(HostError::Revoked);
+    }
+    let found = read(enrollment, &state);
+    store.current()?;
+    Ok(found)
+}
+
+/// Preview or write one new fact from a note for the released device itself.
+/// Its release must allow saving in this space. The write destination and its
+/// grant stay required, as for the local command. The confirmation covers the
+/// store of the preview, so a release that ends in between makes it invalid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn promote_note_for(
+    source: &Source,
+    record: &PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+    grant: (NonZeroU64, Timestamp),
+    (space, fact): (&str, &str),
+    body: &str,
+    mutation: &str,
+    confirm: Option<&str>,
+    attached: &dyn Fn() -> bool,
+) -> Result<Value, HostError> {
+    let recheck = || {
+        current(source, record, member)?;
+        if !attached() {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    };
+    recheck()?;
+    let context = device_context(source, record, member, grant);
+    if !enrolled(source, &context, record, member, grant, |row, _| {
+        row.saves() && row.includes(space)
+    })? {
+        return Err(HostError::Revoked);
+    }
+    let args = super::super::mutations::promotion(space, fact, mutation, confirm);
+    let body = read_fact_body(body.as_bytes()).map_err(HostError::Denied)?;
+    let scope = digest(&(source.profile.as_str(), source.identity, record))?;
+    super::super::execute(
+        &context,
+        &Namespace::new(record, member, Mode::Hosted)?,
+        &args,
+        Some(body.as_str()),
+        scope,
+        recheck,
+    )
+}
+
+/// Whether the release of this device shows this fact now.
+pub(crate) fn fact_shown(
+    source: &Source,
+    record: &PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+    grant: (NonZeroU64, Timestamp),
+    (space, fact): (&str, &str),
+) -> Result<bool, HostError> {
+    current(source, record, member)?;
+    let context = device_context(source, record, member, grant);
+    let selector = RecordSelector {
+        space: space.to_owned(),
+        fact: fact.to_owned(),
+    };
+    enrolled(source, &context, record, member, grant, |row, state| {
+        let mut until = grant.1;
+        row.row(state, &context, &selector, &mut until).is_ok()
+    })
 }
 
 impl AssistantMemoryProvider for Fleet {

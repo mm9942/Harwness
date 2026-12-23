@@ -321,8 +321,10 @@ fn whole_seconds(time: Duration) -> u64 {
 }
 
 /// A manual pass cannot force an early occurrence, enlarge a budget or skip
-/// review. Process reminder publications first and at most one network check
-/// or wake per pass. The notebook transaction protects against competing callers.
+/// review. A requested additional run is stored as due by its own command and
+/// then only passes through here like every other one. Process reminder
+/// publications first and at most one network check or wake per pass. The
+/// notebook transaction protects against competing callers.
 pub(super) async fn run_due(
     home: &Path,
     target: &Target,
@@ -2071,6 +2073,7 @@ mod tests {
             }],
             anchor: None,
             detached: None,
+            requests: Vec::new(),
         })
     }
 

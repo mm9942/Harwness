@@ -1,17 +1,21 @@
 //! Complete personal notes with title, tags, checklist, pin and archive. No
-//! actor, owner, tenant, file path, note author, schedule expression or link
-//! target can enter a request. A linked schedule is only stopped or kept on
-//! its reviewed note revision, never created, resumed or widened here.
+//! actor, owner, tenant, file path, note author or schedule expression can
+//! enter a request. A link names only something that the device may already
+//! see, and grants no right on it. A note becomes a memory or a task only with
+//! the separate right for that domain. A linked schedule is only stopped or
+//! kept on its reviewed note revision, never created, resumed or widened here.
 
 use std::num::NonZeroU64;
 
-use harw_types::ContentDigest;
+use harw_types::{ContentDigest, WorkId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AssistantInstanceRef, AssistantNoteAuthor, DefinitionRef, UiaProtocolError,
+    AssistantInstanceRef, AssistantNoteAuthor, AssistantPlanningChange, DefinitionRef,
+    UiaProtocolError, activity_work_id,
     automation::{AssistantAutomationKind, AssistantAutomationStatus},
+    memory::name as memory_name,
     scope_id,
     workbench::{ASSISTANT_NOTE_BYTES, id_valid, text_valid},
 };
@@ -120,16 +124,142 @@ pub enum AssistantScheduleChoice {
     Detach,
 }
 
+/// A goal, task or link handle that the host issued, 16 lowercase hex digits.
+fn handle(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// What a note or topic can point to. The host reads the current revision
+/// itself. A missing, a hidden and a not released target get the same answer.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantNoteTarget {
+    Note {
+        id: String,
+    },
+    Memory {
+        space: String,
+        fact: String,
+    },
+    /// Handle of the goal in the released planning view.
+    Goal {
+        id: String,
+    },
+    /// Handle of the task in the released planning view.
+    Task {
+        id: String,
+    },
+    /// One finished run of a schedule of this device.
+    Evidence {
+        schedule: String,
+        run: WorkId,
+    },
+}
+
+impl AssistantNoteTarget {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Note { id } => id_valid(id),
+            Self::Memory { space, fact } => memory_name(space) && memory_name(fact),
+            Self::Goal { id } | Self::Task { id } => handle(id),
+            Self::Evidence { schedule, run } => {
+                id_valid(schedule) && activity_work_id(run.as_str())
+            }
+        }
+    }
+
+    /// Only these can be named as the source of a text.
+    fn citable(&self) -> bool {
+        matches!(
+            self,
+            Self::Note { .. } | Self::Memory { .. } | Self::Evidence { .. }
+        )
+    }
+}
+
+/// The one link to remove.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantNoteLinkRef {
+    Target {
+        target: AssistantNoteTarget,
+    },
+    /// A row of the note detail with its opaque target.
+    Row {
+        link: AssistantNoteLinkKind,
+        target: String,
+    },
+    /// The only link of this kind whose source was forgotten. None means a
+    /// link to a deleted note.
+    Withdrawn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<AssistantNoteLinkKind>,
+    },
+}
+
+impl AssistantNoteLinkRef {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Target { target } => target.valid(),
+            Self::Row { target, .. } => handle(target),
+            Self::Withdrawn { .. } => true,
+        }
+    }
+}
+
 // Braces on variants without data make serde refuse unknown fields there
 // too. A plain unit variant of a tagged enum silently ignores them.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantNotebook2Edit {
-    Save { content: AssistantNoteContent },
-    Check { index: u16, done: bool },
-    Archive { archived: bool },
-    Pin { pinned: bool },
+    Save {
+        content: AssistantNoteContent,
+    },
+    Check {
+        index: u16,
+        done: bool,
+    },
+    Archive {
+        archived: bool,
+    },
+    Pin {
+        pinned: bool,
+    },
     Delete {},
+    /// Link the note, or with `topic` the research topic of this ID. An older
+    /// host refuses it.
+    Link {
+        target: AssistantNoteTarget,
+        /// The note rests on the target. Its schedules stop once the target is
+        /// forgotten.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        source: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        topic: bool,
+    },
+    /// Remove one link of the note, or with `topic` of the research topic. An
+    /// older host refuses it.
+    Unlink {
+        link: AssistantNoteLinkRef,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        topic: bool,
+    },
+    /// Save the text of the note as a memory and link it. An older host
+    /// refuses it.
+    Remember {
+        space: String,
+        fact: String,
+    },
+    /// Propose a task in the released plan and link it. An older host refuses
+    /// it.
+    Task {
+        /// None uses the title, or without one the text of the note.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        objective: Option<String>,
+    },
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -160,7 +290,26 @@ impl AssistantNotebook2Change {
                 E::Save { content } => content.valid() && distinct(&content.tags),
                 E::Check { index, .. } => usize::from(*index) < ASSISTANT_NOTE_CHECKLIST,
                 E::Archive { .. } | E::Pin { .. } | E::Delete {} => true,
+                E::Link {
+                    target,
+                    source,
+                    topic,
+                } => {
+                    target.valid()
+                        && (!*source || (target.citable() && !*topic))
+                        && self.subject(*topic)
+                }
+                E::Unlink { link, topic } => link.valid() && self.subject(*topic),
+                E::Remember { space, fact } => memory_name(space) && memory_name(fact),
+                E::Task { objective } => objective
+                    .as_deref()
+                    .is_none_or(AssistantPlanningChange::valid_text),
             }
+    }
+
+    /// No schedule uses a topic as its source, so there is nothing to choose.
+    fn subject(&self, topic: bool) -> bool {
+        !topic || self.schedules.is_none()
     }
 }
 
@@ -924,6 +1073,165 @@ mod tests {
                 .validate_for(&request)
                 .is_err()
         );
+        Ok(())
+    }
+
+    fn edit(edit: AssistantNotebook2Edit) -> AssistantNotebook2Change {
+        AssistantNotebook2Change { edit, ..save(2) }
+    }
+
+    #[test]
+    fn links_name_one_bounded_target_and_nothing_else() -> TestResult {
+        let change = |value: serde_json::Value| -> TestResult<AssistantNotebook2Change> {
+            Ok(edit(serde_json::from_value(value)?))
+        };
+        let run = "work:1";
+        for target in [
+            json!({"kind":"note","id":"hotel"}),
+            json!({"kind":"memory","space":"private","fact":"deadline"}),
+            json!({"kind":"goal","id":"0123456789abcdef"}),
+            json!({"kind":"task","id":"0123456789abcdef"}),
+            json!({"kind":"evidence","schedule":"watch","run":run}),
+        ] {
+            let link = json!({"kind":"link","target":target});
+            let parsed = change(link.clone())?;
+            assert!(parsed.valid(), "{target}");
+            assert_eq!(json!(parsed)["edit"], link);
+            let unlink =
+                json!({"kind":"unlink","link":{"by":"target","target":target},"topic":true});
+            let parsed = change(unlink.clone())?;
+            assert!(parsed.valid(), "{target}");
+            assert_eq!(json!(parsed)["edit"], unlink);
+            for field in ["revision", "pin", "path", "owner"] {
+                let mut injected = link.clone();
+                injected["target"][field] = json!("other");
+                assert!(change(injected).is_err());
+            }
+        }
+        for target in [
+            json!({"kind":"note","id":"../note"}),
+            json!({"kind":"memory","space":"Private","fact":"deadline"}),
+            json!({"kind":"memory","space":"private","fact":"a/b"}),
+            json!({"kind":"goal","id":"0123456789ABCDEF"}),
+            json!({"kind":"task","id":"hidden-task"}),
+            json!({"kind":"evidence","schedule":"a b","run":run}),
+            json!({"kind":"evidence","schedule":"watch","run":"a/b"}),
+        ] {
+            assert!(
+                !change(json!({"kind":"link","target":target}))?.valid(),
+                "{target}"
+            );
+        }
+        assert!(change(json!({"kind":"link","target":{"kind":"job","id":"one"}})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_topic_takes_no_source_and_no_schedule_choice() -> TestResult {
+        let link = |target, source, topic| {
+            edit(AssistantNotebook2Edit::Link {
+                target,
+                source,
+                topic,
+            })
+        };
+        let note = || AssistantNoteTarget::Note { id: "hotel".into() };
+        let goal = || AssistantNoteTarget::Goal {
+            id: "0123456789abcdef".into(),
+        };
+        assert!(link(note(), true, false).valid());
+        assert!(link(note(), false, true).valid());
+        assert!(!link(note(), true, true).valid());
+        assert!(!link(goal(), true, false).valid());
+        let mut chosen = link(note(), false, false);
+        chosen.schedules = Some(AssistantScheduleChoice::Detach);
+        assert!(chosen.valid());
+        let mut chosen = link(note(), false, true);
+        chosen.schedules = Some(AssistantScheduleChoice::Detach);
+        assert!(!chosen.valid());
+        let mut created = link(note(), false, false);
+        created.expected = 0;
+        assert!(!created.valid());
+
+        for link in [
+            AssistantNoteLinkRef::Withdrawn { link: None },
+            AssistantNoteLinkRef::Withdrawn {
+                link: Some(AssistantNoteLinkKind::Memory),
+            },
+            AssistantNoteLinkRef::Row {
+                link: AssistantNoteLinkKind::Job,
+                target: "0123456789abcdef".into(),
+            },
+        ] {
+            assert!(edit(AssistantNotebook2Edit::Unlink { link, topic: false }).valid());
+        }
+        assert!(
+            !edit(AssistantNotebook2Edit::Unlink {
+                link: AssistantNoteLinkRef::Row {
+                    link: AssistantNoteLinkKind::Job,
+                    target: "one".into(),
+                },
+                topic: false,
+            })
+            .valid()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_conversion_is_bounded_and_older_edits_keep_their_form() -> TestResult {
+        let remember = |space: &str, fact: &str| {
+            edit(AssistantNotebook2Edit::Remember {
+                space: space.into(),
+                fact: fact.into(),
+            })
+        };
+        assert!(remember("private", "deadline").valid());
+        assert!(!remember("private", "").valid());
+        assert!(!remember("../private", "deadline").valid());
+        let task = |objective: Option<&str>| {
+            edit(AssistantNotebook2Edit::Task {
+                objective: objective.map(str::to_owned),
+            })
+        };
+        assert!(task(None).valid());
+        assert!(task(Some("Book the hotel")).valid());
+        for text in ["", "  ", "two\nlines"] {
+            assert!(!task(Some(text)).valid());
+        }
+        let mut injected = json!(task(None));
+        assert_eq!(injected["edit"], json!({"kind":"task"}));
+        injected["edit"]["plan"] = json!("other");
+        assert!(serde_json::from_value::<AssistantNotebook2Change>(injected).is_err());
+        let mut created = remember("private", "deadline");
+        created.expected = 0;
+        assert!(!created.valid());
+
+        for (old, wire) in [
+            (
+                AssistantNotebook2Edit::Check {
+                    index: 1,
+                    done: true,
+                },
+                json!({"kind":"check","index":1,"done":true}),
+            ),
+            (
+                AssistantNotebook2Edit::Pin { pinned: true },
+                json!({"kind":"pin","pinned":true}),
+            ),
+            (
+                AssistantNotebook2Edit::Archive { archived: false },
+                json!({"kind":"archive","archived":false}),
+            ),
+        ] {
+            assert_eq!(json!(old), wire);
+        }
+
+        let request = apply(remember("private", "deadline"))?;
+        result(&request, applied(false))?.validate_for(&request)?;
+        let mut wrong = result(&request, applied(false))?;
+        wrong.writable = false;
+        assert!(wrong.validate_for(&request).is_err());
         Ok(())
     }
 

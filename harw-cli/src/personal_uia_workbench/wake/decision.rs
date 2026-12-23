@@ -2773,6 +2773,7 @@ mod tests {
             runs,
             anchor: None,
             detached: None,
+            requests: Vec::new(),
         });
         state.watches = vec![moved("one", 1000)?, moved("other", 1000)?];
         let own = WorkId::try_from_str("wake-own")?;
@@ -3015,6 +3016,7 @@ mod tests {
             runs: Vec::new(),
             anchor: None,
             detached: None,
+            requests: Vec::new(),
         });
         let review = |state: &State, now, until| {
             let grant = state.scheduling.first().ok_or(HostError::Revoked)?;

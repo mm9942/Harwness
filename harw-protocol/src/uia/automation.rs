@@ -369,6 +369,13 @@ pub enum AssistantAutomationChange {
         host: String,
         allow: bool,
     },
+    /// Run a stored schedule once now, beside its regular dates. The same
+    /// `request` never starts a second run. An older host refuses it.
+    RunNow {
+        id: String,
+        expected: u64,
+        request: String,
+    },
 }
 
 impl AssistantAutomationChange {
@@ -379,7 +386,8 @@ impl AssistantAutomationChange {
             | Self::CreateResearch { id, .. }
             | Self::Edit { id, .. }
             | Self::Resume { id, .. }
-            | Self::DecideDomain { id, .. } => id,
+            | Self::DecideDomain { id, .. }
+            | Self::RunNow { id, .. } => id,
         }
     }
 
@@ -409,6 +417,9 @@ impl AssistantAutomationChange {
                 Self::DecideDomain { expected, host, .. } => {
                     (1..u64::MAX).contains(expected) && domain(host)
                 }
+                Self::RunNow {
+                    expected, request, ..
+                } => (1..u64::MAX).contains(expected) && id_valid(request),
             }
     }
 
@@ -418,7 +429,7 @@ impl AssistantAutomationChange {
                 Some(timing)
             }
             Self::Edit { edit, .. } => edit.timing.as_ref(),
-            Self::Resume { .. } | Self::DecideDomain { .. } => None,
+            Self::Resume { .. } | Self::DecideDomain { .. } | Self::RunNow { .. } => None,
         }
     }
 
@@ -434,9 +445,9 @@ impl AssistantAutomationChange {
     fn target(&self) -> u64 {
         match self {
             Self::CreateReminder { .. } | Self::CreateResearch { .. } => 1,
-            Self::Edit { expected, .. } | Self::Resume { expected, .. } => {
-                expected.saturating_add(1)
-            }
+            Self::Edit { expected, .. }
+            | Self::Resume { expected, .. }
+            | Self::RunNow { expected, .. } => expected.saturating_add(1),
             Self::DecideDomain { expected, .. } => *expected,
         }
     }
@@ -484,6 +495,8 @@ impl AssistantAutomationChange {
             Self::DecideDomain { host, .. } => {
                 row.kind == Kind::Survey && !row.pending_domains.contains(host)
             }
+            // Until its run ends, the request occupies the schedule.
+            Self::RunNow { .. } => row.busy,
         }
     }
 }
@@ -582,7 +595,8 @@ impl AssistantAutomationAccess {
         }
     }
 
-    /// An edit or resume does not name the kind. The answer has to.
+    /// An edit, a resume or a requested run does not name the kind. The
+    /// answer has to.
     fn permits(&self, action: &AssistantAutomationAction) -> bool {
         use AssistantAutomationAction as A;
         use AssistantAutomationChange as C;
@@ -593,7 +607,9 @@ impl AssistantAutomationAccess {
                 C::CreateReminder { .. } => self.reminders,
                 C::CreateResearch { .. } | C::DecideDomain { .. } => self.research,
                 C::Edit { edit, .. } if edit.egress() => self.research,
-                C::Edit { .. } | C::Resume { .. } => self.reminders || self.research,
+                C::Edit { .. } | C::Resume { .. } | C::RunNow { .. } => {
+                    self.reminders || self.research
+                }
             },
         }
     }
@@ -630,7 +646,8 @@ pub struct AssistantAutomationRow {
     /// None if this kind has no such setting or the host did not report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_changes: Option<bool>,
-    /// A run is reserved or its publication is pending.
+    /// A run is reserved, its publication is pending or a requested run is
+    /// open. The last one may still wait for an answer about a website.
     pub busy: bool,
     pub can_edit: bool,
     pub can_resume: bool,
@@ -1085,8 +1102,12 @@ impl AssistantAutomationReply {
         review_until: Timestamp,
         next: &[Timestamp],
     ) -> bool {
-        // The run goes on at once. No date changes.
-        if matches!(change, AssistantAutomationChange::DecideDomain { .. }) {
+        // The run goes on or starts at once. No date changes.
+        if matches!(
+            change,
+            AssistantAutomationChange::DecideDomain { .. }
+                | AssistantAutomationChange::RunNow { .. }
+        ) {
             return next.is_empty();
         }
         (1..=ASSISTANT_OCCURRENCE_PREVIEW).contains(&next.len())
@@ -1119,8 +1140,12 @@ impl AssistantAutomationReply {
             })
         };
         // Without a disclosed network use this can only be a local schedule.
+        // Only a requested topic research has its network use in its approval,
+        // and the host requires the research right for it.
         let entitled = if research.is_some() || matches!(change, C::DecideDomain { .. }) {
             self.access.research
+        } else if matches!(change, C::RunNow { .. }) {
+            self.access.reminders || self.access.research
         } else {
             self.access.reminders
         };
@@ -1139,6 +1164,7 @@ impl AssistantAutomationReply {
                             .is_none_or(|egress| expires_at.is_none_or(|end| egress.ends_at <= end))
                 }
                 C::DecideDomain { .. } => message.is_none() && research.is_none(),
+                C::RunNow { .. } => approved(None),
             }
     }
 }
@@ -1682,6 +1708,112 @@ mod tests {
             report.findings[0].evidence = vec![ContentDigest::of(b"page"); 2];
         }
         assert!(!runs(vec![twice], None)?);
+        Ok(())
+    }
+
+    fn run_now(request: &str) -> AssistantAutomationChange {
+        AssistantAutomationChange::RunNow {
+            id: "trip".into(),
+            expected: 3,
+            request: request.into(),
+        }
+    }
+
+    #[test]
+    fn a_requested_run_names_one_revision_and_one_request() -> TestResult {
+        let accepted = |change| -> TestResult<bool> {
+            Ok(select(AssistantAutomationAction::Preview { change })?
+                .validate()
+                .is_ok())
+        };
+        assert!(accepted(run_now("run-3"))?);
+        for request in ["", "-run", "a b", "../run"] {
+            assert!(!accepted(run_now(request))?, "{request}");
+        }
+        for expected in [0, u64::MAX] {
+            assert!(!accepted(AssistantAutomationChange::RunNow {
+                id: "trip".into(),
+                expected,
+                request: "run-3".into(),
+            })?);
+        }
+        let wire = json!({"kind":"run_now","id":"trip","expected":3,"request":"run-3"});
+        assert_eq!(json!(run_now("run-3")), wire);
+        for field in ["owner", "due_at", "url"] {
+            let mut injected = wire.clone();
+            injected[field] = json!("other");
+            assert!(serde_json::from_value::<AssistantAutomationChange>(injected).is_err());
+        }
+        // The older changes keep their exact form.
+        assert_eq!(
+            json!(AssistantAutomationChange::Resume {
+                id: "trip".into(),
+                expected: 3,
+                expires_at: None,
+            }),
+            json!({"kind":"resume","id":"trip","expected":3})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_requested_run_shows_its_network_use_and_moves_no_date() -> TestResult {
+        let request = select(AssistantAutomationAction::Preview {
+            change: run_now("run-3"),
+        })?;
+        let valid = |reminders, research, answer| -> TestResult<bool> {
+            let mut answer = result(&request, answer)?;
+            answer.access.reminders = reminders;
+            answer.access.research = research;
+            Ok(answer.validate_for(&request).is_ok())
+        };
+        let text = || review(&[], Some("ticket"), None);
+        let network = || -> TestResult<_> { review(&[], None, Some(egress()?)) };
+        assert!(valid(true, false, text()?)?);
+        assert!(valid(false, true, network()?)?);
+        assert!(!valid(true, false, network()?)?);
+        assert!(!valid(false, false, text()?)?);
+        assert!(valid(false, true, review(&[], None, None)?)?);
+        assert!(!valid(true, true, review(&[300], Some("ticket"), None)?)?);
+        assert!(!valid(
+            true,
+            true,
+            review(&[], Some("ticket"), Some(egress()?))?
+        )?);
+
+        let request = apply(run_now("run-3"))?;
+        let applied = |row: &AssistantAutomationRow, replay| -> TestResult<bool> {
+            Ok(result(
+                &request,
+                AssistantAutomationResult::Applied {
+                    row: Box::new(row.clone()),
+                    replay,
+                },
+            )?
+            .validate_for(&request)
+            .is_ok())
+        };
+        let mut stored = row(&research(interval()?))?;
+        stored.revision = 4;
+        stored.can_edit = false;
+        assert!(!applied(&stored, false)?);
+        stored.busy = true;
+        assert!(applied(&stored, false)?);
+        assert!(applied(&stored, true)?);
+        // A requested topic research can wait for an answer meanwhile.
+        let mut parked = stored.clone();
+        parked.kind = AssistantAutomationKind::Survey;
+        (parked.url, parked.term) = (None, None);
+        parked.pending_domains = vec!["example.org".into()];
+        assert!(applied(&parked, false)?);
+        // A finished run or a pause has written a later revision.
+        stored.revision = 5;
+        stored.busy = false;
+        stored.status = AssistantAutomationStatus::Paused;
+        assert!(applied(&stored, true)?);
+        assert!(!applied(&stored, false)?);
+        stored.revision = 3;
+        assert!(!applied(&stored, true)?);
         Ok(())
     }
 

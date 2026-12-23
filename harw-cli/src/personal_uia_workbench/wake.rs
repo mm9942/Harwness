@@ -1339,6 +1339,7 @@ mod tests {
             runs,
             anchor: None,
             detached: None,
+            requests: Vec::new(),
         })
     }
 

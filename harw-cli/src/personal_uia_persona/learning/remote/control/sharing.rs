@@ -94,7 +94,7 @@ impl Control<'_> {
         })
     }
 
-    fn note(&self, id: ContentDigest, claim: &Claim) -> AssistantLearningNote {
+    pub(super) fn note(&self, id: ContentDigest, claim: &Claim) -> AssistantLearningNote {
         AssistantLearningNote {
             id,
             field: claim.field.clone(),

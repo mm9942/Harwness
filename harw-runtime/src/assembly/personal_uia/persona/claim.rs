@@ -96,6 +96,20 @@ pub enum ClaimState {
     Active,
 }
 
+/// How far an active note can get. It is never a promise that a model reads
+/// it, because the disclosure approvals are not known here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelReach {
+    /// Only the owner reads it.
+    Owner,
+    /// Meant for the model but not marked as normal, so it stays away from it.
+    Unclassified,
+    /// It belongs to one project, so it stays away from the model.
+    Project,
+    /// The model may read it while a disclosure approval names the field.
+    WhenDisclosed,
+}
+
 /// Why a note is not admitted. It never contains any of its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimRefusal {
@@ -221,6 +235,19 @@ impl Claim {
         self.sources
             .iter()
             .any(|source| matches!(source, ClaimSource::OwnerMessage { .. }))
+    }
+
+    /// What its release and classification allow, see [`Self::for_model`].
+    pub fn model_reach(&self) -> ModelReach {
+        if self.destination == Destination::Owner {
+            ModelReach::Owner
+        } else if self.sensitivity != Sensitivity::Normal {
+            ModelReach::Unclassified
+        } else if self.project.is_some() {
+            ModelReach::Project
+        } else {
+            ModelReach::WhenDisclosed
+        }
     }
 
     fn for_model(
@@ -385,7 +412,8 @@ mod tests {
 
     #[test]
     fn only_composed_visible_text_is_accepted() {
-        for text in ["é", "मुझे छोटे उत्तर पसंद हैं", "한국어", "が", "Tee, 日本"] {
+        for text in ["é", "मुझे छोटे उत्तर पसंद हैं", "한국어", "が", "Tee, 日本"]
+        {
             assert!(note("personality_profile", text).valid(), "{text}");
         }
         for text in [
@@ -518,17 +546,53 @@ mod tests {
     }
 
     #[test]
+    fn the_shown_reach_agrees_with_what_a_model_gets() {
+        let approved = BTreeSet::from(["strengths".to_owned()]);
+        for destination in [Destination::Owner, Destination::Model] {
+            for sensitivity in [
+                Sensitivity::Unspecified,
+                Sensitivity::Normal,
+                Sensitivity::Sensitive,
+            ] {
+                for project in [None, Some("Garden".to_owned())] {
+                    let mut claim = note("strengths", "Careful");
+                    claim.destination = destination;
+                    claim.sensitivity = sensitivity;
+                    claim.project = project;
+                    let reads =
+                        claim.for_model(&approved, PreferenceScope::Plan, Timestamp::UNIX_EPOCH);
+                    assert_eq!(claim.model_reach() == ModelReach::WhenDisclosed, reads);
+                    // Without an approval that names the field nothing goes out.
+                    assert!(!claim.for_model(
+                        &BTreeSet::new(),
+                        PreferenceScope::Plan,
+                        Timestamp::UNIX_EPOCH
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_full_section_keeps_the_newest_notes_within_its_limit() -> TestResult {
         let approved = BTreeSet::from(["lessons_learned".to_owned()]);
         let mut claims = Vec::new();
         for index in 0..16 {
-            let mut claim = note("lessons_learned", &format!("{index:02} {}", "ä".repeat(390)));
+            let mut claim = note(
+                "lessons_learned",
+                &format!("{index:02} {}", "ä".repeat(390)),
+            );
             claim.observed_at =
                 Timestamp::UNIX_EPOCH.checked_add(SignedDuration::from_secs(index))?;
             claims.push(claim);
         }
-        let body = model_section(&claims, &approved, PreferenceScope::Converse, Timestamp::MAX)
-            .ok_or("section")?;
+        let body = model_section(
+            &claims,
+            &approved,
+            PreferenceScope::Converse,
+            Timestamp::MAX,
+        )
+        .ok_or("section")?;
         assert!(body.len() <= MAX_SECTION_BYTES);
         let json = body.strip_prefix(MODEL_GUIDANCE).ok_or("guidance")?;
         let value: serde_json::Value = serde_json::from_str(json.trim_start())?;
@@ -541,9 +605,17 @@ mod tests {
         );
 
         // The longest text in the widest characters fits alone.
-        let longest = note("lessons_learned", &"𠮷".repeat(usize::from(MAX_CLAIM_CHARS)));
-        let body = model_section([&longest], &approved, PreferenceScope::Converse, Timestamp::MAX)
-            .ok_or("longest")?;
+        let longest = note(
+            "lessons_learned",
+            &"𠮷".repeat(usize::from(MAX_CLAIM_CHARS)),
+        );
+        let body = model_section(
+            [&longest],
+            &approved,
+            PreferenceScope::Converse,
+            Timestamp::MAX,
+        )
+        .ok_or("longest")?;
         assert!(body.contains(&longest.text) && body.len() <= MAX_SECTION_BYTES);
         Ok(())
     }

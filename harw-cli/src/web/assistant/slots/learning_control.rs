@@ -145,6 +145,7 @@ fn supported(change: &Change, shown: Option<&AssistantThreadId>) -> bool {
         | Change::Forget { .. }
         | Change::Share { .. }
         | Change::Unshare { .. } => true,
+        Change::Note { .. } => false,
     }
 }
 
@@ -376,6 +377,9 @@ async fn visit(
         Outcome::Refused { reason } => {
             let sent = confirm.as_ref().map(|confirm| &confirm.change);
             Ok(refused(*reason, previewed.as_ref().or(sent)))
+        }
+        Outcome::NoteFields { .. } | Outcome::NoteReview { .. } | Outcome::NoteRefused { .. } => {
+            Err(Failure::Changed)
         }
         Outcome::Unchanged {} => Ok(json!({"status":"unchanged"})),
         Outcome::Protected {} => Ok(json!({"status":"protected"})),
@@ -758,6 +762,7 @@ fn summary(instance: &str, confirm: &Confirm) -> String {
             remember: true,
         } => "Gespräch wieder für Lernen und Gedächtnis zulassen".into(),
         Change::Share { .. } => "Lernen: Lehre teilen".into(),
+        Change::Note { .. } => "Lernen: Notiz ändern".into(),
         // These need no code and are never offered to the device.
         Change::SetManual { .. }
         | Change::Pause {}
@@ -784,7 +789,7 @@ fn field_name(field: Field) -> &'static str {
 /// show that as an empty list nor claim a cause.
 fn unavailable(call: &Call) -> &'static str {
     match call {
-        Call::Notes { .. } => "notes_unavailable",
+        Call::Notes { .. } | Call::NoteFields {} => "notes_unavailable",
         Call::Sharing { .. } => "sharing_unavailable",
         Call::Status { .. } | Call::Activity { .. } | Call::Preview { .. } | Call::Apply { .. } => {
             "unavailable"

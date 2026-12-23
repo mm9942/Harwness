@@ -12,6 +12,7 @@
 use std::{cell::Cell, path::Path, thread, time::Duration};
 
 use super::super::RejectedChange;
+use super::super::links::Sight;
 use harw_knowledge::workbench::assistant::{NoteRef, link::Target};
 use harw_memory::facts::redact;
 use harw_plan::{
@@ -168,6 +169,76 @@ impl Grant {
             tenant: &owner.record.instance.scope.tenant,
             scope: owner.scope,
             live: &live,
+        };
+        self.place_task(&place, note, objective, confirm)
+    }
+
+    /// Whether this release still belongs to the configuration, the running
+    /// coordinator and the device that ask now.
+    fn seen_by(&self, sight: &Sight<'_>) -> bool {
+        self.config_revision == sight.record.config_revision
+            && self.epoch == sight.epoch
+            && &self.binding == sight.binding
+    }
+
+    /// The entry behind a handle of the released view, as a link target.
+    pub(in crate::personal_uia_workbench) fn named(
+        &self,
+        sight: &Sight<'_>,
+        scope: ContentDigest,
+        goal: bool,
+        handle: &str,
+    ) -> Result<Target, HostError> {
+        if !self.seen_by(sight) {
+            return Err(HostError::Revoked);
+        }
+        let project = self.selection.project(scope)?;
+        let stores = self.selection.stores(sight.home, sight.profile)?;
+        self.selection
+            .observe(&stores, &sight.record.instance.scope.tenant, |records| {
+                if goal {
+                    let goal = records.goal?;
+                    return (self.alias("goal", goal.id.as_str()) == handle).then(|| {
+                        Target::Goal {
+                            project,
+                            id: goal.id.as_str().to_owned(),
+                        }
+                    });
+                }
+                let (plan, _) = records.plan?;
+                let task = plan
+                    .nodes
+                    .iter()
+                    .find(|task| self.alias("task", task.id.as_str()) == handle)?;
+                Some(Target::Task {
+                    project,
+                    plan: plan.id.as_str().to_owned(),
+                    id: task.id.as_str().to_owned(),
+                })
+            })?
+            .ok_or(HostError::Revoked)
+    }
+
+    /// As `add_task`, for the released device itself. `live` is asked before
+    /// each write.
+    pub(in crate::personal_uia_workbench) fn add_task_for(
+        &self,
+        sight: &Sight<'_>,
+        scope: ContentDigest,
+        note: &NoteRef,
+        objective: &str,
+        confirm: bool,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Added, HostError> {
+        if !self.seen_by(sight) {
+            return Err(renew());
+        }
+        let place = Place {
+            home: sight.home,
+            profile: sight.profile,
+            tenant: &sight.record.instance.scope.tenant,
+            scope,
+            live,
         };
         self.place_task(&place, note, objective, confirm)
     }

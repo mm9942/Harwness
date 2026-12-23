@@ -1030,6 +1030,8 @@ fn disclosed(
             None,
         ),
         C::Resume { expires_at, .. } => (None, None, false, *expires_at),
+        // No surface offers this change yet, so its review is never shown.
+        C::RunNow { .. } => return false,
         C::DecideDomain { .. } => return message.is_none() && research.is_none(),
     };
     let Some(before) = &draft.before else {
@@ -1093,6 +1095,7 @@ fn describe(draft: &Draft) -> Result<MobileAutomationChange, Status> {
             row: row()?,
             expires_at: expires_at.map(|time| time.to_string()),
         },
+        C::RunNow { .. } => return Err(Status::Unavailable),
         C::DecideDomain { host, allow, .. } => MobileAutomationChange::DecideWebsite {
             row: row()?,
             host,

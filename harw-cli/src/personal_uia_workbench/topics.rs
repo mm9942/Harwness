@@ -1164,6 +1164,7 @@ mod tests {
                 }],
                 anchor: None,
                 detached: None,
+                requests: Vec::new(),
             });
             Ok(())
         }

@@ -136,8 +136,17 @@ impl Ledger {
         fields: &PersonalPersonaOverrides,
         anniversary: Option<AnniversaryPreference>,
     ) -> bool {
+        // The permission to learn stays as it was directly before the restore.
+        let expected =
+            self.fields_at(source)
+                .zip(self.fields_at(before))
+                .and_then(|(fields, current)| {
+                    fields
+                        .with_learning_choice(current.owner().learning_choice.clone())
+                        .ok()
+                });
         source < before
-            && self.fields_at(source).as_ref() == Some(fields)
+            && expected.as_ref() == Some(fields)
             && self.anniversary_at(source) == anniversary
     }
 
@@ -944,7 +953,10 @@ mod rebind_tests {
         rebind(&instance, &record, &next)?;
         assert_eq!(content(&instance, &next)?, before);
         assert_eq!(content(&instance, &record)?, before);
-        assert_eq!(peek(&instance, &next)?.current().fields.name(), Some("Nora"));
+        assert_eq!(
+            peek(&instance, &next)?.current().fields.name(),
+            Some("Nora")
+        );
         assert!(
             peek(&instance, &next)?
                 .committed(ContentDigest::of(b"Mira"))

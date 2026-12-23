@@ -426,7 +426,10 @@ impl Agenda {
     #[must_use]
     pub fn park_limit(&self, id: &WorkId, now: Timestamp) -> Option<Timestamp> {
         let row = self.find(id)?;
+        let regular = row.requests.iter().find_map(|request| request.regular);
         let next = match (&row.plan.recurrence, row.anchor) {
+            // The regular date waits behind a requested run.
+            _ if regular.is_some() => regular.map(|regular| regular.next_due),
             (Some(recurrence), Some(anchor)) => {
                 recurrence
                     .following(anchor, now, row.runs.len().saturating_add(1))

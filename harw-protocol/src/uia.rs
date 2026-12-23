@@ -264,27 +264,30 @@ mod learning_control;
 pub use learning_control::{
     ASSISTANT_LEARNING_ACTIVITY_PAGE, ASSISTANT_LEARNING_COPIES_PAGE,
     ASSISTANT_LEARNING_DESTINATION_NAMES, ASSISTANT_LEARNING_MAX_SLOTS,
-    ASSISTANT_LEARNING_NOTES_PAGE, AssistantConversationMemory, AssistantLearnedField,
-    AssistantLearnedPreference, AssistantLearnedValue, AssistantLearningActivityReason,
-    AssistantLearningActivityRow, AssistantLearningActivityState, AssistantLearningConfidence,
-    AssistantLearningControlAction, AssistantLearningControlChange, AssistantLearningControlReply,
-    AssistantLearningControlRequest, AssistantLearningControlResult, AssistantLearningCopyState,
-    AssistantLearningDestination, AssistantLearningEvidence, AssistantLearningFieldRow,
-    AssistantLearningMode, AssistantLearningNote, AssistantLearningNoteAssertion,
-    AssistantLearningNoteSource, AssistantLearningNoteState, AssistantLearningPolicy,
-    AssistantLearningReader, AssistantLearningRefusal, AssistantLearningSharedCopy,
-    AssistantLearningSlot, AssistantLearningSlotRow, AssistantLearningSource, AssistantSensitivity,
+    ASSISTANT_LEARNING_NOTE_MODE_DAYS, ASSISTANT_LEARNING_NOTES_PAGE, AssistantConversationMemory,
+    AssistantLearnedField, AssistantLearnedPreference, AssistantLearnedValue,
+    AssistantLearningActivityReason, AssistantLearningActivityRow, AssistantLearningActivityState,
+    AssistantLearningConfidence, AssistantLearningControlAction, AssistantLearningControlChange,
+    AssistantLearningControlReply, AssistantLearningControlRequest, AssistantLearningControlResult,
+    AssistantLearningCopyState, AssistantLearningDestination, AssistantLearningEvidence,
+    AssistantLearningFieldRow, AssistantLearningMode, AssistantLearningNote,
+    AssistantLearningNoteAssertion, AssistantLearningNoteChange, AssistantLearningNoteEffect,
+    AssistantLearningNoteFieldRow, AssistantLearningNoteMode, AssistantLearningNoteRefusal,
+    AssistantLearningNoteSource, AssistantLearningNoteState, AssistantLearningNoteSubject,
+    AssistantLearningPolicy, AssistantLearningReader, AssistantLearningRefusal,
+    AssistantLearningSharedCopy, AssistantLearningSlot, AssistantLearningSlotRow,
+    AssistantLearningSource, AssistantSensitivity,
 };
 mod notebook2;
 pub use notebook2::{
     ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_NOTE_CHECKLIST, ASSISTANT_NOTE_LINKS,
     ASSISTANT_NOTE_RELATIONS, ASSISTANT_NOTE_SCHEDULES, ASSISTANT_NOTE_TAGS,
     ASSISTANT_NOTEBOOK2_PAGE, AssistantChecklistItem, AssistantLinkedSchedule,
-    AssistantNoteContent, AssistantNoteLink, AssistantNoteLinkKind, AssistantNoteLinkState,
-    AssistantNoteRelation, AssistantNoteRelationKind, AssistantNotebook2Action,
-    AssistantNotebook2Change, AssistantNotebook2Edit, AssistantNotebook2Reply,
-    AssistantNotebook2Request, AssistantNotebook2Result, AssistantNotebook2Row,
-    AssistantScheduleChoice,
+    AssistantNoteContent, AssistantNoteLink, AssistantNoteLinkKind, AssistantNoteLinkRef,
+    AssistantNoteLinkState, AssistantNoteRelation, AssistantNoteRelationKind, AssistantNoteTarget,
+    AssistantNotebook2Action, AssistantNotebook2Change, AssistantNotebook2Edit,
+    AssistantNotebook2Reply, AssistantNotebook2Request, AssistantNotebook2Result,
+    AssistantNotebook2Row, AssistantScheduleChoice,
 };
 mod notices;
 pub use notices::{
@@ -301,9 +304,9 @@ pub use persona_editor::{
     AssistantPersonaEditorReply, AssistantPersonaEditorRequest, AssistantPersonaEditorResult,
     AssistantPersonaField, AssistantPersonaFieldEdit, AssistantPersonaFieldRow,
     AssistantPersonaHistoryRow, AssistantPersonaInitiative, AssistantPersonaLeapDay,
-    AssistantPersonaLearnedDifference, AssistantPersonaMonthDay, AssistantPersonaOrigin,
-    AssistantPersonaRefusal, AssistantPersonaSource, AssistantPersonaUnmapped,
-    AssistantPersonaValue,
+    AssistantPersonaLearnedDifference, AssistantPersonaLearning, AssistantPersonaLearningMode,
+    AssistantPersonaMonthDay, AssistantPersonaOrigin, AssistantPersonaRefusal,
+    AssistantPersonaSource, AssistantPersonaUnmapped, AssistantPersonaValue,
 };
 mod policy;
 pub use policy::{

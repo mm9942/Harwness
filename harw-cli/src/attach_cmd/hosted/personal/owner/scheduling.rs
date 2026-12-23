@@ -619,9 +619,8 @@ fn automation_scope(action: &Automate) -> Result<Scope<'_>, String> {
             }
             AutomationChange::Edit { id, expected, .. }
             | AutomationChange::Resume { id, expected, .. }
-            | AutomationChange::DecideDomain { id, expected, .. } => {
-                Scope::ScheduleTarget(id, *expected)
-            }
+            | AutomationChange::DecideDomain { id, expected, .. }
+            | AutomationChange::RunNow { id, expected, .. } => Scope::ScheduleTarget(id, *expected),
         },
         Automate::Apply { review, .. } => Scope::ScheduleApply(review),
         Automate::Runs { .. } | Automate::SaveResult { .. } => return Err(CHANGED.into()),
@@ -633,7 +632,9 @@ fn change_timing(change: &AutomationChange) -> Option<&Timing> {
         AutomationChange::CreateReminder { timing, .. }
         | AutomationChange::CreateResearch { timing, .. } => Some(timing),
         AutomationChange::Edit { edit, .. } => edit.timing.as_ref(),
-        AutomationChange::Resume { .. } | AutomationChange::DecideDomain { .. } => None,
+        AutomationChange::Resume { .. }
+        | AutomationChange::DecideDomain { .. }
+        | AutomationChange::RunNow { .. } => None,
     }
 }
 
@@ -1008,6 +1009,7 @@ impl Chat {
                 host,
                 allow,
             } => format!("{} · {host}\n{id} · v{expected}", self.domain_label(*allow)),
+            AutomationChange::RunNow { id, expected, .. } => format!("{id} · v{expected}"),
         }
     }
 

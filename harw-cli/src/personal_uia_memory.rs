@@ -47,7 +47,6 @@ pub(crate) use persona::{
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) use spaces::MemorySource;
 pub(crate) use spaces::ending;
-pub(crate) use spaces::install_memory;
 pub(crate) use spaces::local_conversations;
 pub(crate) use spaces::{Finding, Kept, RememberDirective, keep_finding};
 #[cfg(test)]
@@ -68,6 +67,7 @@ pub(crate) use spaces::{
 pub(crate) use spaces::{
     WholeMemory, check_whole_memory, export_whole_memory, restore_whole_memory, whole_memory,
 };
+pub(crate) use spaces::{fact_shown, install_memory, promote_note_for};
 #[cfg(test)]
 pub(crate) use storage::open_fact_store;
 #[cfg(test)]

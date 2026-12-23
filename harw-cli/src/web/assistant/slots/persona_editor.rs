@@ -335,6 +335,7 @@ async fn visit(
         Outcome::Refused { reason, field } => {
             Ok(json!({"status":"refused", "reason":reason, "field":field}))
         }
+        Outcome::Learning { .. } | Outcome::LearningReview { .. } => Err(Failure::Changed),
         Outcome::Unchanged {} => Ok(json!({"status":"unchanged"})),
         Outcome::Protected {} => Ok(json!({"status":"protected"})),
         Outcome::Conflict {} => Ok(reread(session, home, grant).await),

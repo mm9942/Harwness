@@ -10,9 +10,9 @@ use harw_agent_dsl::{
     parse::parse_toml,
     persona::{
         EvolutionMode, Initiative, LearnedField, LocalizedAddress, PersonaAge, PersonaDate,
-        PersonaDefinition, PersonaIdentity, PersonaInteraction, PersonaPersonality,
-        PersonaSections, ReflectedField, ReflectionBinding, ReflectionPurpose, ReflectionSeed,
-        ReflectionSource, is_language_tag,
+        PersonaDefinition, PersonaEvolution, PersonaIdentity, PersonaInteraction,
+        PersonaPersonality, PersonaSections, ReflectedField, ReflectionBinding, ReflectionPurpose,
+        ReflectionSeed, ReflectionSource, is_language_tag,
     },
     resolve::resolve_definition,
     roles::AgentRoleId,
@@ -42,7 +42,8 @@ const LOCAL_PERSONA_GUIDANCE: &str = concat!(
 
 /// The only writable data in an owner override. Absence inherits the immutable
 /// definition. For list-valued properties an explicit empty list suppresses
-/// the inherited list. No technical settings are representable here.
+/// the inherited list. Apart from the learning rule no technical settings are
+/// representable here.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersonaFields {
@@ -80,6 +81,11 @@ pub struct PersonaFields {
     /// general value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_language: BTreeMap<String, LocalizedAddress>,
+    /// The owner's choice instead of the definition's `evolution`. It is no
+    /// persona text: `overlay` drops it, so no model receives it. A program
+    /// version that does not know this member refuses the whole history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning_choice: Option<PersonaEvolution>,
 }
 
 impl PersonaFields {
@@ -121,6 +127,7 @@ impl PersonaFields {
                 user_form_of_address: self.user_form_of_address.clone(),
             }),
             by_language: self.by_language.clone(),
+            evolution: self.learning_choice.clone(),
             ..Default::default()
         };
         PersonaDefinition::try_from(sections.clone()).map_err(|_| denied())?;
@@ -150,13 +157,15 @@ impl PersonaFields {
     }
 
     /// The result never carries `by_language`: the projection flattens these
-    /// fields next to its own key of that name, see [`localize`].
+    /// fields next to its own key of that name, see [`localize`]. It never
+    /// carries the learning rule either, because it is a model payload.
     fn overlay(&self, owner: &Self) -> Self {
         macro_rules! inherit {
             ($($field:ident),+ $(,)?) => {
                 Self {
                     $($field: owner.$field.clone().or_else(|| self.$field.clone()),)+
                     by_language: BTreeMap::new(),
+                    learning_choice: None,
                 }
             };
         }
@@ -396,6 +405,16 @@ impl PersonalPersonaOverrides {
         self.preferences = records;
         self
     }
+
+    /// Replace the learning rule only. None follows the definition again.
+    pub fn with_learning_choice(self, choice: Option<PersonaEvolution>) -> RuntimeResult<Self> {
+        let Self {
+            mut fields,
+            preferences,
+        } = self;
+        fields.learning_choice = choice;
+        Ok(Self::try_from(fields)?.with_preferences(preferences))
+    }
 }
 
 /// This serialization is also the exact foreground payload. The birthday,
@@ -438,6 +457,78 @@ impl PersonalPersonaProjection {
         self.edits.owner()
     }
 
+    /// The definition under the learning rule that the owner chose. Every
+    /// reader that decides a learning right needs it. The `learning` section
+    /// and the reflection bindings stay the hard limits.
+    #[must_use]
+    pub fn governed_by(&self, edits: &PersonalPersonaOverrides) -> Self {
+        match &edits.owner().learning_choice {
+            Some(choice) => self.under(choice),
+            None => self.clone(),
+        }
+    }
+
+    fn under(&self, rule: &PersonaEvolution) -> Self {
+        let mut governed = self.clone();
+        governed.policy.evolution = Some(rule.clone());
+        governed
+    }
+
+    /// The learning rule in force. An absent declaration allows review only.
+    pub fn learning_rule(&self) -> PersonaEvolution {
+        if !self.learning_enabled() {
+            return PersonaEvolution::default();
+        }
+        self.policy
+            .evolution
+            .clone()
+            .unwrap_or_else(|| PersonaEvolution {
+                mode: EvolutionMode::Proposals,
+                automatic_fields: Vec::new(),
+            })
+    }
+
+    /// Whether the definition allows learning at all.
+    pub fn learning_enabled(&self) -> bool {
+        self.policy
+            .learning
+            .as_ref()
+            .is_none_or(|learning| learning.enabled != Some(false))
+    }
+
+    /// Whether the hard limits leave room for all of this choice. A choice is
+    /// never honoured in part.
+    pub fn admits_learning_choice(&self, choice: &PersonaEvolution) -> bool {
+        match choice.mode {
+            EvolutionMode::Off => true,
+            EvolutionMode::Proposals => self.learning_enabled(),
+            EvolutionMode::AllowlistedAutomatic => {
+                let governed = self.under(choice);
+                self.learning_enabled()
+                    && choice.automatic_fields.iter().all(|field| {
+                        let field = match field {
+                            LearnedField::CommunicationStyle => PreferenceField::CommunicationStyle,
+                            LearnedField::Interests => PreferenceField::Interests,
+                        };
+                        governed.permits_learning(field, true)
+                    })
+            }
+        }
+    }
+
+    /// Fields that an automatic choice can list.
+    pub fn selectable_learning(&self) -> Vec<LearnedField> {
+        [LearnedField::CommunicationStyle, LearnedField::Interests]
+            .into_iter()
+            .filter(|field| {
+                self.admits_learning_choice(&PersonaEvolution {
+                    mode: EvolutionMode::AllowlistedAutomatic,
+                    automatic_fields: vec![*field],
+                })
+            })
+            .collect()
+    }
+
     /// The compiled definition may narrow owner opt-in. An absent declaration
     /// allows review only. Automatic writing requires both explicit ceilings.
     /// A reflection binding can only narrow the result further, and a disabled
@@ -454,8 +545,7 @@ impl PersonalPersonaProjection {
             })
     }
 
-    /// Whether the definition allows notes that a review admits. There is no
-    /// automatic mode for free text, so this is the only ceiling. An absent
+    /// Whether the definition allows notes that a review admits. An absent
     /// declaration allows review.
     pub fn permits_notes(&self, subject: ClaimSubject) -> bool {
         if let Some(learning) = &self.policy.learning {
@@ -471,6 +561,18 @@ impl PersonalPersonaProjection {
             .evolution
             .as_ref()
             .is_none_or(|evolution| evolution.mode != EvolutionMode::Off)
+    }
+
+    /// Whether a note field may have a mode that takes notes over without a
+    /// review. The listed fields of the rule name typed preferences. For notes
+    /// the allow-list is the reviewed mode of each note field.
+    pub fn permits_automatic_notes(&self, subject: ClaimSubject) -> bool {
+        self.permits_notes(subject)
+            && self
+                .policy
+                .evolution
+                .as_ref()
+                .is_some_and(|evolution| evolution.mode == EvolutionMode::AllowlistedAutomatic)
     }
 
     /// Whether the definition itself declares a value. A seed does not count.
@@ -741,6 +843,7 @@ impl PersonalPersonaProjection {
             user_form_of_address: interaction.user_form_of_address,
             working_style: None,
             by_language: BTreeMap::new(),
+            learning_choice: None,
         };
         let seeds = seed_fields(&sections.reflection);
         let empty = Self {
@@ -822,7 +925,7 @@ fn age_at(age: &PersonaAge, now: Timestamp) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_agent_dsl::persona::{PersonaEvolution, PersonaLearning, ReflectionBounds};
+    use harw_agent_dsl::persona::{PersonaLearning, ReflectionBounds};
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn empty() -> PersonalPersonaProjection {
@@ -1144,6 +1247,157 @@ mod tests {
             ReflectionPurpose::Interaction,
             mode,
         )
+    }
+
+    fn rule(mode: EvolutionMode, fields: &[LearnedField]) -> PersonaEvolution {
+        PersonaEvolution {
+            mode,
+            automatic_fields: fields.to_vec(),
+        }
+    }
+
+    fn chosen(
+        mode: EvolutionMode,
+        fields: &[LearnedField],
+    ) -> RuntimeResult<PersonalPersonaOverrides> {
+        PersonalPersonaOverrides::default().with_learning_choice(Some(rule(mode, fields)))
+    }
+
+    #[test]
+    fn the_learning_choice_widens_proposals_to_the_listed_fields_only() -> TestResult {
+        let mut base = empty();
+        base.policy.evolution = Some(rule(EvolutionMode::Proposals, &[]));
+        assert!(!base.permits_learning(PreferenceField::Interests, true));
+        assert!(!base.permits_automatic_notes(ClaimSubject::User));
+        let edits = chosen(
+            EvolutionMode::AllowlistedAutomatic,
+            &[LearnedField::Interests],
+        )?;
+        let governed = base.governed_by(&edits);
+        assert!(governed.permits_learning(PreferenceField::Interests, true));
+        assert!(governed.permits_automatic_notes(ClaimSubject::User));
+        for field in [
+            PreferenceField::CommunicationStyle,
+            PreferenceField::SelfDescription,
+            PreferenceField::WorkingStyle,
+        ] {
+            assert!(!governed.permits_learning(field, true));
+        }
+        // Without a choice the definition stays in force.
+        assert!(
+            base.governed_by(&PersonalPersonaOverrides::default())
+                .learning_rule()
+                == rule(EvolutionMode::Proposals, &[])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_learning_choice_never_passes_a_hard_limit() -> TestResult {
+        let both = [LearnedField::CommunicationStyle, LearnedField::Interests];
+        let edits = chosen(EvolutionMode::AllowlistedAutomatic, &both)?;
+        let choice = rule(EvolutionMode::AllowlistedAutomatic, &both);
+        assert!(empty().admits_learning_choice(&choice));
+
+        let mut closed = empty();
+        closed.policy.learning = Some(PersonaLearning {
+            enabled: Some(false),
+            ..Default::default()
+        });
+        let governed = closed.governed_by(&edits);
+        assert!(!governed.permits_learning(PreferenceField::Interests, false));
+        assert!(!governed.permits_notes(ClaimSubject::User));
+        assert!(!governed.permits_automatic_notes(ClaimSubject::User));
+        assert!(governed.learning_rule() == PersonaEvolution::default());
+        assert!(!closed.admits_learning_choice(&choice));
+        assert!(!closed.admits_learning_choice(&rule(EvolutionMode::Proposals, &[])));
+        assert!(closed.admits_learning_choice(&rule(EvolutionMode::Off, &[])));
+        assert!(closed.selectable_learning().is_empty());
+
+        let mut narrowed = empty();
+        narrowed.policy.learning = Some(PersonaLearning {
+            develop_interests: Some(false),
+            ..Default::default()
+        });
+        assert!(!narrowed.admits_learning_choice(&choice));
+        assert_eq!(
+            narrowed.selectable_learning(),
+            [LearnedField::CommunicationStyle]
+        );
+
+        for mode in [EvolutionMode::Off, EvolutionMode::Proposals] {
+            let bound = style_binding(mode);
+            assert!(
+                !bound
+                    .governed_by(&edits)
+                    .permits_learning(PreferenceField::CommunicationStyle, true)
+            );
+            assert!(!bound.admits_learning_choice(&choice));
+            assert_eq!(bound.selectable_learning(), [LearnedField::Interests]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_off_choice_closes_everything() -> TestResult {
+        let mut base = empty();
+        base.policy.evolution = Some(automatic_evolution());
+        let governed = base.governed_by(&chosen(EvolutionMode::Off, &[])?);
+        for field in [
+            PreferenceField::CommunicationStyle,
+            PreferenceField::Interests,
+            PreferenceField::SelfDescription,
+            PreferenceField::WorkingStyle,
+        ] {
+            assert!(!governed.permits_learning(field, false));
+        }
+        for subject in [
+            ClaimSubject::Assistant,
+            ClaimSubject::User,
+            ClaimSubject::Interaction,
+        ] {
+            assert!(!governed.permits_notes(subject));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_learning_choice_is_checked_and_reaches_no_model() -> TestResult {
+        for invalid in [
+            rule(EvolutionMode::AllowlistedAutomatic, &[]),
+            rule(EvolutionMode::Proposals, &[LearnedField::Interests]),
+            rule(
+                EvolutionMode::AllowlistedAutomatic,
+                &[LearnedField::Interests, LearnedField::Interests],
+            ),
+        ] {
+            assert!(
+                PersonalPersonaOverrides::default()
+                    .with_learning_choice(Some(invalid))
+                    .is_err()
+            );
+        }
+        let plain: PersonalPersonaOverrides = serde_json::from_str(r#"{"name":"Mira"}"#)?;
+        assert_eq!(serde_json::to_string(&plain)?, r#"{"name":"Mira"}"#);
+        let governed = plain.clone().with_learning_choice(Some(rule(
+            EvolutionMode::AllowlistedAutomatic,
+            &[LearnedField::Interests],
+        )))?;
+        let stored: PersonalPersonaOverrides =
+            serde_json::from_str(&serde_json::to_string(&governed)?)?;
+        assert!(stored.owner().learning_choice == governed.owner().learning_choice);
+        assert!(stored.owner().learning_choice.is_some());
+        let base = empty();
+        let now = Timestamp::UNIX_EPOCH;
+        let [before, after] = [
+            base.at(&plain, PreferenceScope::Converse, now)?,
+            base.at(&stored, PreferenceScope::Converse, now)?,
+        ];
+        assert_eq!(after.encoded()?, r#"{"name":"Mira"}"#);
+        assert_eq!(before.digest()?, after.digest()?);
+        let back = stored.with_learning_choice(None)?;
+        assert_eq!(serde_json::to_string(&back)?, r#"{"name":"Mira"}"#);
+        Ok(())
     }
 
     #[test]

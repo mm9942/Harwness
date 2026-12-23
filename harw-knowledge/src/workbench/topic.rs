@@ -519,7 +519,9 @@ impl Topics {
             TopicChange::SetState { .. } => Reach::Any,
             TopicChange::AddEvidence { .. } | TopicChange::Review { .. } => Reach::Open,
         };
-        self.commit(id, expected, receipt, now, reach, |topic, at| topic.edit(change, at))
+        self.commit(id, expected, receipt, now, reach, |topic, at| {
+            topic.edit(change, at)
+        })
     }
 
     /// Record a suggestion without touching the status. A newer one replaces
@@ -575,6 +577,9 @@ impl Topics {
                     pin,
                 } => link::set(&mut topic.links, target, revision, pin, false),
                 LinkEdit::Remove { index } => link::remove(&mut topic.links, index),
+                LinkEdit::RemoveNamed { index, .. } => index
+                    .ok_or("Unbekannte Verknüpfung.")
+                    .and_then(|index| link::remove(&mut topic.links, index)),
             }
             .map_err(TopicRefusal::Refused)
         })

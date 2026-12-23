@@ -17,7 +17,9 @@ use std::{
 pub(crate) use store::{HistoryPage, Snapshot, learning_policies, rebind};
 pub(crate) use transfer::Import;
 
-use harw_agent_dsl::persona::{AnniversaryPreference, Initiative, LocalizedAddress, PersonaAge};
+use harw_agent_dsl::persona::{
+    AnniversaryPreference, Initiative, LocalizedAddress, PersonaAge, PersonaEvolution,
+};
 use harw_config::UiLanguage;
 use harw_core::turn_loop::PersonalTurnPurpose;
 use harw_protocol::uia::AssistantPersonaField;
@@ -148,6 +150,8 @@ fn language(home: &Path) -> UiLanguage {
 pub(crate) enum Edit {
     Change(Changes),
     Restore(u64),
+    /// The owner's learning rule. None follows the installed definition again.
+    Learning(Option<PersonaEvolution>),
     Import(Import),
 }
 
@@ -272,11 +276,30 @@ fn prepare(
             let fields = changes.apply(&previous.fields)?;
             (fields, anniversary, None, Some(store::Recorded::Import))
         }
+        Edit::Learning(choice) => {
+            if choice
+                .as_ref()
+                .is_some_and(|choice| !base.admits_learning_choice(choice))
+            {
+                return Err(Refusal::from(Reason::InvalidValue).into());
+            }
+            let fields = previous
+                .fields
+                .clone()
+                .with_learning_choice(choice)
+                .map_err(|_| Refusal::from(Reason::InvalidValue))?;
+            (fields, wish, None, Some(store::Recorded::OwnerEdit))
+        }
         Edit::Restore(revision) => {
             if revision >= previous.revision {
                 return Err(HostError::NotFound.into());
             }
-            let fields = ledger.fields_at(revision).ok_or(HostError::NotFound)?;
+            // An older revision never brings back an older permission to learn.
+            let fields = ledger
+                .fields_at(revision)
+                .ok_or(HostError::NotFound)?
+                .with_learning_choice(previous.fields.owner().learning_choice.clone())
+                .map_err(|_| HostError::Revoked)?;
             (
                 fields,
                 ledger.anniversary_at(revision),
@@ -477,6 +500,7 @@ impl Changes {
                 PersonaFields {
                     $($field: self.$field.resolve(&previous.owner().$field),)+
                     by_language,
+                    learning_choice: previous.owner().learning_choice.clone(),
                 }
             };
         }
@@ -540,7 +564,7 @@ pub(crate) fn show(home: &Path, target: &Target) -> Result<Value, String> {
                 "created_at": record.created_at,
                 "calendar": calendar::status(current.age_anchor(), now),
                 "learning": learning::summary(directory, record, &snapshot)?,
-                "reflection_bindings": current.reflection_bindings(),
+                "reflection_bindings": base.governed_by(&snapshot.fields).reflection_bindings(),
             }))
         })
         .map_err(|error| error.to_string())

@@ -27,6 +27,8 @@ pub const ASSISTANT_LEARNING_NOTES_PAGE: usize = 16;
 pub const ASSISTANT_LEARNING_COPIES_PAGE: usize = 16;
 /// Reading assistants that one destination names. The rest is only counted.
 pub const ASSISTANT_LEARNING_DESTINATION_NAMES: usize = 8;
+/// The longest time that an automatic mode of a note field can last.
+pub const ASSISTANT_LEARNING_NOTE_MODE_DAYS: u16 = 90;
 const MAX_FIELDS: usize = 4;
 const MAX_ACTIVITY: u16 = 1040;
 const MAX_BUDGET: u16 = 64;
@@ -40,6 +42,7 @@ const MAX_REASON_CHARS: usize = 200;
 const MAX_PROJECT_CHARS: usize = 80;
 const MAX_NOTE_FIELD_BYTES: usize = 40;
 const MAX_NOTE_SOURCES: usize = 4;
+const MAX_NOTE_FIELD_ROWS: usize = 32;
 const MAX_NAME_BYTES: usize = 60;
 const MAX_ROUTE_CHARS: usize = 128;
 
@@ -354,11 +357,7 @@ pub struct AssistantLearningNote {
 
 impl AssistantLearningNote {
     fn valid(&self, checked_at: Timestamp) -> bool {
-        (1..=MAX_NOTE_FIELD_BYTES).contains(&self.field.len())
-            && self
-                .field
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        note_field(&self.field)
             && safe_text(&self.text, MAX_NOTE_CHARS)
             && safe_text(&self.reason, MAX_REASON_CHARS)
             && self
@@ -374,6 +373,199 @@ impl AssistantLearningNote {
                     || self.assertion == AssistantLearningNoteAssertion::Guess
                     || self.sensitivity != AssistantSensitivity::Normal))
     }
+}
+
+/// Name of a note field, built in or defined by the owner.
+fn note_field(value: &str) -> bool {
+    (1..=MAX_NOTE_FIELD_BYTES).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// One change of the short notes or of the automatic mode of a note field.
+/// The text is private, so there is no `Debug`.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantLearningNoteChange {
+    /// Accept a proposed note. On an active one it only changes who may read
+    /// it. None keeps the stored value, which starts as "owner only".
+    Accept {
+        note: ContentDigest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_model: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sensitivity: Option<AssistantSensitivity>,
+    },
+    /// Discard a note that still waits for the owner.
+    Reject {
+        note: ContentDigest,
+    },
+    /// An entry of the owner for the whole assistant.
+    Add {
+        field: String,
+        text: String,
+        reason: String,
+        #[serde(default)]
+        for_model: bool,
+        /// None uses the value of the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sensitivity: Option<AssistantSensitivity>,
+        /// None uses the longest time that the field allows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        valid_until: Option<Timestamp>,
+        /// This note is removed in the same step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<ContentDigest>,
+    },
+    Remove {
+        note: ContentDigest,
+    },
+    /// Take over later notes of this field without a review. Only messages of
+    /// the owner count as evidence.
+    Automatic {
+        field: String,
+        /// Number of notes until the mode ends.
+        budget: u16,
+        expires_at: Timestamp,
+        #[serde(default)]
+        for_model: bool,
+        /// None uses the value of the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sensitivity: Option<AssistantSensitivity>,
+    },
+    /// End the automatic mode. Notes that were taken over stay.
+    StopAutomatic {
+        field: String,
+    },
+}
+
+impl AssistantLearningNoteChange {
+    fn narrows(&self) -> bool {
+        matches!(
+            self,
+            Self::Reject { .. } | Self::Remove { .. } | Self::StopAutomatic { .. }
+        )
+    }
+
+    fn valid(&self) -> bool {
+        // A sensitive text never goes to the model.
+        let released = |for_model: bool, sensitivity: Option<AssistantSensitivity>| {
+            !(for_model && sensitivity == Some(AssistantSensitivity::Sensitive))
+        };
+        match self {
+            Self::Accept {
+                for_model,
+                sensitivity,
+                ..
+            } => released(*for_model == Some(true), *sensitivity),
+            Self::Reject { .. } | Self::Remove { .. } => true,
+            Self::Add {
+                field,
+                text,
+                reason,
+                for_model,
+                sensitivity,
+                ..
+            } => {
+                note_field(field)
+                    && safe_text(text, MAX_NOTE_CHARS)
+                    && safe_text(reason, MAX_REASON_CHARS)
+                    && released(*for_model, *sensitivity)
+            }
+            Self::Automatic {
+                field,
+                budget,
+                for_model,
+                sensitivity,
+                ..
+            } => {
+                note_field(field)
+                    && (1..=MAX_BUDGET).contains(budget)
+                    && released(*for_model, *sensitivity)
+            }
+            Self::StopAutomatic { field } => note_field(field),
+        }
+    }
+}
+
+/// Whom or what the notes of a field describe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantLearningNoteSubject {
+    Assistant,
+    User,
+    Interaction,
+}
+
+/// What a note does after the change. No effect ever gives a right, a tool or
+/// a budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantLearningNoteEffect {
+    /// Nothing stays in effect.
+    Removed,
+    /// Only the owner reads it. The model never gets it.
+    OwnerOnly,
+    /// Meant for the model but not marked as normal, so it stays away from it.
+    Unclassified,
+    /// It belongs to one project, so it stays away from the model.
+    Project,
+    /// The model may read it only while a disclosure approval names the field.
+    /// Whether one exists is not stated here.
+    WhenDisclosed,
+}
+
+/// The live automatic mode of one note field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantLearningNoteMode {
+    /// Notes that can still be taken over.
+    pub remaining: u16,
+    pub expires_at: Timestamp,
+    pub for_model: bool,
+    pub sensitivity: AssistantSensitivity,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantLearningNoteFieldRow {
+    pub field: String,
+    /// Otherwise the owner defined it.
+    pub built_in: bool,
+    pub subject: AssistantLearningNoteSubject,
+    pub max_chars: u16,
+    pub max_entries: u8,
+    /// Stored notes of this field, waiting ones included.
+    pub used: u16,
+    /// None means that a note of this field can last without an end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_days: Option<u16>,
+    pub sensitivity: AssistantSensitivity,
+    /// Whether the assistant may propose notes for it at all.
+    pub proposals: bool,
+    /// Shown only. The host decides again with every step.
+    pub automatic_allowed: bool,
+    /// None means that each note waits for the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<AssistantLearningNoteMode>,
+}
+
+/// Why a note change was refused. Only such a change can get one of these.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantLearningNoteRefusal {
+    UnknownNote,
+    UnknownField,
+    /// Empty, too long or not one plain line.
+    Text,
+    /// Private data or wording that addresses the model.
+    Screened,
+    /// Scope, time or classification do not fit the field.
+    Terms,
+    NoRoom,
+    /// The conversation or a message behind the note is excluded.
+    SourceExcluded,
 }
 
 /// A shared space that this assistant may write lessons to. The owner created
@@ -530,6 +722,10 @@ pub enum AssistantLearningControlChange {
         fact: String,
         revision: u64,
     },
+    /// Change the short notes. It has its own review and its own refusals.
+    Note {
+        change: AssistantLearningNoteChange,
+    },
 }
 
 impl AssistantLearningControlChange {
@@ -538,6 +734,9 @@ impl AssistantLearningControlChange {
     /// through a review. The host decides again and never trusts this value.
     #[must_use]
     pub fn narrows(&self) -> bool {
+        if let Self::Note { change } = self {
+            return change.narrows();
+        }
         matches!(
             self,
             Self::SetManual { .. }
@@ -557,6 +756,12 @@ impl AssistantLearningControlChange {
     /// one of them.
     fn shares(&self) -> bool {
         matches!(self, Self::Share { .. } | Self::Unshare { .. })
+    }
+
+    /// These change the learning state and have their own review and refusals,
+    /// so that no older client can meet one of them.
+    fn notes(&self) -> bool {
+        matches!(self, Self::Note { .. })
     }
 
     fn valid(&self) -> bool {
@@ -594,6 +799,7 @@ impl AssistantLearningControlChange {
                 fact,
                 revision,
             } => name(space) && name(fact) && (1..u64::MAX).contains(revision),
+            Self::Note { change } => change.valid(),
             Self::Pause {}
             | Self::Resume {}
             | Self::Pin { .. }
@@ -637,6 +843,9 @@ pub enum AssistantLearningControlAction {
     },
     /// Where a lesson can go and which own copies are already shared.
     Sharing { offset: u16 },
+    /// The note fields with their limits and automatic modes. An older host
+    /// refuses it as an invalid request.
+    NoteFields {},
 }
 
 impl AssistantLearningControlAction {
@@ -662,7 +871,7 @@ impl AssistantLearningControlRequest {
         self.instance.validate()?;
         self.definition.validate()?;
         let valid = match &self.action {
-            A::Status { .. } => true,
+            A::Status { .. } | A::NoteFields {} => true,
             A::Activity { offset, expected } => {
                 *offset < MAX_ACTIVITY && (*offset == 0 || expected.is_some())
             }
@@ -857,6 +1066,28 @@ pub enum AssistantLearningControlResult {
         /// The space already holds this exact text under another name.
         duplicate: bool,
     },
+    NoteFields {
+        rows: Vec<AssistantLearningNoteFieldRow>,
+        /// Active notes that were taken over without a review.
+        automatic_notes: Vec<ContentDigest>,
+    },
+    /// The whole effect of a note change.
+    NoteReview {
+        review: String,
+        review_until: Timestamp,
+        effect: AssistantLearningNoteEffect,
+        /// The note as it is afterwards, or the one that is removed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<Box<AssistantLearningNote>>,
+        /// The note that an added one takes the place of.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<Box<AssistantLearningNote>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<AssistantLearningNoteMode>,
+    },
+    NoteRefused {
+        reason: AssistantLearningNoteRefusal,
+    },
     /// The learning state is unchanged. The revision is the one of the copy.
     Shared {
         revision: u64,
@@ -993,6 +1224,52 @@ impl AssistantLearningControlReply {
                     })
             }
             (
+                A::NoteFields {},
+                R::NoteFields {
+                    rows,
+                    automatic_notes,
+                },
+            ) => {
+                rows.len() <= MAX_NOTE_FIELD_ROWS
+                    && rows.iter().enumerate().all(|(i, row)| {
+                        note_field(&row.field)
+                            && row
+                                .automatic
+                                .is_none_or(|mode| mode.remaining <= MAX_BUDGET)
+                            && !rows[..i].iter().any(|other| other.field == row.field)
+                    })
+                    && automatic_notes.len() <= usize::from(MAX_NOTES)
+                    && unique(automatic_notes)
+            }
+            (
+                A::Preview {
+                    expected,
+                    change: AssistantLearningControlChange::Note { change },
+                },
+                R::NoteReview {
+                    review,
+                    review_until,
+                    effect,
+                    note,
+                    replaces,
+                    mode,
+                },
+            ) => {
+                reviews(change, *effect, note.as_deref(), replaces.as_deref(), *mode)
+                    && self.writable
+                    && self.generation == *expected
+                    && token(review)
+                    && fresh(self.checked_at, *review_until)
+                    && *review_until <= self.expires_at
+                    && [note, replaces]
+                        .into_iter()
+                        .flatten()
+                        .all(|note| note.valid(self.checked_at))
+            }
+            (A::Preview { change, .. } | A::Apply { change, .. }, R::NoteRefused { .. }) => {
+                change.notes()
+            }
+            (
                 A::Preview { expected, change },
                 R::ShareReview {
                     review,
@@ -1064,7 +1341,7 @@ impl AssistantLearningControlReply {
                     review_until,
                     ..
                 },
-            ) if !change.shares() => {
+            ) if !change.shares() && !change.notes() => {
                 self.writable
                     && self.generation == *expected
                     && token(review)
@@ -1101,6 +1378,58 @@ impl AssistantLearningControlReply {
             _ => false,
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
+    }
+}
+
+/// Whether a review shows exactly the note or the mode that was asked for.
+fn reviews(
+    change: &AssistantLearningNoteChange,
+    effect: AssistantLearningNoteEffect,
+    note: Option<&AssistantLearningNote>,
+    replaces: Option<&AssistantLearningNote>,
+    mode: Option<AssistantLearningNoteMode>,
+) -> bool {
+    use AssistantLearningNoteChange as C;
+    let removed = effect == AssistantLearningNoteEffect::Removed;
+    match change {
+        C::Accept { note: id, .. } => {
+            !removed
+                && note.is_some_and(|note| {
+                    note.id == *id && note.state == AssistantLearningNoteState::Active
+                })
+                && replaces.is_none()
+                && mode.is_none()
+        }
+        C::Reject { note: id } | C::Remove { note: id } => {
+            removed
+                && note.is_some_and(|note| note.id == *id)
+                && replaces.is_none()
+                && mode.is_none()
+        }
+        C::Add {
+            field,
+            text,
+            replaces: old,
+            ..
+        } => {
+            !removed
+                && note.is_some_and(|note| {
+                    note.field == *field
+                        && note.text == *text
+                        && note.state == AssistantLearningNoteState::Active
+                })
+                && replaces.map(|note| note.id) == *old
+                && mode.is_none()
+        }
+        C::Automatic { .. } => {
+            !removed
+                && note.is_none()
+                && replaces.is_none()
+                && mode.is_some_and(|mode| (1..=MAX_BUDGET).contains(&mode.remaining))
+        }
+        C::StopAutomatic { .. } => {
+            removed && note.is_none() && replaces.is_none() && mode.is_none()
+        }
     }
 }
 
@@ -1650,10 +1979,7 @@ mod tests {
             assert!(!accepts(confirm(change), reply(8, applied(8, true)))?);
         }
         let pause = json!({"kind":"pause"});
-        assert!(!accepts(
-            preview(pause.clone()),
-            reply(7, share_review())
-        )?);
+        assert!(!accepts(preview(pause.clone()), reply(7, share_review()))?);
         assert!(!accepts(confirm(pause.clone()), reply(7, shared(false)))?);
         assert!(!accepts(confirm(pause.clone()), reply(7, shared(true)))?);
         for reason in [
@@ -1667,6 +1993,275 @@ mod tests {
             assert!(accepts(confirm(unshare()), refused.clone())?, "{reason}");
             assert!(!accepts(preview(pause.clone()), refused)?, "{reason}");
         }
+        Ok(())
+    }
+
+    fn change(change: Value) -> Value {
+        json!({"kind":"note","change":change})
+    }
+
+    fn add() -> Value {
+        json!({"kind":"add","field":"lessons_learned","text":"Check the plan first",
+               "reason":"The owner wrote it","for_model":true,"sensitivity":"normal",
+               "valid_until":"2026-02-01T00:00:00Z","replaces":"a2".repeat(32)})
+    }
+
+    fn automatic() -> Value {
+        json!({"kind":"automatic","field":"shared_history","budget":3,
+               "expires_at":"2026-01-20T00:00:00Z","for_model":false})
+    }
+
+    fn mode() -> Value {
+        json!({"remaining":3,"expires_at":"2026-01-20T00:00:00Z","for_model":false,
+               "sensitivity":"unspecified"})
+    }
+
+    fn note_review(effect: &str, members: &[(&str, Value)]) -> Value {
+        let mut review = json!({"kind":"note_review","review":"cd".repeat(32),
+                                "review_until":"2026-01-02T10:01:00Z","effect":effect});
+        for (name, value) in members {
+            review[*name] = value.clone();
+        }
+        review
+    }
+
+    fn note_fields() -> Value {
+        json!({"kind":"note_fields",
+               "rows":[{"field":"shared_history","built_in":true,"subject":"interaction",
+                        "max_chars":300,"max_entries":8,"used":2,"max_days":90,
+                        "sensitivity":"unspecified","proposals":true,
+                        "automatic_allowed":true,"automatic":mode()},
+                       {"field":"my_field","built_in":false,"subject":"user",
+                        "max_chars":100,"max_entries":4,"used":0,
+                        "sensitivity":"sensitive","proposals":false,
+                        "automatic_allowed":false}],
+               "automatic_notes":["a1".repeat(32)]})
+    }
+
+    /// Every note change with the review that belongs to it.
+    fn note_changes() -> Vec<(Value, Value)> {
+        let id = "a1".repeat(32);
+        vec![
+            (
+                json!({"kind":"accept","note":id}),
+                note_review("owner_only", &[("note", note("a1"))]),
+            ),
+            (
+                json!({"kind":"accept","note":id,"for_model":true,"sensitivity":"normal"}),
+                note_review("when_disclosed", &[("note", note("a1"))]),
+            ),
+            (
+                json!({"kind":"reject","note":id}),
+                note_review("removed", &[("note", note("a1"))]),
+            ),
+            (
+                add(),
+                note_review(
+                    "when_disclosed",
+                    &[("note", note("a1")), ("replaces", note("a2"))],
+                ),
+            ),
+            (
+                json!({"kind":"remove","note":id}),
+                note_review("removed", &[("note", note("a1"))]),
+            ),
+            (automatic(), note_review("owner_only", &[("mode", mode())])),
+            (
+                json!({"kind":"stop_automatic","field":"shared_history"}),
+                note_review("removed", &[]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn note_changes_round_trip_with_their_exact_bytes() -> TestResult {
+        let mut exchanges = vec![(
+            request(json!({"kind":"note_fields"})),
+            reply(7, note_fields()),
+        )];
+        for (asked, review) in note_changes() {
+            exchanges.push((preview(change(asked.clone())), reply(7, review)));
+            exchanges.push((confirm(change(asked.clone())), reply(8, applied(8, false))));
+            for reason in [
+                "unknown_note",
+                "unknown_field",
+                "text",
+                "screened",
+                "terms",
+                "no_room",
+                "source_excluded",
+            ] {
+                exchanges.push((
+                    preview(change(asked.clone())),
+                    reply(7, json!({"kind":"note_refused","reason":reason})),
+                ));
+            }
+        }
+        for (sent, answer) in exchanges {
+            let typed: AssistantLearningControlRequest =
+                serde_json::from_value(sent.clone()).map_err(ctx("request"))?;
+            assert_eq!(
+                serde_json::to_value(&typed).map_err(ctx("encode request"))?,
+                sent
+            );
+            let bound: AssistantLearningControlReply =
+                serde_json::from_value(answer.clone()).map_err(ctx("reply"))?;
+            bound.validate_for(&typed).map_err(ctx("valid reply"))?;
+            assert_eq!(
+                serde_json::to_value(&bound).map_err(ctx("encode reply"))?,
+                answer
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_change_and_an_older_one_never_get_the_answer_of_the_other() -> TestResult {
+        let review = json!({"kind":"review","review":"cd".repeat(32),
+                            "review_until":"2026-01-02T10:01:00Z","discards":0,
+                            "preferences_removed":0});
+        let refused = json!({"kind":"note_refused","reason":"unknown_note"});
+        for (asked, own) in note_changes() {
+            assert!(!accepts(
+                preview(change(asked.clone())),
+                reply(7, review.clone())
+            )?);
+            assert!(!accepts(
+                confirm(change(asked.clone())),
+                reply(7, shared(false))
+            )?);
+            for older in [json!({"kind":"pause"}), share()] {
+                assert!(!accepts(preview(older.clone()), reply(7, own.clone()))?);
+                assert!(!accepts(preview(older.clone()), reply(7, refused.clone()))?);
+                assert!(!accepts(confirm(older), reply(7, refused.clone()))?);
+            }
+            // The refusals of a share are none of a note.
+            assert!(!accepts(
+                preview(change(asked)),
+                reply(7, json!({"kind":"refused","reason":"not_shareable"}))
+            )?);
+        }
+        assert!(!accepts(
+            request(json!({"kind":"notes","offset":0})),
+            reply(7, note_fields())
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_review_shows_exactly_what_was_asked() -> TestResult {
+        let id = "a1".repeat(32);
+        let accept = json!({"kind":"accept","note":id});
+        let mut waiting = note("a1");
+        waiting["state"] = json!("proposed");
+        waiting["shareable"] = json!(false);
+        for wrong in [
+            note_review("owner_only", &[]),
+            note_review("owner_only", &[("note", note("a2"))]),
+            note_review("removed", &[("note", note("a1"))]),
+            note_review("owner_only", &[("note", waiting)]),
+            note_review("owner_only", &[("note", note("a1")), ("mode", mode())]),
+        ] {
+            assert!(!accepts(preview(change(accept.clone())), reply(7, wrong))?);
+        }
+        let remove = json!({"kind":"remove","note":id});
+        assert!(!accepts(
+            preview(change(remove)),
+            reply(7, note_review("owner_only", &[("note", note("a1"))]))
+        )?);
+        let mut alone = add();
+        if let Some(members) = alone.as_object_mut() {
+            members.remove("replaces");
+        }
+        let both = note_review(
+            "when_disclosed",
+            &[("note", note("a1")), ("replaces", note("a2"))],
+        );
+        assert!(!accepts(preview(change(alone)), reply(7, both.clone()))?);
+        let mut other = add();
+        other["text"] = json!("Another wording");
+        assert!(!accepts(preview(change(other)), reply(7, both.clone()))?);
+        assert!(!accepts(
+            preview(change(automatic())),
+            reply(7, note_review("owner_only", &[]))
+        )?);
+        let mut closed = reply(7, both);
+        closed["writable"] = json!(false);
+        assert!(!accepts(preview(change(add())), closed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_change_is_bounded_and_never_sends_sensitive_text() -> TestResult {
+        let id = "a1".repeat(32);
+        for (asked, _) in note_changes() {
+            assert!(valid(preview(change(asked)))?);
+        }
+        for (field, value) in [
+            ("field", json!("Lessons")),
+            ("field", json!("")),
+            ("text", json!("two\nlines")),
+            ("text", json!("a".repeat(401))),
+            ("reason", json!("a".repeat(201))),
+            ("sensitivity", json!("sensitive")),
+        ] {
+            let mut wrong = add();
+            wrong[field] = value;
+            assert!(!valid(preview(change(wrong)))?, "{field}");
+        }
+        for (field, value) in [
+            ("field", json!("a b")),
+            ("budget", json!(0)),
+            ("budget", json!(65)),
+        ] {
+            let mut wrong = automatic();
+            wrong[field] = value;
+            assert!(!valid(preview(change(wrong)))?, "{field}");
+        }
+        assert!(!valid(preview(change(
+            json!({"kind":"accept","note":id,"for_model":true,"sensitivity":"sensitive"})
+        )))?);
+        assert!(valid(preview(change(
+            json!({"kind":"accept","note":id,"for_model":false,"sensitivity":"sensitive"})
+        )))?);
+        assert!(
+            serde_json::from_value::<AssistantLearningNoteChange>(
+                json!({"kind":"remove","note":id,"actor":"owner"})
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_note_change_that_takes_away_narrows() -> TestResult {
+        for (asked, _) in note_changes() {
+            let kind = asked["kind"].clone();
+            let typed: AssistantLearningControlChange =
+                serde_json::from_value(change(asked)).map_err(ctx("change"))?;
+            assert_eq!(
+                typed.narrows(),
+                ["reject", "remove", "stop_automatic"]
+                    .iter()
+                    .any(|name| kind == *name),
+                "{kind}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn note_field_rows_are_unique_and_bounded() -> TestResult {
+        let ask = request(json!({"kind":"note_fields"}));
+        let mut twice = note_fields();
+        twice["rows"][1]["field"] = json!("shared_history");
+        assert!(!accepts(ask.clone(), reply(7, twice))?);
+        let mut much = note_fields();
+        much["rows"][0]["automatic"]["remaining"] = json!(65);
+        assert!(!accepts(ask.clone(), reply(7, much))?);
+        let mut marks = note_fields();
+        marks["automatic_notes"] = json!(["a1".repeat(32), "a1".repeat(32)]);
+        assert!(!accepts(ask, reply(7, marks))?);
         Ok(())
     }
 
@@ -1811,7 +2406,10 @@ mod tests {
             ask(0),
             reply(7, sharing(vec![copy("lesson-1"), copy("lesson-1")]))
         )?);
-        assert!(!accepts(ask(16), reply(7, sharing(vec![copy("lesson-1")])))?);
+        assert!(!accepts(
+            ask(16),
+            reply(7, sharing(vec![copy("lesson-1")]))
+        )?);
         let mut later = sharing(vec![copy("lesson-1")]);
         later["destinations"] = json!([]);
         assert!(accepts(ask(16), reply(7, later))?);

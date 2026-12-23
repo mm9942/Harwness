@@ -331,6 +331,33 @@ the current goal, a release with `--goal` must be confirmed again.
    calendar rule also needs `--starts-at` from `data.change`. The text output
    of the preview prints these arguments.
 
+### Run a stored schedule now
+
+Run this on the gateway. `N` is the revision from `scheduled`.
+
+```sh
+harw uia notebook --device D --instance UIA run-now --id ID --revision N
+```
+
+The schedule runs once more under its existing approval. Its regular dates do not
+move. The extra run counts towards the approved number of runs, so at least one
+regular run must remain afterwards and the series ends one regular run earlier. A
+one-time reminder has no extra run, a paused schedule stays paused, and nothing
+starts while another run is open. Pausing the schedule withdraws a run that is still
+open. Repeating the command with the same revision starts nothing twice.
+`--request ID` sets your own name for the run.
+
+A device with the `automation-reminders` or `automation-research` right can ask for
+the same.
+
+### Links of notes from a device
+
+With `share --access edit` a device can add and remove links of a note or a research
+topic. It can only link what it may already see. Saving a note as a memory also needs
+the memory release of this device with `--save` for that space. Turning a note into a
+task also needs `planning --plan --access edit`. A new task is a draft and starts
+nothing.
+
 ### Research a topic from several sources
 
 Run this on the gateway. The note holds the question and `TOPIC` is an active research topic. The first run without `--confirm` only shows a preview.
@@ -382,7 +409,7 @@ harw uia outreach --device DEVICE --instance UIA reflection off
 - It reads messages sent after you turned it on. It also reads verified results if the device may observe activity. An excluded message or conversation is never read.
 - It also reads ordinary named conversations, but never those of an isolated project. A look back that you turned on before this version reads only the main conversation until you confirm `on` once more.
 - The [assistant policy](#limit-one-assistant) must allow memory capture and background observation.
-- The result is one report in the notices inbox (`harw uia chat ... notices`) with at most five proposals. The report changes nothing by itself. Proposed notes wait in `learning list`. Whether the assistant writes to you first about a topic is still decided by your contact rules.
+- The result is one report in the notices inbox (`harw uia chat ... notices`) with at most five proposals. The report changes nothing by itself. Proposed notes wait in `learning note list`. If you turned on the automatic mode of a note field, notes from your own messages are taken over at once and marked as automatic. Whether the assistant writes to you first about a topic is still decided by your contact rules.
 
 Without `on` or `off` the command shows the state, the last run and in `waiting_for` why it waits. The value is `conversation_excluded`, `assistant_policy`, `device_changed`, `route_changed`, `time` or `no_new_messages`. It shows no text from the conversation. A [backup](setup/personal-uia-lifecycle.md) does not include the look back.
 

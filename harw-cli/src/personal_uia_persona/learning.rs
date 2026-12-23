@@ -425,6 +425,7 @@ impl Context<'_> {
                     *allow_model,
                 )?;
                 let (base, config) = installed_persona_base(self.home, self.target, self.record)?;
+                let base = base.governed_by(&self.snapshot.fields);
                 if !base.permits_learning(slot.field, *mode == Mode::Automatic) {
                     return Err(HostError::Denied(
                         "Die installierte Persona erlaubt diesen Lernmodus nicht.".into(),
@@ -759,12 +760,18 @@ pub(crate) fn approved_notes(
     let (persona, state) = store::peek_learning(instance, record)?;
     let fields = approved_note_fields(approved);
     let now = Timestamp::now();
-    let Some(body) = model_section(state.claims().values(), &fields, purpose, now) else {
+    // An automatic note ends with the message it rests on.
+    let open = |(id, claim): &(&ContentDigest, &Claim)| {
+        !event::automatic_source_closed(instance, &state, id, claim)
+    };
+    let claims = state.claims().iter().filter(open).map(|(_, claim)| claim);
+    let Some(body) = model_section(claims, &fields, purpose, now) else {
         return Ok(None);
     };
     let chosen = state
         .claims()
         .iter()
+        .filter(open)
         .filter(|(_, claim)| model_section([*claim], &fields, purpose, now).is_some())
         .map(|(id, claim)| (*id, claim.clone()))
         .collect();
@@ -809,7 +816,10 @@ impl ApprovedNotes {
         let now = Timestamp::now();
         let moved = state.generation != self.generation;
         for (id, claim) in &self.chosen {
-            if claim.expired(now) || moved && state.claims().get(id) != Some(claim) {
+            if claim.expired(now)
+                || moved && state.claims().get(id) != Some(claim)
+                || event::automatic_source_closed(instance, &state, id, claim)
+            {
                 return Err(HostError::Revoked);
             }
         }

@@ -181,6 +181,13 @@ pub enum LinkEdit {
     Remove {
         index: usize,
     },
+    /// As `Remove`, for a caller that names the link itself. The position is
+    /// not part of the receipt.
+    RemoveNamed {
+        #[serde(skip)]
+        index: Option<usize>,
+        named: ContentDigest,
+    },
 }
 
 /// An entry that links to a note.
@@ -288,7 +295,9 @@ impl Notebook {
         let state = |links: &[Link]| {
             links
                 .iter()
-                .find(|link| matches!(&link.target, Some(Target::Note { id: found }) if found == id))
+                .find(
+                    |link| matches!(&link.target, Some(Target::Note { id: found }) if found == id),
+                )
                 .map(Link::state)
         };
         let notes = self
@@ -437,9 +446,16 @@ mod tests {
         let mut book = book();
         write(&mut book, "trip")?;
         let trip = id("trip");
-        assert!(!book.apply(&trip, 1, to(fact("train"), 3, true), NOW)?.replay);
+        assert!(
+            !book
+                .apply(&trip, 1, to(fact("train"), 3, true), NOW)?
+                .replay
+        );
         // The revision of the target is no part of the command.
-        assert!(book.apply(&trip, 1, to(fact("train"), 9, true), NOW)?.replay);
+        assert!(
+            book.apply(&trip, 1, to(fact("train"), 9, true), NOW)?
+                .replay
+        );
         assert_eq!(links(&book, "trip")?[0].revision, 3);
         assert!(book.settle_links(|_| Standing::Live(4)));
         assert_eq!(links(&book, "trip")?[0].state(), State::NeedsReview);
@@ -548,11 +564,23 @@ mod tests {
         };
         for (before, standing, changed, state, current) in [
             (Some(3), Standing::Live(3), false, State::Current, Some(3)),
-            (Some(3), Standing::Live(5), true, State::NeedsReview, Some(5)),
+            (
+                Some(3),
+                Standing::Live(5),
+                true,
+                State::NeedsReview,
+                Some(5),
+            ),
             (Some(3), Standing::Unknown, false, State::Current, None),
             (None, Standing::Unknown, false, State::Current, None),
             (None, Standing::Live(3), false, State::Current, Some(3)),
-            (Some(5), Standing::Unknown, false, State::NeedsReview, Some(5)),
+            (
+                Some(5),
+                Standing::Unknown,
+                false,
+                State::NeedsReview,
+                Some(5),
+            ),
             (Some(5), Standing::Live(3), true, State::Current, Some(3)),
             (Some(5), Standing::Gone, true, State::Withdrawn, None),
             (None, Standing::Gone, true, State::Withdrawn, None),

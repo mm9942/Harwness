@@ -183,6 +183,7 @@ pub(crate) fn propose(
         }
         let spec = built_in(FIELD).ok_or(HostError::Revoked)?;
         let (base, _) = installed_persona_base(home, target, record)?;
+        let base = base.governed_by(&ctx.snapshot.fields);
         if !base.permits_notes(spec.subject) {
             return Ok(());
         }

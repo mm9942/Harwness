@@ -4,9 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use harw_agent_dsl::persona::EvolutionMode;
+use harw_memory::facts::Sensitivity;
 use harw_runtime::personal_persona::{
     catalog::{FieldSpec, built_in, owner_field_id},
-    claim::{Claim, ClaimState},
+    claim::{Claim, ClaimState, Destination},
 };
 
 use super::*;
@@ -41,6 +43,25 @@ impl Policy {
         }
         Ok(())
     }
+}
+
+/// The owner lets later notes of one field take effect without a review. It is
+/// always bounded in number and time. It never covers another field, a right,
+/// a tool or a budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NoteMode {
+    pub binding: ContentDigest,
+    pub expires_at: Timestamp,
+    pub remaining: u16,
+    pub destination: Destination,
+    pub sensitivity: Sensitivity,
+}
+
+/// Names the exact installed record, as a policy does. A new definition ends
+/// every note mode.
+pub(super) fn note_mode_binding(record: &PersonalUiaRecord) -> Result<ContentDigest, HostError> {
+    digest(&("harw.personal-uia.note-mode/v1", record))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +167,14 @@ pub(in crate::personal_uia_persona) struct State {
     /// Note fields the owner added to the built-in ones.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     claim_fields: BTreeMap<String, FieldSpec>,
+    /// Note fields with an automatic mode. Records without this and the next
+    /// member keep their form. An older program refuses the journal while one
+    /// of them is present.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    note_modes: BTreeMap<String, NoteMode>,
+    /// Active notes that no owner has reviewed.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    automatic_notes: BTreeSet<ContentDigest>,
 }
 
 impl State {
@@ -282,6 +311,16 @@ impl State {
                     || self.claim_spec(&claim.field).is_none()
                     || claim.id().ok() != Some(*id)
             })
+            || self.note_modes.iter().any(|(field, mode)| {
+                self.claim_spec(field).is_none()
+                    || mode.remaining > MAX_BUDGET
+                    || mode.sensitivity == Sensitivity::Sensitive
+            })
+            || self.automatic_notes.iter().any(|id| {
+                self.claims
+                    .get(id)
+                    .is_none_or(|claim| claim.state != ClaimState::Active)
+            })
         {
             return Err(HostError::Revoked);
         }
@@ -338,7 +377,28 @@ impl State {
             if previous.ne(current) || before.owner().owns(field) != after.owner().owns(field) {
                 self.policies.retain(|grant| grant.slot.field != field);
                 self.pending.retain(|entry| entry.event.slot.field != field);
+                // The note field that describes it needs a new review as well.
+                self.note_modes
+                    .retain(|name, _| event::described_preference(name) != Some(field));
             }
+        }
+        let choice = &after.owner().learning_choice;
+        if before.owner().learning_choice != *choice {
+            // Another learning rule ends every automatic permission. Off ends
+            // the ones with a review as well.
+            self.note_modes.clear();
+            if choice
+                .as_ref()
+                .is_some_and(|choice| choice.mode == EvolutionMode::Off)
+            {
+                self.policies.clear();
+            }
+            self.policies.retain(|grant| grant.mode != Mode::Automatic);
+            self.pending.retain(|entry| {
+                self.policies
+                    .iter()
+                    .any(|grant| grant.slot == entry.event.slot && grant.code == entry.policy)
+            });
         }
     }
 
@@ -354,13 +414,55 @@ impl State {
     }
 
     /// Discard what still waits from the conversation. Only one conversation
-    /// feeds this journal, so that is every waiting message and every proposed
-    /// note that cites one. Accepted notes stay, as learned values do.
+    /// feeds this journal, so that is every waiting message and every note that
+    /// cites one and that no owner has accepted. Accepted notes stay, as
+    /// learned values do.
     pub(super) fn exclude_conversation(&mut self) {
         self.pending.clear();
         self.incomplete.clear();
-        self.claims
-            .retain(|_, claim| claim.state != ClaimState::Proposed || !claim.from_conversation());
+        self.claims.retain(|id, claim| {
+            !claim.from_conversation()
+                || claim.state != ClaimState::Proposed && !self.automatic_notes.contains(id)
+        });
+        self.prune();
+    }
+
+    /// A mark never outlives its note.
+    fn prune(&mut self) {
+        self.automatic_notes
+            .retain(|id| self.claims.contains_key(id));
+    }
+
+    /// The live automatic mode of a field under this definition.
+    pub(super) fn note_mode(
+        &self,
+        field: &str,
+        binding: ContentDigest,
+        now: Timestamp,
+    ) -> Option<NoteMode> {
+        self.note_modes
+            .get(field)
+            .filter(|mode| mode.binding == binding && now < mode.expires_at && mode.remaining > 0)
+            .copied()
+    }
+
+    /// Replaces an older mode of this field.
+    pub(super) fn set_note_mode(&mut self, field: &str, mode: NoteMode) {
+        self.note_modes.insert(field.to_owned(), mode);
+    }
+
+    /// The notes that were taken over stay. False means that there was none.
+    pub(super) fn end_note_mode(&mut self, field: &str) -> bool {
+        self.note_modes.remove(field).is_some()
+    }
+
+    /// Whether this active note was never reviewed.
+    pub(super) fn is_automatic(&self, id: &ContentDigest) -> bool {
+        self.automatic_notes.contains(id)
+    }
+
+    pub(super) fn automatic_notes(&self) -> &BTreeSet<ContentDigest> {
+        &self.automatic_notes
     }
 
     pub(super) fn claims(&self) -> &BTreeMap<ContentDigest, Claim> {
@@ -389,6 +491,7 @@ impl State {
         let spec = self.claim_spec(&claim.field).ok_or(HostError::Revoked)?;
         let id = claim.id().map_err(|_| HostError::Revoked)?;
         self.claims.retain(|_, known| !known.expired(now));
+        self.prune();
         let others = self.claims.len() - usize::from(self.claims.contains_key(&id));
         let in_field = self
             .claims
@@ -398,7 +501,28 @@ impl State {
         if others >= MAX_CLAIMS || in_field >= usize::from(spec.max_entries) {
             return Ok(false);
         }
+        self.automatic_notes.remove(&id);
         self.claims.insert(id, claim);
+        Ok(true)
+    }
+
+    /// Store an active note under the mode of its field and pay for it. The
+    /// caller has checked the mode and the note.
+    pub(super) fn take_over(&mut self, claim: Claim, now: Timestamp) -> Result<bool, HostError> {
+        let field = claim.field.clone();
+        let id = claim.id().map_err(|_| HostError::Revoked)?;
+        let remaining = self
+            .note_modes
+            .get(&field)
+            .and_then(|mode| mode.remaining.checked_sub(1))
+            .ok_or(HostError::Revoked)?;
+        if !self.put_claim(claim, now)? {
+            return Ok(false);
+        }
+        self.automatic_notes.insert(id);
+        if let Some(mode) = self.note_modes.get_mut(&field) {
+            mode.remaining = remaining;
+        }
         Ok(true)
     }
 
@@ -413,8 +537,28 @@ impl State {
         Ok(())
     }
 
+    /// The owner decides who may read the note. That also accepts a proposed
+    /// one, and an automatic one counts as reviewed. The caller has checked it.
+    pub(super) fn release_claim(
+        &mut self,
+        id: ContentDigest,
+        destination: Destination,
+        sensitivity: Sensitivity,
+    ) -> Result<(), HostError> {
+        let claim = self.claims.get_mut(&id).ok_or(HostError::NotFound)?;
+        claim.destination = destination;
+        claim.sensitivity = sensitivity;
+        if claim.state == ClaimState::Proposed {
+            self.accept_claim(id)?;
+        }
+        self.automatic_notes.remove(&id);
+        Ok(())
+    }
+
     pub(super) fn remove_claim(&mut self, id: ContentDigest) -> bool {
-        self.claims.remove(&id).is_some()
+        let removed = self.claims.remove(&id).is_some();
+        self.prune();
+        removed
     }
 
     /// False means that there is no room for another field.
@@ -434,6 +578,8 @@ impl State {
     pub(super) fn remove_field(&mut self, id: &str) -> Result<(), HostError> {
         self.claim_fields.remove(id).ok_or(HostError::NotFound)?;
         self.claims.retain(|_, claim| claim.field != id);
+        self.note_modes.remove(id);
+        self.prune();
         Ok(())
     }
 

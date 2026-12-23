@@ -653,7 +653,10 @@ impl Chat {
             | Outcome::Review { .. }
             | Outcome::ShareReview { .. }
             | Outcome::Applied { .. }
-            | Outcome::Shared { .. } => return Err(CHANGED.into()),
+            | Outcome::Shared { .. }
+            | Outcome::NoteFields { .. }
+            | Outcome::NoteReview { .. }
+            | Outcome::NoteRefused { .. } => return Err(CHANGED.into()),
         };
         self.learning_notice(status, vec![notice.into()])
     }
@@ -1717,6 +1720,15 @@ fn effect(language: UiLanguage, change: &Change, discards: u16) -> (String, Stri
         ),
         // Both have their own review, which also names the text and the
         // recipients.
+        Change::Note { .. } => (
+            tr_for(
+                language,
+                "uia_learning_control.refused_unsupported",
+                "The server does not support this change.",
+            )
+            .into(),
+            String::new(),
+        ),
         Change::Share { .. } => (share_label(language).into(), not_sent(language).into()),
         Change::Unshare { .. } => (
             take_back_label(language).into(),
@@ -1809,7 +1821,8 @@ fn review_rows(
         | Change::Unpin { .. }
         | Change::Conversation { .. }
         | Change::Share { .. }
-        | Change::Unshare { .. } => {}
+        | Change::Unshare { .. }
+        | Change::Note { .. } => {}
     }
     // The text about the exclusion already names this number.
     let named = matches!(

@@ -241,6 +241,15 @@ pub(super) fn current(
         })
 }
 
+/// Whether the target was removed for good, so that a reader sees the link
+/// without it. A target that is only out of sight is not gone.
+pub(super) fn gone(sight: &Sight<'_>, state: &State, target: &Target) -> bool {
+    matches!(
+        sight.find(state, std::slice::from_ref(target)).pop(),
+        Some(Err(Standing::Gone))
+    )
+}
+
 /// The active goal, or the named task of the active plan, in the project
 /// released to this device.
 pub(super) fn planned(
@@ -305,8 +314,14 @@ mod tests {
         };
         let task = link(Kind::Task, task, Some(old));
         // The plan went on, the text of this task did not change.
-        assert_eq!(standing(&task, Some(&Ok((9, Some(old))))), Standing::Live(3));
-        assert_eq!(standing(&task, Some(&Ok((9, Some(new))))), Standing::Live(9));
+        assert_eq!(
+            standing(&task, Some(&Ok((9, Some(old))))),
+            Standing::Live(3)
+        );
+        assert_eq!(
+            standing(&task, Some(&Ok((9, Some(new))))),
+            Standing::Live(9)
+        );
         assert_eq!(standing(&task, None), Standing::Unknown);
         let fact = Target::Memory {
             space: "home".into(),

@@ -30,7 +30,7 @@ use harw_protocol::uia::{
 
 use super::*;
 
-pub(crate) use provider::install_memory;
+pub(crate) use provider::{fact_shown, install_memory, promote_note_for};
 pub(super) const MAX_CLIENTS: usize = 32;
 
 #[derive(Debug, Subcommand, Serialize)]

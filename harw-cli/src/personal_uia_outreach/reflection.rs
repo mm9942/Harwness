@@ -1194,7 +1194,7 @@ struct Entry {
 /// The selected sources and the rights they were read with.
 struct Gathered {
     grant: (NonZeroU64, Timestamp),
-    fields: Vec<(&'static str, u16)>,
+    fields: Vec<(String, u16)>,
     topics: Vec<Authorization>,
     entries: Vec<Entry>,
     /// Rows that their conversation does not confirm.
@@ -1829,6 +1829,10 @@ impl Pass<'_> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
+        let fields: Vec<(&str, u16)> = fields
+            .iter()
+            .map(|(field, limit)| (field.as_str(), *limit))
+            .collect();
         let reply = match (model, runtime) {
             (Ok(model), Ok(runtime)) => Some(runtime.block_on(
                 PersonalUiaComposer::compose_personal_look_back(
@@ -2054,6 +2058,8 @@ impl Pass<'_> {
                 )?;
                 Ok(match outcome {
                     "proposed" => Ok(true),
+                    // Already in effect, so it waits for no review.
+                    "accepted" => Ok(false),
                     "duplicate" => Err(Dropped::Duplicate),
                     "no_room" => Err(Dropped::NoRoom),
                     "field_closed" => Err(Dropped::FieldClosed),

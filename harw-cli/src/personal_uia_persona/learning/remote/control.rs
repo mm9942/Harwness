@@ -1,27 +1,37 @@
 //! Learning control for owner devices: what is learned, from what and since
 //! when, and the reviewed ways to narrow, correct or forget it. A device can
-//! never create a policy, permit automatic learning, a model or a work field,
-//! or go beyond the policy that the owner approved for it on the coordinator.
-//! Reading and narrowing keep working while learning is paused or while the
-//! conversation is excluded.
+//! never create a policy, permit automatic learning of a preference, a model or
+//! a work field, or go beyond the policy that the owner approved for it on the
+//! coordinator. It can review the short notes and the automatic mode of a note
+//! field, which the learning rule of the owner must allow. Reading and
+//! narrowing keep working while learning is paused or while the conversation
+//! is excluded.
 
 use harw_memory::facts::Sensitivity;
 use harw_protocol::{
     channel::MAX_ASSISTANT_REVIEW_MESSAGE_BYTES,
     uia::{
-        ASSISTANT_LEARNING_ACTIVITY_PAGE, ASSISTANT_REVIEW_SECS, AssistantConversationMemory,
-        AssistantLearnedField, AssistantLearnedPreference, AssistantLearnedValue,
-        AssistantLearningActivityReason as Reason, AssistantLearningActivityRow,
-        AssistantLearningActivityState as Progress, AssistantLearningControlAction as Action,
-        AssistantLearningControlChange as Change, AssistantLearningControlReply as Reply,
-        AssistantLearningControlRequest as Request, AssistantLearningControlResult as Outcome,
-        AssistantLearningEvidence, AssistantLearningFieldRow, AssistantLearningMode,
+        ASSISTANT_LEARNING_ACTIVITY_PAGE, ASSISTANT_LEARNING_NOTE_MODE_DAYS, ASSISTANT_REVIEW_SECS,
+        AssistantConversationMemory, AssistantLearnedField, AssistantLearnedPreference,
+        AssistantLearnedValue, AssistantLearningActivityReason as Reason,
+        AssistantLearningActivityRow, AssistantLearningActivityState as Progress,
+        AssistantLearningControlAction as Action, AssistantLearningControlChange as Change,
+        AssistantLearningControlReply as Reply, AssistantLearningControlRequest as Request,
+        AssistantLearningControlResult as Outcome, AssistantLearningEvidence,
+        AssistantLearningFieldRow, AssistantLearningMode,
+        AssistantLearningNoteChange as NoteChange, AssistantLearningNoteEffect as NoteEffect,
+        AssistantLearningNoteFieldRow, AssistantLearningNoteMode,
+        AssistantLearningNoteRefusal as NoteRefusal, AssistantLearningNoteSubject,
         AssistantLearningPolicy, AssistantLearningRefusal as Refusal, AssistantLearningScope,
         AssistantLearningSlot, AssistantLearningSlotRow, AssistantLearningSource,
         AssistantSensitivity, AssistantThreadId,
     },
 };
-use harw_runtime::personal_persona::{PersonalPersonaOverrides, PreferenceField};
+use harw_runtime::personal_persona::{
+    PersonalPersonaOverrides, PreferenceField,
+    catalog::{BUILT_IN, ClaimSubject, ClaimUpdate, FieldSpec},
+    claim::{Assertion, Claim, ClaimRefusal, ClaimSource, ClaimState, Destination, ModelReach},
+};
 use harw_session_host::AssistantLearningControlProvider;
 use harw_types::SessionId;
 use subtle::ConstantTimeEq as _;
@@ -29,9 +39,10 @@ use zeroize::Zeroizing;
 
 use super::super::{
     Evidence,
-    conversation::{Conversation, remembered},
+    catalog::{Closed, automatic_note_field},
+    conversation::{Conversation, cited_messages, kept_out_anywhere, remembered},
     session_of,
-    state::Request as Mark,
+    state::{NoteMode, Request as Mark, note_mode_binding},
 };
 use super::*;
 use crate::personal_uia_grant::require_permanent_owner;
@@ -103,6 +114,7 @@ impl AssistantLearningControlProvider for Fleet {
             return Err(HostError::Revoked);
         }
         let (base, _) = installed_profile_base(&source.home, &source.profile, record)?;
+        let base = base.governed_by(&snapshot.fields);
         // The deadline comes first, so that the reply never lasts too long.
         let deadline = Deadline::new(admission.expires_at())?;
         let control = Control {
@@ -202,6 +214,28 @@ struct Candidate {
     fields: PersonalPersonaOverrides,
     /// Set only by the switch of a conversation.
     switch: Option<Switch>,
+    /// Set only by a change of the short notes.
+    note: Option<Noted>,
+}
+
+/// What the review of a note change shows.
+struct Noted {
+    effect: NoteEffect,
+    /// The note afterwards, or the one that is removed.
+    note: Option<(ContentDigest, Claim)>,
+    replaces: Option<(ContentDigest, Claim)>,
+    mode: Option<AssistantLearningNoteMode>,
+}
+
+impl Noted {
+    fn removed(note: Option<(ContentDigest, Claim)>) -> Self {
+        Self {
+            effect: NoteEffect::Removed,
+            note,
+            replaces: None,
+            mode: None,
+        }
+    }
 }
 
 struct Switch {
@@ -293,6 +327,7 @@ impl Control<'_> {
                 }
             }
             Action::Sharing { offset } => self.sharing(*offset)?,
+            Action::NoteFields {} => self.note_fields()?,
         };
         Ok(self.answered(outcome))
     }
@@ -556,6 +591,17 @@ impl Control<'_> {
             Ok(next) => next,
             Err(outcome) => return Ok(outcome),
         };
+        if let Some(noted) = next.note {
+            let row = |(id, claim): (ContentDigest, Claim)| Box::new(self.note(id, &claim));
+            return Ok(Outcome::NoteReview {
+                review: self.review(change, self.until, None)?,
+                review_until: self.until,
+                effect: noted.effect,
+                note: noted.note.map(row),
+                replaces: noted.replaces.map(row),
+                mode: noted.mode,
+            });
+        }
         let kept = next.fields.preferences();
         let removed = self
             .snapshot
@@ -699,7 +745,19 @@ impl Control<'_> {
             revision,
             receipt,
         });
-        let live = || live() && Timestamp::now() < request.review_until;
+        let changed: Vec<Claim> = next
+            .state
+            .claims()
+            .iter()
+            .filter(|(id, claim)| self.state.claims().get(*id) != Some(*claim))
+            .map(|(_, claim)| claim.clone())
+            .collect();
+        // A message that a note cites may be excluded since the preview.
+        let live = || {
+            live()
+                && Timestamp::now() < request.review_until
+                && !changed.iter().any(|claim| self.cites_kept_out(claim))
+        };
         // An uncertain write is an error here and is never repeated. The
         // request ID finds its result later.
         let stored = match &next.switch {
@@ -740,6 +798,7 @@ impl Control<'_> {
         let mut state = self.state.clone();
         let mut fields = self.snapshot.fields.clone();
         let mut switch = None;
+        let mut note = None;
         match change {
             Change::Configure { .. } => {
                 if let Some(reason) = self.configure(&mut state, change)? {
@@ -809,6 +868,10 @@ impl Control<'_> {
                 }
                 switch = Some(chosen);
             }
+            Change::Note { change } => match self.note_change(&mut state, change)? {
+                Ok(noted) => note = Some(noted),
+                Err(outcome) => return Ok(Err(outcome)),
+            },
             // These have their own path and never touch the learning state.
             Change::Share { .. } | Change::Unshare { .. } => return Err(HostError::Revoked),
         }
@@ -827,6 +890,295 @@ impl Control<'_> {
             state,
             fields,
             switch,
+            note,
+        }))
+    }
+
+    /// The note fields with their limits and the notes that were taken over.
+    fn note_fields(&self) -> Result<Outcome, HostError> {
+        let binding = note_mode_binding(self.device.record)?;
+        let own = self.state.owner_fields().iter();
+        let rows = BUILT_IN
+            .iter()
+            .map(|(field, spec)| (*field, *spec, true))
+            .chain(own.map(|(field, spec)| (field.as_str(), *spec, false)))
+            .map(|(field, spec, built_in)| {
+                let used = self
+                    .state
+                    .claims()
+                    .values()
+                    .filter(|claim| claim.field == field)
+                    .count();
+                Ok(AssistantLearningNoteFieldRow {
+                    field: field.to_owned(),
+                    built_in,
+                    subject: subject_to_wire(spec.subject),
+                    max_chars: spec.max_chars,
+                    max_entries: spec.max_entries,
+                    used: position(used)?,
+                    max_days: spec.max_days,
+                    sensitivity: sensitivity_to_wire(spec.sensitivity),
+                    proposals: spec.update == ClaimUpdate::Review
+                        && self.base.permits_notes(spec.subject),
+                    automatic_allowed: self.automatic_field(field, &spec).is_ok(),
+                    automatic: self
+                        .state
+                        .note_mode(field, binding, self.now)
+                        .map(mode_to_wire),
+                })
+            })
+            .collect::<Result<Vec<_>, HostError>>()?;
+        Ok(Outcome::NoteFields {
+            rows,
+            automatic_notes: self.state.automatic_notes().iter().copied().collect(),
+        })
+    }
+
+    fn automatic_field(&self, field: &str, spec: &FieldSpec) -> Result<(), Closed> {
+        automatic_note_field(self.base, &self.snapshot, &self.state, field, spec)
+    }
+
+    fn cites_kept_out(&self, claim: &Claim) -> bool {
+        cited_messages(claim).any(|message| kept_out_anywhere(self.directory, message))
+    }
+
+    /// Change the notes on the copied state. `Err` holds the answer when there
+    /// is nothing to review.
+    fn note_change(
+        &self,
+        state: &mut State,
+        change: &NoteChange,
+    ) -> Result<Result<Noted, Outcome>, HostError> {
+        let known = |id: &ContentDigest| {
+            self.state
+                .claims()
+                .get(id)
+                .map(|claim| (*id, claim.clone()))
+        };
+        let refused = |reason| Ok(Err(Outcome::NoteRefused { reason }));
+        match change {
+            NoteChange::Accept {
+                note,
+                for_model,
+                sensitivity,
+            } => self.accept(state, *note, *for_model, *sensitivity),
+            // These two only take away. They also work while learning is paused,
+            // the conversation is excluded or the definition forbids notes.
+            NoteChange::Reject { note } => {
+                let Some(row) =
+                    known(note).filter(|(_, claim)| claim.state == ClaimState::Proposed)
+                else {
+                    return refused(NoteRefusal::UnknownNote);
+                };
+                state.remove_claim(*note);
+                Ok(Ok(Noted::removed(Some(row))))
+            }
+            NoteChange::Remove { note } => {
+                let Some(row) = known(note) else {
+                    return refused(NoteRefusal::UnknownNote);
+                };
+                state.remove_claim(*note);
+                Ok(Ok(Noted::removed(Some(row))))
+            }
+            NoteChange::Add { .. } => self.add(state, change),
+            NoteChange::Automatic {
+                field,
+                budget,
+                expires_at,
+                for_model,
+                sensitivity,
+            } => {
+                let Some(spec) = self.state.claim_spec(field) else {
+                    return refused(NoteRefusal::UnknownField);
+                };
+                if let Err(closed) = self.automatic_field(field, &spec) {
+                    return Ok(Err(Outcome::Refused {
+                        reason: match closed {
+                            Closed::NotSupported => Refusal::NotSupported,
+                            Closed::OwnerSet => Refusal::OwnerSet,
+                            Closed::Pinned => Refusal::Pinned,
+                            Closed::Paused => Refusal::Paused,
+                            Closed::NotPermitted => Refusal::NotPermitted,
+                        },
+                    }));
+                }
+                let days = i64::from(ASSISTANT_LEARNING_NOTE_MODE_DAYS);
+                let latest = self
+                    .now
+                    .checked_add(SignedDuration::from_hours(24 * days))
+                    .map_err(|_| HostError::Revoked)?
+                    .min(self.device.expires_at);
+                if *expires_at <= self.now || *expires_at > latest {
+                    return Ok(Err(Outcome::Refused {
+                        reason: Refusal::OutsideTime,
+                    }));
+                }
+                let sensitivity = sensitivity.map_or(spec.sensitivity, sensitivity_from_wire);
+                if sensitivity == Sensitivity::Sensitive {
+                    return refused(NoteRefusal::Terms);
+                }
+                let mode = NoteMode {
+                    binding: note_mode_binding(self.device.record)?,
+                    expires_at: *expires_at,
+                    remaining: *budget,
+                    destination: destination(*for_model),
+                    sensitivity,
+                };
+                state.set_note_mode(field, mode);
+                Ok(Ok(Noted {
+                    effect: match (mode.destination, sensitivity) {
+                        (Destination::Owner, _) => NoteEffect::OwnerOnly,
+                        (Destination::Model, Sensitivity::Normal) => NoteEffect::WhenDisclosed,
+                        (Destination::Model, _) => NoteEffect::Unclassified,
+                    },
+                    note: None,
+                    replaces: None,
+                    mode: Some(mode_to_wire(mode)),
+                }))
+            }
+            NoteChange::StopAutomatic { field } => Ok(if state.end_note_mode(field) {
+                Ok(Noted::removed(None))
+            } else {
+                Err(Outcome::Unchanged {})
+            }),
+        }
+    }
+
+    /// Accept a waiting note or change who may read an active one. Without a
+    /// choice the stored release stays, which a proposal starts carefully.
+    fn accept(
+        &self,
+        state: &mut State,
+        id: ContentDigest,
+        for_model: Option<bool>,
+        sensitivity: Option<AssistantSensitivity>,
+    ) -> Result<Result<Noted, Outcome>, HostError> {
+        let refused = |reason| Ok(Err(Outcome::NoteRefused { reason }));
+        let Some(stored) = self.state.claims().get(&id) else {
+            return refused(NoteRefusal::UnknownNote);
+        };
+        if stored.expired(self.now) {
+            return Ok(Err(Outcome::Refused {
+                reason: Refusal::OutsideTime,
+            }));
+        }
+        let spec = self
+            .state
+            .claim_spec(&stored.field)
+            .ok_or(HostError::Revoked)?;
+        if !self.base.permits_notes(spec.subject) {
+            return Ok(Err(Outcome::Refused {
+                reason: Refusal::NotPermitted,
+            }));
+        }
+        let claim = Claim {
+            destination: for_model.map_or(stored.destination, destination),
+            sensitivity: sensitivity.map_or(stored.sensitivity, sensitivity_from_wire),
+            state: ClaimState::Active,
+            ..stored.clone()
+        };
+        if claim == *stored && !self.state.is_automatic(&id) {
+            return Ok(Err(Outcome::Unchanged {}));
+        }
+        if let Err(refusal) = claim.admitted(&spec) {
+            return refused(refusal_to_wire(refusal));
+        }
+        // An unreadable choice counts as excluded.
+        if claim.from_conversation()
+            && (!may_remember(self.directory, &self.device.record.canonical_session)
+                || self.cites_kept_out(&claim))
+        {
+            return refused(NoteRefusal::SourceExcluded);
+        }
+        state.release_claim(id, claim.destination, claim.sensitivity)?;
+        Ok(Ok(Noted {
+            effect: effect(&claim),
+            note: Some((id, claim)),
+            replaces: None,
+            mode: None,
+        }))
+    }
+
+    /// Store an entry of the owner. As on the coordinator it needs no
+    /// permission to learn, because nothing is learned here.
+    fn add(
+        &self,
+        state: &mut State,
+        change: &NoteChange,
+    ) -> Result<Result<Noted, Outcome>, HostError> {
+        let NoteChange::Add {
+            field,
+            text,
+            reason,
+            for_model,
+            sensitivity,
+            valid_until,
+            replaces,
+        } = change
+        else {
+            return Err(HostError::Revoked);
+        };
+        let refused = |reason| Ok(Err(Outcome::NoteRefused { reason }));
+        let Some(spec) = self.state.claim_spec(field) else {
+            return refused(NoteRefusal::UnknownField);
+        };
+        let latest = spec.latest_end(self.now);
+        if valid_until
+            .is_some_and(|end| end <= self.now || latest.is_some_and(|latest| end > latest))
+        {
+            return Ok(Err(Outcome::Refused {
+                reason: Refusal::OutsideTime,
+            }));
+        }
+        let claim = Claim {
+            field: field.clone(),
+            text: text.clone(),
+            reason: reason.clone(),
+            sources: vec![ClaimSource::OwnerEntry {}],
+            assertion: Assertion::Stated,
+            scope: PreferenceScope::Instance,
+            project: None,
+            confidence: None,
+            observed_at: self.now,
+            valid_until: valid_until.or(latest),
+            sensitivity: sensitivity.map_or(spec.sensitivity, sensitivity_from_wire),
+            destination: destination(*for_model),
+            state: ClaimState::Active,
+        };
+        if let Err(refusal) = claim.admitted(&spec) {
+            return refused(refusal_to_wire(refusal));
+        }
+        let id = claim.id().map_err(|_| HostError::Revoked)?;
+        let old = match replaces {
+            None => None,
+            Some(old) => match self.state.claims().get(old) {
+                Some(claim) => Some((*old, claim.clone())),
+                None => return refused(NoteRefusal::UnknownNote),
+            },
+        };
+        match &old {
+            Some((old, _)) => {
+                state.remove_claim(*old);
+            }
+            // The same statement of the owner is already there.
+            None if self.state.claims().get(&id).is_some_and(|known| {
+                known.state == ClaimState::Active
+                    && !known.expired(self.now)
+                    && !self.state.is_automatic(&id)
+            }) =>
+            {
+                return Ok(Err(Outcome::Unchanged {}));
+            }
+            None => {}
+        }
+        if !state.put_claim(claim.clone(), self.now)? {
+            return refused(NoteRefusal::NoRoom);
+        }
+        Ok(Ok(Noted {
+            effect: effect(&claim),
+            note: Some((id, claim)),
+            replaces: old,
+            mode: None,
         }))
     }
 
@@ -994,6 +1346,58 @@ fn scope_to_wire(scope: PreferenceScope) -> AssistantLearningScope {
         PreferenceScope::ExploreIdea => AssistantLearningScope::ExploreIdea,
         PreferenceScope::Draft => AssistantLearningScope::Draft,
         PreferenceScope::Plan => AssistantLearningScope::Plan,
+    }
+}
+
+/// What an active note does. Whether a disclosure approval exists is not known
+/// here, so nothing claims that the model reads it.
+fn effect(claim: &Claim) -> NoteEffect {
+    match claim.model_reach() {
+        ModelReach::Owner => NoteEffect::OwnerOnly,
+        ModelReach::Unclassified => NoteEffect::Unclassified,
+        ModelReach::Project => NoteEffect::Project,
+        ModelReach::WhenDisclosed => NoteEffect::WhenDisclosed,
+    }
+}
+
+fn destination(for_model: bool) -> Destination {
+    if for_model {
+        Destination::Model
+    } else {
+        Destination::Owner
+    }
+}
+
+fn mode_to_wire(mode: NoteMode) -> AssistantLearningNoteMode {
+    AssistantLearningNoteMode {
+        remaining: mode.remaining,
+        expires_at: mode.expires_at,
+        for_model: mode.destination == Destination::Model,
+        sensitivity: sensitivity_to_wire(mode.sensitivity),
+    }
+}
+
+fn subject_to_wire(subject: ClaimSubject) -> AssistantLearningNoteSubject {
+    match subject {
+        ClaimSubject::Assistant => AssistantLearningNoteSubject::Assistant,
+        ClaimSubject::User => AssistantLearningNoteSubject::User,
+        ClaimSubject::Interaction => AssistantLearningNoteSubject::Interaction,
+    }
+}
+
+fn refusal_to_wire(refusal: ClaimRefusal) -> NoteRefusal {
+    match refusal {
+        ClaimRefusal::Text => NoteRefusal::Text,
+        ClaimRefusal::Screened => NoteRefusal::Screened,
+        ClaimRefusal::Terms => NoteRefusal::Terms,
+    }
+}
+
+fn sensitivity_from_wire(sensitivity: AssistantSensitivity) -> Sensitivity {
+    match sensitivity {
+        AssistantSensitivity::Unspecified => Sensitivity::Unspecified,
+        AssistantSensitivity::Normal => Sensitivity::Normal,
+        AssistantSensitivity::Sensitive => Sensitivity::Sensitive,
     }
 }
 

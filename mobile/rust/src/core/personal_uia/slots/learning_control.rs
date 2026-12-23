@@ -1296,6 +1296,9 @@ fn project(
             },
             None,
         ),
+        Host::NoteFields { .. } | Host::NoteReview { .. } | Host::NoteRefused { .. } => {
+            return Err(Status::Unavailable);
+        }
         Host::Conflict {} => (Shown::Changed, None),
         Host::Protected {} => (Shown::Protected, None),
         Host::Notes { rows, next_offset } => {

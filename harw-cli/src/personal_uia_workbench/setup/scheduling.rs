@@ -43,12 +43,18 @@ impl AssistantSchedulingProvider for Fleet {
     }
 }
 
-pub(super) fn busy(entry: &Entry) -> bool {
+/// A run or one step of it is reserved, or its publication is pending.
+pub(super) fn occupied(entry: &Entry) -> bool {
     entry.reservation.is_some()
         || entry
             .runs
             .iter()
             .any(|run| run.inbox == Notification::Pending)
+}
+
+/// Also while a requested run is open. No device may change the schedule then.
+pub(super) fn busy(entry: &Entry) -> bool {
+    entry.run_requested() || occupied(entry)
 }
 
 fn view(

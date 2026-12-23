@@ -54,6 +54,9 @@ const SURVEY_CALENDAR: &str =
 const DAY: SignedDuration = SignedDuration::from_secs(86400);
 /// Bounded replay evidence. An older replay with a choice becomes a conflict.
 const MAX_LINK_RECEIPTS: usize = 64;
+/// Requested runs that one schedule remembers. An ID is never dropped, so it
+/// can never start a second run.
+pub const MAX_RUN_REQUESTS: usize = 64;
 const MAX_HORIZON: SignedDuration = SignedDuration::from_secs(366 * 86400);
 
 /// Only a digest of a host-resolved enrollment and a stable device ID.
@@ -723,6 +726,38 @@ pub struct LinkReceipt {
     pub receipt: ContentDigest,
 }
 
+/// The regular date that waits behind a requested run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Regular {
+    pub next_due: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Timestamp>,
+}
+
+/// One run the owner asked for beside the regular dates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRequest {
+    pub id: WorkId,
+    /// Schedule revision written by this request.
+    pub revision: u64,
+    pub at: Timestamp,
+    /// Only while the request is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regular: Option<Regular>,
+    /// The run it became. None while open and after a pause or an end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<WorkId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunRefusal {
+    /// Another revision is current, or the ID belongs to another request.
+    Conflict,
+    Refused(&'static str),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
@@ -743,6 +778,9 @@ pub struct Entry {
     /// its note. `plan.source` still names the reviewed revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached: Option<Detached>,
+    /// Every requested run, also a finished or withdrawn one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RunRequest>,
 }
 
 #[derive(Clone, Copy)]
@@ -757,6 +795,57 @@ impl Entry {
     #[must_use]
     pub fn due(&self, now: Timestamp) -> bool {
         self.status == Status::Scheduled && self.next_due.is_some_and(|due| due <= now)
+    }
+
+    /// Whether a requested run waits or is running.
+    #[must_use]
+    pub fn run_requested(&self) -> bool {
+        self.requests
+            .iter()
+            .any(|request| request.regular.is_some())
+    }
+
+    /// The next regular date, also while a requested run stands before it.
+    #[must_use]
+    pub fn regular_due(&self) -> Option<Timestamp> {
+        self.requests
+            .iter()
+            .find_map(|request| request.regular)
+            .map_or(self.next_due, |regular| Some(regular.next_due))
+    }
+
+    /// Runs that the present approval still admits. Research stores their
+    /// number over all edits, and so does a rule that counts runs. An edited
+    /// last date counts its own dates anew, so there only runs since the
+    /// approval are used up.
+    #[must_use]
+    pub fn runs_left(&self) -> usize {
+        let dated = self
+            .plan
+            .recurrence
+            .as_ref()
+            .is_some_and(|rule| matches!(rule.end, RecurrenceEnd::Until { .. }));
+        let used = if dated && !self.plan.research() {
+            self.runs
+                .iter()
+                .filter(|run| run.reservation.reserved_at >= self.approved_at)
+                .count()
+        } else {
+            self.runs.len()
+        };
+        usize::from(self.plan.max_runs()).saturating_sub(used)
+    }
+
+    /// Put the regular date back. The ID of the request stays used.
+    fn withdraw_request(&mut self) {
+        if let Some(regular) = self
+            .requests
+            .iter_mut()
+            .find_map(|request| request.regular.take())
+        {
+            self.next_due = Some(regular.next_due);
+            self.anchor = regular.anchor;
+        }
     }
 
     #[must_use]
@@ -907,6 +996,9 @@ impl Entry {
             self.next_due = None;
             self.reservation = None;
             self.anchor = None;
+            for request in &mut self.requests {
+                request.regular = None;
+            }
             self.revision = self.revision.saturating_add(1);
         }
         self.release_source();
@@ -938,10 +1030,14 @@ impl Entry {
             return Err("Der Termin wird bereits verarbeitet oder ist abgelaufen.");
         }
         match control {
-            Control::Pause if self.status == Status::Scheduled => self.status = Status::Paused,
+            Control::Pause if self.status == Status::Scheduled => {
+                self.withdraw_request();
+                self.status = Status::Paused;
+            }
             Control::Resume if self.status == Status::Paused => self.status = Status::Scheduled,
             Control::Snooze(at)
                 if matches!(self.plan.action, Action::Reminder)
+                    && !self.run_requested()
                     && at > now
                     && at < self.plan.expires_at
                     && self.next_due.is_some_and(|due| at > due)
@@ -1084,8 +1180,17 @@ impl Entry {
             )
         };
         // Everything fallible happens before the first change to the entry.
+        let requested = self.run_requested();
         let following = match (&self.plan.recurrence, self.anchor) {
             (None, None) => None,
+            // The regular date waits unchanged, so this run merges nothing.
+            (Some(_), Some(anchor)) if requested => Some((
+                anchor,
+                recurrence::Following {
+                    next: None,
+                    skipped: 0,
+                },
+            )),
             (Some(recurrence), Some(anchor)) => {
                 let completed = self.runs.len().saturating_add(1);
                 Some((anchor, recurrence.following(anchor, now, completed)?))
@@ -1099,6 +1204,7 @@ impl Entry {
         } else {
             None
         };
+        let finished = work_id.clone();
         self.runs.push(Run {
             work_id,
             reservation,
@@ -1119,12 +1225,24 @@ impl Entry {
         });
         self.reservation = None;
         self.revision = self.revision.saturating_add(1);
-        if let Some((_, following)) = following {
-            self.next_due = following
-                .next
+        let regular = self.requests.iter_mut().find_map(|request| {
+            let regular = request.regular.take()?;
+            request.run = Some(finished.clone());
+            Some(regular)
+        });
+        if let Some(regular) = regular {
+            self.next_due = Some(regular.next_due);
+            self.anchor = regular.anchor;
+        } else if let Some((_, following)) = following {
+            // A rule with a last date knows no number of runs. After a
+            // requested run its last date would be one run too many.
+            let spent =
+                self.requests.iter().any(|request| request.run.is_some()) && self.runs_left() == 0;
+            let next = following.next.filter(|_| !spent);
+            self.next_due = next
                 .map(|next| self.plan.due_for(next))
                 .filter(|due| *due < self.plan.expires_at);
-            self.anchor = following.next.filter(|_| self.next_due.is_some());
+            self.anchor = next.filter(|_| self.next_due.is_some());
         } else {
             self.next_due = match &self.plan.action {
                 Action::SetupHealth {
@@ -1341,6 +1459,105 @@ impl Agenda {
             reservation: None,
             runs: Vec::new(),
             detached: None,
+            requests: Vec::new(),
+        });
+        Ok(true)
+    }
+
+    /// Make one more run due now and park the regular date behind it. True for
+    /// a new request, false for one that is already accepted. An error leaves
+    /// the agenda unchanged. The run uses one approved run and always leaves
+    /// the next regular one. It passes the same reservation, budgets and quiet
+    /// hours as every other run.
+    pub fn request_run(
+        &mut self,
+        id: &WorkId,
+        binding: &Binding,
+        notes: &Notebook,
+        request: &WorkId,
+        expected: u64,
+        now: Timestamp,
+    ) -> Result<bool, RunRefusal> {
+        let row = self
+            .find(id)
+            .filter(|row| &row.binding == binding)
+            .ok_or(RunRefusal::Refused("Termin nicht gefunden."))?;
+        if let Some(known) = row.requests.iter().find(|known| &known.id == request) {
+            return if expected.checked_add(1) == Some(known.revision) {
+                Ok(false)
+            } else {
+                Err(RunRefusal::Conflict)
+            };
+        }
+        if row.revision != expected {
+            return Err(RunRefusal::Conflict);
+        }
+        if row.status != Status::Scheduled {
+            return Err(RunRefusal::Refused(
+                "Nur ein aktiver, nicht pausierter Termin kann jetzt laufen.",
+            ));
+        }
+        if row.reservation.is_some()
+            || row.run_requested()
+            || self.survey(id).is_some()
+            || row
+                .runs
+                .iter()
+                .any(|run| run.inbox == Notification::Pending)
+        {
+            return Err(RunRefusal::Refused(
+                "Ein Lauf dieses Termins ist noch offen. Zuerst abwarten.",
+            ));
+        }
+        if now < row.approved_at || now >= row.plan.expires_at || !row.source_live(notes) {
+            return Err(RunRefusal::Refused(
+                "Die Terminfreigabe ist nicht mehr aktuell.",
+            ));
+        }
+        let next_due = row
+            .next_due
+            .filter(|due| *due > now)
+            .ok_or(RunRefusal::Refused(
+                "Der reguläre Termin ist bereits fällig.",
+            ))?;
+        if row.runs_left() < 2 {
+            return Err(RunRefusal::Refused(
+                "Ein zusätzlicher Lauf zählt zur genehmigten Anzahl. Danach muss noch ein regulärer Lauf übrig sein.",
+            ));
+        }
+        if row.requests.len() >= MAX_RUN_REQUESTS {
+            return Err(RunRefusal::Refused(
+                "Dieser Termin nimmt keine weiteren zusätzlichen Läufe an.",
+            ));
+        }
+        // Never the instant of a calendar date, which are whole seconds. Both
+        // runs therefore stay different occurrences.
+        let at = if now.subsec_nanosecond() == 0 {
+            now.checked_add(SignedDuration::from_nanos(1))
+                .map_err(|_| RunRefusal::Refused("Termin ohne Zeitpunkt."))?
+        } else {
+            now
+        };
+        let revision = row
+            .revision
+            .checked_add(1)
+            .ok_or(RunRefusal::Refused("Unzulässige Terminänderung."))?;
+        let row = self
+            .find_mut(id)
+            .ok_or(RunRefusal::Refused("Termin nicht gefunden."))?;
+        let regular = Regular {
+            next_due,
+            anchor: row.anchor,
+        };
+        row.next_due = Some(at);
+        row.anchor = row.plan.recurrence.is_some().then_some(at);
+        row.revision = revision;
+        row.requests.push(RunRequest {
+            id: request.clone(),
+            revision,
+            at,
+            regular: Some(regular),
+            run: None,
         });
         Ok(true)
     }
@@ -2100,6 +2317,305 @@ mod wake_tests {
             assert_eq!((&kept.message, &kept.checkpoint), (&None, &None));
             assert_eq!(kept.until, at(3600));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use crate::test_support::{TestError, TestResult, ctx};
+    use harw_knowledge::workbench::assistant::{AssistantScope, NoteChange, NoteContent};
+
+    const HOUR: i64 = 3600;
+    const END: i64 = 10 * 86_400;
+
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + SignedDuration::from_secs(seconds)
+    }
+
+    fn id() -> WorkId {
+        WorkId::from_str("one")
+    }
+
+    fn binding() -> Binding {
+        Binding {
+            device: DeviceId::from_str("owner"),
+            enrollment: 1,
+            grant_revision: std::num::NonZeroU64::MIN,
+            digest: ContentDigest::of(b"grant"),
+        }
+    }
+
+    const fn count(runs: u16) -> Option<RecurrenceEnd> {
+        Some(RecurrenceEnd::Count { runs })
+    }
+
+    /// Three days, from January 1 to January 3.
+    fn until() -> Option<RecurrenceEnd> {
+        Some(RecurrenceEnd::Until {
+            date: jiff::civil::date(1970, 1, 3),
+        })
+    }
+
+    struct Fixture {
+        notes: Notebook,
+        agenda: Agenda,
+    }
+
+    impl Fixture {
+        /// First due after six hours, daily up to `end` if there is one.
+        fn new(action: Action, end: Option<RecurrenceEnd>) -> TestResult<Self> {
+            let scope = AssistantScope::from_catalog_digest(ContentDigest::of(b"instance"));
+            let mut notes = Notebook::new(scope);
+            let source = notes
+                .apply(
+                    &WorkId::from_str("trip"),
+                    0,
+                    NoteChange::Create {
+                        author: Author::Owner,
+                        content: NoteContent {
+                            title: None,
+                            text: "Buy the ticket".into(),
+                            tags: Vec::new(),
+                            checklist: Vec::new(),
+                        },
+                    },
+                    at(0),
+                )
+                .map_err(ctx("note"))?
+                .note;
+            let recurrence = end.map(|end| Recurrence {
+                rule: RecurrenceRule::Daily {},
+                wall_time: jiff::civil::time(6, 0, 0, 0),
+                timezone: "UTC".into(),
+                end,
+                jitter_seconds: 0,
+            });
+            let plan = Plan {
+                id: id(),
+                source,
+                action,
+                due_at: at(6 * HOUR),
+                timezone: "UTC".into(),
+                expires_at: at(END),
+                recurrence,
+                quiet_hours: None,
+            };
+            let mut agenda = Agenda::default();
+            agenda
+                .register(
+                    plan,
+                    &notes,
+                    binding(),
+                    ContentDigest::of(b"owner confirm"),
+                    at(0),
+                    at(END),
+                )
+                .map_err(ctx("register"))?;
+            Ok(Self { notes, agenda })
+        }
+
+        fn request(&mut self, name: &str, expected: u64, seconds: i64) -> Result<bool, RunRefusal> {
+            self.agenda.request_run(
+                &id(),
+                &binding(),
+                &self.notes,
+                &WorkId::from_str(name),
+                expected,
+                at(seconds),
+            )
+        }
+
+        fn refused(&mut self, name: &str, expected: u64, seconds: i64) -> bool {
+            matches!(
+                self.request(name, expected, seconds),
+                Err(RunRefusal::Refused(_))
+            )
+        }
+
+        fn run(&mut self, work: &str, seconds: i64, observation: Observation) -> TestResult {
+            let now = at(seconds);
+            let reservation = self
+                .agenda
+                .reserve(&id(), &binding(), &self.notes, now)
+                .map_err(ctx("reserve"))?
+                .ok_or(TestError::Missing("reservation"))?;
+            let entry = self
+                .agenda
+                .find_mut(&id())
+                .ok_or(TestError::Missing("entry"))?;
+            entry
+                .finish(reservation, WorkId::from_str(work), now, observation, now)
+                .map_err(ctx("finish"))?;
+            for run in &mut entry.runs {
+                run.inbox = Notification::None;
+            }
+            Ok(())
+        }
+
+        fn entry(&self) -> TestResult<&Entry> {
+            self.agenda.find(&id()).ok_or(TestError::Missing("entry"))
+        }
+    }
+
+    #[test]
+    fn a_requested_run_leaves_the_calendar_and_its_id_starts_nothing_twice() -> TestResult {
+        let mut row = Fixture::new(Action::Reminder, count(3))?;
+        assert_eq!(row.request("first", 1, HOUR), Ok(true));
+        let entry = row.entry()?;
+        assert_eq!(
+            (entry.revision, entry.regular_due()),
+            (2, Some(at(6 * HOUR)))
+        );
+        assert!(entry.run_requested() && entry.due(at(HOUR + 1)));
+        assert_eq!(entry.anchor, entry.next_due);
+        let requested = entry.next_due;
+        assert_eq!(row.request("first", 1, HOUR), Ok(false));
+        assert_eq!(row.request("first", 2, HOUR), Err(RunRefusal::Conflict));
+        assert_eq!(row.request("second", 1, HOUR), Err(RunRefusal::Conflict));
+        assert!(row.refused("second", 2, HOUR));
+        row.run("run", HOUR + 1, Observation::Reminder)?;
+        let entry = row.entry()?;
+        assert_eq!(entry.next_due, Some(at(6 * HOUR)));
+        assert_eq!(entry.anchor, Some(at(6 * HOUR)));
+        assert_eq!(
+            entry.runs[0]
+                .occurrence
+                .map(|row| (Some(row.anchor), row.skipped)),
+            Some((requested, 0))
+        );
+        assert_eq!(entry.requests[0].run, Some(WorkId::from_str("run")));
+        assert!(!entry.run_requested());
+        assert_eq!(row.request("first", 1, 2 * HOUR), Ok(false));
+        row.run("regular", 6 * HOUR, Observation::Reminder)?;
+        let entry = row.entry()?;
+        assert_eq!(entry.next_due, Some(at(30 * HOUR)));
+        // The last approved run stays for its regular date.
+        let revision = entry.revision;
+        assert!(row.refused("second", revision, 7 * HOUR));
+        Ok(())
+    }
+
+    #[test]
+    fn a_requested_check_moves_no_interval() -> TestResult {
+        let research = Action::Research {
+            url: "https://docs.rs/example/".into(),
+            term: "version".into(),
+            source_turn: None,
+            interval_seconds: 3600,
+            max_runs: 4,
+            notify_changes: false,
+        };
+        let mut row = Fixture::new(research, None)?;
+        assert_eq!(row.request("first", 1, HOUR), Ok(true));
+        row.run("run", HOUR + 1, Observation::Unavailable(Gap::Timeout))?;
+        let entry = row.entry()?;
+        assert_eq!((entry.next_due, entry.anchor), (Some(at(6 * HOUR)), None));
+        assert_eq!(entry.status, Status::Scheduled);
+        row.run("regular", 6 * HOUR, Observation::Unavailable(Gap::Timeout))?;
+        assert_eq!(row.entry()?.next_due, Some(at(7 * HOUR)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_rule_with_a_last_date_ends_one_run_earlier() -> TestResult {
+        let research = Action::Research {
+            url: "https://docs.rs/example/".into(),
+            term: "version".into(),
+            source_turn: None,
+            interval_seconds: 0,
+            max_runs: 3,
+            notify_changes: false,
+        };
+        for action in [Action::Reminder, research] {
+            let seen = || match action {
+                Action::Reminder => Observation::Reminder,
+                _ => Observation::Unavailable(Gap::Timeout),
+            };
+            let mut row = Fixture::new(action.clone(), until())?;
+            assert_eq!(row.entry()?.runs_left(), 3);
+            assert_eq!(row.request("first", 1, HOUR), Ok(true));
+            row.run("run", HOUR + 1, seen())?;
+            row.run("regular", 6 * HOUR, seen())?;
+            let entry = row.entry()?;
+            assert_eq!(entry.next_due, Some(at(30 * HOUR)));
+            assert_eq!(entry.runs_left(), 1);
+            row.run("last", 30 * HOUR, seen())?;
+            let entry = row.entry()?;
+            assert_eq!(entry.runs.len(), 3);
+            assert_eq!(entry.status, Status::Finished);
+            assert_eq!((entry.next_due, entry.anchor), (None, None));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn new_dates_of_a_reminder_count_their_own_runs() -> TestResult {
+        let mut row = Fixture::new(Action::Reminder, until())?;
+        row.run("before", 6 * HOUR, Observation::Reminder)?;
+        // An edit on a device stores the first new date with a new approval.
+        let entry = row
+            .agenda
+            .find_mut(&id())
+            .ok_or(TestError::Missing("entry"))?;
+        entry.plan.due_at = at(30 * HOUR);
+        entry.approved_at = at(7 * HOUR);
+        assert_eq!(entry.runs_left(), 2);
+        assert_eq!(row.request("first", 2, 8 * HOUR), Ok(true));
+        row.run("run", 8 * HOUR + 1, Observation::Reminder)?;
+        assert_eq!(row.entry()?.next_due, Some(at(30 * HOUR)));
+        row.run("last", 30 * HOUR, Observation::Reminder)?;
+        let entry = row.entry()?;
+        assert_eq!((entry.status, entry.runs.len()), (Status::Finished, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pause_withdraws_the_run_but_never_frees_its_id() -> TestResult {
+        let mut row = Fixture::new(Action::Reminder, count(3))?;
+        assert_eq!(row.request("first", 1, HOUR), Ok(true));
+        row.agenda
+            .find_mut(&id())
+            .ok_or(TestError::Missing("entry"))?
+            .control(2, Control::Pause, at(HOUR + 1))
+            .map_err(ctx("pause"))?;
+        let entry = row.entry()?;
+        assert_eq!(entry.next_due, Some(at(6 * HOUR)));
+        assert_eq!(entry.anchor, Some(at(6 * HOUR)));
+        assert!(!entry.run_requested() && entry.requests[0].run.is_none());
+        assert_eq!(row.request("first", 1, 2 * HOUR), Ok(false));
+        assert!(row.refused("second", 3, 2 * HOUR));
+        assert_eq!(row.entry()?.status, Status::Paused);
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_an_overdue_and_a_running_schedule_refuse_it() -> TestResult {
+        let mut single = Fixture::new(Action::Reminder, None)?;
+        assert!(single.refused("first", 1, HOUR));
+        let mut row = Fixture::new(Action::Reminder, count(3))?;
+        assert!(row.refused("first", 1, 6 * HOUR));
+        row.agenda
+            .reserve(&id(), &binding(), &row.notes, at(6 * HOUR))
+            .map_err(ctx("reserve"))?
+            .ok_or(TestError::Missing("reservation"))?;
+        assert!(row.refused("first", 1, 6 * HOUR));
+        assert!(row.entry()?.requests.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_without_requests_keeps_its_stored_form() -> TestResult {
+        let mut row = Fixture::new(Action::Reminder, count(3))?;
+        let plain = serde_json::to_string(row.entry()?).map_err(ctx("json"))?;
+        assert!(!plain.contains("requests"));
+        let loaded: Entry = serde_json::from_str(&plain).map_err(ctx("old entry"))?;
+        assert_eq!(&loaded, row.entry()?);
+        assert_eq!(row.request("first", 1, HOUR), Ok(true));
+        let stored = serde_json::to_string(row.entry()?).map_err(ctx("json"))?;
+        let loaded: Entry = serde_json::from_str(&stored).map_err(ctx("entry"))?;
+        assert_eq!(&loaded, row.entry()?);
         Ok(())
     }
 }

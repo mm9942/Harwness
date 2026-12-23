@@ -9,6 +9,7 @@ mod tests;
 
 use std::{collections::HashMap, num::NonZeroU64, path::PathBuf, sync::Arc, time::Instant};
 
+use harw_agent_dsl::persona::LearnedField;
 use harw_protocol::{
     PortError,
     channel::MAX_ASSISTANT_REVIEW_MESSAGE_BYTES,
@@ -339,6 +340,7 @@ impl Editor<'_> {
             Action::Show {} => self.view(&ledger)?,
             Action::History { before } => self.history(&ledger, *before)?,
             Action::Export {} => self.export(&ledger),
+            Action::ShowLearning {} => self.learning(&ledger),
             Action::Preview { .. } | Action::Apply { .. } if !self.writable => {
                 Outcome::Protected {}
             }
@@ -491,6 +493,29 @@ impl Editor<'_> {
 
     /// Compute the candidate again from the stored state. `Err` holds the
     /// answer when there is nothing to review.
+    fn learning(&self, ledger: &store::Ledger) -> Outcome {
+        let snapshot = ledger.current();
+        Outcome::Learning {
+            chosen: snapshot
+                .fields
+                .owner()
+                .learning_choice
+                .as_ref()
+                .map(learning::remote::learning_to_wire),
+            inherited: learning::remote::learning_to_wire(&self.base.learning_rule()),
+            enabled: self.base.learning_enabled(),
+            selectable: self
+                .base
+                .selectable_learning()
+                .into_iter()
+                .map(|field| match field {
+                    LearnedField::CommunicationStyle => AssistantLearnedField::CommunicationStyle,
+                    LearnedField::Interests => AssistantLearnedField::Interests,
+                })
+                .collect(),
+        }
+    }
+
     fn candidate(
         &self,
         ledger: &store::Ledger,
@@ -499,6 +524,15 @@ impl Editor<'_> {
     ) -> Result<Result<Prepared, Outcome>, HostError> {
         if expected != ledger.revision() {
             return Ok(Err(Outcome::Conflict {}));
+        }
+        if let AssistantPersonaChange::Learning { choice } = change
+            && learning::remote::learning_from_wire(choice.clone())
+                .is_some_and(|choice| !self.base.admits_learning_choice(&choice))
+        {
+            return Ok(Err(Outcome::Refused {
+                reason: AssistantPersonaRefusal::NotSupported,
+                field: None,
+            }));
         }
         let prepared = edit(change)
             .map_err(PrepareError::from)
@@ -522,6 +556,18 @@ impl Editor<'_> {
             Err(outcome) => return Ok(outcome),
         };
         let previous = ledger.current();
+        if matches!(change, AssistantPersonaChange::Learning { .. }) {
+            let rule = |fields: &PersonalPersonaOverrides| {
+                learning::remote::learning_to_wire(&self.base.governed_by(fields).learning_rule())
+            };
+            return Ok(Outcome::LearningReview {
+                review: self.review(ledger, &prepared, change, self.until)?,
+                review_until: self.until,
+                previous: rule(&previous.fields),
+                next: rule(&prepared.fields),
+                inherits: prepared.fields.owner().learning_choice.is_none(),
+            });
+        }
         let wish = ledger.anniversary_at(previous.revision);
         let (unmapped, unmapped_more) = transfer::unmapped_rows(&prepared.unmapped);
         Ok(Outcome::Review {
@@ -687,6 +733,9 @@ fn edit(change: &AssistantPersonaChange) -> Result<Edit, Refusal> {
             Edit::Change(transfer::changes_from_wire(fields)?)
         }
         AssistantPersonaChange::Restore { revision } => Edit::Restore(revision),
+        AssistantPersonaChange::Learning { choice } => {
+            Edit::Learning(learning::remote::learning_from_wire(choice))
+        }
         AssistantPersonaChange::ImportToml { text } => Edit::Import(Import::Toml(text)),
         AssistantPersonaChange::ImportMarkdown {
             identity,
