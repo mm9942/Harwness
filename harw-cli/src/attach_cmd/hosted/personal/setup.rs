@@ -4,10 +4,12 @@
 use super::{
     CHANGED, Capability, Chat, Command, OptionRow, Report, UNAVAILABLE, projection_deadline,
 };
+use harw_config::UiLanguage;
 use harwness_sdk::{
-    AssistantSetupPlanState as PlanState, AssistantSetupStep, AssistantSetupStepAction as Action,
-    AssistantSetupStepId as StepId, AssistantSetupStepReason as Reason,
-    AssistantSetupStepState as StepState, AssistantSetupSteps, AssistantSetupTopology as Topology,
+    AssistantSetupPlanState as PlanState, AssistantSetupProposal, AssistantSetupStep,
+    AssistantSetupStepAction as Action, AssistantSetupStepId as StepId,
+    AssistantSetupStepReason as Reason, AssistantSetupStepState as StepState, AssistantSetupSteps,
+    AssistantSetupTopology as Topology,
 };
 use serde_json::json;
 use std::time::Instant;
@@ -87,49 +89,28 @@ impl Chat {
             "Shared {time}",
             &[("time", &handoff.handed_off_at.to_string())],
         ));
-        if let Some(proposal) = handoff.proposal {
-            let harwness_sdk::AssistantSetupProposal::SelectUia {
-                replaces_selection,
-                personal_context_on_next_start,
-                expires_at,
-                ..
-            } = proposal;
-            let yes = self.label("personal.yes", "Yes");
-            let no = self.label("personal.no", "No");
-            report.view.rows.push(self.translated(
-                "personal.setup_proposal",
-                "Use this UIA at next start? Replace selection · {replace} · Personal context · {context} · Until {time}",
-                &[("replace", if replaces_selection { yes } else { no }),
-                  ("context", if personal_context_on_next_start { yes } else { no }),
-                  ("time", &expires_at.to_string())],
-            ));
-            report.view.rows.push(
-                self.label(
-                    "personal.setup_review",
-                    "The local operator must review a new plan and approve the change separately.",
-                )
-                .to_owned(),
-            );
-            // Present values separately. Never interpolate a remote identifier
-            // into a command or send the proposal to the conversation.
+        if let Some(proposal) = &handoff.proposal {
             report
                 .view
                 .rows
-                .push("harw setup plan --step select-uia".to_owned());
-            report
-                .view
-                .rows
-                .push(format!("--definition · {}", reply.definition.id));
-            report
-                .view
-                .rows
-                .push(format!("--expect-proposal · {}", proposal.review_key()));
-            report.json["data"]["proposal_review_key"] = json!(proposal.review_key());
-            report.json["data"]["definition"] = json!(reply.definition.id);
+                .extend(proposal_rows(self.language, proposal, &reply.definition.id));
+            if let Some(command) = proposal_command(proposal) {
+                report.json["data"]["proposal_review_key"] = json!(proposal.review_key());
+                if matches!(proposal, AssistantSetupProposal::SelectUia { .. }) {
+                    report.json["data"]["definition"] = json!(reply.definition.id);
+                } else {
+                    report.json["data"]["proposal_command"] = json!(command);
+                }
+            }
         }
         // An older host or an enrollment without this share adds no row.
         if let Some(steps) = &handoff.steps {
-            self.setup_steps(&mut report, steps, handoff.proposal.is_some());
+            let proposed = handoff
+                .proposal
+                .as_ref()
+                .filter(|proposal| proposal_command(proposal).is_some())
+                .map(proposed_step);
+            self.setup_steps(&mut report, steps, proposed);
         }
         let Some(local) = handoff.health else {
             report.view.rows.push(
@@ -188,7 +169,12 @@ impl Chat {
 
     /// The setup plan of that computer. It offers a new local check, never an
     /// approval or a change.
-    fn setup_steps(&self, report: &mut Report, steps: &AssistantSetupSteps, proposal: bool) {
+    fn setup_steps(
+        &self,
+        report: &mut Report,
+        steps: &AssistantSetupSteps,
+        proposed: Option<StepId>,
+    ) {
         let counts = steps.required_done();
         report.json["data"]["setup_steps"] = json!({
             "required_done":counts.map(|(done, _)| done),
@@ -239,7 +225,7 @@ impl Chat {
             .to_owned(),
         );
         for step in &steps.steps {
-            self.setup_step(report, steps, step, proposal);
+            self.setup_step(report, steps, step, proposed);
         }
     }
 
@@ -248,7 +234,7 @@ impl Chat {
         report: &mut Report,
         steps: &AssistantSetupSteps,
         step: &AssistantSetupStep,
-        proposal: bool,
+        proposed: Option<StepId>,
     ) {
         let rows = &mut report.view.rows;
         let title = self.setup_text(step_title(step.id));
@@ -268,7 +254,7 @@ impl Chat {
         if let Some(command) = steps.command_for(step) {
             line(command);
         }
-        if proposal && step.id == StepId::SelectUia {
+        if proposed == Some(step.id) {
             line(self.label(
                 "uia_setup_steps.proposal",
                 "The operator can compare this step with the proposal above.",
@@ -300,6 +286,183 @@ impl Chat {
     }
 }
 
+/// The step of the setup plan which the proposal concerns.
+fn proposed_step(proposal: &AssistantSetupProposal) -> StepId {
+    match proposal {
+        AssistantSetupProposal::SelectUia { .. } => StepId::SelectUia,
+        AssistantSetupProposal::SelectModel { .. } => StepId::SelectModel,
+        AssistantSetupProposal::CheckProvider { .. } => StepId::CheckProvider,
+        AssistantSetupProposal::CheckGateway { .. } => StepId::CheckGateway,
+        AssistantSetupProposal::RepairStep { repair, .. } => *repair,
+    }
+}
+
+/// Fixed text for the local operator. None for a repair which this version
+/// does not know as one.
+fn proposal_command(proposal: &AssistantSetupProposal) -> Option<&'static str> {
+    match proposal {
+        AssistantSetupProposal::SelectUia { .. } => Some("harw setup plan --step select-uia"),
+        AssistantSetupProposal::SelectModel { .. } => Some("harw setup plan --step select-model"),
+        AssistantSetupProposal::CheckProvider { .. } => {
+            Some("harw setup plan --step check-provider")
+        }
+        AssistantSetupProposal::CheckGateway { .. } => Some("harw setup plan --step check-gateway"),
+        AssistantSetupProposal::RepairStep { repair, .. } => match repair {
+            StepId::ProtectHome => Some("harw setup plan --step protect-home"),
+            StepId::GatewayService => Some("harw setup plan --step gateway-service"),
+            StepId::ToolsMcp => Some("harw setup plan --step tools-mcp"),
+            StepId::WebAccess => Some("harw setup plan --step web-access"),
+            _ => None,
+        },
+    }
+}
+
+/// The proposal with its effects, its expiry and the comparison values for the
+/// local operator. Nothing here approves or runs it.
+fn proposal_rows(
+    language: UiLanguage,
+    proposal: &AssistantSetupProposal,
+    definition: &str,
+) -> Vec<String> {
+    let label = |(key, english): Text| harw_tui::i18n::tr_for(language, key, english).to_owned();
+    let translated = |(key, english): Text, args: &[(&str, &str)]| {
+        harw_tui::i18n::tr_args_for(language, key, english, args)
+    };
+    let answer = |value: bool| {
+        label(if value {
+            ("personal.yes", "Yes")
+        } else {
+            ("personal.no", "No")
+        })
+    };
+    let effect = |text: Text, value: bool| translated(text, &[("value", &answer(value))]);
+    let Some(command) = proposal_command(proposal) else {
+        return vec![label((
+            "uia_setup_steps.offer_unsupported",
+            "This version does not support this proposal.",
+        ))];
+    };
+    let remote = (
+        "uia_setup_steps.offer_remote",
+        "External provider · {value}",
+    );
+    let only_check = (
+        "uia_setup_steps.offer_check_effect",
+        "Only a check. Changes and restarts nothing.",
+    );
+    // Present values separately. Never interpolate a remote identifier
+    // into a command or send the proposal to the conversation.
+    let mut identifiers = Vec::new();
+    let mut rows = match proposal {
+        AssistantSetupProposal::SelectUia {
+            expires_at,
+            replaces_selection,
+            personal_context_on_next_start,
+            ..
+        } => {
+            return vec![
+                translated(
+                    (
+                        "personal.setup_proposal",
+                        "Use this UIA at next start? Replace selection · {replace} · Personal context · {context} · Until {time}",
+                    ),
+                    &[
+                        ("replace", &answer(*replaces_selection)),
+                        ("context", &answer(*personal_context_on_next_start)),
+                        ("time", &expires_at.to_string()),
+                    ],
+                ),
+                label((
+                    "personal.setup_review",
+                    "The local operator must review a new plan and approve the change separately.",
+                )),
+                command.to_owned(),
+                format!("--definition · {definition}"),
+                format!("--expect-proposal · {}", proposal.review_key()),
+            ];
+        }
+        AssistantSetupProposal::SelectModel {
+            provider,
+            model,
+            replaces_selection,
+            remote_processor,
+            ..
+        } => {
+            identifiers.push(format!("--provider · {provider}"));
+            identifiers.push(format!("--model-id · {model}"));
+            vec![
+                label((
+                    "uia_setup_steps.offer_model",
+                    "Use this model as the profile default on next start?",
+                )),
+                effect(
+                    (
+                        "uia_setup_steps.offer_replaces",
+                        "Replaces the current selection · {value}",
+                    ),
+                    *replaces_selection,
+                ),
+                effect(remote, *remote_processor),
+                label((
+                    "uia_setup_steps.offer_model_effect",
+                    "Applies from the next start. Restarts nothing.",
+                )),
+            ]
+        }
+        AssistantSetupProposal::CheckProvider {
+            provider,
+            model,
+            remote_processor,
+            sends_credential,
+            ..
+        } => {
+            identifiers.push(format!("--provider · {provider}"));
+            identifiers.push(format!("--model-id · {model}"));
+            vec![
+                label((
+                    "uia_setup_steps.offer_provider",
+                    "Ask this provider once for its model list?",
+                )),
+                effect(remote, *remote_processor),
+                effect(
+                    (
+                        "uia_setup_steps.offer_credential",
+                        "Sends the configured credential · {value}",
+                    ),
+                    *sends_credential,
+                ),
+                label(only_check),
+            ]
+        }
+        AssistantSetupProposal::CheckGateway { .. } => vec![
+            label((
+                "uia_setup_steps.offer_gateway",
+                "Check the gateway on that computer?",
+            )),
+            label(only_check),
+        ],
+        AssistantSetupProposal::RepairStep { repair, .. } => vec![
+            translated(
+                ("uia_setup_steps.offer_repair", "Proposed repair · {title}"),
+                &[("title", &label(step_title(*repair)))],
+            ),
+            label(step_detail(*repair)),
+        ],
+    };
+    rows.push(translated(
+        ("uia_setup_steps.offer_until", "Proposal valid until {time}"),
+        &[("time", &proposal.expires_at().to_string())],
+    ));
+    rows.push(label((
+        "uia_setup_steps.offer_operator",
+        "On that computer, the operator runs this command with the values below, reviews the new plan and approves it separately. A changed configuration makes the key invalid.",
+    )));
+    rows.push(command.to_owned());
+    rows.append(&mut identifiers);
+    rows.push(format!("--expect-proposal · {}", proposal.review_key()));
+    rows
+}
+
 fn plan_state_text(state: PlanState) -> Text {
     match state {
         PlanState::NotStarted => (
@@ -327,9 +490,7 @@ fn topology_text(topology: Topology) -> Text {
             "uia_setup_steps.topology_gateway",
             "This computer with gateway",
         ),
-        Topology::PersonalAssistant => {
-            ("uia_setup_steps.topology_assistant", "Personal assistant")
-        }
+        Topology::PersonalAssistant => ("uia_setup_steps.topology_assistant", "Personal assistant"),
         Topology::PersonalAssistantWithDevices => (
             "uia_setup_steps.topology_devices",
             "Personal assistant with devices",
@@ -465,10 +626,9 @@ fn step_state_text(step: &AssistantSetupStep) -> Text {
         StepState::Draft => ("uia_setup_steps.state_draft", "Not open yet"),
         StepState::Preflight => ("uia_setup_steps.state_preflight", "Not checked yet"),
         StepState::AwaitingInput => ("uia_setup_steps.state_awaiting_input", "Needs a choice"),
-        StepState::AwaitingApproval => (
-            "uia_setup_steps.state_awaiting_approval",
-            "Needs approval",
-        ),
+        StepState::AwaitingApproval => {
+            ("uia_setup_steps.state_awaiting_approval", "Needs approval")
+        }
         StepState::Ready => ("uia_setup_steps.state_ready", "Can be planned"),
         StepState::Running => ("uia_setup_steps.state_running", "Running"),
         StepState::Verifying => (
@@ -561,5 +721,178 @@ fn action_text(action: Action) -> Text {
             "uia_setup_steps.action_repair",
             "Fix the cause on that computer, then check again.",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_types::ContentDigest;
+
+    const OPERATOR: &str = "On that computer, the operator runs this command with the values below, reviews the new plan and approves it separately. A changed configuration makes the key invalid.";
+    const UNTIL: &str = "Proposal valid until 1970-01-01T00:26:40Z";
+
+    type TestResult = Result<(), jiff::Error>;
+
+    fn rows(proposal: &AssistantSetupProposal) -> Vec<String> {
+        proposal_rows(UiLanguage::English, proposal, "uia-ada")
+    }
+
+    fn repair(repair: StepId) -> Result<AssistantSetupProposal, jiff::Error> {
+        Ok(AssistantSetupProposal::RepairStep {
+            reference: ContentDigest::of(b"reviewed"),
+            expires_at: jiff::Timestamp::from_second(1_600)?,
+            repair,
+        })
+    }
+
+    fn model() -> Result<AssistantSetupProposal, jiff::Error> {
+        Ok(AssistantSetupProposal::SelectModel {
+            reference: ContentDigest::of(b"reviewed"),
+            expires_at: jiff::Timestamp::from_second(1_600)?,
+            provider: "fixture-provider".into(),
+            model: "fixture/model".into(),
+            replaces_selection: true,
+            remote_processor: false,
+        })
+    }
+
+    #[test]
+    fn an_assistant_selection_keeps_its_five_rows() -> TestResult {
+        let proposal = AssistantSetupProposal::SelectUia {
+            reference: ContentDigest::of(b"reviewed"),
+            expires_at: jiff::Timestamp::from_second(1_600)?,
+            replaces_selection: true,
+            personal_context_on_next_start: false,
+        };
+        assert_eq!(
+            rows(&proposal),
+            [
+                "Use this UIA at next start? Replace selection · Yes · Personal context · No · Until 1970-01-01T00:26:40Z".to_owned(),
+                "The local operator must review a new plan and approve the change separately.".into(),
+                "harw setup plan --step select-uia".into(),
+                "--definition · uia-ada".into(),
+                format!("--expect-proposal · {}", proposal.review_key()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_kind_shows_effects_expiry_and_separate_comparison_values() -> TestResult {
+        let provider = AssistantSetupProposal::CheckProvider {
+            reference: ContentDigest::of(b"reviewed"),
+            expires_at: jiff::Timestamp::from_second(1_600)?,
+            provider: "fixture-provider".into(),
+            model: "fixture/model".into(),
+            remote_processor: true,
+            sends_credential: false,
+        };
+        let gateway = AssistantSetupProposal::CheckGateway {
+            reference: ContentDigest::of(b"reviewed"),
+            expires_at: jiff::Timestamp::from_second(1_600)?,
+        };
+        let identifiers = [
+            "--provider · fixture-provider",
+            "--model-id · fixture/model",
+        ];
+        let cases: [(AssistantSetupProposal, &[&str], &str, &[&str]); 7] = [
+            (
+                model()?,
+                &[
+                    "Use this model as the profile default on next start?",
+                    "Replaces the current selection · Yes",
+                    "External provider · No",
+                    "Applies from the next start. Restarts nothing.",
+                ],
+                "harw setup plan --step select-model",
+                &identifiers,
+            ),
+            (
+                provider,
+                &[
+                    "Ask this provider once for its model list?",
+                    "External provider · Yes",
+                    "Sends the configured credential · No",
+                    "Only a check. Changes and restarts nothing.",
+                ],
+                "harw setup plan --step check-provider",
+                &identifiers,
+            ),
+            (
+                gateway,
+                &[
+                    "Check the gateway on that computer?",
+                    "Only a check. Changes and restarts nothing.",
+                ],
+                "harw setup plan --step check-gateway",
+                &[],
+            ),
+            (
+                repair(StepId::ProtectHome)?,
+                &[
+                    "Proposed repair · Protect the data folder",
+                    step_detail(StepId::ProtectHome).1,
+                ],
+                "harw setup plan --step protect-home",
+                &[],
+            ),
+            (
+                repair(StepId::GatewayService)?,
+                &[
+                    "Proposed repair · Run the gateway as a service",
+                    step_detail(StepId::GatewayService).1,
+                ],
+                "harw setup plan --step gateway-service",
+                &[],
+            ),
+            (
+                repair(StepId::ToolsMcp)?,
+                &[
+                    "Proposed repair · Check tool servers",
+                    step_detail(StepId::ToolsMcp).1,
+                ],
+                "harw setup plan --step tools-mcp",
+                &[],
+            ),
+            (
+                repair(StepId::WebAccess)?,
+                &[
+                    "Proposed repair · Check browser access",
+                    step_detail(StepId::WebAccess).1,
+                ],
+                "harw setup plan --step web-access",
+                &[],
+            ),
+        ];
+        for (proposal, effects, command, identifiers) in cases {
+            let key = proposal.review_key();
+            let mut expected: Vec<String> = effects.iter().map(|row| (*row).to_owned()).collect();
+            expected.extend([UNTIL, OPERATOR, command].map(str::to_owned));
+            expected.extend(identifiers.iter().map(|row| (*row).to_owned()));
+            expected.push(format!("--expect-proposal · {key}"));
+            let shown = rows(&proposal);
+            assert_eq!(shown, expected);
+            for row in shown.iter().filter(|row| row.contains("harw setup")) {
+                assert!(!row.contains("fixture") && !row.contains(&key));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_without_a_known_command_shows_neither_command_nor_key() -> TestResult {
+        assert_eq!(
+            rows(&repair(StepId::EnrollDevice)?),
+            ["This version does not support this proposal."]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_note_belongs_to_the_proposed_step() -> TestResult {
+        assert_eq!(proposed_step(&model()?), StepId::SelectModel);
+        assert_eq!(proposed_step(&repair(StepId::ToolsMcp)?), StepId::ToolsMcp);
+        Ok(())
     }
 }

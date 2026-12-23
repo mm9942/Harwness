@@ -104,3 +104,70 @@ describe("readSetup", () => {
     }
   });
 });
+
+function offer(proposal: Record<string, unknown>) {
+  return { status: "ready", handoff: { handed_off_at, health: null, proposal } };
+}
+
+const comparison = { review_key, expires_at, valid_ms: 20_000 };
+const model = {
+  ...comparison, kind: "select_model", command: "harw setup plan --step select-model",
+  provider: "fixture-provider", model: "fixture/model", replaces_selection: true, remote_processor: false,
+};
+const provider = {
+  ...comparison, kind: "check_provider", command: "harw setup plan --step check-provider",
+  provider: "fixture-provider", model: "fixture/model", remote_processor: true, sends_credential: false,
+};
+const gateway = { ...comparison, kind: "check_gateway", command: "harw setup plan --step check-gateway" };
+const repair = {
+  ...comparison, kind: "repair_step", command: "harw setup plan --step protect-home", repair: "protect_home",
+};
+
+describe("weitere Vorschläge", () => {
+  it.each([
+    [model, ["Dieses Modell ab dem nächsten Start", "Bisherige Auswahl ersetzenJa", "Externer AnbieterNein", "Startet nichts neu."]],
+    [provider, ["nach seiner Modellliste fragen?", "Externer AnbieterJa", "Hinterlegte Zugangsdaten sendenNein", "Nur eine Prüfung."]],
+    [gateway, ["Das Gateway auf dem Rechner prüfen?", "Nur eine Prüfung."]],
+    [repair, ["Vorgeschlagene Reparatur: Datenordner schützen"]],
+  ])("zeigt Wirkung, Frist, Befehl und Schlüssel getrennt und führt nichts aus", async (proposal, shown) => {
+    await render(offer(proposal));
+    for (const part of shown) expect(container.textContent).toContain(part);
+    expect([...container.querySelectorAll("time")].map(time => time.dateTime)).toContain("2026-03-01T12:10:00.000Z");
+    const codes = [...container.querySelectorAll("code")].map(code => code.textContent);
+    expect(codes).toContain(proposal.command);
+    expect(codes).toContain(review_key);
+    if ("provider" in proposal) expect(codes).toEqual(expect.arrayContaining(["fixture-provider", "fixture/model"]));
+    expect([...container.querySelectorAll("button")].map(button => button.textContent).sort())
+      .toEqual(["Befehl kopieren", "Vergleichswert kopieren", "Übergabe prüfen"].sort());
+    expect(container.querySelector("form, input, a")).toBeNull();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("nennt eine unbekannte Art nicht unterstützt und behält die übrige Ansicht", async () => {
+    for (const proposal of [
+      { kind: "unsupported" },
+      { ...comparison, kind: "future_kind", command: "harw setup plan --step future" },
+      { ...repair, repair: "enroll_device", command: "harw setup plan --step enroll-device" },
+    ]) {
+      await render(offer(proposal));
+      expect(container.textContent).toContain("Diese Version unterstützt diesen Vorschlag nicht.");
+      expect(container.textContent).toContain("Übergeben am");
+      expect(container.textContent).toContain("Keine lokalen Prüfergebnisse geteilt.");
+      expect(container.textContent).not.toContain("harw setup plan");
+      expect(container.textContent).not.toContain(review_key);
+    }
+  });
+
+  it("verwirft eine bekannte Art mit ungültigen Werten", () => {
+    for (const proposal of [
+      { ...model, provider: "/etc/passwd" },
+      { ...model, model: "a b" },
+      { ...model, replaces_selection: "true" },
+      { ...provider, sends_credential: undefined },
+      { ...gateway, command: undefined },
+      { ...gateway, valid_ms: 30_001 },
+    ]) {
+      expect(() => readSetup(offer(proposal)), JSON.stringify(proposal)).toThrow();
+    }
+  });
+});

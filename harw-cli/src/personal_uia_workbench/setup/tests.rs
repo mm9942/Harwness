@@ -83,7 +83,7 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
             authority,
             source,
             enrollment: binding.digest,
-            proposal,
+            proposal: proposal.clone(),
         }),
         setup_steps: Vec::new(),
         agenda,
@@ -96,7 +96,7 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
     };
     let (answer, until) = project(&state, scope, &binding, expires, authority)?;
     let handoff = answer.ok_or("missing handoff")?;
-    assert!(handoff.proposal == Some(proposal));
+    assert!(handoff.proposal.as_ref() == Some(&proposal));
     assert_eq!(until, proposal.expires_at());
     let row = handoff.health.as_ref().ok_or("expected health")?;
     assert!(!row.auth_file_private && row.configured_uia_installed);

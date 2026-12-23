@@ -335,6 +335,7 @@ pub(crate) fn setup_handoff(
         };
         let until = transfer
             .1
+            .as_ref()
             .map_or(until, |item| until.min(item.expires_at()));
         owner.require_live(until)?;
         if expected != proof || !current() {

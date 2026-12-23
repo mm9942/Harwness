@@ -1,9 +1,12 @@
 //! Local, deterministic bootstrap. No assistant, backend or migration is
 //! started on this path. Only an explicit operator resume can admit work.
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod assistant;
 mod bootstrap;
 mod flow;
 pub(crate) mod graph;
+mod guide;
 mod journal;
 mod local;
 #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -11,9 +14,12 @@ mod maintenance;
 mod personal;
 mod plan_store;
 mod probe;
+mod proposals;
 mod selection;
 mod steps;
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) use assistant::proposal_contributor;
 pub use flow::{PlanCommand, ResumeArgs, VerifyArgs};
 pub use graph::{StepId, Topology};
 #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -41,6 +47,10 @@ pub(crate) fn run(
     if matches!(action, crate::cli::SetupAction::Progress { text: true }) {
         return Printer::new(OutputFormat::Text)
             .value(&progress(&home)?.text(), serde_json::Value::Null);
+    }
+    // The setup helper builds a runtime of its own.
+    if matches!(action, crate::cli::SetupAction::HelpChat) {
+        return Printer::new(OutputFormat::Json).value("", guide::run(&home)?);
     }
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()

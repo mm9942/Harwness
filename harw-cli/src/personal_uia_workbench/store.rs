@@ -525,6 +525,7 @@ impl<'a> Session<'a> {
         if self
             .state
             .setup_proposal
+            .as_ref()
             .is_some_and(|pending| !pending.retain(&self.state, now))
         {
             self.state.setup_proposal = None;

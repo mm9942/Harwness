@@ -489,6 +489,7 @@ pub(crate) fn assemble_personal_uia_work(
     let (mut config, agents) = load_chat_config(&spec)?;
     config.harness.active_agent_definition = None;
     install_command_port(&spec.home, &config.harness.jobs);
+    let setup = crate::setup_cmd::proposal_contributor(&spec.home, root_id.clone());
     let inputs = ChatRuntimeInputs::new_resolving(
         spec,
         &config,
@@ -511,6 +512,7 @@ pub(crate) fn assemble_personal_uia_work(
         builder
             .personal_work(definition, route.provider, route.model, admission)
             .personal_driver_control(driver)
+            .contributor(setup)
     })
 }
 

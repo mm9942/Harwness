@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import uniffi.harw_mobile_ffi.MobileDeviceSetupState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetup
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupHealth
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupOperation
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupPlanState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupProposal
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupStep
@@ -54,10 +55,23 @@ internal fun MobilePersonalUiaSetupHealth.observations() = listOf(
     R.string.uia_setup_assistant to configuredUiaInstalled,
 )
 
-internal fun MobilePersonalUiaSetupProposal.effects() = listOf(
-    R.string.uia_setup_proposal_replaces to replacesSelection,
-    R.string.uia_setup_proposal_context to personalContextOnNextStart,
-)
+internal fun MobilePersonalUiaSetupProposal.effects(): List<Pair<Int, Boolean>> = when (val kind = operation) {
+    null -> listOf(
+        R.string.uia_setup_proposal_replaces to replacesSelection,
+        R.string.uia_setup_proposal_context to personalContextOnNextStart,
+    )
+    is MobilePersonalUiaSetupOperation.SelectModel -> listOf(
+        R.string.uia_setup_offer_replaces to replacesSelection,
+        R.string.uia_setup_offer_remote to kind.remoteProcessor,
+    )
+    is MobilePersonalUiaSetupOperation.CheckProvider -> listOf(
+        R.string.uia_setup_offer_remote to kind.remoteProcessor,
+        R.string.uia_setup_offer_credential to kind.sendsCredential,
+    )
+    is MobilePersonalUiaSetupOperation.CheckGateway,
+    is MobilePersonalUiaSetupOperation.RepairStep,
+    is MobilePersonalUiaSetupOperation.Unsupported -> emptyList()
+}
 
 @Composable
 private fun ProfileSelectionProposal(value: MobilePersonalUiaSetupProposal) {
@@ -71,6 +85,66 @@ private fun ProfileSelectionProposal(value: MobilePersonalUiaSetupProposal) {
     Text(stringResource(R.string.uia_setup_proposal_plan), fontFamily = FontFamily.Monospace)
     Text(stringResource(R.string.uia_setup_proposal_definition, value.definitionId), fontFamily = FontFamily.Monospace)
     Text(stringResource(R.string.uia_setup_proposal_reference, value.reviewKey), fontFamily = FontFamily.Monospace)
+}
+
+/** A model switch, a check or a repair for the operator of that computer.
+ * Nothing here confirms or runs it. */
+@Composable
+private fun PreparedSetupProposal(
+    value: MobilePersonalUiaSetupProposal,
+    operation: MobilePersonalUiaSetupOperation,
+) {
+    val command = value.command
+    val title = when (operation) {
+        is MobilePersonalUiaSetupOperation.SelectModel -> stringResource(R.string.uia_setup_offer_model)
+        is MobilePersonalUiaSetupOperation.CheckProvider -> stringResource(R.string.uia_setup_offer_provider)
+        is MobilePersonalUiaSetupOperation.CheckGateway -> stringResource(R.string.uia_setup_offer_gateway)
+        is MobilePersonalUiaSetupOperation.RepairStep ->
+            stringResource(R.string.uia_setup_offer_repair, stringResource(stepTitle(operation.step)))
+        is MobilePersonalUiaSetupOperation.Unsupported -> null
+    }
+    if (command == null || title == null) {
+        Text(stringResource(R.string.uia_setup_offer_unsupported))
+        return
+    }
+    val effect = when (operation) {
+        is MobilePersonalUiaSetupOperation.SelectModel -> R.string.uia_setup_offer_model_effect
+        is MobilePersonalUiaSetupOperation.CheckProvider,
+        is MobilePersonalUiaSetupOperation.CheckGateway -> R.string.uia_setup_offer_check_effect
+        is MobilePersonalUiaSetupOperation.RepairStep -> stepDetail(operation.step)
+        is MobilePersonalUiaSetupOperation.Unsupported -> R.string.uia_setup_offer_unsupported
+    }
+    val target = when (operation) {
+        is MobilePersonalUiaSetupOperation.SelectModel -> operation.provider to operation.model
+        is MobilePersonalUiaSetupOperation.CheckProvider -> operation.provider to operation.model
+        is MobilePersonalUiaSetupOperation.CheckGateway,
+        is MobilePersonalUiaSetupOperation.RepairStep,
+        is MobilePersonalUiaSetupOperation.Unsupported -> null
+    }
+    Text(title, style = MaterialTheme.typography.titleSmall)
+    value.effects().forEach { (label, enabled) ->
+        Text(stringResource(if (enabled) R.string.uia_setup_yes else R.string.uia_setup_no, stringResource(label)))
+    }
+    Text(stringResource(effect))
+    value.expiresAt?.let { Text(stringResource(R.string.uia_setup_offer_until, personalUiaTimestamp(it))) }
+    Text(stringResource(R.string.uia_setup_offer_operator), style = MaterialTheme.typography.bodySmall)
+    // Keep the fixed command and the display values separate.
+    SelectionContainer {
+        Column {
+            Text(command, fontFamily = FontFamily.Monospace)
+            target?.let { (provider, model) ->
+                Text(
+                    stringResource(R.string.uia_setup_offer_provider_value, provider),
+                    fontFamily = FontFamily.Monospace,
+                )
+                Text(stringResource(R.string.uia_setup_offer_model_value, model), fontFamily = FontFamily.Monospace)
+            }
+            Text(
+                stringResource(R.string.uia_setup_proposal_reference, value.reviewKey),
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+    }
 }
 
 private fun stepTitle(value: MobilePersonalUiaSetupStepId): Int = when (value) {
@@ -327,7 +401,10 @@ internal fun PersonalUiaSetup(
         return
     }
     Text(stringResource(R.string.uia_setup_handoff, personalUiaTimestamp(handedOff)))
-    value.proposal?.let { ProfileSelectionProposal(it) }
+    value.proposal?.let { proposal ->
+        val operation = proposal.operation
+        if (operation == null) ProfileSelectionProposal(proposal) else PreparedSetupProposal(proposal, operation)
+    }
     // An older host or a device without this share adds nothing.
     value.steps?.let { SetupStepCards(it, onRecheck, onOpen) }
     val health = value.health

@@ -15,14 +15,14 @@ fn proposal_requires_its_own_exact_approval_and_remains_bound_to_the_grant() -> 
         replaces_selection: true,
         personal_context_on_next_start: false,
     };
-    let transfer = Transfer(source, Some(proposal), false);
+    let transfer = Transfer(source, Some(proposal.clone()), false);
     let historical = setup_handoff(&owner.home, &origin, source, None, || true)?;
-    let proof = setup_handoff(&owner.home, &origin, transfer, None, || true)?;
+    let proof = setup_handoff(&owner.home, &origin, transfer.clone(), None, || true)?;
     let publish = |target: &Target, approval, live: bool| {
         setup_handoff(
             &owner.home,
             target,
-            transfer,
+            transfer.clone(),
             Some((approval, expiry)),
             || live,
         )
@@ -34,7 +34,7 @@ fn proposal_requires_its_own_exact_approval_and_remains_bound_to_the_grant() -> 
     assert!(publish(&origin, proof, false).is_err());
     assert!(read(&owner.home, &origin)?.handoff.is_none());
     publish(&origin, proof, true)?;
-    verify_setup_handoff(&owner.home, &origin, transfer, proof, expiry)?;
+    verify_setup_handoff(&owner.home, &origin, transfer.clone(), proof, expiry)?;
     let view = read(&owner.home, &origin)?;
     let note = view.handoff.ok_or("handoff")?;
     assert!(note.proposal == Some(proposal));
@@ -56,7 +56,7 @@ fn proposal_requires_its_own_exact_approval_and_remains_bound_to_the_grant() -> 
     confirm(&owner, &origin, &["enable"])?;
     let renewed = read(&owner.home, &origin)?.handoff.ok_or("handoff")?;
     assert!(renewed.proposal.is_none());
-    assert!(verify_setup_handoff(&owner.home, &origin, transfer, proof, expiry).is_err());
+    assert!(verify_setup_handoff(&owner.home, &origin, transfer.clone(), proof, expiry).is_err());
     Ok(())
 }
 

@@ -27,6 +27,37 @@ pub struct MobilePersonalUiaSetupProposal {
     pub review_key: String,
     pub replaces_selection: bool,
     pub personal_context_on_next_start: bool,
+    /// None is the selection of this assistant.
+    #[uniffi(default = None)]
+    pub operation: Option<MobilePersonalUiaSetupOperation>,
+    #[uniffi(default = None)]
+    pub expires_at: Option<String>,
+    /// Fixed text without identifiers for the operator of that computer. The
+    /// app never runs it. None where this version has no command.
+    #[uniffi(default = None)]
+    pub command: Option<String>,
+}
+
+/// What a proposal other than the selection of this assistant would do.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaSetupOperation {
+    SelectModel {
+        provider: String,
+        model: String,
+        remote_processor: bool,
+    },
+    CheckProvider {
+        provider: String,
+        model: String,
+        remote_processor: bool,
+        sends_credential: bool,
+    },
+    CheckGateway,
+    RepairStep {
+        step: MobilePersonalUiaSetupStepId,
+    },
+    /// A step for which this version has no command.
+    Unsupported,
 }
 
 #[derive(uniffi::Record)]
@@ -199,6 +230,91 @@ pub struct MobilePersonalUiaSetupSteps {
 }
 
 #[cfg(feature = "onion")]
+fn mobile_proposal(
+    proposal: &harw_protocol::uia::AssistantSetupProposal,
+    definition_id: &str,
+    config_revision: u64,
+) -> MobilePersonalUiaSetupProposal {
+    use MobilePersonalUiaSetupOperation as Operation;
+    use harw_protocol::uia::{AssistantSetupProposal as Proposal, AssistantSetupStepId as Step};
+    let (operation, command) = match proposal {
+        Proposal::SelectUia { .. } => (None, Some("harw setup plan --step select-uia")),
+        Proposal::SelectModel {
+            provider,
+            model,
+            remote_processor,
+            ..
+        } => (
+            Some(Operation::SelectModel {
+                provider: provider.clone(),
+                model: model.clone(),
+                remote_processor: *remote_processor,
+            }),
+            Some("harw setup plan --step select-model"),
+        ),
+        Proposal::CheckProvider {
+            provider,
+            model,
+            remote_processor,
+            sends_credential,
+            ..
+        } => (
+            Some(Operation::CheckProvider {
+                provider: provider.clone(),
+                model: model.clone(),
+                remote_processor: *remote_processor,
+                sends_credential: *sends_credential,
+            }),
+            Some("harw setup plan --step check-provider"),
+        ),
+        Proposal::CheckGateway { .. } => (
+            Some(Operation::CheckGateway),
+            Some("harw setup plan --step check-gateway"),
+        ),
+        Proposal::RepairStep { repair, .. } => {
+            let command = match repair {
+                Step::ProtectHome => Some("harw setup plan --step protect-home"),
+                Step::GatewayService => Some("harw setup plan --step gateway-service"),
+                Step::ToolsMcp => Some("harw setup plan --step tools-mcp"),
+                Step::WebAccess => Some("harw setup plan --step web-access"),
+                _ => None,
+            };
+            let operation = if command.is_some() {
+                Operation::RepairStep {
+                    step: (*repair).into(),
+                }
+            } else {
+                Operation::Unsupported
+            };
+            (Some(operation), command)
+        }
+    };
+    let (replaces_selection, personal_context_on_next_start) = match proposal {
+        Proposal::SelectUia {
+            replaces_selection,
+            personal_context_on_next_start,
+            ..
+        } => (*replaces_selection, *personal_context_on_next_start),
+        Proposal::SelectModel {
+            replaces_selection, ..
+        } => (*replaces_selection, false),
+        Proposal::CheckProvider { .. }
+        | Proposal::CheckGateway { .. }
+        | Proposal::RepairStep { .. } => (false, false),
+    };
+    MobilePersonalUiaSetupProposal {
+        definition_id: definition_id.to_owned(),
+        config_revision,
+        review_key: proposal.review_key(),
+        replaces_selection,
+        personal_context_on_next_start,
+        operation,
+        expires_at: Some(proposal.expires_at().to_string()),
+        command: command.map(str::to_owned),
+    }
+}
+
+#[cfg(feature = "onion")]
 fn mobile_steps(value: &harw_protocol::uia::AssistantSetupSteps) -> MobilePersonalUiaSetupSteps {
     let counts = value
         .required_done()
@@ -320,25 +436,13 @@ impl MobilePersonalUiaVisit {
         {
             Err(status) => without_reply(status),
             Ok(reply) => {
-                let proposal =
-                    reply
-                        .handoff
-                        .as_ref()
-                        .and_then(|item| item.proposal)
-                        .map(|proposal| {
-                            let harw_protocol::uia::AssistantSetupProposal::SelectUia {
-                                replaces_selection,
-                                personal_context_on_next_start,
-                                ..
-                            } = proposal;
-                            MobilePersonalUiaSetupProposal {
-                                definition_id: reply.definition.id.clone(),
-                                config_revision: reply.config_revision.get(),
-                                review_key: proposal.review_key(),
-                                replaces_selection,
-                                personal_context_on_next_start,
-                            }
-                        });
+                let proposal = reply
+                    .handoff
+                    .as_ref()
+                    .and_then(|item| item.proposal.as_ref())
+                    .map(|proposal| {
+                        mobile_proposal(proposal, &reply.definition.id, reply.config_revision.get())
+                    });
                 let steps = reply
                     .handoff
                     .as_ref()
@@ -376,10 +480,11 @@ impl MobilePersonalUiaVisit {
 mod tests {
     use super::*;
     use harw_protocol::uia::{
-        AssistantSetupPlanState as PlanState, AssistantSetupStep, AssistantSetupStepId as Step,
-        AssistantSetupStepReason as Reason, AssistantSetupStepState as State, AssistantSetupSteps,
-        AssistantSetupTopology as Topology,
+        AssistantSetupPlanState as PlanState, AssistantSetupProposal as Proposal,
+        AssistantSetupStep, AssistantSetupStepId as Step, AssistantSetupStepReason as Reason,
+        AssistantSetupStepState as State, AssistantSetupSteps, AssistantSetupTopology as Topology,
     };
+    use harw_types::ContentDigest;
 
     fn plan(state: PlanState, steps: Vec<AssistantSetupStep>) -> AssistantSetupSteps {
         AssistantSetupSteps {
@@ -412,7 +517,10 @@ mod tests {
                 row(Step::CheckProvider, State::Uncertain, None),
             ],
         ));
-        assert_eq!((view.required_done, view.required_total), (Some(1), Some(3)));
+        assert_eq!(
+            (view.required_done, view.required_total),
+            (Some(1), Some(3))
+        );
         assert_eq!(
             view.steps
                 .iter()
@@ -430,7 +538,10 @@ mod tests {
             vec![row(Step::ProtectHome, State::Ready, None)],
         ));
         assert_eq!(stale.command.as_deref(), Some("harw setup cancel"));
-        assert_eq!(stale.steps[0].action, MobilePersonalUiaSetupStepAction::Wait);
+        assert_eq!(
+            stale.steps[0].action,
+            MobilePersonalUiaSetupStepAction::Wait
+        );
         assert!(stale.steps[0].command.is_none());
     }
 
@@ -439,5 +550,135 @@ mod tests {
         for id in [Step::ProtectHome, Step::SelectUia, Step::WebAccess] {
             assert_eq!(protocol_step(id.into()), id);
         }
+    }
+
+    #[test]
+    fn an_assistant_selection_keeps_its_values_and_names_no_operation() {
+        let proposal = Proposal::SelectUia {
+            reference: ContentDigest::of(b"reviewed"),
+            expires_at: jiff::Timestamp::UNIX_EPOCH,
+            replaces_selection: true,
+            personal_context_on_next_start: true,
+        };
+        let view = mobile_proposal(&proposal, "fixture-uia", 12);
+        assert_eq!(view.definition_id, "fixture-uia");
+        assert_eq!(view.config_revision, 12);
+        assert_eq!(view.review_key, proposal.review_key());
+        assert!(view.replaces_selection && view.personal_context_on_next_start);
+        assert!(view.operation.is_none());
+    }
+
+    #[test]
+    fn a_new_kind_keeps_identifiers_and_key_out_of_its_command() {
+        use MobilePersonalUiaSetupOperation as Operation;
+        use MobilePersonalUiaSetupStepId as Id;
+        let reference = ContentDigest::of(b"reviewed");
+        let expires_at = jiff::Timestamp::UNIX_EPOCH;
+        let (provider, model) = ("fixture-provider".to_owned(), "fixture/model".to_owned());
+        let mut cases = vec![
+            (
+                Proposal::SelectModel {
+                    reference,
+                    expires_at,
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    replaces_selection: true,
+                    remote_processor: false,
+                },
+                Operation::SelectModel {
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    remote_processor: false,
+                },
+                "harw setup plan --step select-model",
+            ),
+            (
+                Proposal::CheckProvider {
+                    reference,
+                    expires_at,
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    remote_processor: true,
+                    sends_credential: false,
+                },
+                Operation::CheckProvider {
+                    provider,
+                    model,
+                    remote_processor: true,
+                    sends_credential: false,
+                },
+                "harw setup plan --step check-provider",
+            ),
+            (
+                Proposal::CheckGateway {
+                    reference,
+                    expires_at,
+                },
+                Operation::CheckGateway,
+                "harw setup plan --step check-gateway",
+            ),
+        ];
+        for (repair, step, command) in [
+            (
+                Step::ProtectHome,
+                Id::ProtectHome,
+                "harw setup plan --step protect-home",
+            ),
+            (
+                Step::GatewayService,
+                Id::GatewayService,
+                "harw setup plan --step gateway-service",
+            ),
+            (
+                Step::ToolsMcp,
+                Id::ToolsMcp,
+                "harw setup plan --step tools-mcp",
+            ),
+            (
+                Step::WebAccess,
+                Id::WebAccess,
+                "harw setup plan --step web-access",
+            ),
+        ] {
+            cases.push((
+                Proposal::RepairStep {
+                    reference,
+                    expires_at,
+                    repair,
+                },
+                Operation::RepairStep { step },
+                command,
+            ));
+        }
+        for (proposal, operation, command) in cases {
+            let view = mobile_proposal(&proposal, "fixture-uia", 12);
+            assert_eq!(
+                view.replaces_selection,
+                matches!(operation, Operation::SelectModel { .. })
+            );
+            assert!(!view.personal_context_on_next_start);
+            assert_eq!(view.operation, Some(operation));
+            assert_eq!(view.command.as_deref(), Some(command));
+            assert_eq!(view.expires_at, Some(expires_at.to_string()));
+            assert_eq!(view.review_key, proposal.review_key());
+        }
+    }
+
+    #[test]
+    fn a_repair_without_a_known_command_is_unsupported() {
+        let view = mobile_proposal(
+            &Proposal::RepairStep {
+                reference: ContentDigest::of(b"reviewed"),
+                expires_at: jiff::Timestamp::UNIX_EPOCH,
+                repair: Step::TrustProject,
+            },
+            "fixture-uia",
+            12,
+        );
+        assert_eq!(
+            view.operation,
+            Some(MobilePersonalUiaSetupOperation::Unsupported)
+        );
+        assert!(view.command.is_none());
     }
 }

@@ -174,9 +174,14 @@ impl HostConnection {
                     } = provider.read_setup(bound, record)?;
                     let mut expires_at = bound.expires_at;
                     if let Some(item) = &mut handoff {
-                        if !request.include_proposal {
+                        // An older peer would refuse the whole reply over an unknown kind.
+                        if item.proposal.as_ref().is_some_and(|proposal| {
+                            !request.include_proposal
+                                || (proposal.needs_steps() && !request.include_steps)
+                        }) {
                             item.proposal = None;
-                        } else if let Some(proposal) = item.proposal {
+                        }
+                        if let Some(proposal) = &item.proposal {
                             expires_at = expires_at.min(proposal.expires_at());
                         }
                     }

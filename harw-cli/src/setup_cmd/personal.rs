@@ -29,7 +29,7 @@ mod hosted {
             flow::{Goal, PLAN_TTL, exact},
             journal::{Journal, Phase},
             local::{CHANGED, digest},
-            selection,
+            proposals, selection,
         },
     };
 
@@ -95,7 +95,8 @@ mod hosted {
         Ok(resolved(site, root, args, &config, issued)?.0)
     }
 
-    type Offer = (AssistantSetupProposal, ContentDigest);
+    /// The snapshot belongs to an offered definition only.
+    type Offer = (AssistantSetupProposal, Option<ContentDigest>);
 
     fn resolved(
         site: &Site,
@@ -118,7 +119,7 @@ mod hosted {
                 // This receipt only attests the mode of the same home.
                 // Recheck the whole bootstrap independently before sharing.
                 (Goal::ProtectHome, Evidence::HomePrivate)
-                    if args.definition.is_some()
+                    if (args.definition.is_some() || args.offer.is_some())
                         && receipt.review.after == Some(digest(&(site.scope, 0o700u32))?) => {}
                 _ => return Err(CHANGED.into()),
             }
@@ -150,24 +151,40 @@ mod hosted {
                 return Err(CHANGED.into());
             }
             change.preview["shares_setup_steps"] = json!(true);
-            change.preview["setup_steps_shared_with"] =
-                json!("this_enrollment_only_until_revoked");
+            change.preview["setup_steps_shared_with"] = json!("this_enrollment_only_until_revoked");
             change.preview["setup_steps_contents"] =
                 json!("step_kinds_states_and_times_without_names_paths_or_addresses");
         }
-        let Some(definition) = &args.definition else {
+        if args.definition.is_none() && args.offer.is_none() {
             return Ok((change, None));
-        };
+        }
         if args.goal != Goal::Handoff || source.is_none() {
             return Err(CHANGED.into());
         }
-        let request = PlanArgs {
-            definition: Some(definition.clone()),
-            ..PlanArgs::new(Goal::SelectUia)
+        let (candidate, proposal, snapshot) = match (&args.definition, args.offer) {
+            (Some(definition), None) => {
+                let request = PlanArgs {
+                    definition: Some(definition.clone()),
+                    ..PlanArgs::new(Goal::SelectUia)
+                };
+                let (candidate, proposal, snapshot) =
+                    selection::proposal(site, root, &request, issued.saturating_add(PLAN_TTL))?;
+                (candidate, proposal, Some(snapshot))
+            }
+            (None, Some(goal)) => {
+                let request = PlanArgs {
+                    provider: args.provider.clone(),
+                    model: args.model.clone(),
+                    ..PlanArgs::new(goal)
+                };
+                let expected = args.expect_proposal.ok_or(CHANGED)?;
+                let (candidate, proposal) =
+                    proposals::matched(site, root, &request, issued, expected)?;
+                (candidate, proposal, None)
+            }
+            _ => return Err(CHANGED.into()),
         };
-        let (candidate, proposal, snapshot) =
-            selection::proposal(site, root, &request, issued.saturating_add(PLAN_TTL))?;
-        change.before = digest(&("harw.setup.handoff.proposal/v1", prior, proposal, snapshot))?;
+        change.before = digest(&("harw.setup.handoff.proposal/v1", prior, &proposal, snapshot))?;
         change.preview["remote_setup_read"] =
             json!("historical_handoff_and_enrolled_device_proposal");
         change.preview["local_selection_preview"] = candidate.preview;
@@ -208,7 +225,8 @@ mod hosted {
         }
         let proposal = match (args.definition.as_deref(), offer) {
             (None, None) => None,
-            (Some(id), Some((proposal, snapshot)))
+            (None, Some((proposal, None))) if args.offer.is_some() => Some(proposal),
+            (Some(id), Some((proposal, Some(snapshot))))
                 if target.record().definition.id == id
                     && target.record().definition.digest == snapshot =>
             {

@@ -702,7 +702,7 @@ fn live_approval_is_specific_to_proof_plan_deadline_and_effect_kind() -> TestRes
 fn identifiers_of_new_steps_neither_change_nor_enter_older_requests() -> TestResult {
     let request = args(&["--step", "check-gateway"])?;
     let written = serde_json::to_value(&request)?;
-    for added in ["project", "space", "server"] {
+    for added in ["project", "space", "server", "offer", "expect_proposal"] {
         assert!(written.get(added).is_none());
     }
     for goal in ["bootstrap", "protect-home", "check-gateway"] {
@@ -949,5 +949,369 @@ async fn a_named_mcp_server_is_enabled_and_stays_verified_inside_a_plan() -> Tes
     assert_eq!(step["evidence"], "mcp_server_enabled");
     assert_eq!(step["receipt_id"], done["receipt_id"]);
     assert_eq!(progress["counts"]["optional_verified"], 1);
+    Ok(())
+}
+
+// Every key and file of a proposal in these tests comes from the same code
+// the assistant uses.
+fn proposed(home: &Path, request: &PlanArgs) -> Result<Value, String> {
+    proposals::propose(&Site::open(home)?, request, proposals::Origin::Assistant)
+}
+
+fn listed(home: &Path) -> Result<Value, String> {
+    proposals::list(&Site::open(home)?)
+}
+
+fn with_key(request: &PlanArgs, key: &str) -> TestResult<PlanArgs> {
+    Ok(PlanArgs {
+        expect_proposal: Some(parse_proposal(key)?),
+        ..request.clone()
+    })
+}
+
+fn pending_file(home: &Path) -> TestResult<Option<PathBuf>> {
+    let dir = home.join(DIR);
+    if !dir.exists() {
+        return Ok(None);
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("pending-proposal-"))
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+#[tokio::test]
+async fn a_proposed_model_still_needs_both_confirmations_of_the_operator() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let config = configured(home, "http://127.0.0.1:38348/v1", "auth_header = \"none\"")?
+        .join("config.toml");
+    let initial = fs::read(&config)?;
+    assert_eq!(listed(home)?["state"], "none");
+    assert!(!home.join(DIR).exists());
+
+    let request = model("select-model")?;
+    proposed(home, &request)?;
+    let list = run(home, action(&["proposals"])?).await?;
+    assert_eq!(list["state"], "pending");
+    assert_eq!(list["origin"], "assistant");
+    assert_eq!(list["approval"], "none");
+    assert_eq!(list["writes"], false);
+    assert_eq!(list["proposal"]["step"], "select_model");
+    let key = value(&list, "expect_proposal")?;
+    let plan_command = value(&list, "plan_command")?;
+    let words: Vec<&str> = plan_command.split(' ').skip(3).collect();
+    let checked = args(&words)?;
+    assert_eq!(checked.expect_proposal, Some(parse_proposal(&key)?));
+    assert_eq!(digest(&checked)?, digest(&request)?);
+
+    let preview = plan(home, &checked).await?;
+    assert_eq!(preview["review"]["matched_proposal"], list["proposal"]);
+    assert_eq!(preview["expires_at_unix"], list["expires_at_unix"]);
+    assert_eq!(preview["requires_effect_approval"], true);
+    let bare = json!({"confirm":key, "approve_effect":key});
+    assert!(resume(home, &checked, &bare, None).await.is_err());
+    assert!(resume(home, &request, &preview, None).await.is_err());
+    let step = resume(home, &checked, &preview, None).await?;
+    assert_eq!(step["state"], "awaiting_effect_approval");
+    assert!(resume(home, &checked, &preview, Some(&bare)).await.is_err());
+    assert_eq!(fs::read(&config)?, initial);
+    let done = resume(home, &checked, &preview, Some(&step)).await?;
+    assert_eq!(done["evidence"], "profile_model_selected");
+    assert_ne!(fs::read(&config)?, initial);
+
+    // The state it was made for is gone, and it cannot be proposed again.
+    let outdated = listed(home)?;
+    assert_eq!(outdated["state"], "outdated");
+    for withheld in [
+        "proposal",
+        "expect_proposal",
+        "plan_command",
+        "share_command",
+    ] {
+        assert!(outdated.get(withheld).is_none());
+    }
+    assert!(plan(home, &checked).await.is_err());
+    assert!(proposed(home, &request).is_err());
+    assert_eq!(verify(home, &checked, &preview).await?["state"], "verified");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_configuration_makes_a_proposal_outdated() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let config = configured(home, "http://127.0.0.1:38348/v1", "auth_header = \"none\"")?
+        .join("config.toml");
+    let request = model("select-model")?;
+    let key = value(&proposed(home, &request)?, "expect_proposal")?;
+    let mut text = fs::read_to_string(&config)?;
+    text.push_str("\n# edited by the operator\n");
+    fs::write(&config, &text)?;
+    assert_eq!(listed(home)?["state"], "outdated");
+    assert!(plan(home, &with_key(&request, &key)?).await.is_err());
+    assert_eq!(fs::read_to_string(&config)?, text);
+    Ok(())
+}
+
+#[test]
+fn the_same_proposal_keeps_its_expiry_and_another_one_replaces_it() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    configured(home, "http://127.0.0.1:38348/v1", "auth_header = \"none\"")?;
+    let request = model("select-model")?;
+    let first = proposed(home, &request)?;
+    assert_eq!(first["unchanged"], false);
+    assert_eq!(first["replaced_previous"], false);
+    let path = pending_file(home)?.ok_or("no pending file")?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+
+    // Move it into the past, so that a new expiry would be visible.
+    let site = Site::open(home)?;
+    let root = site.require_root()?;
+    let expires = now() + 60;
+    let (_, earlier) = proposals::offered(&site, &root, &request, expires)?;
+    let mut stored: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    stored["created"] = json!(now() - 120);
+    stored["expires"] = json!(expires);
+    stored["reference"] = json!(parse_proposal(&earlier.review_key())?.reference);
+    fs::write(&path, serde_json::to_vec(&stored)?)?;
+    let written = fs::read(&path)?;
+    let again = proposed(home, &request)?;
+    assert_eq!(again["unchanged"], true);
+    assert_eq!(again["expires_at_unix"], expires);
+    assert_eq!(again["expect_proposal"], earlier.review_key());
+    assert_eq!(fs::read(&path)?, written);
+
+    let other = proposed(home, &model("check-provider")?)?;
+    assert_eq!(other["unchanged"], false);
+    assert_eq!(other["replaced_previous"], true);
+    let list = listed(home)?;
+    assert_eq!(list["proposal"]["step"], "check_provider");
+    assert_ne!(list["expect_proposal"], again["expect_proposal"]);
+    Ok(())
+}
+
+#[test]
+fn an_expired_a_damaged_and_no_proposal_are_three_results() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    configured(home, "http://127.0.0.1:38348/v1", "auth_header = \"none\"")?;
+    assert_eq!(listed(home)?["state"], "none");
+    proposed(home, &model("select-model")?)?;
+    let path = pending_file(home)?.ok_or("no pending file")?;
+    let stored: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut old = stored.clone();
+    old["created"] = json!(now() - 300);
+    old["expires"] = json!(now() - 1);
+    fs::write(&path, serde_json::to_vec(&old)?)?;
+    let expired = listed(home)?;
+    assert_eq!(expired["state"], "expired");
+    assert!(expired.get("expect_proposal").is_none());
+    for (field, bad) in [
+        ("version", json!(2)),
+        ("created", json!(now() + 3600)),
+        ("expires", json!(now() + 3600)),
+        ("goal", json!("enroll_device")),
+        ("model", json!("../model")),
+        ("confirm", json!("token")),
+    ] {
+        let mut damaged = stored.clone();
+        damaged[field] = bad;
+        fs::write(&path, serde_json::to_vec(&damaged)?)?;
+        assert!(listed(home).is_err(), "{field}");
+    }
+    fs::remove_file(&path)?;
+    assert_eq!(listed(home)?["state"], "none");
+    Ok(())
+}
+
+#[test]
+fn what_cannot_be_reviewed_leaves_no_pending_proposal() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let profile = configured(home, "http://127.0.0.1:38348/v1", "auth_header = \"none\"")?;
+    let route = |provider: &str, id: &str| PlanArgs {
+        provider: Some(provider.to_owned()),
+        model: Some(id.to_owned()),
+        ..PlanArgs::new(Goal::SelectModel)
+    };
+    for refused in [
+        route("unknown", "fixture-model"),
+        route("fixture", "uncatalogued"),
+        PlanArgs::new(Goal::SelectModel),
+        PlanArgs::new(Goal::Bootstrap),
+        // This home is private already.
+        PlanArgs::new(Goal::ProtectHome),
+        PlanArgs {
+            device: Some("phone".to_owned()),
+            ..PlanArgs::new(Goal::EnrollDevice)
+        },
+        PlanArgs {
+            device: Some("phone".to_owned()),
+            instance: Some("named-uia".to_owned()),
+            source_receipt: Some(ContentDigest::of(b"receipt")),
+            ..PlanArgs::new(Goal::Handoff)
+        },
+        PlanArgs {
+            project: Some("project".to_owned()),
+            ..PlanArgs::new(Goal::TrustProject)
+        },
+        PlanArgs {
+            server: Some("fixture".to_owned()),
+            ..PlanArgs::new(Goal::ToolsMcp)
+        },
+    ] {
+        assert!(proposed(home, &refused).is_err());
+    }
+    fs::write(
+        profile.join("config.toml"),
+        "default_provider = \"fixture\"\ndefault_model = \"fixture-model\"\n",
+    )?;
+    assert!(proposed(home, &model("select-model")?).is_err());
+    assert!(pending_file(home)?.is_none());
+    assert!(!home.join(DIR).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_open_home_can_be_proposed_for_protection() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("root");
+    fs::create_dir(&home)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755))?;
+    let request = args(&["--step", "protect-home"])?;
+    let offer = proposed(&home, &request)?;
+    assert_eq!(offer["proposal"]["repair"], "protect_home");
+    assert!(offer.get("share_command").is_none());
+    assert_eq!(fs::metadata(&home)?.permissions().mode() & 0o777, 0o755);
+    let checked = with_key(&request, &value(&offer, "expect_proposal")?)?;
+    let preview = plan(&home, &checked).await?;
+    let step = resume(&home, &checked, &preview, None).await?;
+    assert_eq!(step["state"], "awaiting_effect_approval");
+    assert_eq!(fs::metadata(&home)?.permissions().mode() & 0o777, 0o755);
+    let done = resume(&home, &checked, &preview, Some(&step)).await?;
+    assert_eq!(done["evidence"], "home_private");
+    assert_eq!(fs::metadata(&home)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(listed(&home)?["state"], "outdated");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_checked_provider_stays_verified_after_its_proposal_ran_out() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let config = configured(home, "http://127.0.0.1:38348/v1", "auth_header = \"none\"")?
+        .join("config.toml");
+    fs::write(
+        &config,
+        "default_provider = \"fixture\"\ndefault_model = \"fixture-model\"\n",
+    )?;
+    let started = run(home, action(&["start", "--topology", "this-computer"])?).await?;
+    let site = Site::open(home)?;
+    let root = site.require_root()?;
+    let request = model("check-provider")?;
+    let (issued, expires) = (now() - 120, now() - 60);
+    let (_, offer) = proposals::offered(&site, &root, &request, expires)?;
+    let checked = with_key(&request, &offer.review_key())?;
+    assert!(plan(home, &checked).await.is_err());
+
+    let nonce = ContentDigest::of(b"earlier probe");
+    let (mut review, _) = prepare(&site, &checked, issued, nonce)?;
+    review.plan = Some(value(&started, "plan")?.parse()?);
+    assert_eq!(review.deadline(), expires);
+    let mut receipt = Receipt::new(review, Identity::read(&root)?, None);
+    receipt.finish(Evidence::ModelListed);
+    let result = project(&site, &checked, &receipt, true)?;
+    assert_eq!(result["state"], "verified");
+    // The plan rebuilds the request from the configuration, without the key.
+    let adapter = adapter(Goal::CheckProvider);
+    let local = adapter.local_request(Goal::CheckProvider, &site, &root);
+    assert_eq!(current(&site, &root, adapter, &local, &receipt), Some(true));
+    assert!(project(&site, &request, &receipt, true).is_err());
+    fs::write(&config, "")?;
+    assert_eq!(project(&site, &checked, &receipt, true)?["state"], "drift");
+    Ok(())
+}
+
+#[test]
+fn a_handoff_offers_one_compared_step_and_nothing_else() -> TestResult {
+    let key = format!("{}.{}", now() + 60, ContentDigest::of(b"offer"));
+    let source = ContentDigest::of(b"reviewed bootstrap").to_string();
+    let handoff = |extra: &[&str]| {
+        let base = [
+            "--step",
+            "handoff",
+            "--instance",
+            "named-uia",
+            "--device",
+            "owner",
+            "--source-receipt",
+            source.as_str(),
+        ];
+        args(&[&base[..], extra].concat())
+    };
+    let keyed = ["--expect-proposal", key.as_str()];
+    let ids = ["--provider", "fixture", "--model-id", "fixture-model"];
+    let valid = |parts: &[&[&str]]| -> TestResult<bool> {
+        Ok(handoff(&parts.concat())?.validate().is_ok())
+    };
+    assert!(valid(&[])?);
+    assert!(valid(&[&["--offer", "check-gateway"], &keyed])?);
+    for step in ["select-model", "check-provider"] {
+        assert!(valid(&[&["--offer", step], &ids, &keyed])?);
+        assert!(!valid(&[&["--offer", step], &keyed])?);
+        assert!(!valid(&[&["--offer", step], &ids[..2], &keyed])?);
+        assert!(!valid(&[&["--offer", step], &ids])?);
+    }
+    assert!(!valid(&[&keyed])?);
+    assert!(!valid(&[&ids])?);
+    for step in ["select-uia", "handoff", "enroll-device", "trust-project"] {
+        assert!(!valid(&[&["--offer", step], &keyed])?);
+    }
+    let definition = ["--definition", "fixture.agent@1"];
+    assert!(!valid(&[
+        &["--offer", "check-gateway"],
+        &definition,
+        &keyed
+    ])?);
+    for step in ["check-gateway", "protect-home"] {
+        let foreign = [&["--step", step, "--offer", "check-gateway"][..], &keyed].concat();
+        assert!(args(&foreign)?.validate().is_err());
+    }
+    for step in ["bootstrap", "onion-identity"] {
+        assert!(
+            args(&[&["--step", step][..], &keyed].concat())?
+                .validate()
+                .is_err()
+        );
+    }
+    // The key is bound through the review. The request itself stays the same.
+    let plain = args(&["--step", "check-gateway"])?;
+    let compared = with_key(&plain, &key)?;
+    assert_eq!(digest(&plain)?, digest(&compared)?);
+    Ok(())
+}
+
+#[test]
+fn proposals_and_the_help_chat_take_no_arguments() -> TestResult {
+    assert!(matches!(action(&["proposals"])?, SetupAction::Proposals));
+    assert!(matches!(action(&["help-chat"])?, SetupAction::HelpChat));
+    for command in ["proposals", "help-chat"] {
+        for flag in [
+            "--confirm",
+            "--approve-effect",
+            "--expect-proposal",
+            "--step",
+        ] {
+            assert!(action(&[command, flag, "value"]).is_err());
+        }
+    }
     Ok(())
 }

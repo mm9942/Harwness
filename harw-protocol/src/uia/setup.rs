@@ -1,6 +1,8 @@
 //! Owner-approved setup evidence and an optional next step for one Personal UIA.
 //! The wire vocabulary has no text fields for local paths, credentials,
-//! receipt IDs, model choices, notebook contents or service URLs.
+//! receipt IDs, notebook contents or service URLs. The only identifiers of a
+//! local choice are the configured provider and model of a pending proposal,
+//! which a separate approval shares with exactly one enrollment.
 
 use std::{collections::HashSet, num::NonZeroU64};
 
@@ -28,9 +30,10 @@ pub struct AssistantSetupRequest {
     pub recheck: Option<AssistantSetupStepId>,
 }
 
-/// An exact comparison with a new local plan. The selected instance's
-/// definition is the only destination. There is no confirm or apply verb.
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+/// An exact comparison with a new local plan. For a UIA the definition of the
+/// selected instance is the only destination. There is no confirm or apply
+/// verb. Every kind after the first is sent only with the steps feature.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantSetupProposal {
     SelectUia {
@@ -39,25 +42,110 @@ pub enum AssistantSetupProposal {
         replaces_selection: bool,
         personal_context_on_next_start: bool,
     },
+    /// Use an already configured model as the default of the local profile.
+    SelectModel {
+        reference: ContentDigest,
+        expires_at: Timestamp,
+        provider: String,
+        model: String,
+        replaces_selection: bool,
+        remote_processor: bool,
+    },
+    /// Ask a configured provider once for its model list.
+    CheckProvider {
+        reference: ContentDigest,
+        expires_at: Timestamp,
+        provider: String,
+        model: String,
+        remote_processor: bool,
+        sends_credential: bool,
+    },
+    CheckGateway {
+        reference: ContentDigest,
+        expires_at: Timestamp,
+    },
+    /// Do one step again which needs no identifier. The tag is named `step`,
+    /// so this field is not.
+    RepairStep {
+        reference: ContentDigest,
+        expires_at: Timestamp,
+        repair: AssistantSetupStepId,
+    },
 }
 
 impl AssistantSetupProposal {
+    fn comparison(&self) -> (&ContentDigest, Timestamp) {
+        match self {
+            Self::SelectUia {
+                reference,
+                expires_at,
+                ..
+            }
+            | Self::SelectModel {
+                reference,
+                expires_at,
+                ..
+            }
+            | Self::CheckProvider {
+                reference,
+                expires_at,
+                ..
+            }
+            | Self::CheckGateway {
+                reference,
+                expires_at,
+            }
+            | Self::RepairStep {
+                reference,
+                expires_at,
+                ..
+            } => (reference, *expires_at),
+        }
+    }
+
     #[must_use]
-    pub fn expires_at(self) -> Timestamp {
-        let Self::SelectUia { expires_at, .. } = self;
-        expires_at
+    pub fn expires_at(&self) -> Timestamp {
+        self.comparison().1
     }
 
     /// Non-authorizing input for the operator's independent setup plan.
     #[must_use]
-    pub fn review_key(self) -> String {
-        let Self::SelectUia {
-            reference,
-            expires_at,
-            ..
-        } = self;
+    pub fn review_key(&self) -> String {
+        let (reference, expires_at) = self.comparison();
         format!("{}.{reference}", expires_at.as_second())
     }
+
+    /// Whether only a peer with the steps feature knows this kind. An older
+    /// one would refuse the whole reply.
+    #[must_use]
+    pub fn needs_steps(&self) -> bool {
+        !matches!(self, Self::SelectUia { .. })
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::SelectUia { .. } | Self::CheckGateway { .. } => true,
+            Self::SelectModel {
+                provider, model, ..
+            }
+            | Self::CheckProvider {
+                provider, model, ..
+            } => identifier(provider) && identifier(model),
+            Self::RepairStep { repair, .. } => repair.proposable_repair(),
+        }
+    }
+}
+
+/// The identifiers which the local operator commands accept as well. Neither
+/// a path nor a URL.
+fn identifier(id: &str) -> bool {
+    (1..=200).contains(&id.len())
+        && !id.contains("..")
+        && !id.contains("//")
+        && !id.starts_with(['/', '.'])
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/@+".contains(&byte))
 }
 
 impl AssistantSetupRequest {
@@ -172,6 +260,28 @@ impl AssistantSetupStepId {
             | Self::ProvisionAssistant
             | Self::TrustProject
             | Self::ToolsMcp => true,
+        }
+    }
+
+    /// Whether an assistant may propose this step as a repair. These need no
+    /// identifier and grant no device, membership, trust, memory or credential.
+    #[must_use]
+    pub fn proposable_repair(self) -> bool {
+        match self {
+            Self::ProtectHome | Self::GatewayService | Self::ToolsMcp | Self::WebAccess => true,
+            Self::Bootstrap
+            | Self::SelectModel
+            | Self::SelectUia
+            | Self::CheckProvider
+            | Self::CheckGateway
+            | Self::CheckDevice
+            | Self::Handoff
+            | Self::OnionIdentity
+            | Self::EnrollDevice
+            | Self::DeviceMembership
+            | Self::ProvisionAssistant
+            | Self::MemorySpace
+            | Self::TrustProject => false,
         }
     }
 
@@ -483,9 +593,11 @@ impl AssistantSetupReply {
             || self.expires_at <= self.checked_at
             || self.handoff.as_ref().is_some_and(|handoff| {
                 handoff.handed_off_at > self.checked_at
-                    || handoff.proposal.is_some_and(|proposal| {
+                    || handoff.proposal.as_ref().is_some_and(|proposal| {
                         let expiry = proposal.expires_at();
                         !request.include_proposal
+                            || !proposal.valid()
+                            || (proposal.needs_steps() && !request.include_steps)
                             || expiry.subsec_nanosecond() != 0
                             || expiry.as_second() <= 0
                             || expiry.as_second() > self.checked_at.as_second().saturating_add(600)
@@ -495,10 +607,9 @@ impl AssistantSetupReply {
                         health.observed_at < handoff.handed_off_at
                             || health.observed_at > self.checked_at
                     })
-                    || handoff
-                        .steps
-                        .as_ref()
-                        .is_some_and(|steps| !request.include_steps || !steps.valid(self.checked_at))
+                    || handoff.steps.as_ref().is_some_and(|steps| {
+                        !request.include_steps || !steps.valid(self.checked_at)
+                    })
             })
         {
             return Err(UiaProtocolError::Capabilities);
@@ -683,6 +794,146 @@ mod tests {
             })
             .collect();
         let bytes = serde_json::to_vec(&plan(rows))?;
+        assert!(bytes.len() < crate::channel::MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES);
+        Ok(())
+    }
+
+    // Every kind in its exact wire form, the older one first.
+    fn proposals() -> Vec<Value> {
+        let reference = ContentDigest::of(b"comparison only");
+        let expires_at = "1970-01-01T00:05:00Z";
+        vec![
+            json!({"step":"select_uia", "reference":reference, "expires_at":expires_at,
+                "replaces_selection":true, "personal_context_on_next_start":false}),
+            json!({"step":"select_model", "reference":reference, "expires_at":expires_at,
+                "provider":"fixture", "model":"vendor/model-1:free",
+                "replaces_selection":true, "remote_processor":true}),
+            json!({"step":"check_provider", "reference":reference, "expires_at":expires_at,
+                "provider":"fixture", "model":"model-1",
+                "remote_processor":false, "sends_credential":true}),
+            json!({"step":"check_gateway", "reference":reference, "expires_at":expires_at}),
+            json!({"step":"repair_step", "reference":reference, "expires_at":expires_at,
+                "repair":"protect_home"}),
+        ]
+    }
+
+    fn offering(
+        request: &AssistantSetupRequest,
+        proposal: Value,
+        steps: Option<AssistantSetupSteps>,
+    ) -> Result<AssistantSetupReply, Box<dyn std::error::Error>> {
+        Ok(AssistantSetupReply {
+            instance: request.instance.clone(),
+            definition: request.definition.clone(),
+            config_revision: request.config_revision,
+            grant_revision: NonZeroU64::MIN,
+            checked_at: Timestamp::UNIX_EPOCH,
+            expires_at: Timestamp::from_second(300)?,
+            handoff: Some(AssistantSetupHandoff {
+                handed_off_at: Timestamp::UNIX_EPOCH,
+                health: None,
+                proposal: Some(serde_json::from_value(proposal)?),
+                steps,
+            }),
+        })
+    }
+
+    #[test]
+    fn every_proposal_has_one_exact_form_and_no_way_to_apply_it() -> TestResult {
+        for raw in proposals() {
+            let parsed: AssistantSetupProposal = serde_json::from_value(raw.clone())?;
+            assert_eq!(serde_json::to_value(&parsed)?, raw);
+            assert_eq!(parsed.expires_at(), Timestamp::from_second(300)?);
+            assert_eq!(
+                parsed.review_key(),
+                format!("300.{}", ContentDigest::of(b"comparison only"))
+            );
+            assert_eq!(parsed.needs_steps(), raw["step"] != "select_uia");
+            for field in ["confirm", "approve_effect", "url", "command", "definition"] {
+                let mut extra = raw.clone();
+                extra[field] = json!("forbidden");
+                assert!(serde_json::from_value::<AssistantSetupProposal>(extra).is_err());
+            }
+        }
+        let unknown = json!({"step":"apply", "reference":ContentDigest::of(b"x"),
+            "expires_at":"1970-01-01T00:05:00Z"});
+        assert!(serde_json::from_value::<AssistantSetupProposal>(unknown).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_kind_of_proposal_needs_the_steps_feature_too() -> TestResult {
+        let mut request: AssistantSetupRequest = serde_json::from_value(request())?;
+        for raw in proposals() {
+            let older = raw["step"] == "select_uia";
+            let reply = offering(&request, raw, None)?;
+            for (include_proposal, include_steps, accepted) in [
+                (false, false, false),
+                (false, true, false),
+                (true, false, older),
+                (true, true, true),
+            ] {
+                request.include_proposal = include_proposal;
+                request.include_steps = include_steps;
+                assert_eq!(reply.validate_for(&request).is_ok(), accepted);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_names_neither_a_path_nor_a_step_outside_the_allowlist() -> TestResult {
+        let mut request: AssistantSetupRequest = serde_json::from_value(request())?;
+        request.include_proposal = true;
+        request.include_steps = true;
+        let long = "a".repeat(201);
+        for raw in &proposals()[1..3] {
+            for field in ["provider", "model"] {
+                for bad in ["", long.as_str(), "../x", "a//b", "a b", "/etc", ".hidden"] {
+                    let mut named = raw.clone();
+                    named[field] = json!(bad);
+                    assert!(
+                        offering(&request, named, None)?
+                            .validate_for(&request)
+                            .is_err()
+                    );
+                }
+            }
+        }
+        for step in STEPS {
+            let mut raw = proposals().remove(4);
+            raw["repair"] = json!(step);
+            let accepted = offering(&request, raw, None)?
+                .validate_for(&request)
+                .is_ok();
+            assert_eq!(accepted, step.proposable_repair());
+        }
+        let repairs = STEPS.into_iter().filter(|step| step.proposable_repair());
+        assert_eq!(repairs.count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn the_largest_list_and_proposal_fit_into_one_setup_message() -> TestResult {
+        let mut request: AssistantSetupRequest = serde_json::from_value(request())?;
+        request.include_proposal = true;
+        request.include_steps = true;
+        let mut proposal = proposals().remove(1);
+        for field in ["provider", "model"] {
+            proposal[field] = json!("a".repeat(200));
+        }
+        let rows = (0..MAX_ASSISTANT_SETUP_STEPS)
+            .map(|_| AssistantSetupStep {
+                required: false,
+                reason: Some(AssistantSetupStepReason::DependencyUnsupported),
+                observed_at: Some(Timestamp::MAX),
+                ..step(
+                    AssistantSetupStepId::ProvisionAssistant,
+                    AssistantSetupStepState::AwaitingApproval,
+                )
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&offering(&request, proposal, Some(plan(rows)))?)?;
         assert!(bytes.len() < crate::channel::MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES);
         Ok(())
     }

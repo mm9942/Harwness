@@ -11,6 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettings
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupHealth
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupOperation
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupProposal
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as SettingsStatus
 
@@ -27,6 +28,34 @@ class PersonalUiaSettingsTest {
             ),
             proposed.effects().toMap(),
         )
+    }
+
+    @Test
+    fun eachPreparedOperationNamesOnlyItsOwnEffects() {
+        fun proposed(operation: MobilePersonalUiaSetupOperation, replaces: Boolean = false) =
+            MobilePersonalUiaSetupProposal(
+                "fixture-uia", 12uL, "1234." + "a".repeat(64), replaces, false, operation,
+            )
+        assertEquals(
+            listOf(
+                R.string.uia_setup_offer_replaces to true,
+                R.string.uia_setup_offer_remote to false,
+            ),
+            proposed(
+                MobilePersonalUiaSetupOperation.SelectModel("fixture-provider", "fixture/model", false),
+                replaces = true,
+            ).effects(),
+        )
+        assertEquals(
+            listOf(
+                R.string.uia_setup_offer_remote to true,
+                R.string.uia_setup_offer_credential to false,
+            ),
+            proposed(
+                MobilePersonalUiaSetupOperation.CheckProvider("fixture-provider", "fixture/model", true, false),
+            ).effects(),
+        )
+        assertTrue(proposed(MobilePersonalUiaSetupOperation.CheckGateway).effects().isEmpty())
     }
 
     @Test

@@ -93,11 +93,11 @@ pub use reviews::{
 };
 mod workbench;
 pub use setup::{
-    MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupPlanState,
-    MobilePersonalUiaSetupProposal, MobilePersonalUiaSetupStep, MobilePersonalUiaSetupStepAction,
-    MobilePersonalUiaSetupStepId, MobilePersonalUiaSetupStepReason,
-    MobilePersonalUiaSetupStepState, MobilePersonalUiaSetupStepTarget, MobilePersonalUiaSetupSteps,
-    MobilePersonalUiaSetupTopology,
+    MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupOperation,
+    MobilePersonalUiaSetupPlanState, MobilePersonalUiaSetupProposal, MobilePersonalUiaSetupStep,
+    MobilePersonalUiaSetupStepAction, MobilePersonalUiaSetupStepId,
+    MobilePersonalUiaSetupStepReason, MobilePersonalUiaSetupStepState,
+    MobilePersonalUiaSetupStepTarget, MobilePersonalUiaSetupSteps, MobilePersonalUiaSetupTopology,
 };
 pub use slots::{
     MobileAssistantSessionChange, MobileAssistantSessionChat, MobileAssistantSessionMessage,

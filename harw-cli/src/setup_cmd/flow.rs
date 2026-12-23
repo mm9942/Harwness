@@ -24,7 +24,7 @@ use super::{
     local::{CHANGED, Identity, STORAGE, Site, digest, private},
     personal,
     plan_store::{self, SetupPlan},
-    probe, selection, steps,
+    probe, proposals, selection, steps,
 };
 
 pub(super) const PLAN_TTL: i64 = 10 * 60;
@@ -101,7 +101,7 @@ pub struct PlanArgs {
     /// Bootstrap-Beleg, bei handoff mit Vorschlag auch Home-Schutz, oder ursprünglicher Auswahlbeleg für restore-selection.
     #[arg(long, value_name = "ID")]
     pub(super) source_receipt: Option<ContentDigest>,
-    /// Kurzlebige Prüfreferenz der UIA für select-uia. Verleiht keine Freigabe.
+    /// Kurzlebige Prüfreferenz eines Vorschlags aus setup proposals oder vom eigenen Gerät. Verleiht keine Freigabe.
     #[arg(long, value_name = "REFERENCE", value_parser = parse_proposal)]
     #[serde(skip)]
     pub(super) expect_proposal: Option<ExpectedProposal>,
@@ -123,6 +123,10 @@ pub struct PlanArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) share_steps: bool,
+    /// Bei handoff den vorgemerkten Vorschlag dieses Schritts mit genau diesem Gerät teilen. Benötigt --expect-proposal.
+    #[arg(long, value_enum, value_name = "STEP")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) offer: Option<Goal>,
 }
 
 // Keep the comparison separate from the selection identity, so that a
@@ -130,11 +134,11 @@ pub struct PlanArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExpectedProposal {
-    expires: i64,
-    reference: ContentDigest,
+    pub(super) expires: i64,
+    pub(super) reference: ContentDigest,
 }
 
-fn parse_proposal(raw: &str) -> Result<ExpectedProposal, String> {
+pub(super) fn parse_proposal(raw: &str) -> Result<ExpectedProposal, String> {
     let (until, key) = raw.split_once('.').ok_or(BAD_ARGS)?;
     let expires: i64 = until.parse().map_err(|_| BAD_ARGS)?;
     let reference: ContentDigest = key.parse().map_err(|_| BAD_ARGS)?;
@@ -194,6 +198,7 @@ impl PlanArgs {
             space: None,
             server: None,
             share_steps: false,
+            offer: None,
         }
     }
 
@@ -433,12 +438,27 @@ pub(super) const NO_IDENTIFIERS: Identifiers = Identifiers {
 
 impl Identifiers {
     pub(super) fn check(self, args: &PlanArgs) -> Result<(), String> {
-        if args.provider.is_some() != self.model
-            || args.model.is_some() != self.model
+        // The offered step brings its own identifiers. An installed UIA keeps
+        // its older way with the definition.
+        let model = self.model
+            || args
+                .offer
+                .is_some_and(|goal| matches!(goal, Goal::SelectModel | Goal::CheckProvider));
+        let keyed = proposals::proposable(args.goal)
+            || (args.goal == Goal::Handoff && args.offer.is_some());
+        if args.provider.is_some() != model
+            || args.model.is_some() != model
             || self
                 .definition
                 .is_some_and(|definition| args.definition.is_some() != definition)
-            || (args.expect_proposal.is_some() && args.goal != Goal::SelectUia)
+            || (args.expect_proposal.is_some() && !keyed)
+            || args.offer.is_some_and(|goal| {
+                args.goal != Goal::Handoff
+                    || goal == Goal::SelectUia
+                    || !proposals::proposable(goal)
+                    || args.expect_proposal.is_none()
+                    || args.definition.is_some()
+            })
             || (args.share_steps && args.goal != Goal::Handoff)
             || args.device.is_some() != self.device
             || args.instance.is_some() != self.instance
@@ -812,22 +832,9 @@ impl StepAdapter for SelectionStep {
         site: &Site,
         root: Option<&File>,
         args: &PlanArgs,
-        issued: i64,
+        _issued: i64,
     ) -> Result<Change, String> {
-        let root = private_home(root)?;
-        let Some(expected) = args.expect_proposal else {
-            return selection::prepare(site, root, args);
-        };
-        live(expected.expires)?;
-        if expected.expires > issued.saturating_add(PLAN_TTL) {
-            return Err(CHANGED.into());
-        }
-        let (mut change, proposal, _) = selection::proposal(site, root, args, expected.expires)?;
-        if proposal.review_key() != format!("{}.{}", expected.expires, expected.reference) {
-            return Err(CHANGED.into());
-        }
-        change.preview["matched_proposal"] = json!(proposal);
-        Ok(change)
+        selection::prepare(site, private_home(root)?, args)
     }
 
     fn execute<'a>(
@@ -1173,7 +1180,14 @@ pub(super) fn prepare(
 ) -> Result<(Review, Value), String> {
     args.validate()?;
     let root = site.root()?;
-    let change = adapter(args.goal).prepare(site, root.as_ref(), args, issued)?;
+    let change = match args.expect_proposal {
+        // A handoff compares the proposal it shares, not its own step.
+        Some(expected) if args.goal != Goal::Handoff => {
+            let root = root.as_ref().ok_or(STORAGE)?;
+            proposals::matched(site, root, args, issued, expected)?.0
+        }
+        _ => adapter(args.goal).prepare(site, root.as_ref(), args, issued)?,
+    };
     Ok((
         Review {
             version: 1,
@@ -1309,6 +1323,9 @@ pub(super) async fn run(home: &Path, action: SetupAction) -> Result<Value, Strin
                 }));
             }
             let (mut review, preview) = prepare(&site, &args, now(), random()?)?;
+            // An expired proposal starts nothing. Reading a finished receipt
+            // again still works, so the comparison itself has no clock.
+            live(review.deadline())?;
             review.plan = plan;
             let mut result = json!({
                 "version":1, "state":"awaiting_confirmation", "goal":review.goal,
@@ -1364,7 +1381,9 @@ pub(super) async fn run(home: &Path, action: SetupAction) -> Result<Value, Strin
             plan_store::cancel(&site)?;
             report(&site)
         }
-        SetupAction::Status => Err(BAD_ARGS.into()),
+        SetupAction::Proposals => proposals::list(&site),
+        // Both are handled before this runtime exists.
+        SetupAction::Status | SetupAction::HelpChat => Err(BAD_ARGS.into()),
     }
 }
 
@@ -1478,6 +1497,12 @@ fn current(
     if digest(args).ok() != Some(receipt.review.request) {
         return Some(false);
     }
+    // The key of the original request is not part of its identity. Without
+    // it a probe which came from a proposal would look like drift.
+    let args = &PlanArgs {
+        expect_proposal: receipt.review.expected,
+        ..args.clone()
+    };
     Some(match receipt.phase {
         Phase::Admitted => adapter
             .reconcile(site, root, args, receipt)

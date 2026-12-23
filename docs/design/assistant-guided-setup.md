@@ -212,6 +212,32 @@ configuration, changed definition or expired reference requires a new
 review. The UIA has no apply command. Its key is a comparison value and
 cannot substitute for either approval.
 
+### Prepared model, check and repair proposals
+
+In a governed work session the assistant can prepare one more step for
+the operator: a model switch, one provider check, one gateway check or one
+of the repairs `protect-home`, `gateway-service`, `tools-mcp` and `web-access`.
+A prepared proposal changes nothing. It expires after a short time because
+it is bound to the state that was checked.
+
+```sh
+harw --home HOME setup proposals
+harw --home HOME setup help-chat
+harw --home HOME setup plan --step STEP --expect-proposal REFERENCE
+```
+
+`setup proposals` shows the pending proposal with its effects, its expiry
+and the matching command. `setup help-chat` checks the state and, if you
+agree, asks the setup helper, which can only propose an assistant or its
+selection. It prepares at most one proposal. The operator
+reviews the new plan and approves it separately, as for the profile
+selection above.
+
+The clients display such a proposal with its key and have no button to apply
+it. The host sends these kinds only to a peer that acknowledged both
+`assistant.setup.proposal.v1` and `assistant.setup.steps.v1`. Another peer
+receives the profile selection or no proposal.
+
 ### Schedule separate observations
 
 Health schedules still require the original bootstrap receipt. A home

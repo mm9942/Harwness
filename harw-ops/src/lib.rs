@@ -148,6 +148,11 @@
 //! `work_driver.stop`. Nur Modell-Tool- und Web-Flächen, bewusst kein
 //! Command (siehe `work_driver`-Moduldoku).
 //!
+//! **Einrichtungsvorschläge** ([`setup::operations`], 2 Ops): `setup.check` und
+//! `setup.propose` sind nicht Teil von [`register_all`]; allein `harw-cli`
+//! registriert sie, und zwar nur in der freigegebenen Arbeitssitzung einer
+//! persönlichen UIA.
+//!
 //! # Web-Fläche (`Surface::Web`) — nach welcher Regel entschieden wurde
 //! `Surface::Web` existiert seit UI-00 (samt `WebAdapter`/`WebRouteTable` in
 //! `harw-operations`), wurde aber von keiner Operation deklariert — der
@@ -284,6 +289,9 @@ pub mod review;
 pub mod sandbox_lease;
 pub mod security;
 pub mod settings;
+// `setup.check` und `setup.propose`: nur lesen und vorschlagen. Nicht Teil von
+// `register_all`, siehe Crate-Doku.
+pub mod setup;
 pub mod skills;
 pub mod status;
 pub mod stop;

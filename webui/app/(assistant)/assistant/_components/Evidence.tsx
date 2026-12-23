@@ -2,10 +2,10 @@ import { useEffect, useState, type JSX } from "react";
 
 import {
   actions, advice, answers, approvals, checks, consequences, effects, operations, preferences, progress,
-  reversibilities, setupPlans, setupTopologies, sources, stepActions, stepDetails, stepReasons, stepStates,
-  stepTargets, stepTitles, uncertainties,
-  type Candidate, type Detail, type Incidents, type Operation, type Prior, type Proposal, type Reference, type Setup,
-  type SetupStep, type SetupSteps,
+  proposalEffects, proposalTitles, reversibilities, setupPlans, setupTopologies, sources, stepActions, stepDetails,
+  stepReasons, stepStates, stepTargets, stepTitles, uncertainties,
+  type Candidate, type Detail, type Incidents, type Operation, type PreparedProposal, type Prior, type Proposal,
+  type Reference, type SelectionProposal, type Setup, type SetupStep, type SetupSteps,
   doneSteps, limits, openSteps, protectedTargets, reviewOutcomes, reviewReadings, stepBlocks, targetClasses, type Containment, type PlanStep, type Review,
 } from "@/lib/assistantEvidence";
 import type { Run } from "./useAssistant";
@@ -31,15 +31,24 @@ function Copy({ label, text }: { label: string; text: string }) {
   </>;
 }
 
-/** Comparison values for the local operator. There is no action here, and the
- * identifier is never interpolated into the command. */
-function SetupProposal({ value, copy }: { value: Proposal; copy: boolean }) {
-  const [expired, setExpired] = useState<Proposal>();
+/** The deadline ends only the display of this one proposal. */
+function useExpired(value: SelectionProposal | PreparedProposal): boolean {
+  const [expired, setExpired] = useState<SelectionProposal | PreparedProposal>();
   useEffect(() => {
     const timer = window.setTimeout(() => setExpired(value), value.valid_ms);
     return () => window.clearTimeout(timer);
   }, [value]);
-  if (expired === value) return <p role="status">Der Vorschlag wird nicht mehr angezeigt. Prüfe die Übergabe erneut.</p>;
+  return expired === value;
+}
+
+function Expired() {
+  return <p role="status">Der Vorschlag wird nicht mehr angezeigt. Prüfe die Übergabe erneut.</p>;
+}
+
+/** Comparison values for the local operator. There is no action here, and the
+ * identifier is never interpolated into the command. */
+function SetupProposal({ value, copy }: { value: SelectionProposal; copy: boolean }) {
+  if (useExpired(value)) return <Expired />;
   return <>
     <h4>Diese UIA ab dem nächsten Start als Profilstandard verwenden?</h4>
     <dl className="assistant-facts">
@@ -55,6 +64,65 @@ function SetupProposal({ value, copy }: { value: Proposal; copy: boolean }) {
     </dl>
     {copy && <div className="assistant-bar"><Copy label="Vergleichswert kopieren" text={value.review_key} /></div>}
   </>;
+}
+
+function preparedEffect(value: PreparedProposal): string {
+  switch (value.kind) {
+    case "select_model": return "Gilt ab dem nächsten Start. Startet nichts neu.";
+    case "check_provider":
+    case "check_gateway": return "Nur eine Prüfung. Ändert nichts und startet nichts neu.";
+    case "repair_step": return stepDetails[value.repair];
+  }
+}
+
+function preparedFlags(value: PreparedProposal): [string, boolean][] {
+  switch (value.kind) {
+    case "select_model": return [
+      [proposalEffects.replaces_selection, value.replaces_selection],
+      [proposalEffects.remote_processor, value.remote_processor],
+    ];
+    case "check_provider": return [
+      [proposalEffects.remote_processor, value.remote_processor],
+      [proposalEffects.sends_credential, value.sends_credential],
+    ];
+    case "check_gateway":
+    case "repair_step": return [];
+  }
+}
+
+/** A model switch, a check or a repair for the local operator. Like above, the
+ * values stay separate from the command and nothing here runs it. */
+function PreparedSetupProposal({ value }: { value: PreparedProposal }) {
+  if (useExpired(value)) return <Expired />;
+  const title = proposalTitles[value.kind];
+  return <>
+    <h4>{value.kind === "repair_step" ? `${title}: ${stepTitles[value.repair]}` : title}</h4>
+    <dl className="assistant-facts">
+      {preparedFlags(value).map(([name, enabled]) =>
+        <div key={name}><dt>{name}</dt><dd>{enabled ? "Ja" : "Nein"}</dd></div>)}
+      <div><dt>Gültig bis</dt><dd><Time value={value.expires_at} /></dd></div>
+    </dl>
+    <p>{preparedEffect(value)}</p>
+    <p>Der Operator führt diesen Befehl auf dem Rechner mit den Werten darunter aus, prüft den neuen Plan und gibt ihn gesondert frei. Eine geänderte Konfiguration macht den Schlüssel ungültig. Diese Ansicht führt nichts aus.</p>
+    <p><code>{value.command}</code></p>
+    <dl className="assistant-facts">
+      {"provider" in value && <>
+        <div><dt><code>--provider</code></dt><dd><code><bdi>{value.provider}</bdi></code></dd></div>
+        <div><dt><code>--model-id</code></dt><dd><code><bdi>{value.model}</bdi></code></dd></div>
+      </>}
+      <div><dt><code>--expect-proposal</code></dt><dd><code>{value.review_key}</code></dd></div>
+    </dl>
+    <div className="assistant-bar">
+      <Copy label="Befehl kopieren" text={value.command} />
+      <Copy label="Vergleichswert kopieren" text={value.review_key} />
+    </div>
+  </>;
+}
+
+function OfferedProposal({ value, copy }: { value: Proposal; copy: boolean }) {
+  if (value.kind === undefined) return <SetupProposal value={value} copy={copy} />;
+  if (value.kind === "unsupported") return <p>Diese Version unterstützt diesen Vorschlag nicht.</p>;
+  return <PreparedSetupProposal value={value} />;
 }
 
 function StepCard({ step, busy, run }: Props & { step: SetupStep }) {
@@ -111,7 +179,7 @@ export function SetupEvidence({ setup, busy, run }: Props & { setup?: Setup }): 
       {handoff === null && <p>Keine Einrichtung geteilt.</p>}
       {handoff && <article>
         <p>Übergeben am <Time value={handoff.handed_off_at} /></p>
-        {handoff.proposal && <SetupProposal value={handoff.proposal} copy={handoff.steps !== undefined} />}
+        {handoff.proposal && <OfferedProposal value={handoff.proposal} copy={handoff.steps !== undefined} />}
         {handoff.steps && <Steps value={handoff.steps} busy={busy} run={run} />}
         {health ? <>
           <h4>Lokale Momentaufnahme vom <Time value={health.observed_at} /></h4>

@@ -60,7 +60,7 @@ use super::{
 
 /// Kept in encrypted custody, outside the shared note text, agenda and
 /// routing header. The enrollment digest includes the exact send grant.
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pending {
     source: ContentDigest,
@@ -90,8 +90,12 @@ fn authority(
 
 /// The last field shares the step list with this enrollment, until the
 /// enrollment is revoked.
-#[derive(Clone, Copy)]
-pub(crate) struct Transfer(pub ContentDigest, pub Option<AssistantSetupProposal>, pub bool);
+#[derive(Clone)]
+pub(crate) struct Transfer(
+    pub ContentDigest,
+    pub Option<AssistantSetupProposal>,
+    pub bool,
+);
 
 impl From<ContentDigest> for Transfer {
     fn from(source: ContentDigest) -> Self {
@@ -101,21 +105,21 @@ impl From<ContentDigest> for Transfer {
 
 impl Transfer {
     pub(super) fn approval(
-        self,
+        &self,
         note_proof: ContentDigest,
         owner: &Owner<'_>,
         binding: &Binding,
     ) -> Result<(ContentDigest, Option<Pending>), HostError> {
-        let (proof, pending) = match self.1 {
+        let (proof, pending) = match &self.1 {
             None => (note_proof, None),
             Some(proposal) => {
                 let pending = Pending {
                     source: self.0,
                     enrollment: binding.digest,
                     authority: authority(binding, owner.record, owner.epoch)?,
-                    proposal,
+                    proposal: proposal.clone(),
                 };
-                let proof = digest(&("harw.setup.handoff.approval/v1", note_proof, pending))?;
+                let proof = digest(&("harw.setup.handoff.approval/v1", note_proof, &pending))?;
                 (proof, Some(pending))
             }
         };
@@ -500,14 +504,15 @@ fn project(
     }
     let proposal = state
         .setup_proposal
+        .as_ref()
         .filter(|pending| {
             pending.source == receipt
                 && pending.enrollment == binding.digest
                 && pending.authority == current
                 && pending.proposal.expires_at() > now
         })
-        .map(|pending| pending.proposal);
-    if let Some(item) = proposal {
+        .map(|pending| pending.proposal.clone());
+    if let Some(item) = &proposal {
         until = until.min(item.expires_at());
     }
     Ok((

@@ -21,6 +21,20 @@
     <string name="uia_setup_proposal_plan" translatable="false">harw setup plan --step select-uia</string>
     <string name="uia_setup_proposal_definition" translatable="false">--definition · %1$s</string>
     <string name="uia_setup_proposal_reference" translatable="false">--expect-proposal · %1$s</string>
+    <string name="uia_setup_offer_model">Use this model as the profile default on next start?</string>
+    <string name="uia_setup_offer_provider">Ask this provider once for its model list?</string>
+    <string name="uia_setup_offer_gateway">Check the gateway on that computer?</string>
+    <string name="uia_setup_offer_repair">Proposed repair · %1$s</string>
+    <string name="uia_setup_offer_replaces">Replaces the current selection</string>
+    <string name="uia_setup_offer_remote">External provider</string>
+    <string name="uia_setup_offer_credential">Sends the configured credential</string>
+    <string name="uia_setup_offer_model_effect">Applies from the next start. Restarts nothing.</string>
+    <string name="uia_setup_offer_check_effect">Only a check. Changes and restarts nothing.</string>
+    <string name="uia_setup_offer_until">Proposal valid until %1$s</string>
+    <string name="uia_setup_offer_operator">On that computer, the operator runs this command with the values below, reviews the new plan and approves it separately. A changed configuration makes the key invalid. This app runs nothing.</string>
+    <string name="uia_setup_offer_unsupported">This version does not support this proposal.</string>
+    <string name="uia_setup_offer_provider_value" translatable="false">--provider · %1$s</string>
+    <string name="uia_setup_offer_model_value" translatable="false">--model-id · %1$s</string>
     <string name="uia_setup_steps_title">Setup plan</string>
     <string name="uia_setup_steps_open_page">Shared by your assistant’s computer. To check again, open Setup in the assistant’s settings.</string>
     <string name="uia_setup_steps_counts">%1$d of %2$d required steps verified</string>

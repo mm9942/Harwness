@@ -177,6 +177,35 @@ fn endpoint(config: &ResolvedConfig, args: &PlanArgs) -> Result<Endpoint, String
     }
 }
 
+/// The configured pairs which a model step would accept, sorted, with the
+/// selected one marked. True when there are more than `limit`.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(super) fn routes(config: &ResolvedConfig, limit: usize) -> (Vec<(String, String, bool)>, bool) {
+    let mut pairs: Vec<(&str, &str)> = config
+        .models
+        .iter()
+        .map(|(id, entry)| (entry.provider.as_str(), id.as_str()))
+        .collect();
+    pairs.sort_unstable();
+    let mut routes: Vec<_> = pairs
+        .into_iter()
+        .filter_map(|(provider, model)| {
+            let args = PlanArgs {
+                provider: Some(provider.to_owned()),
+                model: Some(model.to_owned()),
+                ..PlanArgs::new(Goal::SelectModel)
+            };
+            args.validate().ok()?;
+            let route = endpoint(config, &args).ok()?;
+            Some((provider.to_owned(), model.to_owned(), route.current))
+        })
+        .take(limit.saturating_add(1))
+        .collect();
+    let truncated = routes.len() > limit;
+    routes.truncate(limit);
+    (routes, truncated)
+}
+
 fn fields(args: &PlanArgs) -> Result<Vec<(&'static str, &str)>, String> {
     match args.goal {
         Goal::SelectModel => {

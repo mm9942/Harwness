@@ -640,6 +640,10 @@ pub enum SetupAction {
     },
     /// Beendet den Einrichtungsplan. Belege und bereits erfolgte Änderungen bleiben.
     Cancel,
+    /// Zeigt den vorgemerkten Einrichtungsvorschlag und den passenden Prüfbefehl. Genehmigt nichts.
+    Proposals,
+    /// Prüft den Stand und fragt auf Wunsch die Einrichtungshilfe. Merkt höchstens einen Vorschlag vor.
+    HelpChat,
 }
 
 /// Aktionen des `harw tailscale`-Subcommands.

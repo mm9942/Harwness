@@ -32,6 +32,7 @@
 //!
 //! ## Key types exported
 //! - [`ensure_active_uia`] — Bootstrap-Einstiegspunkt vor der Runtime-Montage.
+//! - [`run_setup_help_chat`] — nur der Vorschlag, für `harw setup help-chat`.
 //! - [`run_new_uia_command`] — Dispatch-Ziel von `harw uia new`.
 //! - [`run_uia_export`], [`run_uia_import`] — Dispatch-Ziele von
 //!   `harw agent uia-export` und `harw agent uia-import`.
@@ -186,13 +187,7 @@ pub(crate) fn ensure_active_uia(
         return Ok(None);
     }
 
-    let mut candidates: Vec<String> = agents
-        .executable_agents
-        .iter()
-        .filter(|(_, agent)| agent.role() == AgentRoleId::UserInterface)
-        .map(|(id, _)| id.clone())
-        .collect();
-    candidates.sort();
+    let mut candidates = uia_candidates(agents);
 
     let selected = if candidates.len() == 1 {
         candidates.remove(0)
@@ -211,6 +206,66 @@ pub(crate) fn ensure_active_uia(
     };
     persist_active_uia(home, &selected)?;
     Ok(Some(selected))
+}
+
+// INTERNAL: Alle installierten Definitionen mit UIA-Rolle, sortiert.
+fn uia_candidates(agents: &ConfigAgents) -> Vec<String> {
+    let mut candidates: Vec<String> = agents
+        .executable_agents
+        .iter()
+        .filter(|(_, agent)| agent.role() == AgentRoleId::UserInterface)
+        .map(|(id, _)| id.clone())
+        .collect();
+    candidates.sort();
+    candidates
+}
+
+/// Ausgang von [`run_setup_help_chat`]. Nichts davon ist gespeichert.
+pub(crate) struct SetupHelpChat {
+    /// Vorgeschlagene installierte UIA; gibt es genau eine, dann diese.
+    pub(crate) selection: Option<String>,
+    /// Es gab einen Entwurf für eine neue UIA; er wird verworfen.
+    pub(crate) suggested_new_uia: bool,
+    /// Während des Gesprächs wurde anderswo eine UIA gewählt.
+    pub(crate) uia_chosen: bool,
+}
+
+/// Ermittelt den Vorschlag für `harw setup help-chat`.
+///
+/// Anders als [`ensure_active_uia`] folgen weder Auswahl noch
+/// Einrichtungsdialog, und es wird nichts geschrieben. Bei genau einer
+/// Definition entfällt wie dort das Angebot: sie ist der Vorschlag, ohne
+/// Modell und Terminal. Ohne Modellweg oder Terminal und bei „Nein“ gibt es
+/// keine Anfrage an den Provider. Der Aufruf muss außerhalb jeder
+/// Tokio-Laufzeit erfolgen.
+///
+/// # Errors
+/// Nur Ein-/Ausgabefehler des Terminals einschließlich EOF.
+pub(crate) fn run_setup_help_chat(
+    home: &Path,
+    config: &ResolvedConfig,
+    agents: &ConfigAgents,
+) -> Result<SetupHelpChat, String> {
+    let mut candidates = uia_candidates(agents);
+    if candidates.len() == 1 {
+        return Ok(SetupHelpChat {
+            selection: Some(candidates.remove(0)),
+            suggested_new_uia: false,
+            uia_chosen: false,
+        });
+    }
+    Ok(match setup_help::offer(home, config, &candidates)? {
+        HelpOutcome::Continue(proposals) => SetupHelpChat {
+            selection: proposals.selection,
+            suggested_new_uia: proposals.uia.is_some(),
+            uia_chosen: false,
+        },
+        HelpOutcome::UiaChosen(_) => SetupHelpChat {
+            selection: None,
+            suggested_new_uia: false,
+            uia_chosen: true,
+        },
+    })
 }
 
 /// Führt `harw uia new` aus: ruft den Einrichtungsdialog gezielt erneut auf

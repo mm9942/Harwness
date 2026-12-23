@@ -14,6 +14,23 @@ export const effects = {
   personal_context_on_next_start: "Persönlichen Kontext beim nächsten Start laden",
 };
 
+// The kinds besides the selection of an assistant.
+export const proposalTitles = {
+  select_model: "Dieses Modell ab dem nächsten Start als Profilstandard verwenden?",
+  check_provider: "Diesen Anbieter einmal nach seiner Modellliste fragen?",
+  check_gateway: "Das Gateway auf dem Rechner prüfen?",
+  repair_step: "Vorgeschlagene Reparatur",
+};
+
+// The only steps which are offered as a repair.
+const repairs = ["protect_home", "gateway_service", "tools_mcp", "web_access"] as const;
+
+export const proposalEffects = {
+  replaces_selection: effects.replaces_selection,
+  remote_processor: "Externer Anbieter",
+  sends_credential: "Hinterlegte Zugangsdaten senden",
+};
+
 export const setupPlans = {
   not_started: "Es wurde noch kein Einrichtungsplan begonnen.",
   active: "In Arbeit",
@@ -139,9 +156,19 @@ export type SetupSteps = {
 
 type Health = Record<keyof typeof checks, boolean> & { observed_at: string };
 // A comparison for the local operator. The browser can neither approve nor apply it.
-export type Proposal = Record<keyof typeof effects, boolean> & {
-  definition: string; review_key: string; expires_at: string; valid_ms: number;
+type Comparison = { review_key: string; expires_at: string; valid_ms: number };
+export type SelectionProposal = Comparison & Record<keyof typeof effects, boolean> & {
+  kind?: undefined; definition: string;
 };
+// The command is fixed text. Its values stay separate.
+export type PreparedProposal = Comparison & { command: string } & (
+  | { kind: "select_model"; provider: string; model: string; replaces_selection: boolean; remote_processor: boolean }
+  | { kind: "check_provider"; provider: string; model: string; remote_processor: boolean; sends_credential: boolean }
+  | { kind: "check_gateway" }
+  | { kind: "repair_step"; repair: (typeof repairs)[number] }
+);
+// A newer host may offer a kind which this version cannot explain.
+export type Proposal = SelectionProposal | PreparedProposal | { kind: "unsupported" };
 export type Setup = { status: "unavailable" } | {
   status: "ready";
   // Without `steps` the host is older or does not share its plan here.
@@ -373,14 +400,45 @@ function timestamp(value: unknown): number {
   return Date.parse(value);
 }
 
-function validProposal(value: Proposal, start: number) {
+function validComparison(value: Comparison, start: number) {
   const until = timestamp(value.expires_at);
   // The key carries the same expiry as the proposal.
-  return label(value.definition)
-    && Number.isInteger(value.valid_ms) && value.valid_ms >= 0 && value.valid_ms <= 30_000
+  return Number.isInteger(value.valid_ms) && value.valid_ms >= 0 && value.valid_ms <= 30_000
     && typeof value.review_key === "string" && /^[1-9]\d{0,11}\.[a-f0-9]{64}$/.test(value.review_key)
-    && until > start && Number.parseInt(value.review_key, 10) * 1_000 === until
-    && (Object.keys(effects) as (keyof typeof effects)[]).every(key => typeof value[key] === "boolean");
+    && until > start && Number.parseInt(value.review_key, 10) * 1_000 === until;
+}
+
+function identifier(value: unknown) {
+  return typeof value === "string" && /^(?![/.])(?!.*(\.\.|\/\/))[\w.:/@+-]{1,200}$/.test(value);
+}
+
+function validPrepared(value: PreparedProposal) {
+  if (typeof value.command !== "string" || !validCommand(value.command)) return false;
+  switch (value.kind) {
+    case "select_model":
+      return identifier(value.provider) && identifier(value.model)
+        && typeof value.replaces_selection === "boolean" && typeof value.remote_processor === "boolean";
+    case "check_provider":
+      return identifier(value.provider) && identifier(value.model)
+        && typeof value.remote_processor === "boolean" && typeof value.sends_credential === "boolean";
+    case "check_gateway":
+    case "repair_step":
+      return true;
+  }
+}
+
+/** An unknown kind or repair is named as such and hides nothing else. Its
+ * command and values are dropped. A known kind has to be complete. */
+function readProposal(value: Proposal, start: number): Proposal {
+  if (value.kind === undefined) {
+    if (!label(value.definition) || !validComparison(value, start)
+      || (Object.keys(effects) as (keyof typeof effects)[]).some(key => typeof value[key] !== "boolean")) throw Error();
+    return value;
+  }
+  if (value.kind === "unsupported" || !known(proposalTitles, value.kind)
+    || (value.kind === "repair_step" && !repairs.includes(value.repair))) return { kind: "unsupported" };
+  if (!validComparison(value, start) || !validPrepared(value)) throw Error();
+  return value;
 }
 
 function validCommand(value: unknown) {
@@ -419,11 +477,11 @@ export function readSetup(data: unknown): Setup {
     const health = view.handoff.health;
     if (health !== null && (timestamp(health.observed_at) < start
       || (Object.keys(checks) as (keyof typeof checks)[]).some(key => typeof health[key] !== "boolean"))) throw Error();
-    // An older gateway omits the field.
-    const proposal = view.handoff.proposal;
-    if (proposal != null && !validProposal(proposal, start)) throw Error();
     const steps = view.handoff.steps;
     if (steps !== undefined && !validSteps(steps)) throw Error();
+    // An older gateway omits the field.
+    const offered = view.handoff.proposal;
+    if (offered != null) return { ...view, handoff: { ...view.handoff, proposal: readProposal(offered, start) } };
   }
   return view;
 }

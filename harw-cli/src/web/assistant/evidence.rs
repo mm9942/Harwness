@@ -57,34 +57,86 @@ fn display_until(start: Instant, as_of: i64, expires: i64) -> Option<Instant> {
 /// difference from the grant means that the grant has changed.
 fn setup_expiry(
     grant: jiff::Timestamp,
-    proposal: Option<AssistantSetupProposal>,
+    proposal: Option<&AssistantSetupProposal>,
 ) -> jiff::Timestamp {
     proposal.map_or(grant, |proposal| grant.min(proposal.expires_at()))
 }
 
+/// Fixed text for the operator of that computer. The identifiers and the key
+/// stay separate. None for a repair which this version does not know as one.
+fn proposal_command(proposal: &AssistantSetupProposal) -> Option<&'static str> {
+    match proposal {
+        AssistantSetupProposal::SelectUia { .. } => Some("harw setup plan --step select-uia"),
+        AssistantSetupProposal::SelectModel { .. } => Some("harw setup plan --step select-model"),
+        AssistantSetupProposal::CheckProvider { .. } => {
+            Some("harw setup plan --step check-provider")
+        }
+        AssistantSetupProposal::CheckGateway { .. } => Some("harw setup plan --step check-gateway"),
+        AssistantSetupProposal::RepairStep { repair, .. } => match repair {
+            AssistantSetupStepId::ProtectHome => Some("harw setup plan --step protect-home"),
+            AssistantSetupStepId::GatewayService => Some("harw setup plan --step gateway-service"),
+            AssistantSetupStepId::ToolsMcp => Some("harw setup plan --step tools-mcp"),
+            AssistantSetupStepId::WebAccess => Some("harw setup plan --step web-access"),
+            _ => None,
+        },
+    }
+}
+
 /// A comparison for the local operator, never an approval. A proposal that
 /// ran out in transit is left out, as the host would on the next read.
+/// The selection of an assistant is the only kind without `kind`.
 fn proposal_view(
-    proposal: AssistantSetupProposal,
+    proposal: &AssistantSetupProposal,
     definition: &str,
     start: Instant,
     checked: jiff::Timestamp,
 ) -> Option<Value> {
-    let AssistantSetupProposal::SelectUia {
-        expires_at,
-        replaces_selection,
-        personal_context_on_next_start,
-        ..
-    } = proposal;
+    let expires_at = proposal.expires_at();
     let until = display_until(start, checked.as_second(), expires_at.as_second())?;
-    Some(json!({
-        "definition":definition,
-        "review_key":proposal.review_key(),
-        "expires_at":expires_at.to_string(),
-        "valid_ms":until.saturating_duration_since(Instant::now()).as_millis(),
-        "replaces_selection":replaces_selection,
-        "personal_context_on_next_start":personal_context_on_next_start,
-    }))
+    let Some(command) = proposal_command(proposal) else {
+        return Some(json!({"kind":"unsupported"}));
+    };
+    let mut view = match proposal {
+        AssistantSetupProposal::SelectUia {
+            replaces_selection,
+            personal_context_on_next_start,
+            ..
+        } => json!({
+            "definition":definition,
+            "replaces_selection":replaces_selection,
+            "personal_context_on_next_start":personal_context_on_next_start,
+        }),
+        AssistantSetupProposal::SelectModel {
+            provider,
+            model,
+            replaces_selection,
+            remote_processor,
+            ..
+        } => json!({
+            "kind":"select_model", "command":command, "provider":provider, "model":model,
+            "replaces_selection":replaces_selection, "remote_processor":remote_processor,
+        }),
+        AssistantSetupProposal::CheckProvider {
+            provider,
+            model,
+            remote_processor,
+            sends_credential,
+            ..
+        } => json!({
+            "kind":"check_provider", "command":command, "provider":provider, "model":model,
+            "remote_processor":remote_processor, "sends_credential":sends_credential,
+        }),
+        AssistantSetupProposal::CheckGateway { .. } => {
+            json!({"kind":"check_gateway", "command":command})
+        }
+        AssistantSetupProposal::RepairStep { repair, .. } => {
+            json!({"kind":"repair_step", "command":command, "repair":repair})
+        }
+    };
+    view["review_key"] = json!(proposal.review_key());
+    view["expires_at"] = json!(expires_at.to_string());
+    view["valid_ms"] = json!(until.saturating_duration_since(Instant::now()).as_millis());
+    Some(view)
 }
 
 /// Only a step whose check stays local can be asked for again.
@@ -204,7 +256,10 @@ impl Session {
                 }
             }
         };
-        let proposal = reply.handoff.as_ref().and_then(|handoff| handoff.proposal);
+        let proposal = reply
+            .handoff
+            .as_ref()
+            .and_then(|handoff| handoff.proposal.as_ref());
         // A proposal may end earlier than the grant. Its deadline limits only
         // its own display and must not end the session.
         let until = grant_deadline(start, reply.checked_at, grant.expires_at)?;
@@ -360,8 +415,8 @@ mod tests {
     -> std::result::Result<(), &'static str> {
         let grant = second(2_000)?;
         assert_eq!(setup_expiry(grant, None), grant);
-        assert_eq!(setup_expiry(grant, Some(proposal(1_600)?)), second(1_600)?);
-        assert_eq!(setup_expiry(grant, Some(proposal(2_400)?)), grant);
+        assert_eq!(setup_expiry(grant, Some(&proposal(1_600)?)), second(1_600)?);
+        assert_eq!(setup_expiry(grant, Some(&proposal(2_400)?)), grant);
         Ok(())
     }
 
@@ -371,7 +426,9 @@ mod tests {
         let checked = second(1_000)?;
         let offer = proposal(1_600)?;
         let view =
-            proposal_view(offer, "personal", Instant::now(), checked).ok_or("current proposal")?;
+            proposal_view(&offer, "personal", Instant::now(), checked).ok_or("current proposal")?;
+        assert!(view.get("kind").is_none() && view.get("command").is_none());
+        assert_eq!(view.as_object().map(|fields| fields.len()), Some(6));
         assert_eq!(view.get("definition"), Some(&json!("personal")));
         assert_eq!(view.get("review_key"), Some(&json!(offer.review_key())));
         assert_eq!(
@@ -390,9 +447,99 @@ mod tests {
         assert!(valid > 0 && valid <= DISPLAY_SECONDS * 1_000);
         for expires in [1_001, 1_000] {
             assert!(
-                proposal_view(proposal(expires)?, "personal", Instant::now(), checked).is_none()
+                proposal_view(&proposal(expires)?, "personal", Instant::now(), checked).is_none()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn each_new_kind_has_its_effects_and_a_command_without_identifiers()
+    -> std::result::Result<(), &'static str> {
+        let checked = second(1_000)?;
+        let reference = harw_types::ContentDigest::of(b"reviewed");
+        let offers = |expires_at| {
+            [
+                (
+                    AssistantSetupProposal::SelectModel {
+                        reference,
+                        expires_at,
+                        provider: "fixture-provider".into(),
+                        model: "fixture/model".into(),
+                        replaces_selection: true,
+                        remote_processor: false,
+                    },
+                    json!({
+                        "kind":"select_model", "command":"harw setup plan --step select-model",
+                        "provider":"fixture-provider", "model":"fixture/model",
+                        "replaces_selection":true, "remote_processor":false,
+                    }),
+                ),
+                (
+                    AssistantSetupProposal::CheckProvider {
+                        reference,
+                        expires_at,
+                        provider: "fixture-provider".into(),
+                        model: "fixture/model".into(),
+                        remote_processor: true,
+                        sends_credential: false,
+                    },
+                    json!({
+                        "kind":"check_provider", "command":"harw setup plan --step check-provider",
+                        "provider":"fixture-provider", "model":"fixture/model",
+                        "remote_processor":true, "sends_credential":false,
+                    }),
+                ),
+                (
+                    AssistantSetupProposal::CheckGateway {
+                        reference,
+                        expires_at,
+                    },
+                    json!({
+                        "kind":"check_gateway", "command":"harw setup plan --step check-gateway",
+                    }),
+                ),
+                (
+                    AssistantSetupProposal::RepairStep {
+                        reference,
+                        expires_at,
+                        repair: AssistantSetupStepId::ToolsMcp,
+                    },
+                    json!({
+                        "kind":"repair_step", "command":"harw setup plan --step tools-mcp",
+                        "repair":"tools_mcp",
+                    }),
+                ),
+            ]
+        };
+        for (offer, mut expected) in offers(second(1_600)?) {
+            let mut view = proposal_view(&offer, "personal", Instant::now(), checked)
+                .ok_or("current proposal")?;
+            let valid = view["valid_ms"].take().as_u64().ok_or("display lifetime")?;
+            assert!(valid > 0 && valid <= DISPLAY_SECONDS * 1_000);
+            expected["valid_ms"] = Value::Null;
+            expected["review_key"] = json!(offer.review_key());
+            expected["expires_at"] = json!(second(1_600)?.to_string());
+            assert_eq!(view, expected);
+        }
+        for (offer, _) in offers(second(1_001)?) {
+            assert!(proposal_view(&offer, "personal", Instant::now(), checked).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_without_a_known_command_is_only_named_unsupported()
+    -> std::result::Result<(), &'static str> {
+        let offer = AssistantSetupProposal::RepairStep {
+            reference: harw_types::ContentDigest::of(b"reviewed"),
+            expires_at: second(1_600)?,
+            repair: AssistantSetupStepId::EnrollDevice,
+        };
+        assert_eq!(
+            proposal_view(&offer, "personal", Instant::now(), second(1_000)?),
+            Some(json!({"kind":"unsupported"}))
+        );
         Ok(())
     }
 
