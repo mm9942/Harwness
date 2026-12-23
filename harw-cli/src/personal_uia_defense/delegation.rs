@@ -142,7 +142,7 @@ impl DiagnosticDelegation {
             && self.under > self.assignment
     }
 
-    fn reads(&self, operation: CheckOperation) -> bool {
+    pub fn reads(&self, operation: CheckOperation) -> bool {
         self.operations.contains(&operation)
     }
 
@@ -421,6 +421,10 @@ struct Ledger {
     starts: Vec<i64>,
     /// Earlier findings are never checked, because their mark is gone.
     floor_unix: i64,
+    /// The confirmation of an owner device behind the present permission or
+    /// its withdrawal. It answers a lost reply until the next change of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied: Option<ContentDigest>,
 }
 
 fn damaged() -> HostError {
@@ -459,6 +463,7 @@ impl Ledger {
             seen: Vec::new(),
             starts: Vec::new(),
             floor_unix: 0,
+            applied: None,
         }
     }
 
@@ -792,16 +797,27 @@ pub(super) fn row_digest(row: &FindingRow) -> Option<ContentDigest> {
     row.record_digest.as_ref()?.parse().ok()
 }
 
+/// The live grant to learn. Unlike the other duties it needs no stored terms.
+pub(super) fn learning(a: &Assignment, at: i64) -> Option<&Grant> {
+    a.grant
+        .as_ref()
+        .filter(|grant| a.live(at) && at < grant.expires_unix && grant.has(Duty::Learn))
+}
+
 /// The verified form of one finding for exactly this duty. None skips a row
 /// which is not confirmed, not covered or not permitted.
-fn verified(
+pub(super) fn verified(
     locked: &Locked<'_>,
     frame: &Frame,
     row: &FindingRow,
     duty: Duty,
 ) -> Result<Option<Evidence>> {
     let a = locked.current.current(&locked.principal)?;
-    let Some(grant) = duty_grant(a, duty, now()).filter(|_| covers(a, row)) else {
+    let (live, read) = match duty {
+        Duty::Learn => (learning(a, now()), DodReadDuty::Orient),
+        _ => (duty_grant(a, duty, now()), DodReadDuty::Monitor),
+    };
+    let Some(grant) = live.filter(|_| covers(a, row)) else {
         return Ok(None);
     };
     let (Some(sentinel), Some(sequence), Some(record_digest)) =
@@ -820,21 +836,19 @@ fn verified(
     };
     let expires_at =
         OffsetDateTime::from_unix_timestamp(grant.expires_unix).map_err(|_| HostError::Revoked)?;
-    let observation = a
-        .policy_for(DodReadDuty::Monitor, &row.rule)?
-        .read_incident(
-            incident,
-            frame.source.verified_export(),
-            OffsetDateTime::now_utc,
-            |scope| {
-                frame.revalidate(&a.source).ok()?;
-                Some(CurrentDodReadGrant {
-                    scope: scope.clone(),
-                    export_identity: a.source.identity,
-                    expires_at,
-                })
-            },
-        );
+    let observation = a.policy_for(read, &row.rule)?.read_incident(
+        incident,
+        frame.source.verified_export(),
+        OffsetDateTime::now_utc,
+        |scope| {
+            frame.revalidate(&a.source).ok()?;
+            Some(CurrentDodReadGrant {
+                scope: scope.clone(),
+                export_identity: a.source.identity,
+                expires_at,
+            })
+        },
+    );
     let Ok(observation) = observation else {
         return Ok(None);
     };
@@ -1571,6 +1585,7 @@ fn allow(locked: &Locked<'_>, action: &DodCheckAction, review: &DodReview) -> Re
     }
     let mut next = before.clone();
     next.delegation = Some(wanted);
+    next.applied = None;
     let checked = next.clone();
     Held::take(locked, &before)?.save(locked, next, || {
         effective(&checked, a, now()).is_some() && unchanged(locked)
@@ -1612,9 +1627,134 @@ fn withdraw(locked: &Locked<'_>, review: &DodReview) -> Result<Value> {
     }
     let mut next = before.clone();
     next.delegation = None;
+    next.applied = None;
     Held::take(locked, &before)?.save(locked, next, || true)?;
     out["state"] = json!("committed");
     Ok(out)
+}
+
+/// One change of the permission by an owner device. It holds the entries it
+/// was prepared from, so that only exactly these can be replaced.
+pub(super) struct Change {
+    before: Ledger,
+    next: Ledger,
+}
+
+impl Change {
+    /// The present permission, to which the review of the device is bound. The
+    /// revision of the file also moves with every check.
+    pub fn replaced(&self) -> Result<Option<ContentDigest>> {
+        self.before.delegation.as_ref().map(digest).transpose()
+    }
+
+    /// What it would allow. None for a withdrawal.
+    pub fn allowed(&self) -> Option<&DiagnosticDelegation> {
+        self.next.delegation.as_ref()
+    }
+
+    /// The same bounds as the workbench knows them.
+    pub fn limits(&self) -> Option<CheckLimits> {
+        self.allowed().map(DiagnosticDelegation::limits)
+    }
+
+    /// Whether exactly this is allowed already. The start alone is no change.
+    pub fn idle(&self, a: &Assignment, at: i64) -> bool {
+        let Some(wanted) = self.allowed() else {
+            return self.before.delegation.is_none();
+        };
+        effective(&self.before, a, at).is_some_and(|present| {
+            *present
+                == DiagnosticDelegation {
+                    since_unix: present.since_unix,
+                    ..wanted.clone()
+                }
+        })
+    }
+
+    pub fn confirmed(mut self, review: ContentDigest) -> Self {
+        self.next.applied = Some(review);
+        self
+    }
+}
+
+/// The permission which an owner device asks for, prepared like `allow`.
+pub(super) fn allowing(locked: &Locked<'_>, action: &DodCheckAction) -> Result<Change> {
+    let a = locked.current.current(&locked.principal)?;
+    let wanted = requested(a, action, now())?;
+    let before = Ledger::read(locked)?;
+    let mut next = before.clone();
+    next.delegation = Some(wanted);
+    next.applied = None;
+    Ok(Change { before, next })
+}
+
+pub(super) enum Withdrawal {
+    /// The stored permission belongs to another device or enrollment.
+    Foreign,
+    Nothing,
+    Ready(Box<Change>),
+}
+
+/// Works without a live grant, like `withdraw`.
+pub(super) fn withdrawing(locked: &Locked<'_>) -> Result<Withdrawal> {
+    let stored = files::load::<Ledger>(locked.remote, &file_name(locked)?)?;
+    let own = owner(locked)?;
+    if stored.is_some_and(|stored| stored.owner != own && stored.delegation.is_some()) {
+        return Ok(Withdrawal::Foreign);
+    }
+    let before = Ledger::read(locked)?;
+    if before.delegation.is_none() {
+        return Ok(Withdrawal::Nothing);
+    }
+    let mut next = before.clone();
+    next.delegation = None;
+    next.applied = None;
+    Ok(Withdrawal::Ready(Box::new(Change { before, next })))
+}
+
+/// Whether this confirmation of an owner device stands behind the present
+/// permission or its withdrawal.
+pub(super) fn replayed(locked: &Locked<'_>, review: ContentDigest) -> Result<bool> {
+    Ok(Ledger::read(locked)?.applied == Some(review))
+}
+
+/// Stores a prepared change if nothing else changed the file meanwhile. A
+/// permission also needs the exact assignment it was prepared for.
+pub(super) fn store(
+    locked: &Locked<'_>,
+    change: &Change,
+    authorized: impl FnOnce() -> bool,
+) -> Result<()> {
+    let next = change.next.clone();
+    Held::take(locked, &change.before)?.save(locked, next, || {
+        authorized()
+            && (change.allowed().is_none()
+                || (locked
+                    .current
+                    .current(&locked.principal)
+                    .is_ok_and(|a| effective(&change.next, a, now()).is_some())
+                    && unchanged(locked)))
+    })
+}
+
+/// What an owner device sees of the permission, never a check or its result.
+pub(super) struct Shown {
+    pub delegation: Option<DiagnosticDelegation>,
+    /// Whether the delegation still counts.
+    pub effective: bool,
+    pub started: usize,
+}
+
+/// An unreadable file is an error, not an absent permission.
+pub(super) fn shown(locked: &Locked<'_>) -> Result<Shown> {
+    let ledger = Ledger::read(locked)?;
+    let at = now();
+    let a = locked.current.current(&locked.principal).ok();
+    Ok(Shown {
+        effective: a.is_some_and(|a| effective(&ledger, a, at).is_some()),
+        started: ledger.started(at),
+        delegation: ledger.delegation,
+    })
 }
 
 fn unknown() -> Value {
@@ -1821,6 +1961,191 @@ mod reference_tests {
             ..entry
         };
         assert!(device.assigned(live(3)?).is_none());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::personal_uia_defense::state::{fixture, unlimited};
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn review(name: &[u8]) -> ContentDigest {
+        ContentDigest::of(name)
+    }
+
+    fn action(sources: &[u8]) -> DodCheckAction {
+        DodCheckAction::Allow {
+            permission: NonZeroU64::MIN,
+            sources: sources.to_vec(),
+            inspect_session: false,
+            status: true,
+            progress: false,
+            max_queries: 4,
+            max_secs: 45,
+            budget: 3,
+            capture: false,
+            no_escalate: false,
+            expires_at: None,
+            review: DodReview { confirm: None },
+        }
+    }
+
+    fn assigned(duties: &[Duty]) -> TestResult<(TempDir, File)> {
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let directory = open_private(root.path())?;
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let terms = fixture::terms(&["exec"], &[])?;
+        fixture::put(&directory, &principal, Some(terms), unlimited())?;
+        let locked = locked(&directory)?;
+        let next = locked
+            .current
+            .granted(&principal, duties, unlimited(), now())?;
+        locked.store(&next)?;
+        Ok((root, directory))
+    }
+
+    fn locked(directory: &File) -> TestResult<Locked<'_>> {
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let name = principal.slot()?;
+        let current = state::read(directory, &name)?;
+        let rule = principal.rule.clone();
+        Ok(Locked::at(directory, principal, current, name, rule))
+    }
+
+    #[test]
+    fn a_device_allows_and_withdraws_and_its_reply_can_be_repeated() -> TestResult {
+        let (_root, directory) = assigned(&[Duty::Diagnose])?;
+        let locked = locked(&directory)?;
+        assert!(shown(&locked)?.delegation.is_none());
+        assert!(matches!(withdrawing(&locked)?, Withdrawal::Nothing));
+
+        let change = allowing(&locked, &action(&[2, 1]))?;
+        let a = locked.current.current(&locked.principal)?;
+        assert!(change.replaced()?.is_none() && !change.idle(a, now()));
+        assert_eq!(change.limits().ok_or("limits")?.sources, [1, 0]);
+        // Refused directly before the file is replaced.
+        assert!(store(&locked, &change, || false).is_err());
+        assert!(shown(&locked)?.delegation.is_none());
+        let change = change.confirmed(review(b"allow"));
+        store(&locked, &change, || true)?;
+        let present = shown(&locked)?;
+        assert!(present.effective && present.started == 0);
+        assert!(replayed(&locked, review(b"allow"))?);
+        assert!(!replayed(&locked, review(b"other"))?);
+        // The same preparation cannot be stored over a later change.
+        assert!(store(&locked, &change, || true).is_err());
+
+        let again = allowing(&locked, &action(&[2, 1]))?;
+        assert!(again.idle(a, now()) && again.replaced()?.is_some());
+        assert!(!allowing(&locked, &action(&[1]))?.idle(a, now()));
+
+        let Withdrawal::Ready(change) = withdrawing(&locked)? else {
+            return Err("withdrawal".into());
+        };
+        store(&locked, &change.confirmed(review(b"withdraw")), || true)?;
+        assert!(shown(&locked)?.delegation.is_none());
+        assert!(replayed(&locked, review(b"withdraw"))?);
+        assert!(!replayed(&locked, review(b"allow"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_background_change_keeps_the_review_and_the_command_ends_it() -> TestResult {
+        let (_root, directory) = assigned(&[Duty::Diagnose])?;
+        let locked = locked(&directory)?;
+        let change = allowing(&locked, &action(&[1]))?.confirmed(review(b"allow"));
+        store(&locked, &change, || true)?;
+        let replaced = allowing(&locked, &action(&[2]))?.replaced()?;
+        let before = Ledger::read(&locked)?;
+        let mut next = before.clone();
+        next.starts.push(now());
+        Held::take(&locked, &before)?.save(&locked, next, || true)?;
+        assert_eq!(allowing(&locked, &action(&[2]))?.replaced()?, replaced);
+        assert!(replayed(&locked, review(b"allow"))?);
+
+        let preview = allow(&locked, &action(&[2]), &DodReview { confirm: None })?;
+        let confirm = preview["confirm"].as_str().map(str::to_owned);
+        allow(&locked, &action(&[2]), &DodReview { confirm })?;
+        assert!(!replayed(&locked, review(b"allow"))?);
+
+        let Withdrawal::Ready(change) = withdrawing(&locked)? else {
+            return Err("withdrawal".into());
+        };
+        store(&locked, &change.confirmed(review(b"withdraw")), || true)?;
+        let change = allowing(&locked, &action(&[1]))?.confirmed(review(b"later"));
+        store(&locked, &change, || true)?;
+        let preview = withdraw(&locked, &DodReview { confirm: None })?;
+        let confirm = preview["confirm"].as_str().map(str::to_owned);
+        withdraw(&locked, &DodReview { confirm })?;
+        assert!(Ledger::read(&locked)?.applied.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn entries_without_a_device_review_keep_their_bytes() -> TestResult {
+        let mut ledger = Ledger::empty(review(b"owner"));
+        ledger.revision = 1;
+        let text = serde_json::to_string(&ledger)?;
+        assert!(!text.contains("applied"));
+        assert!(serde_json::from_str::<Ledger>(&text)? == ledger);
+        ledger.applied = Some(review(b"review"));
+        let text = serde_json::to_string(&ledger)?;
+        assert!(serde_json::from_str::<Ledger>(&text)? == ledger);
+        Ok(())
+    }
+
+    #[test]
+    fn a_withdrawal_needs_no_grant_and_leaves_another_device_alone() -> TestResult {
+        let (_root, directory) = assigned(&[Duty::Diagnose])?;
+        let first = locked(&directory)?;
+        let change = allowing(&first, &action(&[1]))?;
+        store(&first, &change, || true)?;
+        first.store(&first.current.revoked(&first.principal)?)?;
+        let ended = locked(&directory)?;
+        assert!(allowing(&ended, &action(&[1])).is_err());
+        let present = shown(&ended)?;
+        assert!(present.delegation.is_some() && !present.effective);
+        assert!(matches!(withdrawing(&ended)?, Withdrawal::Ready(_)));
+
+        let mut other = locked(&directory)?;
+        other.principal.device = harw_types::DeviceId::try_from_str("another")?;
+        assert!(matches!(withdrawing(&other)?, Withdrawal::Foreign));
+        assert!(shown(&ended)?.delegation.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_assignment_stops_a_prepared_permission() -> TestResult {
+        let (_root, directory) = assigned(&[Duty::Diagnose])?;
+        let locked = locked(&directory)?;
+        let change = allowing(&locked, &action(&[1]))?;
+        locked.store(&locked.current.revised()?)?;
+        assert!(store(&locked, &change, || true).is_err());
+        assert!(Ledger::read(&locked)?.delegation.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn learning_needs_no_stored_terms_and_no_other_duty_does_that() -> TestResult {
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let end = now() + 600;
+        let state = fixture::assigned(&principal, None, end)?;
+        let state = state.granted(&principal, &[Duty::Learn, Duty::Orient], end, now())?;
+        let a = state.current(&principal)?;
+        assert!(learning(a, now()).is_some() && learning(a, end).is_none());
+        assert!(duty_grant(a, Duty::Learn, now()).is_none());
+        assert!(duty_grant(a, Duty::Orient, now()).is_none());
+        let revoked = state.revoked(&principal)?;
+        assert!(learning(revoked.current(&principal)?, now()).is_none());
         Ok(())
     }
 }

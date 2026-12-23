@@ -30,7 +30,7 @@ use crate::cli::DodDecisionUse;
 use super::{
     Action, Frame, Result, commit, containment, delegation, denied, digest, processor, recovery,
     reflection, show_end,
-    state::{Assignment, Locked, MAX_DECISIONS, now},
+    state::{Assignment, Locked, MAX_DECISIONS, State, now},
 };
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,13 +689,14 @@ impl Proposal {
     }
 }
 
-fn remember(
+/// The next state with one more own decision. The caller has checked the duty
+/// to learn and stores nothing without a confirmation of exactly this state.
+pub(super) fn learned(
     locked: &Locked<'_>,
     frame: &Frame,
     evidence: &Evidence,
     receipt_id: &str,
-    review: &crate::cli::DodReview,
-) -> Result<Value> {
+) -> Result<(State, Decision)> {
     let inbox = frame.inbox()?;
     let receipt = inbox
         .receipt
@@ -746,6 +747,17 @@ fn remember(
         ));
     }
     assignment.decisions.push(decision.clone());
+    Ok((next, decision))
+}
+
+fn remember(
+    locked: &Locked<'_>,
+    frame: &Frame,
+    evidence: &Evidence,
+    receipt_id: &str,
+    review: &crate::cli::DodReview,
+) -> Result<Value> {
+    let (next, decision) = learned(locked, frame, evidence, receipt_id)?;
     commit(
         locked,
         next,

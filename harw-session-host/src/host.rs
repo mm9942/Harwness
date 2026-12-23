@@ -1053,6 +1053,7 @@ impl SessionHost {
             dod_overview: Arc::new(dod_overview::Visit::default()),
             dod_wake: std::sync::OnceLock::new(),
             dod_read_current: None,
+            dod_answer_current: None,
             dod_projection_visit: false,
             dod_policy_gate: None,
             dod_carrier_gate: std::sync::OnceLock::new(),
@@ -2990,6 +2991,9 @@ pub struct HostConnection {
     dod_overview: Arc<dod_overview::Visit>,
     dod_wake: std::sync::OnceLock<Arc<dod_wake::Visit>>,
     dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Currentness of the owner behind this Assistant visit. It serves only
+    /// the provenance of own answers and mounts no DoD operation.
+    dod_answer_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     dod_projection_visit: bool,
     dod_policy_gate: Option<crate::dod_read::DodDecisionGate>,
     dod_carrier_gate: std::sync::OnceLock<crate::dod_read::DodDecisionGate>,
@@ -3285,6 +3289,36 @@ impl HostConnection {
         self.dod_read_current = Some(current);
         self.dod_policy_gate = Some(policy_gate);
         true
+    }
+
+    /// Let an Assistant visit prove which DoD answers are its own. Unlike
+    /// [`Self::bind_dod_read`] this mounts no DoD read or answer operation.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    pub fn bind_dod_answer_scope(
+        &mut self,
+        _ingress: &harw_onion::AcceptedOnionIngress,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        self.dod_answer_current = Some(current);
+    }
+
+    /// The actor of this device's own DoD answers under the installed exact
+    /// read and answer grant. None without the right to answer.
+    fn dod_own_answers(&self) -> Option<String> {
+        if !self
+            .dod_answer_current
+            .as_ref()
+            .is_some_and(|current| current())
+        {
+            return None;
+        }
+        let service = self.host.dod_read.get()?;
+        if !service.grant.admits(&self.identity) {
+            return None;
+        }
+        crate::dod_read::AdmittedDodService::Onion(service)
+            .answer(&self.identity)
+            .map(|(_, actor)| actor)
     }
 
     /// Bind the actual upgraded carrier's ordered retirement gate.

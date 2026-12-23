@@ -2970,6 +2970,133 @@ pub(super) fn stop(instance: &File, key: &AssistantInstanceKey) -> Result<(), Ho
     store.save()
 }
 
+/// When and from what the look back runs, without its destination.
+#[derive(Clone)]
+pub(super) struct LookBackChoice {
+    pub from: civil::Time,
+    pub zone: String,
+    pub topics: bool,
+}
+
+/// The look back as one device of the owner may see it.
+#[derive(Clone)]
+pub(super) enum LookBackState {
+    Off,
+    On {
+        choice: LookBackChoice,
+        destination: ContentDigest,
+        /// False for an older approval without the named conversations.
+        complete: bool,
+    },
+    /// Switched on by another device.
+    OtherDevice,
+}
+
+pub(super) struct LookBackStanding {
+    pub state: LookBackState,
+    /// Of the stored approval. The ledger revision moves with every message.
+    pub proof: ContentDigest,
+}
+
+pub(super) struct LookBackChange {
+    pub proof: ContentDigest,
+    /// The choice with its approved destination. None switches it off.
+    pub next: Option<(LookBackChoice, ContentDigest)>,
+    pub at: Timestamp,
+}
+
+/// A change by a device that is not saved yet. It holds the ledger lock.
+pub(super) struct Pending<'a>(Transaction<'a, Ledger>);
+
+impl Pending<'_> {
+    pub fn enables(&self) -> bool {
+        self.0.data.approval.is_some()
+    }
+
+    pub fn save(
+        &self,
+        now: Timestamp,
+        until: Timestamp,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), HostError> {
+        self.0.save_guarded(now, until, live)
+    }
+}
+
+fn standing(
+    ledger: &Ledger,
+    record: &PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+) -> Result<LookBackStanding, HostError> {
+    let state = match &ledger.approval {
+        None => LookBackState::Off,
+        Some(approval)
+            if approval.device == member.device && approval.owner == owner(record, member)? =>
+        {
+            LookBackState::On {
+                choice: LookBackChoice {
+                    from: approval.from,
+                    zone: approval.zone.clone(),
+                    topics: approval.topics,
+                },
+                destination: approval.destination,
+                complete: approval.threads,
+            }
+        }
+        Some(_) => LookBackState::OtherDevice,
+    };
+    Ok(LookBackStanding {
+        state,
+        proof: digest(&("harw.personal-uia.look-back-standing/v1", &ledger.approval))?,
+    })
+}
+
+/// Takes no lock and creates nothing.
+pub(super) fn look_back_standing(
+    instance: &File,
+    record: &PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+) -> Result<LookBackStanding, HostError> {
+    let ledger = storage::read::<Ledger>(instance, &record.instance)?;
+    standing(&ledger, record, member)
+}
+
+/// Only for the exact approval that was reviewed, and never for that of
+/// another device.
+pub(super) fn prepare<'a>(
+    instance: &'a File,
+    record: &'a PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+    change: LookBackChange,
+) -> Result<Pending<'a>, HostError> {
+    let mut store = Transaction::<Ledger>::begin(instance, &record.instance)?;
+    let current = standing(&store.data, record, member)?;
+    if current.proof != change.proof {
+        return Err(busy());
+    }
+    if matches!(current.state, LookBackState::OtherDevice) {
+        return Err(HostError::Revoked);
+    }
+    match change.next {
+        None => store.data.withdraw(),
+        Some((choice, destination)) => {
+            store.data.align(&record.canonical_session);
+            store.data.approval = Some(Approval {
+                device: member.device.clone(),
+                owner: owner(record, member)?,
+                destination,
+                zone: choice.zone,
+                from: choice.from,
+                at: change.at,
+                topics: choice.topics,
+                threads: true,
+            });
+        }
+    }
+    store.data.advance()?;
+    Ok(Pending(store))
+}
+
 pub(super) fn manage(home: &Path, target: &Target, args: &Args) -> Result<Value, HostError> {
     match args.state {
         None => target.with_current_work_directory_at_live_epoch(|dir, catalog, record, _| {

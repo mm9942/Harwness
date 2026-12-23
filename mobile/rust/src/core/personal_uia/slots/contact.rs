@@ -62,11 +62,19 @@ pub enum MobileContactMode {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileContactChange {
-    Mode { mode: MobileContactMode },
-    Research { enabled: bool },
-    Interval { hours: u16 },
+    Mode {
+        mode: MobileContactMode,
+    },
+    Research {
+        enabled: bool,
+    },
+    Interval {
+        hours: u16,
+    },
     /// Always needs a preview. No withdrawn message comes back.
-    Unmute { topic: String },
+    Unmute {
+        topic: String,
+    },
 }
 
 /// Both can only reduce contact, so they apply at once.
@@ -80,14 +88,18 @@ pub enum MobileContactFeedback {
 pub enum MobileContactCommand {
     Inspect,
     /// Why the assistant sent this visible message.
-    Explain { selector: String },
+    Explain {
+        selector: String,
+    },
     /// Feedback on this visible message.
     Feedback {
         selector: String,
         wish: MobileContactFeedback,
     },
     /// Applies less contact at once and previews more contact.
-    Change { change: MobileContactChange },
+    Change {
+        change: MobileContactChange,
+    },
     /// Sends exactly the previewed change once.
     Confirm,
 }
@@ -446,6 +458,7 @@ fn project(
     seen: Option<Bound>,
 ) -> Result<(MobileContactResult, Option<Bound>, Timestamp), Status> {
     Ok(match result {
+        AssistantContactResult::Topics { .. } => return Err(Status::Unavailable),
         AssistantContactResult::View { view } => {
             let AssistantContactView {
                 mode,
@@ -888,7 +901,12 @@ mod tests {
         };
         assert!(matches!(
             shown,
-            MobileContactResult::View { weekly_limit: None, daily_limit: Some(1), writable: false, .. }
+            MobileContactResult::View {
+                weekly_limit: None,
+                daily_limit: Some(1),
+                writable: false,
+                ..
+            }
         ));
         let Ok((_, Some(_), _)) = project(result(Some(2)), expires, true, None, None) else {
             return Err("a writable page must offer a change".into());

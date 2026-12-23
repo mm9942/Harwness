@@ -40,13 +40,14 @@ use harw_session_host::{
     membership::VerifiedUserMembership,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
-use harw_types::ContentDigest;
-use jiff::Timestamp;
+use harw_types::{ContentDigest, ItemId};
+use jiff::{SignedDuration, Timestamp};
 use zeroize::Zeroizing;
 
 use crate::{
     personal_uia_defense::{AssignedReader, AssignedSource, Following, Working},
     personal_uia_grant::Target,
+    personal_uia_persona::learning::may_remember,
     personal_uia_policy::{
         self, Bound, Budget, Decision, Demand, EffectivePolicy, Expiry, Refusal, Usage, Want,
     },
@@ -63,7 +64,7 @@ use crate::{
 use super::{
     authority::{self, Evidence, SecurityWriter},
     inbox::{ReadState, Reminder, Reminders, canonical_texts},
-    kinds::{self, Grounds, Support},
+    kinds::{self, Grounds, Support, Talk},
     notices::{self, SecurityNotice, SecurityNotices},
     owner,
     policy::{
@@ -77,6 +78,8 @@ use super::{
 const OPENING_WALL_SECS: u64 = 45;
 /// Limit of one published opening, source line included.
 const MAX_MESSAGE_BYTES: usize = 1024;
+/// Without a retention of the owner, older talk is not told to the model.
+const DEFAULT_TALK_DAYS: u16 = 30;
 
 pub(crate) fn tick(
     home: &Path,
@@ -708,6 +711,24 @@ struct Prepared {
     support: Option<Zeroizing<String>>,
     /// Added to a finding by the host, never sent to the model.
     source: Option<String>,
+    talk: Option<Talk>,
+}
+
+/// Whether the main conversation may be remembered at all. The caller holds
+/// the catalog lock.
+fn remembers(dir: &File, record: &PersonalUiaRecord, policy: &EffectivePolicy) -> bool {
+    may_remember(dir, &record.canonical_session) && policy.captures_memory()
+}
+
+/// The same age as for the daily look back.
+fn oldest_talk(policy: &EffectivePolicy, now: Timestamp) -> Option<Timestamp> {
+    let days = policy
+        .stored
+        .as_ref()
+        .and_then(|stored| stored.settings.retention.memory_days)
+        .unwrap_or(DEFAULT_TALK_DAYS);
+    now.checked_sub(SignedDuration::from_hours(i64::from(days) * 24))
+        .ok()
 }
 
 enum Composed {
@@ -798,10 +819,12 @@ impl Attempt {
 
     /// Check the whole authority again, also the evidence of the kind, and
     /// hold it through `apply`. Locks are taken in the order evidence,
-    /// notebook, outbox.
+    /// notebook, outbox. `told` are the messages whose text a request is about
+    /// to send. If the owner withheld one of them since, it is held back.
     fn guarded<T>(
         &self,
         expected: State,
+        told: &[ItemId],
         apply: impl FnOnce(
             Evidence<'_>,
             Support,
@@ -860,13 +883,30 @@ impl Attempt {
                             };
                             let mut support =
                                 grounds.support(&self.basis, partner.as_ref(), &records)?;
-                            // Only the request needs the earlier message itself.
-                            if expected == State::Queued
-                                && let Some(receipt) = support.earlier.take()
-                            {
+                            let policy = personal_uia_policy::current(catalog, record);
+                            // Only the request needs the earlier message itself
+                            // and the recent talk.
+                            if expected == State::Queued {
                                 let instance = self.target.instance_dir();
-                                let texts = canonical_texts(&instance, dir, record, &[&receipt])?;
-                                support.text = texts.into_iter().next().map(Zeroizing::new);
+                                let earlier = support.earlier.take();
+                                if let Some(receipt) = &earlier {
+                                    let texts =
+                                        canonical_texts(&instance, dir, record, &[receipt])?;
+                                    support.text = texts.into_iter().next().map(Zeroizing::new);
+                                }
+                                if remembers(dir, record, &policy) {
+                                    let earlier = earlier.map(|receipt| receipt.sequence);
+                                    support.talk = oldest_talk(&policy, now).and_then(|oldest| {
+                                        kinds::recent_talk(&instance, dir, record, oldest, earlier)
+                                    });
+                                }
+                            }
+                            if !told.is_empty()
+                                && !(remembers(dir, record, &policy)
+                                    && kinds::may_tell(dir, record, told))
+                            {
+                                self.held_back.store(true, Ordering::Release);
+                                return Err(HostError::Revoked);
                             }
                             apply(input, support, &mut store, index)
                         })
@@ -882,7 +922,7 @@ impl Attempt {
     }
 
     fn prepare(&self) -> Result<Option<Prepared>, HostError> {
-        self.guarded(State::Queued, |input, support, store, index| {
+        self.guarded(State::Queued, &[], |input, support, store, index| {
             let horizon = self
                 .host
                 .inspect_persistent_uia_interaction(&self.check())?;
@@ -932,11 +972,12 @@ impl Attempt {
                 text: Zeroizing::new(input.text.to_owned()),
                 support: support.text,
                 source: support.source,
+                talk: support.talk,
             }))
         })
     }
 
-    fn still_current(&self, expected: &AssistantInteractionHorizon) -> bool {
+    fn still_current(&self, expected: &AssistantInteractionHorizon, told: &[ItemId]) -> bool {
         match self.allowed() {
             Ok(true) => {}
             Ok(false) => {
@@ -945,7 +986,7 @@ impl Attempt {
             }
             Err(_) => return false,
         }
-        let checked = self.guarded(self.composing(), |_, _, store, index| {
+        let checked = self.guarded(self.composing(), told, |_, _, store, index| {
             let current = self
                 .host
                 .inspect_persistent_uia_interaction(&self.check())?;
@@ -988,12 +1029,26 @@ impl Attempt {
         .map_err(|_| HostError::Revoked)?;
         let attempt = Arc::clone(self);
         let horizon = prepared.horizon.clone();
-        let check = Arc::new(move || attempt.still_current(&horizon));
+        let told = prepared
+            .talk
+            .as_ref()
+            .map(Talk::messages)
+            .unwrap_or_default();
+        let check = Arc::new(move || attempt.still_current(&horizon, &told));
         let sources: Vec<&str> = [Some(&prepared.text), prepared.support.as_ref()]
             .into_iter()
             .flatten()
             .map(|text| text.as_str())
             .collect();
+        let talk = prepared.talk.as_ref();
+        let pairs: Vec<(&str, &str)> = talk
+            .into_iter()
+            .flat_map(|talk| &talk.pairs)
+            .map(|pair| (pair.person.as_str(), pair.assistant.as_str()))
+            .collect();
+        let answer = talk
+            .and_then(|talk| talk.answer.as_ref())
+            .map(|(_, text)| text.as_str());
         let kind = self.basis.kind();
         let opening = composer
             .compose_personal_interaction(
@@ -1002,6 +1057,8 @@ impl Attempt {
                 self.authorized.persona_digest,
                 kind.wire(),
                 &sources,
+                &pairs,
+                answer,
                 check,
             )
             .await
@@ -1019,7 +1076,7 @@ impl Attempt {
         if !self.allowed()? {
             return Err(HostError::Revoked);
         }
-        self.guarded(self.composing(), |_, _, store, index| {
+        self.guarded(self.composing(), &[], |_, _, store, index| {
             // The policy decides again after the model call, directly before
             // the durable intent. An answer or another opening ends it here.
             let current = self
@@ -1620,6 +1677,55 @@ mod tests {
             stored: None,
         };
         assert!(!allows(&unreadable, &topic));
+    }
+
+    #[test]
+    fn talk_the_owner_keeps_out_of_memory_is_never_told() -> TestResult {
+        use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+        let (folder, dir) = private_directory()?;
+        let (record, _) = fixture()?;
+        let policy = |capture: bool| {
+            let mut policy = PersonalUiaPolicy {
+                revision: 1,
+                ..PersonalUiaPolicy::default()
+            };
+            policy.settings.memory_capture = capture;
+            EffectivePolicy {
+                status: AssistantPolicyStatus::Stored,
+                stored: Some(policy),
+            }
+        };
+        assert!(remembers(&dir, &record, &policy(true)));
+        assert!(!remembers(&dir, &record, &policy(false)));
+
+        let told = [ItemId::try_from_str("one")?, ItemId::try_from_str("two")?];
+        assert!(kinds::may_tell(&dir, &record, &told));
+        crate::personal_uia_persona::learning::exclude_message(
+            &dir,
+            &record.instance,
+            None,
+            &told[1],
+            &|| true,
+        )?;
+        assert!(kinds::may_tell(&dir, &record, &told[..1]));
+        assert!(!kinds::may_tell(&dir, &record, &told));
+
+        let (other, excluded) = private_directory()?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(other.path().join(".personal-conversation-memory.json"))?;
+        file.write_all(br#"{"version":1,"excluded":["session"]}"#)?;
+        assert!(!remembers(&excluded, &record, &policy(true)));
+        assert!(!kinds::may_tell(&excluded, &record, &told[..1]));
+
+        // Without a transcript the message is written as before.
+        let now = Timestamp::now();
+        let oldest = oldest_talk(&policy(true), now).ok_or("no age")?;
+        assert_eq!(now.duration_since(oldest), SignedDuration::from_hours(720));
+        assert!(kinds::recent_talk(folder.path(), &dir, &record, oldest, None).is_none());
+        Ok(())
     }
 
     #[test]

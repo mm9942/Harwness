@@ -1,7 +1,9 @@
 //! Owner-reviewed terms under which one named assistant accompanies security
 //! findings. No finding content, evidence, host path, credential, actor,
 //! owner or tenant can enter a request, and it always concerns the selected
-//! instance. Work on one finding only names its position in the export.
+//! instance. Work on one finding only names its position in the export. What
+//! the owner decides about learning may carry a short wording of its own and
+//! names an answer of the same person only by the id of its receipt.
 //! Mandatory High and Critical alerts and the human tickets are independent of
 //! every field here. Answering tickets, enforcement and signing stay human
 //! actions that no duty can name.
@@ -19,6 +21,10 @@ use super::{
     notebook2::{distinct, fresh, token},
     safe_text,
 };
+use crate::{
+    dod::{TriageAnswer, incident::Uncertainty},
+    endpoint::EndpointKind,
+};
 
 /// Earlier limit of an assignment. It no longer limits anything and is removed
 /// together with its export.
@@ -30,6 +36,16 @@ const CHOICE_ROWS: usize = 32;
 const CHOICE_PROCESSORS: usize = 8;
 const DAY_SECS: u32 = 86_400;
 const DAY_MINUTES: u16 = 24 * 60;
+/// Sources of one permission for checks.
+pub const ASSISTANT_DEFENSE_CHECK_SOURCES: usize = 4;
+/// An own wording of a lesson, in bytes.
+pub const ASSISTANT_DEFENSE_WORDING_BYTES: usize = 240;
+const LEARNED_OBSERVATIONS: usize = 12;
+const LEARNED_LESSONS: usize = 6;
+const LESSON_SOURCES: usize = 6;
+const LEARNED_DECISIONS: usize = 32;
+const LEARNED_ANSWERS: usize = 16;
+const LEARNED_SUGGESTIONS: usize = 8;
 
 /// Finding rule, class or source name, as in the signed findings export.
 fn rule(value: &str) -> bool {
@@ -490,6 +506,637 @@ pub enum AssistantDefenseWorkState {
     Unknown,
 }
 
+/// What checks may begin by themselves, inside one existing diagnostic
+/// permission. It never creates or widens that permission.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseCheckLimits {
+    /// Exact revision of the diagnostic permission.
+    pub permission: NonZeroU64,
+    /// Positions of its sources, starting with 1.
+    pub sources: Vec<u8>,
+    pub session: bool,
+    pub status: bool,
+    pub progress: bool,
+    /// Single reads of one check.
+    pub max_queries: u32,
+    pub max_secs: u16,
+    /// Checks within 24 hours.
+    pub budget: u16,
+    /// Every recording still needs its own unused approval.
+    pub capture: bool,
+    /// Leave a proposal when a check would go beyond this.
+    pub escalate: bool,
+}
+
+fn position(value: u8) -> bool {
+    (1..=ASSISTANT_DEFENSE_CHECK_SOURCES).contains(&usize::from(value))
+}
+
+impl AssistantDefenseCheckLimits {
+    /// Form and bounds only. It says nothing about a permission.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        (1..=ASSISTANT_DEFENSE_CHECK_SOURCES).contains(&self.sources.len())
+            && self.sources.iter().all(|row| position(*row))
+            && distinct(&self.sources)
+            && (self.session || self.status || self.progress)
+            && (1..=12).contains(&self.max_queries)
+            && (20..=90).contains(&self.max_secs)
+            && (1..=24).contains(&self.budget)
+    }
+}
+
+/// What can be learned from the owner's own decisions and stored incidents.
+/// Each field is off until the owner enables it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDefenseField {
+    DecisionPattern,
+    WorkingStyle,
+    ReviewFocus,
+    Limitation,
+    IncidentLesson,
+    PolicyImprovement,
+}
+
+impl AssistantDefenseField {
+    pub const ALL: [Self; 6] = [
+        Self::DecisionPattern,
+        Self::WorkingStyle,
+        Self::ReviewFocus,
+        Self::Limitation,
+        Self::IncidentLesson,
+        Self::PolicyImprovement,
+    ];
+
+    /// Whether this field holds lessons instead of observations.
+    #[must_use]
+    pub fn holds_lessons(self) -> bool {
+        match self {
+            Self::Limitation | Self::IncidentLesson | Self::PolicyImprovement => true,
+            Self::DecisionPattern | Self::WorkingStyle | Self::ReviewFocus => false,
+        }
+    }
+
+    #[must_use]
+    pub fn accepts(self, value: AssistantDefenseFieldValue) -> bool {
+        use AssistantDefenseFieldValue as V;
+        matches!(
+            (self, value),
+            (Self::DecisionPattern, V::Observed | V::OneOff)
+                | (Self::WorkingStyle, V::SummaryFirst | V::EvidenceFirst)
+                | (Self::ReviewFocus, V::ExplainUncertainty | V::ExplainImpact)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDefenseFieldValue {
+    Observed,
+    /// The decision is no example for others.
+    OneOff,
+    SummaryFirst,
+    EvidenceFirst,
+    ExplainUncertainty,
+    ExplainImpact,
+}
+
+/// How a stored decision may be shown again. It is never an answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDefenseDecisionUse {
+    Normal,
+    Pin,
+    Ignore,
+    Forget,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantDefenseControlKind {
+    AllowChecks {
+        limits: AssistantDefenseCheckLimits,
+    },
+    WithdrawChecks {},
+    EnableField {
+        field: AssistantDefenseField,
+    },
+    /// Also removes what the field holds.
+    DisableField {
+        field: AssistantDefenseField,
+    },
+    PinField {
+        field: AssistantDefenseField,
+    },
+    UnpinField {
+        field: AssistantDefenseField,
+    },
+    ClearField {
+        field: AssistantDefenseField,
+    },
+    /// Sets or corrects one observation about an already stored decision.
+    Observe {
+        receipt: String,
+        field: AssistantDefenseField,
+        value: AssistantDefenseFieldValue,
+        /// The shown observation of the same decision, if there is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<String>,
+    },
+    AcceptLesson {
+        incident: String,
+        candidate: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wording: Option<String>,
+    },
+    DeclineLesson {
+        incident: String,
+        candidate: String,
+    },
+    /// None takes the own wording back.
+    RewordLesson {
+        lesson: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wording: Option<String>,
+    },
+    RemoveLesson {
+        lesson: String,
+    },
+    UseDecision {
+        receipt: String,
+        usage: AssistantDefenseDecisionUse,
+    },
+    /// Stores one own answer as a decision to learn from. Answering a question
+    /// never does this by itself.
+    LearnAnswer {
+        receipt: String,
+    },
+}
+
+fn wording(value: Option<&str>) -> bool {
+    value.is_none_or(|text| {
+        (1..=ASSISTANT_DEFENSE_WORDING_BYTES).contains(&text.len())
+            && text.trim() == text
+            && !text.chars().any(char::is_control)
+    })
+}
+
+impl AssistantDefenseControlKind {
+    fn valid(&self) -> bool {
+        match self {
+            Self::AllowChecks { limits } => limits.valid(),
+            Self::WithdrawChecks {}
+            | Self::EnableField { .. }
+            | Self::DisableField { .. }
+            | Self::PinField { .. }
+            | Self::UnpinField { .. }
+            | Self::ClearField { .. } => true,
+            Self::Observe {
+                receipt,
+                field,
+                value,
+                replaces,
+            } => uuid(receipt) && field.accepts(*value) && replaces.as_deref().is_none_or(token),
+            Self::AcceptLesson {
+                incident,
+                candidate,
+                wording: text,
+            } => token(incident) && token(candidate) && wording(text.as_deref()),
+            Self::DeclineLesson {
+                incident,
+                candidate,
+            } => token(incident) && token(candidate),
+            Self::RewordLesson {
+                lesson,
+                wording: text,
+            } => token(lesson) && wording(text.as_deref()),
+            Self::RemoveLesson { lesson } => token(lesson),
+            Self::UseDecision { receipt, .. } | Self::LearnAnswer { receipt } => uuid(receipt),
+        }
+    }
+
+    /// Whether it only takes something back. This stays possible without a
+    /// live right or a verified source of findings.
+    #[must_use]
+    pub fn shrinks(&self) -> bool {
+        match self {
+            Self::WithdrawChecks {}
+            | Self::DisableField { .. }
+            | Self::ClearField { .. }
+            | Self::RemoveLesson { .. }
+            | Self::UseDecision {
+                usage: AssistantDefenseDecisionUse::Forget,
+                ..
+            } => true,
+            Self::AllowChecks { .. }
+            | Self::EnableField { .. }
+            | Self::PinField { .. }
+            | Self::UnpinField { .. }
+            | Self::Observe { .. }
+            | Self::AcceptLesson { .. }
+            | Self::DeclineLesson { .. }
+            | Self::RewordLesson { .. }
+            | Self::UseDecision { .. }
+            | Self::LearnAnswer { .. } => false,
+        }
+    }
+}
+
+/// One change of the checks or of what was learned, for exactly the shown
+/// revision of the assignment.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseControl {
+    pub id: String,
+    pub expected: NonZeroU64,
+    pub kind: AssistantDefenseControlKind,
+}
+
+impl AssistantDefenseControl {
+    /// Form and bounds only. It says nothing about a right.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        token(&self.id) && self.expected != NonZeroU64::MAX && self.kind.valid()
+    }
+}
+
+/// Why something is not possible now. It names no host detail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDefenseMissing {
+    /// The assignment has no stored limits.
+    Limits,
+    DiagnoseDuty,
+    LearnDuty,
+    /// There is no diagnostic permission. Only the server command gives one.
+    DiagnosticPermission,
+    /// The diagnostic permission has another revision now.
+    PermissionChanged,
+    PermissionEnded,
+    SourceNotPermitted,
+    ReadNotPermitted,
+    CaptureNotPermitted,
+    /// The chosen reads need more than the limit of one check.
+    QueryLimit,
+    /// The assignment belongs to another device of this owner.
+    OtherDevice,
+    FieldNotEnabled,
+    FieldAlreadyEnabled,
+    FieldPinned,
+    FieldFull,
+    /// Only the leading rule of an assignment can learn.
+    LeadingRuleOnly,
+    /// An assignment for single sensors gives no lessons.
+    SingleSensors,
+    /// This device has no right to answer questions.
+    AnswerRight,
+    /// The answer is not provably an own one about a current finding.
+    AnswerUnknown,
+    /// The protection data of the server cannot be verified now.
+    ProtectionSource,
+    StoreUnreadable,
+    StoreFull,
+    Unchanged,
+}
+
+const MISSING_REASONS: usize = 23;
+
+fn reasons_valid(rows: &[AssistantDefenseMissing]) -> bool {
+    rows.len() <= MISSING_REASONS && distinct(rows)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDefenseChecksState {
+    NotAllowed,
+    Allowed,
+    /// Given once, but a later change or its end took it away.
+    Ended,
+    Unknown,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseCurrentChecks {
+    pub limits: AssistantDefenseCheckLimits,
+    /// None lasts until it is withdrawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseCheckSource {
+    pub position: u8,
+    pub kind: EndpointKind,
+    /// None if the stored name cannot be shown safely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// The diagnostic permission from which the owner can choose.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefensePermittedChecks {
+    pub revision: NonZeroU64,
+    pub sources: Vec<AssistantDefenseCheckSource>,
+    pub session: bool,
+    pub status: bool,
+    pub progress: bool,
+    /// Whether an unused approval for one recording exists.
+    pub capture: bool,
+    /// None lasts until it is withdrawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+}
+
+impl AssistantDefensePermittedChecks {
+    fn valid(&self) -> bool {
+        let sources = &self.sources;
+        (1..=ASSISTANT_DEFENSE_CHECK_SOURCES).contains(&sources.len())
+            && sources.iter().enumerate().all(|(index, row)| {
+                position(row.position)
+                    && row.display_name.as_deref().is_none_or(is_safe_display_name)
+                    && sources[..index]
+                        .iter()
+                        .all(|other| other.position != row.position)
+            })
+    }
+}
+
+/// A snapshot. Every check still asks for its permission before each read.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseChecks {
+    pub state: AssistantDefenseChecksState,
+    /// Exactly while the state is allowed or ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<AssistantDefenseCurrentChecks>,
+    /// None if there is none or it is unknown. `missing` tells which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permitted: Option<AssistantDefensePermittedChecks>,
+    /// None is unknown, never zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_24h: Option<u32>,
+    /// What stands against allowing checks now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<AssistantDefenseMissing>,
+}
+
+impl AssistantDefenseChecks {
+    fn valid(&self) -> bool {
+        use AssistantDefenseChecksState as S;
+        let stored = matches!(self.state, S::Allowed | S::Ended);
+        self.current.is_some() == stored
+            && self.current.as_ref().is_none_or(|row| row.limits.valid())
+            && self
+                .permitted
+                .as_ref()
+                .is_none_or(AssistantDefensePermittedChecks::valid)
+            && (self.state != S::Unknown || self.started_24h.is_none())
+            && reasons_valid(&self.missing)
+    }
+}
+
+/// The closed set of lessons. A client has its own text for each of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantDefenseLessonKind {
+    KnownGap { gap: Uncertainty },
+    FalseAlarm {},
+    LateCoverage {},
+    RecoveryHeld {},
+    RecoveryReopened {},
+    ReviewRule {},
+    ImproveCoverage {},
+    CheckRecovery {},
+}
+
+impl AssistantDefenseLessonKind {
+    /// The only field that can hold it.
+    #[must_use]
+    pub fn field(self) -> AssistantDefenseField {
+        match self {
+            Self::KnownGap { .. } => AssistantDefenseField::Limitation,
+            Self::FalseAlarm {}
+            | Self::LateCoverage {}
+            | Self::RecoveryHeld {}
+            | Self::RecoveryReopened {} => AssistantDefenseField::IncidentLesson,
+            Self::ReviewRule {} | Self::ImproveCoverage {} | Self::CheckRecovery {} => {
+                AssistantDefenseField::PolicyImprovement
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDefenseLessonOrigin {
+    OperatorDecision,
+    SensorCoverage,
+    Proposal,
+    DefenseReceipt,
+    Assessment,
+    SecondOpinion,
+    RecoveryPlan,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDefenseConfidence {
+    ConflictingEvidence,
+    SingleIncident,
+    RepeatedObservation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseLessonSource {
+    pub origin: AssistantDefenseLessonOrigin,
+    /// None when the entry names no time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_unix: Option<i64>,
+}
+
+/// Where a lesson comes from. An own wording of the owner stays on the host.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseLesson {
+    pub id: String,
+    pub incident: String,
+    pub lesson: AssistantDefenseLessonKind,
+    pub sources: Vec<AssistantDefenseLessonSource>,
+    pub conflicts: Vec<AssistantDefenseLessonSource>,
+    /// More sources or conflicts exist than are listed.
+    pub incomplete: bool,
+    pub confidence: AssistantDefenseConfidence,
+    pub own_text: bool,
+}
+
+impl AssistantDefenseLesson {
+    fn valid(&self) -> bool {
+        token(&self.id)
+            && token(&self.incident)
+            && (1..=LESSON_SOURCES).contains(&self.sources.len())
+            && self.conflicts.len() <= LESSON_SOURCES
+    }
+}
+
+fn lessons_valid<'l>(rows: impl Iterator<Item = &'l AssistantDefenseLesson> + Clone) -> bool {
+    rows.clone()
+        .enumerate()
+        .all(|(index, row)| row.valid() && rows.clone().take(index).all(|other| other.id != row.id))
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseObservation {
+    pub id: String,
+    pub value: AssistantDefenseFieldValue,
+    /// The own answer it belongs to.
+    pub receipt: String,
+    pub decided_unix: i64,
+}
+
+/// One enabled field. A field which is not listed is off.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseLearnedField {
+    pub field: AssistantDefenseField,
+    /// False after its end.
+    pub active: bool,
+    pub pinned: bool,
+    /// None lasts until it is withdrawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+    /// None while they cannot be shown, never an empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observations: Option<Vec<AssistantDefenseObservation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lessons: Option<Vec<AssistantDefenseLesson>>,
+}
+
+impl AssistantDefenseLearnedField {
+    fn valid(&self) -> bool {
+        let lessons = self.field.holds_lessons();
+        self.observations.as_ref().is_none_or(|rows| {
+            rows.len() <= LEARNED_OBSERVATIONS
+                && (rows.is_empty() || !lessons)
+                && rows.iter().enumerate().all(|(index, row)| {
+                    token(&row.id)
+                        && uuid(&row.receipt)
+                        && row.decided_unix > 0
+                        && self.field.accepts(row.value)
+                        && rows[..index]
+                            .iter()
+                            .all(|other| other.id != row.id && other.receipt != row.receipt)
+                })
+        }) && self.lessons.as_ref().is_none_or(|rows| {
+            rows.len() <= LEARNED_LESSONS
+                && rows.iter().all(|row| row.lesson.field() == self.field)
+                && lessons_valid(rows.iter())
+        })
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseDecision {
+    pub receipt: String,
+    pub answer: TriageAnswer,
+    pub decided_unix: i64,
+    pub usage: AssistantDefenseDecisionUse,
+    /// A note of the owner exists. Its text stays on the host.
+    pub own_text: bool,
+}
+
+/// An own answer from which nothing was learned.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseAnswer {
+    pub receipt: String,
+    pub answer: TriageAnswer,
+    pub decided_unix: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDefenseSuggestionState {
+    Open,
+    /// It supports an accepted lesson with other sources.
+    UpdatesAccepted,
+    Declined,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseSuggestion {
+    pub state: AssistantDefenseSuggestionState,
+    pub lesson: AssistantDefenseLesson,
+}
+
+/// Everything learned under one assignment. Nothing here answers a question or
+/// acts, and each list is None while it is unknown or not shown.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDefenseLearning {
+    pub fields: Vec<AssistantDefenseLearnedField>,
+    /// Only decisions of the person behind this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<Vec<AssistantDefenseDecision>>,
+    /// Own recent answers without a stored decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<AssistantDefenseAnswer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestions: Option<Vec<AssistantDefenseSuggestion>>,
+    /// Suggestions which found no room.
+    #[serde(default)]
+    pub omitted: u32,
+    /// Decisions are stored which are not proved to be own ones. They are not
+    /// shown.
+    pub others_hidden: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<AssistantDefenseMissing>,
+}
+
+impl AssistantDefenseLearning {
+    fn valid(&self) -> bool {
+        let fields = &self.fields;
+        let decisions = self.decisions.as_deref().unwrap_or_default();
+        let answers = self.answers.as_deref().unwrap_or_default();
+        let suggestions = self.suggestions.as_deref().unwrap_or_default();
+        fields.len() <= AssistantDefenseField::ALL.len()
+            && fields.iter().enumerate().all(|(index, row)| {
+                row.valid() && fields[..index].iter().all(|other| other.field != row.field)
+            })
+            && decisions.len() <= LEARNED_DECISIONS
+            && decisions.iter().enumerate().all(|(index, row)| {
+                uuid(&row.receipt)
+                    && row.decided_unix > 0
+                    && row.usage != AssistantDefenseDecisionUse::Forget
+                    && decisions[..index]
+                        .iter()
+                        .all(|other| other.receipt != row.receipt)
+            })
+            && answers.len() <= LEARNED_ANSWERS
+            && answers.iter().enumerate().all(|(index, row)| {
+                uuid(&row.receipt)
+                    && row.decided_unix > 0
+                    && answers[..index]
+                        .iter()
+                        .all(|other| other.receipt != row.receipt)
+                    && decisions.iter().all(|other| other.receipt != row.receipt)
+            })
+            && suggestions.len() <= LEARNED_SUGGESTIONS
+            && suggestions.iter().all(|row| !row.lesson.own_text)
+            && lessons_valid(suggestions.iter().map(|row| &row.lesson))
+            && (self.suggestions.is_some() || self.omitted == 0)
+            && reasons_valid(&self.missing)
+    }
+}
+
 // Braces on variants without data make serde refuse unknown fields there
 // too. A plain unit variant of a tagged enum silently ignores them.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -515,12 +1162,35 @@ pub enum AssistantDefenseAction {
         review: String,
         review_until: Timestamp,
     },
+    /// The checks which may begin by themselves, and what they could use.
+    Checks {
+        id: String,
+        expected: NonZeroU64,
+    },
+    /// What was learned under one assignment.
+    Learning {
+        id: String,
+        expected: NonZeroU64,
+    },
+    /// Shows what a control would change. It writes nothing.
+    Propose {
+        control: AssistantDefenseControl,
+    },
+    /// Repeats the exact proposed control.
+    Settle {
+        control: AssistantDefenseControl,
+        review: String,
+        review_until: Timestamp,
+    },
 }
 
 impl AssistantDefenseAction {
     #[must_use]
     pub fn writes(&self) -> bool {
-        matches!(self, Self::Apply { .. } | Self::Start { .. })
+        matches!(
+            self,
+            Self::Apply { .. } | Self::Start { .. } | Self::Settle { .. }
+        )
     }
 }
 
@@ -549,6 +1219,13 @@ impl AssistantDefenseRequest {
             A::Apply { change, review, .. } => bound && change.valid() && token(review),
             A::Ask { work } => bound && work.valid(),
             A::Start { work, review, .. } => bound && work.valid() && token(review),
+            A::Checks { id, expected } | A::Learning { id, expected } => {
+                bound && token(id) && *expected != NonZeroU64::MAX
+            }
+            A::Propose { control } => bound && control.valid(),
+            A::Settle {
+                control, review, ..
+            } => bound && control.valid() && token(review),
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -578,6 +1255,34 @@ pub enum AssistantDefenseResult {
     /// Only for requested work.
     Work {
         state: AssistantDefenseWorkState,
+    },
+    /// Only for `Checks`.
+    Checks {
+        checks: Box<AssistantDefenseChecks>,
+    },
+    /// Only for `Learning`.
+    Learning {
+        learning: Box<AssistantDefenseLearning>,
+    },
+    /// Only for `Propose`.
+    Proposed {
+        review: String,
+        review_until: Timestamp,
+        /// End of what it would allow. None has no end of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Timestamp>,
+        /// Something stored would be replaced.
+        replaces: bool,
+        /// Stored observations and lessons that would go away.
+        removed: u16,
+    },
+    /// Only for `Settle`.
+    Settled {
+        replay: bool,
+    },
+    /// Only for `Propose` and `Settle`. Nothing was changed.
+    Missing {
+        reasons: Vec<AssistantDefenseMissing>,
     },
     Conflict {},
     Protected {},
@@ -665,8 +1370,37 @@ impl AssistantDefenseReply {
                     && *review_until <= self.expires_at
             }
             (A::Ask { .. } | A::Start { .. }, R::Work { .. }) => true,
+            (A::Checks { .. }, R::Checks { checks }) => checks.valid(),
+            (A::Learning { .. }, R::Learning { learning }) => learning.valid(),
             (
-                A::Preview { .. } | A::Apply { .. } | A::Ask { .. } | A::Start { .. },
+                A::Propose { .. },
+                R::Proposed {
+                    review,
+                    review_until,
+                    until,
+                    ..
+                },
+            ) => {
+                token(review)
+                    && fresh(*review_until, self.checked_at)
+                    && *review_until <= self.expires_at
+                    && until.is_none_or(|end| end > self.checked_at)
+            }
+            (A::Settle { review_until, .. }, R::Settled { replay }) => {
+                *replay || fresh(*review_until, self.checked_at)
+            }
+            (A::Propose { .. } | A::Settle { .. }, R::Missing { reasons }) => {
+                !reasons.is_empty() && reasons_valid(reasons)
+            }
+            (
+                A::Preview { .. }
+                | A::Apply { .. }
+                | A::Ask { .. }
+                | A::Start { .. }
+                | A::Checks { .. }
+                | A::Learning { .. }
+                | A::Propose { .. }
+                | A::Settle { .. },
                 R::Conflict {} | R::Protected {},
             ) => true,
             _ => false,
@@ -1236,5 +1970,563 @@ mod tests {
         let queued = state(AssistantDefenseWorkState::Queued);
         assert!(result(&preview, queued)?.validate_for(&preview).is_err());
         Ok(())
+    }
+
+    const RECEIPT: &str = "919e0f2a-e61c-4330-b937-2ff06d707dce";
+
+    fn hex(index: usize) -> String {
+        format!("{index:064x}")
+    }
+
+    fn receipt(index: usize) -> String {
+        format!("919e0f2a-e61c-4330-b937-{index:012x}")
+    }
+
+    fn limits() -> AssistantDefenseCheckLimits {
+        AssistantDefenseCheckLimits {
+            permission: NonZeroU64::MIN,
+            sources: vec![2, 1],
+            session: false,
+            status: true,
+            progress: false,
+            max_queries: 4,
+            max_secs: 60,
+            budget: 3,
+            capture: false,
+            escalate: true,
+        }
+    }
+
+    fn control(kind: AssistantDefenseControlKind) -> AssistantDefenseControl {
+        AssistantDefenseControl {
+            id: "ab".repeat(32),
+            expected: NonZeroU64::MIN,
+            kind,
+        }
+    }
+
+    fn propose(kind: AssistantDefenseControlKind) -> AssistantDefenseAction {
+        AssistantDefenseAction::Propose {
+            control: control(kind),
+        }
+    }
+
+    fn settle(kind: AssistantDefenseControlKind) -> TestResult<AssistantDefenseAction> {
+        Ok(AssistantDefenseAction::Settle {
+            control: control(kind),
+            review: "ef".repeat(32),
+            review_until: at(90)?,
+        })
+    }
+
+    fn control_kinds() -> Vec<AssistantDefenseControlKind> {
+        use AssistantDefenseControlKind as K;
+        let field = AssistantDefenseField::WorkingStyle;
+        vec![
+            K::AllowChecks { limits: limits() },
+            K::WithdrawChecks {},
+            K::EnableField { field },
+            K::DisableField { field },
+            K::PinField { field },
+            K::UnpinField { field },
+            K::ClearField { field },
+            K::Observe {
+                receipt: RECEIPT.into(),
+                field,
+                value: AssistantDefenseFieldValue::SummaryFirst,
+                replaces: Some("cd".repeat(32)),
+            },
+            K::AcceptLesson {
+                incident: "cd".repeat(32),
+                candidate: "ef".repeat(32),
+                wording: Some("Own words".into()),
+            },
+            K::DeclineLesson {
+                incident: "cd".repeat(32),
+                candidate: "ef".repeat(32),
+            },
+            K::RewordLesson {
+                lesson: "ef".repeat(32),
+                wording: None,
+            },
+            K::RemoveLesson {
+                lesson: "ef".repeat(32),
+            },
+            K::UseDecision {
+                receipt: RECEIPT.into(),
+                usage: AssistantDefenseDecisionUse::Forget,
+            },
+            K::LearnAnswer {
+                receipt: RECEIPT.into(),
+            },
+        ]
+    }
+
+    fn checks() -> AssistantDefenseChecks {
+        AssistantDefenseChecks {
+            state: AssistantDefenseChecksState::Allowed,
+            current: Some(AssistantDefenseCurrentChecks {
+                limits: limits(),
+                until: None,
+            }),
+            permitted: Some(AssistantDefensePermittedChecks {
+                revision: NonZeroU64::MIN,
+                sources: vec![AssistantDefenseCheckSource {
+                    position: 1,
+                    kind: EndpointKind::Server,
+                    display_name: Some("Server".into()),
+                }],
+                session: false,
+                status: true,
+                progress: false,
+                capture: false,
+                until: None,
+            }),
+            started_24h: Some(0),
+            missing: vec![],
+        }
+    }
+
+    fn lesson(id: usize, kind: AssistantDefenseLessonKind) -> AssistantDefenseLesson {
+        let source = AssistantDefenseLessonSource {
+            origin: AssistantDefenseLessonOrigin::OperatorDecision,
+            observed_unix: Some(i64::MAX),
+        };
+        AssistantDefenseLesson {
+            id: hex(id),
+            incident: "cd".repeat(32),
+            lesson: kind,
+            sources: vec![source; LESSON_SOURCES],
+            conflicts: vec![source; LESSON_SOURCES],
+            incomplete: true,
+            confidence: AssistantDefenseConfidence::RepeatedObservation,
+            own_text: false,
+        }
+    }
+
+    /// As large as a valid reply can get.
+    fn learning() -> AssistantDefenseLearning {
+        use AssistantDefenseField as F;
+        use AssistantDefenseLessonKind as K;
+        let fields = F::ALL.map(|field| {
+            let (value, kind) = match field {
+                F::DecisionPattern => (Some(AssistantDefenseFieldValue::Observed), None),
+                F::WorkingStyle => (Some(AssistantDefenseFieldValue::EvidenceFirst), None),
+                F::ReviewFocus => (Some(AssistantDefenseFieldValue::ExplainUncertainty), None),
+                F::Limitation => (
+                    None,
+                    Some(K::KnownGap {
+                        gap: Uncertainty::CoverageIncomplete,
+                    }),
+                ),
+                F::IncidentLesson => (None, Some(K::RecoveryReopened {})),
+                F::PolicyImprovement => (None, Some(K::ImproveCoverage {})),
+            };
+            AssistantDefenseLearnedField {
+                field,
+                active: false,
+                pinned: false,
+                until: Some(Timestamp::MAX),
+                observations: value.map(|value| {
+                    (0..LEARNED_OBSERVATIONS)
+                        .map(|index| AssistantDefenseObservation {
+                            id: hex(index),
+                            value,
+                            receipt: receipt(index),
+                            decided_unix: i64::MAX,
+                        })
+                        .collect()
+                }),
+                lessons: kind.map(|kind| (0..LEARNED_LESSONS).map(|id| lesson(id, kind)).collect()),
+            }
+        });
+        AssistantDefenseLearning {
+            fields: fields.to_vec(),
+            decisions: Some(
+                (0..LEARNED_DECISIONS)
+                    .map(|index| AssistantDefenseDecision {
+                        receipt: receipt(index),
+                        answer: TriageAnswer::TreatNormally,
+                        decided_unix: i64::MAX,
+                        usage: AssistantDefenseDecisionUse::Normal,
+                        own_text: false,
+                    })
+                    .collect(),
+            ),
+            answers: Some(
+                (0..LEARNED_ANSWERS)
+                    .map(|index| AssistantDefenseAnswer {
+                        receipt: receipt(LEARNED_DECISIONS + index),
+                        answer: TriageAnswer::TreatNormally,
+                        decided_unix: i64::MAX,
+                    })
+                    .collect(),
+            ),
+            suggestions: Some(
+                (0..LEARNED_SUGGESTIONS)
+                    .map(|index| AssistantDefenseSuggestion {
+                        state: AssistantDefenseSuggestionState::UpdatesAccepted,
+                        lesson: lesson(index, K::RecoveryReopened {}),
+                    })
+                    .collect(),
+            ),
+            omitted: u32::MAX,
+            others_hidden: false,
+            missing: vec![
+                AssistantDefenseMissing::ProtectionSource,
+                AssistantDefenseMissing::AnswerRight,
+                AssistantDefenseMissing::StoreUnreadable,
+            ],
+        }
+    }
+
+    #[test]
+    fn every_control_round_trips_and_refuses_a_later_field() -> TestResult {
+        for kind in control_kinds() {
+            assert!(!propose(kind.clone()).writes());
+            let request = select(settle(kind)?)?;
+            request.validate()?;
+            assert!(request.action.writes());
+            let text = serde_json::to_value(&request)?;
+            assert!(serde_json::from_value::<AssistantDefenseRequest>(text.clone())? == request);
+            for pointer in ["", "/action", "/action/control", "/action/control/kind"] {
+                let mut injected = text.clone();
+                injected.pointer_mut(pointer).ok_or("object")?["tenant"] = json!("other");
+                assert!(serde_json::from_value::<AssistantDefenseRequest>(injected).is_err());
+            }
+            let mut unbound = request;
+            unbound.sharing_revision = None;
+            assert!(unbound.validate().is_err());
+        }
+        for action in [
+            AssistantDefenseAction::Checks {
+                id: "ab".repeat(32),
+                expected: NonZeroU64::MIN,
+            },
+            AssistantDefenseAction::Learning {
+                id: "ab".repeat(32),
+                expected: NonZeroU64::MIN,
+            },
+        ] {
+            assert!(!action.writes());
+            let mut request = select(action)?;
+            request.validate()?;
+            let mut injected = serde_json::to_value(&request)?;
+            injected["action"]["owner"] = json!("other");
+            assert!(serde_json::from_value::<AssistantDefenseRequest>(injected).is_err());
+            request.sharing_revision = None;
+            assert!(request.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn controls_keep_their_bounds() {
+        use AssistantDefenseControlKind as K;
+        let changes: [fn(&mut AssistantDefenseCheckLimits); 12] = [
+            |row| row.sources.clear(),
+            |row| row.sources = vec![1, 1],
+            |row| row.sources = vec![0],
+            |row| row.sources = vec![5],
+            |row| row.status = false,
+            |row| row.max_queries = 0,
+            |row| row.max_queries = 13,
+            |row| row.max_secs = 19,
+            |row| row.max_secs = 91,
+            |row| row.budget = 0,
+            |row| row.budget = 25,
+            |row| row.sources = vec![1, 2, 3, 4, 1],
+        ];
+        for change in changes {
+            let mut limits = limits();
+            assert!(limits.valid());
+            change(&mut limits);
+            assert!(!control(K::AllowChecks { limits }).valid());
+        }
+        for (field, value, accepted) in [
+            (
+                AssistantDefenseField::DecisionPattern,
+                AssistantDefenseFieldValue::OneOff,
+                true,
+            ),
+            (
+                AssistantDefenseField::DecisionPattern,
+                AssistantDefenseFieldValue::SummaryFirst,
+                false,
+            ),
+            (
+                AssistantDefenseField::IncidentLesson,
+                AssistantDefenseFieldValue::Observed,
+                false,
+            ),
+        ] {
+            let kind = K::Observe {
+                receipt: RECEIPT.into(),
+                field,
+                value,
+                replaces: None,
+            };
+            assert_eq!(control(kind).valid(), accepted);
+        }
+        for (text, accepted) in [
+            ("a".repeat(240), true),
+            ("a".repeat(241), false),
+            (String::new(), false),
+            (" a".into(), false),
+            ("a\nb".into(), false),
+        ] {
+            let kind = K::RewordLesson {
+                lesson: "ef".repeat(32),
+                wording: Some(text),
+            };
+            assert_eq!(control(kind).valid(), accepted);
+        }
+        let unnamed = K::LearnAnswer {
+            receipt: "latest".into(),
+        };
+        assert!(!control(unnamed).valid());
+        let mut last = control(K::WithdrawChecks {});
+        assert!(last.valid());
+        last.expected = NonZeroU64::MAX;
+        assert!(!last.valid());
+        let shrinking = control_kinds().iter().filter(|kind| kind.shrinks()).count();
+        assert_eq!(shrinking, 5);
+    }
+
+    #[test]
+    fn controls_are_answered_only_with_their_own_results() -> TestResult {
+        use AssistantDefenseResult as R;
+        let named = || ("ab".repeat(32), NonZeroU64::MIN);
+        let (id, expected) = named();
+        let checks_request = select(AssistantDefenseAction::Checks { id, expected })?;
+        let (id, expected) = named();
+        let learning_request = select(AssistantDefenseAction::Learning { id, expected })?;
+        let withdraw = AssistantDefenseControlKind::WithdrawChecks {};
+        let proposed_request = select(propose(withdraw.clone()))?;
+        let settled_request = select(settle(withdraw)?)?;
+        let proposed = |second| -> TestResult<R> {
+            Ok(R::Proposed {
+                review: "ef".repeat(32),
+                review_until: at(second)?,
+                until: Some(Timestamp::MAX),
+                replaces: false,
+                removed: 0,
+            })
+        };
+        let own = [
+            (
+                &checks_request,
+                R::Checks {
+                    checks: Box::new(checks()),
+                },
+            ),
+            (
+                &learning_request,
+                R::Learning {
+                    learning: Box::new(learning()),
+                },
+            ),
+            (&proposed_request, proposed(90)?),
+            (&settled_request, R::Settled { replay: false }),
+        ];
+        let missing = || R::Missing {
+            reasons: vec![AssistantDefenseMissing::PermissionEnded],
+        };
+        let older = [
+            select(AssistantDefenseAction::Inspect {})?,
+            select(AssistantDefenseAction::Preview {
+                change: assign(DAY)?,
+            })?,
+            select(AssistantDefenseAction::Apply {
+                change: assign(DAY)?,
+                review: "ef".repeat(32),
+                review_until: at(90)?,
+            })?,
+            select(AssistantDefenseAction::Ask {
+                work: work(AssistantDefenseWorkKind::Assess {}),
+            })?,
+            select(AssistantDefenseAction::Start {
+                work: work(AssistantDefenseWorkKind::Assess {}),
+                review: "ef".repeat(32),
+                review_until: at(90)?,
+            })?,
+        ];
+        for (request, answer) in &own {
+            let reply = result(request, answer.clone())?;
+            reply.validate_for(request)?;
+            let text = serde_json::to_value(&reply)?;
+            assert!(serde_json::from_value::<AssistantDefenseReply>(text.clone())? == reply);
+            let mut injected = text;
+            injected["result"]["actor"] = json!("other");
+            assert!(serde_json::from_value::<AssistantDefenseReply>(injected).is_err());
+            let mut shown = reply;
+            shown.writable = false;
+            assert!(shown.validate_for(request).is_err());
+            for (other, _) in own.iter().filter(|(other, _)| other != request) {
+                assert!(result(other, answer.clone())?.validate_for(other).is_err());
+            }
+            for other in &older {
+                assert!(result(other, answer.clone())?.validate_for(other).is_err());
+                assert!(result(other, missing())?.validate_for(other).is_err());
+            }
+            for old in [
+                R::View {
+                    view: Box::new(view(assignment()?)),
+                },
+                R::Review {
+                    review: "ef".repeat(32),
+                    review_until: at(90)?,
+                },
+                R::Applied {
+                    assignment: None,
+                    replay: true,
+                },
+                R::Work {
+                    state: AssistantDefenseWorkState::Done,
+                },
+            ] {
+                assert!(result(request, old)?.validate_for(request).is_err());
+            }
+            result(request, R::Conflict {})?.validate_for(request)?;
+            result(request, R::Protected {})?.validate_for(request)?;
+        }
+        for request in [&proposed_request, &settled_request] {
+            result(request, missing())?.validate_for(request)?;
+            for reasons in [vec![], vec![AssistantDefenseMissing::Unchanged; 2]] {
+                let answer = result(request, R::Missing { reasons })?;
+                assert!(answer.validate_for(request).is_err());
+            }
+        }
+        for request in [&checks_request, &learning_request] {
+            assert!(result(request, missing())?.validate_for(request).is_err());
+        }
+        assert!(
+            result(&proposed_request, proposed(91)?)?
+                .validate_for(&proposed_request)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_checks_name_no_number_and_no_limit() -> TestResult {
+        assert!(checks().valid());
+        let changes: [fn(&mut AssistantDefenseChecks); 5] = [
+            |row| row.state = AssistantDefenseChecksState::NotAllowed,
+            |row| row.current = None,
+            |row| {
+                row.state = AssistantDefenseChecksState::Unknown;
+                row.current = None;
+            },
+            |row| {
+                if let Some(permitted) = &mut row.permitted {
+                    permitted.sources.clear();
+                }
+            },
+            |row| {
+                if let Some(permitted) = &mut row.permitted {
+                    permitted.sources[0].display_name = Some("a\u{202e}b".into());
+                }
+            },
+        ];
+        for change in changes {
+            let mut row = checks();
+            change(&mut row);
+            assert!(!row.valid());
+        }
+        let mut unknown = checks();
+        unknown.state = AssistantDefenseChecksState::Unknown;
+        unknown.current = None;
+        unknown.started_24h = None;
+        assert!(unknown.valid());
+        for pointer in [
+            "",
+            "/current",
+            "/current/limits",
+            "/permitted",
+            "/permitted/sources/0",
+        ] {
+            let mut injected = json!(checks());
+            injected.pointer_mut(pointer).ok_or("object")?["address"] = json!("other");
+            assert!(serde_json::from_value::<AssistantDefenseChecks>(injected).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_largest_learning_reply_fits_and_carries_no_own_text() -> TestResult {
+        assert!(learning().valid());
+        let request = select(AssistantDefenseAction::Learning {
+            id: "ab".repeat(32),
+            expected: NonZeroU64::MIN,
+        })?;
+        let answer = result(
+            &request,
+            AssistantDefenseResult::Learning {
+                learning: Box::new(learning()),
+            },
+        )?;
+        answer.validate_for(&request)?;
+        let bytes = serde_json::to_vec(&answer)?;
+        assert!(bytes.len() < crate::channel::MAX_ASSISTANT_REVIEW_MESSAGE_BYTES - 4096);
+
+        for (pointer, name) in [
+            ("", "text"),
+            ("/fields/0", "text"),
+            ("/fields/0/observations/0", "context"),
+            ("/fields/3/lessons/0", "wording"),
+            ("/fields/3/lessons/0/lesson", "text"),
+            ("/fields/4/lessons/0/lesson", "text"),
+            ("/fields/3/lessons/0/sources/0", "digest"),
+            ("/decisions/0", "rationale"),
+            ("/answers/0", "ticket"),
+            ("/suggestions/0", "text"),
+        ] {
+            let mut injected = json!(learning());
+            injected.pointer_mut(pointer).ok_or("object")?[name] = json!("other");
+            assert!(serde_json::from_value::<AssistantDefenseLearning>(injected).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn learned_lists_are_bounded_and_belong_to_their_field() {
+        let changes: [fn(&mut AssistantDefenseLearning); 9] = [
+            |row| row.fields.push(row.fields[0].clone()),
+            |row| row.fields[0].field = AssistantDefenseField::WorkingStyle,
+            |row| row.fields[3].field = AssistantDefenseField::PolicyImprovement,
+            |row| {
+                if let Some(rows) = &mut row.decisions {
+                    rows[0].usage = AssistantDefenseDecisionUse::Forget;
+                }
+            },
+            |row| {
+                if let Some(rows) = &mut row.decisions {
+                    rows[0].receipt = receipt(1);
+                }
+            },
+            |row| {
+                if let Some(rows) = &mut row.answers {
+                    rows[0].receipt = receipt(0);
+                }
+            },
+            |row| {
+                if let Some(rows) = &mut row.suggestions {
+                    rows[0].lesson.own_text = true;
+                }
+            },
+            |row| row.suggestions = None,
+            |row| row.missing = vec![AssistantDefenseMissing::LearnDuty; 2],
+        ];
+        for change in changes {
+            let mut row = learning();
+            change(&mut row);
+            assert!(!row.valid());
+        }
+        let mut hidden = learning();
+        hidden.decisions = None;
+        hidden.answers = None;
+        hidden.others_hidden = true;
+        assert!(hidden.valid());
     }
 }

@@ -983,6 +983,23 @@ impl UpgradeHandler {
             {
                 return status(StatusCode::NOT_FOUND, "");
             }
+            if channel == ClientChannel::Assistant {
+                let answer_identity = port.identity().clone();
+                let answer_mapper = Arc::clone(&self.mapper);
+                let answer_admission = admission.clone();
+                let answer_scope = scope.clone();
+                // Only proves own answers. No DoD operation is mounted here.
+                port.bind_dod_answer_scope(
+                    &ingress,
+                    Arc::new(move || {
+                        answer_admission
+                            .as_ref()
+                            .is_some_and(ListenerAdmission::enabled)
+                            && answer_scope.as_ref().is_none_or(|scope| scope.current())
+                            && answer_mapper.dod_owner_current(&answer_identity)
+                    }),
+                );
+            }
             if channel == ClientChannel::Assistant
                 && self.host.persistent_uia_history_available()
                 && let Some(scope) = scope.as_ref()

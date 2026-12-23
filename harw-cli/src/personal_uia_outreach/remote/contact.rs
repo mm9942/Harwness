@@ -101,7 +101,18 @@ impl Visit<'_> {
             .checked_add(REVIEW)
             .map_err(|_| HostError::Revoked)?
             .min(self.expires_at);
-        let mut result = evaluate(&mut store.data, slot, &request.action, now, &mut until)?;
+        let (mut result, look_back) = match &request.action {
+            action @ (AssistantContactAction::Topics { .. }
+            | AssistantContactAction::PreviewTopics { .. }
+            | AssistantContactAction::ApplyTopics { .. }) => {
+                let decided = self.topics(&mut store.data, slot, action, now, &mut until)?;
+                (decided.result, decided.look_back)
+            }
+            action => (
+                evaluate(&mut store.data, slot, action, now, &mut until)?,
+                None,
+            ),
+        };
         if let AssistantContactResult::Reason { reason } = &mut result {
             let share = &store.data.sharing[slot];
             self.explain(&store.data, share, reason, now, &mut until)?;
@@ -123,7 +134,7 @@ impl Visit<'_> {
             .map_err(|_| HostError::Revoked)?;
         let live = || attached() && self.current().is_ok() && fresh(started, now, until);
         if matches!(reply.result, AssistantContactResult::Applied { .. }) {
-            store.save_guarded(now, until, &live)?;
+            save_applied(&store, look_back.as_ref(), now, until, &live)?;
         }
         let witness = Witness {
             source: self.source.clone(),
@@ -212,7 +223,7 @@ impl Share {
         }
     }
 
-    fn topic(&self, key: ContentDigest) -> String {
+    pub(super) fn topic(&self, key: ContentDigest) -> String {
         let mut bytes = b"harw.personal-uia.contact.topic/v1".to_vec();
         bytes.extend_from_slice(key.to_string().as_bytes());
         blake3::keyed_hash(&self.key, &bytes).to_hex().to_string()
@@ -393,6 +404,10 @@ pub(super) fn evaluate(
                 },
                 None => Outcome::Protected,
             });
+        }
+        // Decided with the live rights, not by the policy alone.
+        Action::Topics { .. } | Action::PreviewTopics { .. } | Action::ApplyTopics { .. } => {
+            return Err(HostError::Revoked);
         }
         Action::Reduce { expected, change }
         | Action::Preview { expected, change }

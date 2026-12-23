@@ -46,7 +46,8 @@ pub(crate) use commands::NotebookArgs;
 #[cfg(test)]
 pub(crate) use commands::fixture;
 pub(crate) use diagnosis::{
-    InvestigationOffer, InvestigationRequest, Investigator, Refused, Symptom,
+    InvestigationOffer, InvestigationRequest, Investigator, PermittedChecks, Refused, Symptom,
+    covers_checks, permitted_checks,
 };
 #[cfg(test)]
 pub(crate) use jobs::reserve_for_restart;

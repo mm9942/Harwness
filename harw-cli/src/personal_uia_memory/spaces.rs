@@ -67,7 +67,7 @@ pub(crate) use recall::{
     work_records_stand,
 };
 pub(crate) use recall::{
-    OutreachFact, SetupMemory, SpaceSelection, outreach_fact_stands, setup_memory,
+    OutreachFact, SetupMemory, SpaceSelection, outreach_fact_stands, outreach_offers, setup_memory,
     with_outreach_fact,
 };
 

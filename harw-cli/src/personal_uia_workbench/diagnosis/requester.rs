@@ -28,6 +28,7 @@ use harw_protocol::{
     endpoint::{CapturePurpose, DiagnosticRequester, EndpointKind},
     uia::AssistantInstanceId,
 };
+use harw_session_host::uia_catalog::PersonalUiaRecord;
 
 use super::{
     investigate::{InvestigationRequest, InvestigationState},
@@ -481,6 +482,68 @@ pub(super) fn read(directory: &File, scope: ContentDigest) -> Result<State> {
             ..State::empty(scope)
         },
     })
+}
+
+/// What the owner of an assistant may choose for checks of findings. It names
+/// neither a pin nor a session, and it changes nothing.
+pub(crate) struct PermittedChecks {
+    pub(crate) revision: NonZeroU64,
+    /// In the order of their positions, which start with 1.
+    pub(crate) sources: Vec<(EndpointKind, String)>,
+    pub(crate) session: bool,
+    pub(crate) status: bool,
+    pub(crate) progress: bool,
+    /// Whether an unused approval for one recording exists.
+    pub(crate) capture: bool,
+    pub(crate) expires: Option<Timestamp>,
+}
+
+/// The stored permission of this assistant, while exactly the enrollment
+/// behind it is still in its notebook. A device grant that changed without a
+/// new enrollment is not seen here. Every read still asks for it. An error,
+/// also of a notebook in use, is unknown and not an absent permission.
+fn standing(directory: &File, record: &PersonalUiaRecord) -> Result<Option<UiaDiagnosticGrant>> {
+    let scope = notebook_scope(record)?;
+    let State { grant, .. } = read(directory, scope)?;
+    let Some(grant) = grant.filter(|grant| grant.instance == record.instance.instance_id) else {
+        return Ok(None);
+    };
+    let enrolled = Session::existing(directory, scope)?
+        .is_some_and(|session| session.state.enrolled.contains(&grant.binding));
+    Ok(enrolled.then_some(grant))
+}
+
+/// Also a permission that has ended, so that the caller can name its end.
+pub(crate) fn permitted_checks(
+    directory: &File,
+    record: &PersonalUiaRecord,
+) -> Result<Option<PermittedChecks>> {
+    Ok(standing(directory, record)?.map(|grant| PermittedChecks {
+        revision: grant.revision,
+        sources: grant
+            .endpoints
+            .iter()
+            .map(|row| (row.pin.kind(), row.alias.clone()))
+            .collect(),
+        session: grant.operations.contains(&Operation::Session),
+        status: grant.operations.contains(&Operation::Status),
+        progress: grant.operations.contains(&Operation::Progress),
+        capture: grant.capture.is_some(),
+        expires: grant.expires,
+    }))
+}
+
+/// Whether these bounds stay inside the stored permission now. Unknown is no.
+pub(crate) fn covers_checks(
+    directory: &File,
+    record: &PersonalUiaRecord,
+    now: Timestamp,
+    limits: &CheckLimits,
+) -> bool {
+    standing(directory, record)
+        .ok()
+        .flatten()
+        .is_some_and(|grant| grant.current(now) && grant.narrowed(limits).is_ok())
 }
 
 /// Exclusive for every change of the file. Never waits for the notebook.

@@ -270,7 +270,10 @@ impl Review {
             self.expected,
             &seen,
         ))?;
-        Ok(format!("{}.{}.{seen}.{digest}", self.sharing, self.expected))
+        Ok(format!(
+            "{}.{}.{seen}.{digest}",
+            self.sharing, self.expected
+        ))
     }
 
     fn parse(
@@ -359,11 +362,7 @@ impl Chat {
             return Err(UNAVAILABLE.into());
         }
         let selection = selection_review(selected)?;
-        let grant = self
-            .permissions
-            .as_ref()
-            .ok_or(UNAVAILABLE)?
-            .grant_revision;
+        let grant = self.permissions.as_ref().ok_or(UNAVAILABLE)?.grant_revision;
         let seen = |review: &str| Review::parse(review, self.store.binding(), &selection, grant);
         let (action, sharing_revision) = match action {
             Action::Message(wish) => return self.contact_message(wish, grant, &selection).await,
@@ -586,6 +585,7 @@ impl Chat {
                     "Not allowed for this device, or a step is missing. Set quiet hours and release this device on the server first.",
                 )
                 .into(),
+            Outcome::Topics { .. } => return Err(CHANGED.into()),
             Outcome::Reason { reason } => {
                 report.json["data"]["reason"] = json!(reason);
                 report.view.rows.extend(self.contact_reason(reason));
@@ -655,12 +655,18 @@ impl Chat {
                 self.translated("uia_contact.topic", "Topic: {topic}", &[("topic", name)])
             }
             None => self
-                .label("uia_contact.topic_unavailable", "Topic: no longer available")
+                .label(
+                    "uia_contact.topic_unavailable",
+                    "Topic: no longer available",
+                )
                 .into(),
         };
         let source = match &reason.source {
             Source::Unavailable => self
-                .label("uia_contact.source_unavailable", "Source: no longer available")
+                .label(
+                    "uia_contact.source_unavailable",
+                    "Source: no longer available",
+                )
                 .into(),
             Source::Memory { label, revision } => self.translated(
                 "uia_contact.source_memory",
@@ -840,8 +846,11 @@ impl Chat {
         );
         if !writable {
             rows.push(
-                self.label("uia_contact.read_only", "This device may only read the rules.")
-                    .into(),
+                self.label(
+                    "uia_contact.read_only",
+                    "This device may only read the rules.",
+                )
+                .into(),
             );
         }
         report.view.rows.extend(rows);
@@ -894,9 +903,15 @@ impl Chat {
             }
         }
         let research = if view.research_initiative {
-            self.label("uia_contact.set_research_off", "Turn off research without a request")
+            self.label(
+                "uia_contact.set_research_off",
+                "Turn off research without a request",
+            )
         } else {
-            self.label("uia_contact.set_research_on", "Allow research without a request")
+            self.label(
+                "uia_contact.set_research_on",
+                "Allow research without a request",
+            )
         };
         choices.push((
             research.to_owned(),
@@ -1077,7 +1092,14 @@ mod tests {
             &["--contact-mode", "personal"][..],
             &["--review", "token"],
             &["--interval-hours", "23", "--review", "token"],
-            &["--contact-mode", "off", "--research", "off", "--review", "token"],
+            &[
+                "--contact-mode",
+                "off",
+                "--research",
+                "off",
+                "--review",
+                "token",
+            ],
         ] {
             assert!(action(wrong).is_err());
         }
@@ -1106,7 +1128,14 @@ mod tests {
         ));
         for wrong in [
             &["--unmute", "topic"][..],
-            &["--unmute", "topic", "--contact-mode", "off", "--review", "token"],
+            &[
+                "--unmute",
+                "topic",
+                "--contact-mode",
+                "off",
+                "--review",
+                "token",
+            ],
             &["--why", "assistant-1"],
             &["--why", &id, "--review", "token"],
             &["--why", &id, "--less-often"],

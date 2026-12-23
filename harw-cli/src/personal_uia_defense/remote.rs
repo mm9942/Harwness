@@ -6,6 +6,11 @@
 //!
 //! Such a device can also order granted work on one finding. A visit only
 //! stores the order, the gateway carries it out after it.
+//!
+//! It can choose the sources of automatic checks inside the diagnostic
+//! permission which the local owner gave, and manage what was learned from its
+//! own answers. Every such change is a proposal with a separate confirmation,
+//! and answering a question never makes one.
 
 use std::{fs::File, num::NonZeroU64, path::Path, sync::Arc, time::Instant};
 
@@ -16,7 +21,8 @@ use harw_protocol::{
     uia::{
         ASSISTANT_DEFENSE_ASSIGNMENTS, ASSISTANT_DOMAIN_REVIEW_SECS, AssistantCapability,
         AssistantDefenseAction, AssistantDefenseAssignment, AssistantDefenseChange as Change,
-        AssistantDefenseChoices, AssistantDefenseGrant, AssistantDefensePolicy,
+        AssistantDefenseChoices, AssistantDefenseControl, AssistantDefenseControlKind as Kind,
+        AssistantDefenseGrant, AssistantDefenseMissing as Missing, AssistantDefensePolicy,
         AssistantDefenseProcessor, AssistantDefenseReply, AssistantDefenseRequest,
         AssistantDefenseResult as Outcome, AssistantDefenseScope, AssistantDefenseView,
         AssistantDefenseWork, AssistantDefenseWorkState, AssistantHumanAction,
@@ -35,7 +41,9 @@ use serde_json::{Value, json};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::{
-    Frame, Result, Session, denied, digest, processor,
+    Frame, Result, Session,
+    assessment::Decision,
+    controls, delegation, denied, digest, preferences, processor,
     state::{
         self, Applied, Assignment, Grant, Installation, Locked, Pinned, Principal, State, Terms,
         files, roster,
@@ -46,7 +54,10 @@ use crate::{
     cli::{DodReview, DodSharingAccess},
     personal_uia_grant::{active_device, require_delegate_owner},
     personal_uia_provision::open_private,
-    personal_uia_workbench::setup::{Source, identity},
+    personal_uia_workbench::{
+        covers_checks, permitted_checks,
+        setup::{Source, identity},
+    },
 };
 
 const DEVICES: usize = 32;
@@ -124,6 +135,31 @@ impl Share {
             work,
             until,
             source,
+        ))
+        .map_err(|_| HostError::Revoked)?;
+        Ok(blake3::keyed_hash(&self.key, &bytes))
+    }
+
+    /// The same for the checks and for what was learned. `replaced` is the
+    /// present permission of the checks, which the revision of the assignment
+    /// does not cover. `source` is None for a change which only takes back.
+    fn control_review(
+        &self,
+        epoch: NonZeroU64,
+        control: &AssistantDefenseControl,
+        until: Timestamp,
+        source: Option<&Installation>,
+        replaced: Option<ContentDigest>,
+    ) -> Result<blake3::Hash> {
+        let bytes = serde_json::to_vec(&(
+            "harw.dod.control.review.v1",
+            epoch,
+            self.binding,
+            self.revision,
+            control,
+            until,
+            source,
+            replaced,
         ))
         .map_err(|_| HostError::Revoked)?;
         Ok(blake3::keyed_hash(&self.key, &bytes))
@@ -410,7 +446,8 @@ pub(super) fn manage(
                 "expires_at":(!permanent).then_some(grant.expires_at),
                 "disclosure":[
                     "rules", "classes", "sensor_names", "limits", "effective_duties", "expiry",
-                    "assessment_models",
+                    "assessment_models", "check_sources", "check_limits", "learned_preferences",
+                    "lessons",
                 ],
                 "changes":access == DodSharingAccess::Manage,
                 "human_only":AssistantHumanAction::ALL,
@@ -433,6 +470,9 @@ pub(crate) struct Visit<'a> {
     pub name: &'a dyn Fn(&AssistantInstanceRef) -> Option<String>,
     /// A fresh DoD snapshot with its inbox.
     pub snapshot: &'a dyn Fn() -> std::result::Result<Snapshot, HostError>,
+    /// The same with this device's own answers, and the exact receipt if one is
+    /// named. None without the right to answer.
+    pub answered: &'a dyn Fn(Option<&str>) -> std::result::Result<Option<Snapshot>, HostError>,
 }
 
 type Projection = (AssistantDefenseReply, Box<dyn AssistantNotebookWitness>);
@@ -441,6 +481,8 @@ enum Next {
     State(Box<State>),
     /// Leaves the assignment as it is.
     Order(Box<work::Order>),
+    /// Leaves it as well, the permission of the checks has its own file.
+    Checks(Box<delegation::Change>),
 }
 
 struct Write<'a> {
@@ -540,6 +582,18 @@ impl Visit<'_> {
             match next {
                 Next::State(next) => locked.store_guarded(next, authorized)?,
                 Next::Order(order) => work::store(locked, order, authorized)?,
+                // The permission it narrows is asked once more at the end.
+                Next::Checks(change) => delegation::store(locked, change, || {
+                    authorized()
+                        && change.limits().is_none_or(|limits| {
+                            covers_checks(
+                                &self.source.directory,
+                                self.record,
+                                Timestamp::now(),
+                                &limits,
+                            )
+                        })
+                })?,
             }
         }
         let witness = Witness {
@@ -611,16 +665,38 @@ impl Visit<'_> {
                 let confirm = Some((review, *review_until));
                 self.ask(remote, share, work, confirm, checked, until)
             }
+            AssistantDefenseAction::Checks { id, expected } => {
+                self.checks(remote, id, *expected, checked, until)
+            }
+            AssistantDefenseAction::Learning { id, expected } => {
+                self.learning(remote, id, *expected, checked, until)
+            }
+            AssistantDefenseAction::Propose { control } => {
+                self.control(remote, share, control, None, checked, until)
+            }
+            AssistantDefenseAction::Settle {
+                control,
+                review,
+                review_until,
+            } => {
+                let review: ContentDigest = review.parse().map_err(|_| HostError::Revoked)?;
+                let confirm = Some((review, *review_until));
+                self.control(remote, share, control, confirm, checked, until)
+            }
         }
     }
 
     /// The installed source together with one verified current snapshot.
     fn frame(&self) -> Result<(Frame, Installation)> {
+        self.framed(|| (self.snapshot)())
+    }
+
+    fn framed(&self, snapshot: impl FnOnce() -> Result<Snapshot>) -> Result<(Frame, Installation)> {
         let source = DodSystemSource::open()
             .map_err(|_| denied("Der installierte DoD-Export ist nicht verifiziert."))?;
         let frame = Frame {
             source,
-            snapshot: (self.snapshot)()?,
+            snapshot: snapshot()?,
         };
         let installation = frame.installation()?;
         frame.revalidate(&installation)?;
@@ -966,6 +1042,275 @@ impl Visit<'_> {
         })
     }
 
+    /// The assignment of this assistant as shown before, under the rights of
+    /// this device. None is a conflict. An ended one is only for `withdrawal`.
+    fn chosen<'r>(
+        &self,
+        remote: &'r File,
+        id: &str,
+        withdrawal: bool,
+        checked: Timestamp,
+        until: Timestamp,
+    ) -> Result<Option<(Locked<'r>, String, Timestamp)>> {
+        let epoch = self.source.instance.coordinator.epoch;
+        let name = stored_name(id)?;
+        let state = state::read(remote, &name)?;
+        let principal = match &state.assignment {
+            Some(a) if self.owns(a) && (withdrawal || a.live(checked.as_second())) => {
+                a.rebind(self.record, self.member, epoch)?
+            }
+            _ => return Ok(None),
+        };
+        let assignment = row(&state, Some(&self.seen(None, checked)?))?;
+        let until = shown_until(&assignment, checked, until);
+        let rule = principal.rule.clone();
+        let mut locked = Locked::at(remote, principal, state, name.clone(), rule);
+        locked.live = epoch;
+        Ok(Some((locked, name, until)))
+    }
+
+    fn permission(&self) -> controls::Permission {
+        permitted_checks(&self.source.directory, self.record)
+    }
+
+    fn checks<'r>(
+        &self,
+        remote: &'r File,
+        id: &str,
+        expected: NonZeroU64,
+        checked: Timestamp,
+        until: Timestamp,
+    ) -> Result<Evaluated<'r>> {
+        let Some((locked, name, until)) = self.chosen(remote, id, false, checked, until)? else {
+            return Ok(Evaluated::answer(Outcome::Conflict {}, until));
+        };
+        if locked.current.revision != expected.get() {
+            return Ok(Evaluated::answer(Outcome::Conflict {}, until));
+        }
+        let checks = controls::checks(&locked, &self.permission(), checked.as_second())?;
+        Ok(Evaluated {
+            outcome: Outcome::Checks {
+                checks: Box::new(checks),
+            },
+            until,
+            shown: vec![(name, locked.current)],
+            write: None,
+        })
+    }
+
+    /// Own answers and decisions need the right to answer, because only its
+    /// receipts prove who decided. Everything else is shown without them.
+    fn learning<'r>(
+        &self,
+        remote: &'r File,
+        id: &str,
+        expected: NonZeroU64,
+        checked: Timestamp,
+        until: Timestamp,
+    ) -> Result<Evaluated<'r>> {
+        let at = checked.as_second();
+        let Some((locked, name, until)) = self.chosen(remote, id, false, checked, until)? else {
+            return Ok(Evaluated::answer(Outcome::Conflict {}, until));
+        };
+        if locked.current.revision != expected.get() {
+            return Ok(Evaluated::answer(Outcome::Conflict {}, until));
+        }
+        let a = locked
+            .current
+            .assignment
+            .as_ref()
+            .ok_or(HostError::Revoked)?;
+        let verified = |frame: Result<(Frame, Installation)>| {
+            frame
+                .ok()
+                .map(|(frame, _)| frame)
+                .filter(|frame| frame.revalidate(&a.source).is_ok())
+        };
+        let mut missing = Vec::new();
+        let answered = match (self.answered)(None) {
+            Ok(Some(snapshot)) => verified(self.framed(|| Ok(snapshot))),
+            Ok(None) => {
+                missing.push(Missing::AnswerRight);
+                None
+            }
+            Err(_) => None,
+        };
+        let proved = answered
+            .as_ref()
+            .and_then(|frame| self.own_decisions(a, frame, at, &verified));
+        let source = answered.is_some() || verified(self.frame()).is_some();
+        // With a source, only a read of the own receipt can have failed.
+        if !source || (proved.is_none() && missing.is_empty()) {
+            missing.push(Missing::ProtectionSource);
+        }
+        let own = controls::Own {
+            decisions: proved.or_else(|| a.decisions.is_empty().then(Vec::new)),
+            answers: answered
+                .as_ref()
+                .and_then(|frame| frame.inbox().ok())
+                .map(|inbox| inbox.recent_answers.as_slice()),
+        };
+        let learning = controls::learning(&locked, &own, source, missing, at)?;
+        Ok(Evaluated {
+            outcome: Outcome::Learning {
+                learning: Box::new(learning),
+            },
+            until,
+            shown: vec![(name, locked.current.clone())],
+            write: None,
+        })
+    }
+
+    /// The stored decisions of the person behind this device, proved by one of
+    /// its receipts. None if that proof fails. Those of others are left out.
+    fn own_decisions<'s>(
+        &self,
+        a: &'s Assignment,
+        frame: &Frame,
+        at: i64,
+        verified: &dyn Fn(Result<(Frame, Installation)>) -> Option<Frame>,
+    ) -> Option<Vec<&'s Decision>> {
+        let person = preferences::person(frame.inbox().ok()?).ok()??;
+        let newest = a
+            .decisions
+            .iter()
+            .rev()
+            .find(|d| d.actor == Some(person) && at < d.expires_unix);
+        let Some(newest) = newest else {
+            return Some(Vec::new());
+        };
+        let receipt = newest.receipt.request.request_id.as_str();
+        let snapshot = (self.answered)(Some(receipt)).ok()??;
+        let frame = verified(self.framed(|| Ok(snapshot)))?;
+        preferences::retained(a, &frame, at).ok()
+    }
+
+    /// Prepares or confirms one change of the checks or of what was learned.
+    /// It never begins a check and never answers a question.
+    fn control<'r>(
+        &self,
+        remote: &'r File,
+        share: &Share,
+        control: &AssistantDefenseControl,
+        confirm: Option<(ContentDigest, Timestamp)>,
+        checked: Timestamp,
+        until: Timestamp,
+    ) -> Result<Evaluated<'r>> {
+        let at = checked.as_second();
+        let kind = &control.kind;
+        let shrinks = kind.shrinks();
+        let missing = |reasons, until| {
+            let outcome = Outcome::Missing { reasons };
+            Ok(Evaluated::answer(outcome, until))
+        };
+        let opened = self.chosen(remote, &control.id, shrinks, checked, until)?;
+        let Some((locked, name, until)) = opened else {
+            return Ok(Evaluated::answer(Outcome::Conflict {}, until));
+        };
+        let current = locked.current.revision == control.expected.get();
+        // A lost reply is answered again before the revision counts, but only
+        // while this is still the latest change of the same file.
+        if let Some((review, _)) = confirm
+            && settled(&locked, kind, current, review)
+        {
+            return Ok(Evaluated {
+                outcome: Outcome::Settled { replay: true },
+                until,
+                shown: vec![(name, locked.current)],
+                write: None,
+            });
+        }
+        if !current {
+            return Ok(Evaluated::answer(Outcome::Conflict {}, until));
+        }
+        let reasons = controls::obstacles(&locked, kind, || self.permission(), at);
+        if !reasons.is_empty() {
+            return missing(reasons, until);
+        }
+        // Taking something back needs no source of findings.
+        let evidence = if shrinks {
+            None
+        } else {
+            let framed = match controls::attested(kind) {
+                None => self.frame(),
+                Some(receipt) => match (self.answered)(Some(receipt)) {
+                    Ok(Some(snapshot)) => self.framed(|| Ok(snapshot)),
+                    Ok(None) => return missing(vec![Missing::AnswerRight], until),
+                    Err(error) => Err(error),
+                },
+            };
+            let source = &locked.current.current(&locked.principal)?.source;
+            match framed {
+                Ok((frame, installation)) if frame.revalidate(source).is_ok() => {
+                    Some((frame, installation))
+                }
+                _ => return missing(vec![Missing::ProtectionSource], until),
+            }
+        };
+        let frame = evidence.as_ref().map(|(frame, _)| frame);
+        let proposal = match controls::prepare(&locked, kind, frame, at) {
+            Ok(controls::Prepared::Ready(proposal)) => proposal,
+            Ok(controls::Prepared::Missing(reasons)) => return missing(reasons, until),
+            Err(_) => return Ok(Evaluated::answer(Outcome::Protected {}, until)),
+        };
+        let controls::Proposal {
+            next,
+            until: end,
+            replaces,
+            removed,
+        } = *proposal;
+        let replaced = match &next {
+            controls::Next::Checks(change) => change.replaced()?,
+            controls::Next::State(_) => None,
+        };
+
+        let epoch = self.source.instance.coordinator.epoch;
+        let source = evidence.as_ref().map(|(_, installation)| installation);
+        let review_until = confirm.map_or(until, |(_, end)| end);
+        let token = share.control_review(epoch, control, review_until, source, replaced)?;
+        let Some((review, _)) = confirm else {
+            let outcome = Outcome::Proposed {
+                review: token.to_hex().to_string(),
+                review_until,
+                until: end,
+                replaces,
+                removed,
+            };
+            return Ok(Evaluated::answer(outcome, until));
+        };
+        // Comparing two blake3 hashes takes constant time.
+        if checked >= review_until
+            || review_until > until
+            || token != blake3::Hash::from_bytes(*review.as_bytes())
+        {
+            return Ok(Evaluated::answer(Outcome::Protected {}, until));
+        }
+        let (next, state) = match next {
+            controls::Next::State(mut next) => {
+                next.applied = Some(Applied {
+                    review,
+                    revision: next.revision,
+                });
+                let state = (*next).clone();
+                (Next::State(next), state)
+            }
+            controls::Next::Checks(change) => (
+                Next::Checks(Box::new(change.confirmed(review))),
+                locked.current.clone(),
+            ),
+        };
+        Ok(Evaluated {
+            outcome: Outcome::Settled { replay: false },
+            until: review_until,
+            shown: vec![(name, state)],
+            write: Some(Write {
+                locked,
+                next,
+                evidence,
+            }),
+        })
+    }
+
     fn overlap(&self, other: &Principal) -> Outcome {
         let instance = &other.assistant.key.instance_id;
         if *instance == self.record.instance.instance_id {
@@ -978,6 +1323,21 @@ impl Visit<'_> {
             instance: instance.clone(),
             display_name,
         }
+    }
+}
+
+/// Whether exactly this confirmation is stored already and nothing changed
+/// after it. The checks do not move the revision of the assignment.
+fn settled(locked: &Locked<'_>, kind: &Kind, current: bool, review: ContentDigest) -> bool {
+    match kind {
+        Kind::AllowChecks { .. } | Kind::WithdrawChecks {} => {
+            current && delegation::replayed(locked, review).unwrap_or(false)
+        }
+        _ => locked
+            .current
+            .applied
+            .as_ref()
+            .is_some_and(|row| row.review == review && row.revision == locked.current.revision),
     }
 }
 
@@ -1402,6 +1762,288 @@ pub(super) mod tests {
         share.revision = fixture::revision(3)?;
         share.key = [8; 32];
         assert_ne!(review, share.work_review(start, &work, until, &source)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_control_review_is_bound_to_everything_it_can_change() -> TestResult {
+        let control = |expected, kind| -> TestResult<AssistantDefenseControl> {
+            Ok(AssistantDefenseControl {
+                id: "ab".repeat(32),
+                expected: fixture::revision(expected)?,
+                kind,
+            })
+        };
+        let withdraw = control(4, Kind::WithdrawChecks {})?;
+        let until = Timestamp::from_second(90)?;
+        let (start, source) = (fixture::revision(5)?, fixture::source()?);
+        let held = Some(ContentDigest::of(b"permission"));
+        let mut share = share()?;
+        let review = share.control_review(start, &withdraw, until, None, held)?;
+        assert_eq!(
+            review,
+            share.control_review(start, &withdraw, until, None, held)?
+        );
+        let field = harw_protocol::uia::AssistantDefenseField::Limitation;
+        for other in [
+            control(5, Kind::WithdrawChecks {})?,
+            control(4, Kind::ClearField { field })?,
+        ] {
+            assert_ne!(
+                review,
+                share.control_review(start, &other, until, None, held)?
+            );
+        }
+        let later = Timestamp::from_second(91)?;
+        let restarted = fixture::revision(6)?;
+        let replaced = Some(ContentDigest::of(b"another permission"));
+        for other in [
+            share.control_review(start, &withdraw, later, None, held)?,
+            share.control_review(restarted, &withdraw, until, None, held)?,
+            share.control_review(start, &withdraw, until, Some(&source), held)?,
+            share.control_review(start, &withdraw, until, None, None)?,
+            share.control_review(start, &withdraw, until, None, replaced)?,
+        ] {
+            assert_ne!(review, other);
+        }
+        share.revision = fixture::revision(4)?;
+        assert_ne!(
+            review,
+            share.control_review(start, &withdraw, until, None, held)?
+        );
+        share.revision = fixture::revision(3)?;
+        share.binding = ContentDigest::of(b"other device");
+        assert_ne!(
+            review,
+            share.control_review(start, &withdraw, until, None, held)?
+        );
+        Ok(())
+    }
+
+    fn unnamed(_: &AssistantInstanceRef) -> Option<String> {
+        None
+    }
+
+    fn no_page() -> std::result::Result<Snapshot, HostError> {
+        Err(HostError::Revoked)
+    }
+
+    fn no_right(_: Option<&str>) -> std::result::Result<Option<Snapshot>, HostError> {
+        Ok(None)
+    }
+
+    /// A device request without a readable source of findings.
+    fn visit<'a>(
+        source: &'a Source,
+        record: &'a PersonalUiaRecord,
+        member: &'a VerifiedUserMembership,
+    ) -> Visit<'a> {
+        Visit {
+            source,
+            record,
+            member,
+            revision: NonZeroU64::MIN,
+            expires_at: Timestamp::MAX,
+            name: &unnamed,
+            snapshot: &no_page,
+            answered: &no_right,
+        }
+    }
+
+    fn private() -> TestResult<(tempfile::TempDir, File)> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let directory = open_private(root.path())?;
+        Ok((root, directory))
+    }
+
+    fn stored(
+        remote: &File,
+        principal: &Principal,
+        change: impl FnOnce(&State) -> Result<State>,
+    ) -> TestResult<State> {
+        let name = principal.slot()?;
+        let current = state::read(remote, &name)?;
+        let next = change(&current)?;
+        let rule = principal.rule.clone();
+        Locked::at(remote, principal.clone(), current, name, rule).store(&next)?;
+        Ok(next)
+    }
+
+    /// An assignment of this device that may learn, with one enabled field.
+    fn learning_state(remote: &File, principal: &Principal) -> TestResult<State> {
+        fixture::put(remote, principal, None, state::unlimited())?;
+        stored(remote, principal, |state| {
+            state.granted(principal, &[Duty::Learn], state::unlimited(), state::now())
+        })?;
+        stored(remote, principal, |state| {
+            let a = state.current(principal)?;
+            let field = crate::cli::DodPreferenceField::Limitation;
+            Ok(preferences::enabled(state, a, field, None)?.0)
+        })
+    }
+
+    #[test]
+    fn a_lost_reply_is_repeated_only_until_the_next_change() -> TestResult {
+        let (root, remote) = private()?;
+        let source = place(root.path())?;
+        let (record, member) = (fixture::record()?, fixture::member()?);
+        let epoch = source.instance.coordinator.epoch;
+        let principal = Principal::bind(&record, &member, epoch, "exec")?;
+        let before = learning_state(&remote, &principal)?;
+        let visit = visit(&source, &record, &member);
+        let share = share()?;
+        let checked = Timestamp::now();
+        let until = checked.checked_add(SignedDuration::from_secs(60))?;
+        let field = harw_protocol::uia::AssistantDefenseField::Limitation;
+        let mut control = AssistantDefenseControl {
+            id: principal.id()?.to_string(),
+            expected: fixture::revision(before.revision + 1)?,
+            kind: Kind::DisableField { field },
+        };
+        let ask = |control: &AssistantDefenseControl, confirm| {
+            visit.control(&remote, &share, control, confirm, checked, until)
+        };
+        assert!(matches!(ask(&control, None)?.outcome, Outcome::Conflict {}));
+        control.expected = fixture::revision(before.revision)?;
+        let proposed = ask(&control, None)?;
+        assert!(proposed.write.is_none());
+        let Outcome::Proposed {
+            review,
+            review_until,
+            ..
+        } = proposed.outcome
+        else {
+            return Err("proposal".into());
+        };
+        let wrong = Some((ContentDigest::of(b"wrong"), review_until));
+        assert!(matches!(
+            ask(&control, wrong)?.outcome,
+            Outcome::Protected {}
+        ));
+
+        let confirm = Some((review.parse::<ContentDigest>()?, review_until));
+        let settled = ask(&control, confirm)?;
+        assert!(matches!(
+            settled.outcome,
+            Outcome::Settled { replay: false }
+        ));
+        let Some(Write {
+            locked,
+            next: Next::State(next),
+            evidence: None,
+        }) = settled.write
+        else {
+            return Err("write".into());
+        };
+        locked.store(&next)?;
+        let again = ask(&control, confirm)?;
+        assert!(matches!(again.outcome, Outcome::Settled { replay: true }));
+        assert!(again.write.is_none());
+
+        stored(&remote, &principal, State::revised)?;
+        assert!(matches!(
+            ask(&control, confirm)?.outcome,
+            Outcome::Conflict {}
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn another_device_only_takes_back_and_no_source_adds_nothing() -> TestResult {
+        let (root, remote) = private()?;
+        let source = place(root.path())?;
+        let (record, member) = (fixture::record()?, fixture::member()?);
+        let epoch = source.instance.coordinator.epoch;
+        let principal = Principal::bind(&record, &member, epoch, "exec")?;
+        let before = learning_state(&remote, &principal)?;
+        let share = share()?;
+        let checked = Timestamp::now();
+        let until = checked.checked_add(SignedDuration::from_secs(60))?;
+        let mut other = member.clone();
+        other.device = DeviceId::try_from_str("another")?;
+        let field = harw_protocol::uia::AssistantDefenseField::Limitation;
+        let outcome = |member: &VerifiedUserMembership, kind| -> TestResult<Outcome> {
+            let control = AssistantDefenseControl {
+                id: principal.id()?.to_string(),
+                expected: fixture::revision(before.revision)?,
+                kind,
+            };
+            let visit = visit(&source, &record, member);
+            Ok(visit
+                .control(&remote, &share, &control, None, checked, until)?
+                .outcome)
+        };
+        let reasons = |outcome: Outcome| match outcome {
+            Outcome::Missing { reasons } => reasons,
+            _ => Vec::new(),
+        };
+        let pin = || Kind::PinField { field };
+        assert_eq!(reasons(outcome(&other, pin())?), [Missing::OtherDevice]);
+        assert_eq!(
+            reasons(outcome(&member, pin())?),
+            [Missing::ProtectionSource]
+        );
+        assert!(matches!(
+            outcome(&other, Kind::DisableField { field })?,
+            Outcome::Proposed { .. }
+        ));
+        let learn = Kind::LearnAnswer {
+            receipt: "919e0f2a-e61c-4330-b937-2ff06d707dce".into(),
+        };
+        assert_eq!(reasons(outcome(&member, learn)?), [Missing::AnswerRight]);
+        Ok(())
+    }
+
+    #[test]
+    fn views_name_what_is_missing_without_a_source() -> TestResult {
+        let (root, remote) = private()?;
+        let source = place(root.path())?;
+        let (record, member) = (fixture::record()?, fixture::member()?);
+        let epoch = source.instance.coordinator.epoch;
+        let principal = Principal::bind(&record, &member, epoch, "exec")?;
+        let before = learning_state(&remote, &principal)?;
+        let visit = visit(&source, &record, &member);
+        let id = principal.id()?.to_string();
+        let expected = fixture::revision(before.revision)?;
+        let checked = Timestamp::now();
+        let until = checked.checked_add(SignedDuration::from_secs(60))?;
+        let Outcome::Checks { checks } = visit
+            .checks(&remote, &id, expected, checked, until)?
+            .outcome
+        else {
+            return Err("checks".into());
+        };
+        assert_eq!(
+            checks.missing,
+            [
+                Missing::Limits,
+                Missing::DiagnoseDuty,
+                Missing::DiagnosticPermission
+            ]
+        );
+        assert!(checks.current.is_none() && checks.permitted.is_none());
+
+        let Outcome::Learning { learning } = visit
+            .learning(&remote, &id, expected, checked, until)?
+            .outcome
+        else {
+            return Err("learning".into());
+        };
+        assert_eq!(
+            learning.missing,
+            [Missing::AnswerRight, Missing::ProtectionSource]
+        );
+        assert_eq!(learning.fields.len(), 1);
+        assert!(learning.fields[0].active && learning.fields[0].until.is_none());
+        assert!(learning.answers.is_none() && learning.suggestions.is_none());
+        let stale = fixture::revision(before.revision + 1)?;
+        assert!(matches!(
+            visit.learning(&remote, &id, stale, checked, until)?.outcome,
+            Outcome::Conflict {}
+        ));
         Ok(())
     }
 

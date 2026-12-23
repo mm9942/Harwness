@@ -18,6 +18,7 @@ pub(crate) use investigate::InvestigationRequest;
 pub(crate) use investigator::{InvestigationOffer, Investigator, Refused};
 pub(crate) use report::Symptom;
 pub(super) use requester::alerts::{armed, watch};
+pub(crate) use requester::{PermittedChecks, covers_checks, permitted_checks};
 
 use super::{Binding, HostError, Owner, Session, Target, denied, digest, with_owner};
 use crate::diagnose::{AuthorizedEndpoint, OwnerRead, ReviewVisit};

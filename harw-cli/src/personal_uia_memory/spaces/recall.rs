@@ -845,6 +845,96 @@ pub(crate) fn outreach_fact_stands(
     Ok(deadline)
 }
 
+/// One topic with a standing outreach right. It never contains the text.
+pub(crate) struct OutreachOffer {
+    pub space: String,
+    pub fact: String,
+    pub revision: u64,
+    pub digest: ContentDigest,
+    pub grant_revision: NonZeroU64,
+    pub until: Timestamp,
+}
+
+/// Every topic that [`with_outreach_fact`] would accept now, with the processor
+/// of the rights. The caller already holds the device grant `send`, so this
+/// does not take it again. A locked store is an error, not an empty list.
+pub(crate) fn outreach_offers(
+    home: &Path,
+    target: &Target,
+    directory: &File,
+    catalog: &PersonalUiaRecord,
+    send: (NonZeroU64, Timestamp),
+) -> Result<(String, Vec<OutreachOffer>), HostError> {
+    if target.record() != catalog
+        || !catalog.is_active()
+        || !crate::personal_uia_lifecycle::hosted_here(home, catalog)
+    {
+        return Err(unavailable());
+    }
+    let member = target.member();
+    require_owner(target.remote_dir(), member)?;
+    let namespace = Namespace::new(catalog, member, Mode::Hosted)?;
+    let processor = observation_processor(home, target, catalog)?;
+    let now = Timestamp::now();
+    let context = Context {
+        home,
+        instance: directory,
+        owner: MemoryOwner::Installed { catalog, member },
+        identity: Identity::from_member(member),
+        send: None,
+        device_grant: Some(send),
+        processor: Some(&processor),
+        source_epoch: None,
+        now,
+    };
+    let destination = Destination {
+        right: Right::Outreach,
+        send_revision: send.0,
+        send_expiry: send.1,
+        processor: &processor,
+    };
+    let mut store = store::Store::open(directory, &namespace, false)?;
+    let state = store.read()?;
+    let mut offers = Vec::new();
+    for (space, held) in &state.spaces {
+        for fact in held.records.keys() {
+            let selector = RecordSelector {
+                space: space.clone(),
+                fact: fact.clone(),
+            };
+            // Most records have no such right.
+            let Ok(approval) = state.destination_right(&context, &destination, &selector) else {
+                continue;
+            };
+            let until = approval.deadline.min(send.1);
+            let usable = selector.valid()
+                && now < until
+                && state.automatic_allowed(&selector)
+                && state
+                    .live_record(&selector)
+                    .is_ok_and(|(_, value)| value.origins.is_empty())
+                && state
+                    .open_body(&context, &selector)
+                    .is_ok_and(|text| eligible_for_outreach(&text));
+            if usable {
+                offers.push(OutreachOffer {
+                    space: selector.space,
+                    fact: selector.fact,
+                    revision: approval.record_revision.get(),
+                    digest: approval.digest,
+                    grant_revision: approval.disclosure_revision,
+                    until,
+                });
+            }
+        }
+    }
+    store.current()?;
+    if observation_processor(home, target, catalog)? != processor {
+        return Err(unavailable());
+    }
+    Ok((processor, offers))
+}
+
 /// All records of one cycle as its model reads them. A set that does not fit
 /// is refused and never shortened.
 pub(crate) const MAX_WORK_RECORD_BYTES: usize = 12 * 1024;

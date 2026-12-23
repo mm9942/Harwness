@@ -14,6 +14,8 @@ use super::{
 };
 
 pub const ASSISTANT_CONTACT_TOPICS: usize = 32;
+/// Topics on one page that this device may allow or withdraw.
+pub const ASSISTANT_CONTACT_OFFERS: usize = 16;
 pub const ASSISTANT_CONTACT_MIN_HOURS: u16 = 24;
 pub const ASSISTANT_CONTACT_MAX_HOURS: u16 = 720;
 const DAY: u16 = 24 * 60;
@@ -191,6 +193,149 @@ impl AssistantContactChange {
     }
 }
 
+/// A topic that this device may allow for contact or withdraw again.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantContactOffer {
+    /// The same handle as in [`AssistantContactTopic`].
+    pub id: String,
+    /// None once the source no longer stands for this device. Names can be
+    /// sensitive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub allowed: bool,
+    pub muted: bool,
+    pub can_allow: bool,
+    pub can_withdraw: bool,
+}
+
+impl AssistantContactOffer {
+    fn valid(&self) -> bool {
+        token(&self.id)
+            && self.label.as_deref().is_none_or(label)
+            && !(self.can_allow && (self.allowed || self.muted || self.label.is_none()))
+            && (!self.can_withdraw || self.allowed)
+    }
+}
+
+/// When the daily look back runs, in the named IANA time zone.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantContactLookBackSetting {
+    /// Local minutes after midnight.
+    pub from_minute: u16,
+    pub time_zone: String,
+    pub with_topics: bool,
+}
+
+impl AssistantContactLookBackSetting {
+    fn valid(&self) -> bool {
+        self.from_minute < DAY && zone(&self.time_zone)
+    }
+}
+
+/// The daily look back at the main conversation. The named model gets it.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantContactLookBack {
+    /// Not readable now. This is not "off".
+    Unknown,
+    Off {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        can_enable: bool,
+    },
+    On {
+        setting: AssistantContactLookBackSetting,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// Switched on by another device of the owner. Only that device or the
+    /// server changes it.
+    OtherDevice,
+}
+
+impl AssistantContactLookBack {
+    fn valid(&self) -> bool {
+        let named = |provider: &Option<String>, model: &Option<String>| {
+            [provider, model]
+                .into_iter()
+                .all(|name| name.as_deref().is_none_or(label))
+        };
+        match self {
+            Self::Unknown | Self::OtherDevice => true,
+            Self::Off {
+                provider,
+                model,
+                can_enable,
+            } => named(provider, model) && (!can_enable || (provider.is_some() && model.is_some())),
+            Self::On {
+                setting,
+                provider,
+                model,
+            } => setting.valid() && named(provider, model),
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantContactTopics {
+    pub offers: Vec<AssistantContactOffer>,
+    pub look_back: AssistantContactLookBack,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+impl AssistantContactTopics {
+    fn valid(&self, after: Option<&str>) -> bool {
+        let mut ids = HashSet::new();
+        self.look_back.valid()
+            && page(
+                self.offers.len(),
+                ASSISTANT_CONTACT_OFFERS,
+                after,
+                self.next.as_deref(),
+            )
+            && self
+                .offers
+                .iter()
+                .all(|offer| offer.valid() && ids.insert(offer.id.as_str()))
+    }
+}
+
+/// Every one of these needs `PreviewTopics` and `ApplyTopics`.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantContactTopicsChange {
+    Allow {
+        topic: String,
+    },
+    Withdraw {
+        topic: String,
+    },
+    /// None switches the look back off.
+    SetLookBack {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setting: Option<AssistantContactLookBackSetting>,
+    },
+}
+
+impl AssistantContactTopicsChange {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Allow { topic } | Self::Withdraw { topic } => token(topic),
+            Self::SetLookBack { setting } => setting
+                .as_ref()
+                .is_none_or(AssistantContactLookBackSetting::valid),
+        }
+    }
+}
+
 /// Raising contact is only possible through `Preview` and `Apply`.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -218,12 +363,34 @@ pub enum AssistantContactAction {
         review: String,
         review_until: Timestamp,
     },
+    /// The topics of this device and the daily look back. An older host
+    /// refuses it.
+    Topics {
+        /// Continues the offers of an earlier page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+    },
+    /// An older host refuses it.
+    PreviewTopics {
+        expected: u64,
+        change: AssistantContactTopicsChange,
+    },
+    /// An older host refuses it.
+    ApplyTopics {
+        expected: u64,
+        change: AssistantContactTopicsChange,
+        review: String,
+        review_until: Timestamp,
+    },
 }
 
 impl AssistantContactAction {
     #[must_use]
     pub fn writes(&self) -> bool {
-        matches!(self, Self::Reduce { .. } | Self::Apply { .. })
+        matches!(
+            self,
+            Self::Reduce { .. } | Self::Apply { .. } | Self::ApplyTopics { .. }
+        )
     }
 }
 
@@ -249,12 +416,20 @@ impl AssistantContactRequest {
         let shared = self.sharing_revision.is_some();
         let valid = match &self.action {
             Inspect { after } => after.as_deref().is_none_or(|after| shared && cursor(after)),
+            Topics { after } => shared && after.as_deref().is_none_or(cursor),
             Why { message } => shared && is_personal_interaction_item_id(message),
             Reduce { expected, change } => {
                 shared && *expected < u64::MAX && change.valid() && change.may_reduce()
             }
             Preview { expected, change } => shared && *expected < u64::MAX && change.valid(),
             Apply {
+                expected,
+                change,
+                review,
+                ..
+            } => shared && *expected < u64::MAX && change.valid() && token(review),
+            PreviewTopics { expected, change } => shared && *expected < u64::MAX && change.valid(),
+            ApplyTopics {
                 expected,
                 change,
                 review,
@@ -354,6 +529,10 @@ pub enum AssistantContactResult {
     Unchanged,
     Conflict,
     Protected,
+    /// Answers only the action of the same name.
+    Topics {
+        topics: Box<AssistantContactTopics>,
+    },
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -396,8 +575,9 @@ impl AssistantContactReply {
             (A::Why { message }, R::Reason { reason }) => {
                 reason.message == *message && reason.valid(self.policy_revision, self.checked_at)
             }
+            (A::Topics { after }, R::Topics { topics }) => topics.valid(after.as_deref()),
             (
-                A::Preview { expected, .. },
+                A::Preview { expected, .. } | A::PreviewTopics { expected, .. },
                 R::Review {
                     review,
                     review_until,
@@ -417,18 +597,31 @@ impl AssistantContactReply {
                     expected,
                     review_until,
                     ..
+                }
+                | A::ApplyTopics {
+                    expected,
+                    review_until,
+                    ..
                 },
                 R::Applied { revision, .. },
             ) => applied(*revision, *expected) && current(*review_until),
             (
                 A::Reduce { expected, .. }
                 | A::Preview { expected, .. }
-                | A::Apply { expected, .. },
+                | A::Apply { expected, .. }
+                | A::PreviewTopics { expected, .. }
+                | A::ApplyTopics { expected, .. },
                 R::Conflict,
             ) => *expected != self.policy_revision,
-            (A::Reduce { .. } | A::Apply { .. }, R::Unchanged)
+            (A::Reduce { .. } | A::Apply { .. } | A::ApplyTopics { .. }, R::Unchanged)
             | (
-                A::Why { .. } | A::Reduce { .. } | A::Preview { .. } | A::Apply { .. },
+                A::Why { .. }
+                | A::Reduce { .. }
+                | A::Preview { .. }
+                | A::Apply { .. }
+                | A::Topics { .. }
+                | A::PreviewTopics { .. }
+                | A::ApplyTopics { .. },
                 R::Protected,
             ) => true,
             _ => false,
@@ -728,5 +921,263 @@ mod tests {
         )?;
         answer.validate_for(&request)?;
         fits(&answer)
+    }
+
+    fn setting() -> AssistantContactLookBackSetting {
+        AssistantContactLookBackSetting {
+            from_minute: 1260,
+            time_zone: "Europe/Berlin".into(),
+            with_topics: true,
+        }
+    }
+
+    fn topics() -> AssistantContactTopics {
+        AssistantContactTopics {
+            offers: vec![AssistantContactOffer {
+                id: "ab".repeat(32),
+                label: Some("Garden".into()),
+                allowed: false,
+                muted: false,
+                can_allow: true,
+                can_withdraw: false,
+            }],
+            look_back: AssistantContactLookBack::On {
+                setting: setting(),
+                provider: Some("local".into()),
+                model: Some("small".into()),
+            },
+            next: None,
+        }
+    }
+
+    #[test]
+    fn topics_answer_only_their_own_action() -> TestResult {
+        let ask = select(AssistantContactAction::Topics { after: None })?;
+        let shown = |topics| {
+            reply(
+                &ask,
+                4,
+                AssistantContactResult::Topics {
+                    topics: Box::new(topics),
+                },
+            )
+        };
+        let answer = shown(topics())?;
+        answer.validate_for(&ask)?;
+        round(&ask)?;
+        round(&answer)?;
+        strict(&ask, &["/action"])?;
+        strict(
+            &answer,
+            &[
+                "/result",
+                "/result/topics",
+                "/result/topics/offers/0",
+                "/result/topics/look_back",
+                "/result/topics/look_back/setting",
+            ],
+        )?;
+        let inspect = select(AssistantContactAction::Inspect { after: None })?;
+        assert!(answer.validate_for(&inspect).is_err());
+        let old = AssistantContactResult::View {
+            view: Box::new(view()),
+        };
+        assert!(reply(&ask, 4, old)?.validate_for(&ask).is_err());
+        let mut unbound = ask.clone();
+        unbound.sharing_revision = None;
+        assert!(unbound.validate().is_err());
+
+        let refused = |change: fn(&mut AssistantContactOffer)| -> TestResult {
+            let mut wrong = topics();
+            change(&mut wrong.offers[0]);
+            assert!(shown(wrong)?.validate_for(&ask).is_err());
+            Ok(())
+        };
+        refused(|offer| offer.allowed = true)?;
+        refused(|offer| offer.muted = true)?;
+        refused(|offer| offer.label = None)?;
+        refused(|offer| offer.can_withdraw = true)?;
+        refused(|offer| offer.id = "short".into())?;
+        let mut wrong = topics();
+        wrong.offers.push(wrong.offers[0].clone());
+        assert!(shown(wrong)?.validate_for(&ask).is_err());
+
+        for (look_back, valid) in [
+            (AssistantContactLookBack::Unknown, true),
+            (AssistantContactLookBack::OtherDevice, true),
+            (
+                AssistantContactLookBack::Off {
+                    provider: None,
+                    model: None,
+                    can_enable: false,
+                },
+                true,
+            ),
+            (
+                AssistantContactLookBack::Off {
+                    provider: Some("local".into()),
+                    model: None,
+                    can_enable: true,
+                },
+                false,
+            ),
+            (
+                AssistantContactLookBack::On {
+                    setting: AssistantContactLookBackSetting {
+                        from_minute: 1440,
+                        ..setting()
+                    },
+                    provider: None,
+                    model: None,
+                },
+                false,
+            ),
+        ] {
+            let mut changed = topics();
+            changed.look_back = look_back;
+            let answer = shown(changed)?;
+            round(&answer)?;
+            assert_eq!(answer.validate_for(&ask).is_ok(), valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_change_of_the_topics_needs_its_own_review() -> TestResult {
+        use AssistantContactTopicsChange::*;
+        for (change, valid) in [
+            (
+                Allow {
+                    topic: "ab".repeat(32),
+                },
+                true,
+            ),
+            (
+                Withdraw {
+                    topic: "ab".repeat(32),
+                },
+                true,
+            ),
+            (
+                Allow {
+                    topic: "Garden".into(),
+                },
+                false,
+            ),
+            (SetLookBack { setting: None }, true),
+            (
+                SetLookBack {
+                    setting: Some(setting()),
+                },
+                true,
+            ),
+            (
+                SetLookBack {
+                    setting: Some(AssistantContactLookBackSetting {
+                        time_zone: String::new(),
+                        ..setting()
+                    }),
+                },
+                false,
+            ),
+        ] {
+            let preview = select(AssistantContactAction::PreviewTopics {
+                expected: 4,
+                change: change.clone(),
+            })?;
+            assert_eq!(preview.validate().is_ok(), valid);
+            assert!(!preview.action.writes());
+            if !valid {
+                continue;
+            }
+            round(&preview)?;
+            strict(&preview, &["/action", "/action/change"])?;
+            let review = AssistantContactResult::Review {
+                review: "cd".repeat(32),
+                review_until: at(190)?,
+                raises: true,
+            };
+            reply(&preview, 4, review.clone())?.validate_for(&preview)?;
+            assert!(
+                reply(&preview, 5, review.clone())?
+                    .validate_for(&preview)
+                    .is_err()
+            );
+            let apply = select(AssistantContactAction::ApplyTopics {
+                expected: 4,
+                change,
+                review: "cd".repeat(32),
+                review_until: at(190)?,
+            })?;
+            round(&apply)?;
+            strict(&apply, &["/action", "/action/change"])?;
+            assert!(apply.action.writes());
+            let applied = |revision| AssistantContactResult::Applied {
+                revision,
+                withdrawn: None,
+            };
+            reply(&apply, 5, applied(5))?.validate_for(&apply)?;
+            assert!(reply(&apply, 6, applied(6))?.validate_for(&apply).is_err());
+            assert!(reply(&apply, 4, review)?.validate_for(&apply).is_err());
+            reply(&apply, 4, AssistantContactResult::Unchanged)?.validate_for(&apply)?;
+            reply(&apply, 6, AssistantContactResult::Conflict)?.validate_for(&apply)?;
+            for request in [&preview, &apply] {
+                reply(request, 4, AssistantContactResult::Protected)?.validate_for(request)?;
+                let same = reply(request, 4, AssistantContactResult::Conflict)?;
+                assert!(same.validate_for(request).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_escaped_topics_fit_one_message() -> TestResult {
+        let request: AssistantContactRequest = serde_json::from_value(wide(request(
+            Some(7),
+            &AssistantContactAction::Topics { after: None },
+        )))?;
+        let name = || Some("\"".repeat(192));
+        let full = AssistantContactTopics {
+            offers: (0..ASSISTANT_CONTACT_OFFERS)
+                .map(|index| AssistantContactOffer {
+                    id: format!("{index:0>64}"),
+                    label: name(),
+                    allowed: true,
+                    muted: false,
+                    can_allow: false,
+                    can_withdraw: true,
+                })
+                .collect(),
+            look_back: AssistantContactLookBack::On {
+                setting: setting(),
+                provider: name(),
+                model: name(),
+            },
+            next: Some("n".repeat(256)),
+        };
+        let answer = reply(
+            &request,
+            u64::MAX,
+            AssistantContactResult::Topics {
+                topics: Box::new(full),
+            },
+        )?;
+        answer.validate_for(&request)?;
+        fits(&answer)
+    }
+
+    /// Exactly what an installed client sends and stores.
+    #[test]
+    fn older_messages_keep_their_form() -> TestResult {
+        let action = serde_json::json!({"kind": "inspect"});
+        let asked: AssistantContactRequest = serde_json::from_value(request(Some(7), &action))?;
+        assert_eq!(serde_json::to_value(&asked.action)?, action);
+        let shown = serde_json::json!({
+            "mode": "personal", "research_initiative": true, "interval_hours": 48,
+            "topics": [{"id": "ab".repeat(32), "muted": false, "can_unmute": false}],
+        });
+        let view: AssistantContactView = serde_json::from_value(shown.clone())?;
+        assert_eq!(serde_json::to_value(&view)?, shown);
+        Ok(())
     }
 }

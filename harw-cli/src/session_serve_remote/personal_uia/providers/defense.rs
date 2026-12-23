@@ -5,7 +5,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use harw_protocol::{
-    dod::SnapshotRequest,
+    dod::{Snapshot, SnapshotRequest},
     uia::{AssistantDefenseReply, AssistantDefenseRequest, AssistantInstanceRef},
 };
 use harw_runtime::dod_watch::DodOwnerHandle;
@@ -91,17 +91,46 @@ impl AssistantDefenseProvider for Fleet {
             .ok_or(HostError::NotFound)?
             .source;
         let name = |other: &AssistantInstanceRef| self.name(other);
+        let read = |request: SnapshotRequest, options: DodReadOptions| {
+            crate::dod_session_view::snapshot(&source.home, request, options, self.owner.as_ref())
+                .map_err(|_| HostError::Denied("DoD snapshot unavailable".into()))
+        };
         let snapshot = || {
-            crate::dod_session_view::snapshot(
-                &source.home,
+            read(
                 SnapshotRequest {
                     include_inbox: true,
                     ..Default::default()
                 },
                 DodReadOptions::default(),
-                self.owner.as_ref(),
             )
-            .map_err(|_| HostError::Denied("DoD snapshot unavailable".into()))
+        };
+        // Only the host names the actor. A device without it learns nothing
+        // about any answer.
+        let answered = |receipt: Option<&str>| -> Result<Option<Snapshot>, HostError> {
+            let Some(actor) = admission.dod_answer_actor() else {
+                return Ok(None);
+            };
+            let mut snapshot = read(
+                SnapshotRequest {
+                    include_inbox: true,
+                    receipt_request_id: receipt.map(str::to_owned),
+                    ..Default::default()
+                },
+                DodReadOptions {
+                    question_paging: true,
+                    actor: Some(actor.to_owned()),
+                    ..Default::default()
+                },
+            )?;
+            let inbox = snapshot
+                .inbox
+                .as_mut()
+                .ok_or_else(|| HostError::Denied("DoD inbox unavailable".into()))?;
+            inbox.answer_scope = Some(actor.to_owned());
+            snapshot
+                .validate()
+                .map_err(|_| HostError::Denied("DoD snapshot unavailable".into()))?;
+            Ok(Some(snapshot))
         };
         Visit {
             source,
@@ -111,6 +140,7 @@ impl AssistantDefenseProvider for Fleet {
             expires_at: admission.expires_at(),
             name: &name,
             snapshot: &snapshot,
+            answered: &answered,
         }
         .execute(request, attached)
     }

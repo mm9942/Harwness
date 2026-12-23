@@ -7,6 +7,7 @@
 mod analysis;
 mod assessment;
 mod containment;
+mod controls;
 mod custody;
 mod delegation;
 pub(crate) use delegation::{CheckLimits, Checked, Following};
@@ -745,6 +746,26 @@ fn terms(session: &Session<'_>, args: &DodAssignmentTerms, rule: &str) -> Result
     Ok(Some(terms))
 }
 
+/// The next state with another use of one stored decision. What was learned
+/// from a forgotten or ignored one goes with it.
+fn used(locked: &Locked<'_>, receipt: &str, usage: DodDecisionUse, at: i64) -> Result<State> {
+    let mut next = locked.current.revised()?;
+    let prior = next
+        .edit(&locked.principal)?
+        .decisions
+        .iter()
+        .find(|d| d.receipt.request.request_id == receipt)
+        .cloned()
+        .ok_or(HostError::NotFound)?;
+    if matches!(usage, DodDecisionUse::Forget | DodDecisionUse::Ignore) {
+        next.preferences
+            .withdraw(&prior, usage == DodDecisionUse::Forget)?;
+    }
+    let a = next.edit(&locked.principal)?;
+    assessment::adjust(a, &locked.principal, receipt, usage, at)?;
+    Ok(next)
+}
+
 fn change(
     session: &Session<'_>,
     locked: Locked<'_>,
@@ -828,20 +849,7 @@ fn change(
             usage,
             review,
         } => {
-            let mut next = current.revised()?;
-            let prior = next
-                .edit(&locked.principal)?
-                .decisions
-                .iter()
-                .find(|d| d.receipt.request.request_id == *receipt)
-                .cloned()
-                .ok_or(HostError::NotFound)?;
-            if matches!(usage, DodDecisionUse::Forget | DodDecisionUse::Ignore) {
-                next.preferences
-                    .withdraw(&prior, *usage == DodDecisionUse::Forget)?;
-            }
-            let a = next.edit(&locked.principal)?;
-            assessment::adjust(a, &locked.principal, receipt, *usage, at)?;
+            let next = used(&locked, receipt, *usage, at)?;
             return commit(
                 &locked,
                 next,

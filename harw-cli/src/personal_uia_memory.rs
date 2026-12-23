@@ -56,7 +56,9 @@ pub(crate) use spaces::{
     MAX_WORK_RECORD_BYTES, WorkAuthority, review_work_records, with_background_records,
     work_records_stand,
 };
-pub(crate) use spaces::{OutreachFact, SpaceSelection, outreach_fact_stands, with_outreach_fact};
+pub(crate) use spaces::{
+    OutreachFact, SpaceSelection, outreach_fact_stands, outreach_offers, with_outreach_fact,
+};
 pub(crate) use spaces::{SetupMemory, setup_memory};
 pub(crate) use spaces::{SetupSpace, setup_space};
 pub(crate) use spaces::{

@@ -5,21 +5,24 @@
 mod lessons;
 mod projection;
 pub(super) use lessons::suggest;
-use lessons::{Lesson, MAX_DECLINED, MAX_LESSONS, learns};
+use lessons::{Lesson, MAX_DECLINED, MAX_LESSONS, Standing, learns};
 pub(super) use projection::{actor, advice, retained};
 
-use std::collections::BTreeSet;
+use std::{cmp::Reverse, collections::BTreeSet};
 
 use super::{
     Action, Assignment, ContentDigest, DodOccurrence, DodReview, Evidence, Frame, HostError,
-    Locked, Result, Session, State, Value, assessment::Decision, commit, denied, digest, expiry,
-    json, now, show_end,
+    Locked, Result, Session, State, Value,
+    assessment::{self, Decision},
+    commit, denied, digest, expiry, json, now,
+    reflection::LearningCandidate,
+    show_end,
 };
 use crate::cli::{
     DodDecisionUse, DodPreferenceAction as Change, DodPreferenceField as Field,
     DodPreferenceValue as Choice,
 };
-use harw_protocol::dod::{AnswerReceipt, FindingBasis};
+use harw_protocol::dod::{AnswerReceipt, FindingBasis, InboxPage};
 use serde::{Deserialize, Serialize};
 
 const MAX_FIELDS: usize = 6;
@@ -262,6 +265,8 @@ impl Preferences {
             .ok_or(HostError::Revoked)
     }
 
+    /// The observation which a command names, for the tests of this store.
+    #[cfg(test)]
     fn record(
         &mut self,
         revision: u64,
@@ -278,10 +283,27 @@ impl Preferences {
         else {
             return Err(HostError::Revoked);
         };
-        self.permits(&decision.receipt, Some(*field))?;
-        let p = self.active_mut(*field, at)?;
+        self.observe(
+            revision,
+            decision,
+            (*field, *value),
+            replaces.as_deref(),
+            at,
+        )
+    }
+
+    fn observe(
+        &mut self,
+        revision: u64,
+        decision: &Decision,
+        (field, value): (Field, Choice),
+        replaces: Option<&str>,
+        at: i64,
+    ) -> Result<Value> {
+        self.permits(&decision.receipt, Some(field))?;
+        let p = self.active_mut(field, at)?;
         if p.pinned
-            || !accepts(*field, *value)
+            || !accepts(field, value)
             || decision.usage == DodDecisionUse::Ignore
             || decision.actor.is_none()
             || decision.expires_unix <= at
@@ -291,19 +313,19 @@ impl Preferences {
         }
         let source = source(decision)?;
         let old = p.rows.iter().find(|row| row.source == source);
-        if old.map(|row| row.id.to_string()).as_deref() != replaces.as_deref() {
+        if old.map(|row| row.id.to_string()).as_deref() != replaces {
             return Err(denied(
                 "Nur die aktuelle Feldbeobachtung kann ersetzt werden.",
             ));
         }
-        if old.is_some_and(|row| row.value == *value) {
+        if old.is_some_and(|row| row.value == value) {
             return Ok(json!({"unchanged":true,"id":old.map(|row|row.id)}));
         }
         let row = Observation {
             source,
-            value: *value,
+            value,
             revision,
-            id: id(p, source, *value, revision)?,
+            id: id(p, source, value, revision)?,
         };
         let mut view = json!({"field":field, "previous":old,"proposed":row,
             "context":decision.context, "receipt": decision.receipt, "automatic_answer":false});
@@ -316,7 +338,7 @@ impl Preferences {
         }
         p.rows.push(row);
         // An excluded precedent supports no lesson either.
-        if *value == Choice::OneOff {
+        if value == Choice::OneOff {
             let mut removed = 0;
             for policy in &mut self.fields {
                 let before = policy.lessons.len();
@@ -327,6 +349,325 @@ impl Preferences {
         }
         Ok(view)
     }
+}
+
+/// What one field holds, as far as it decides about a change.
+pub(super) struct Facts {
+    /// False after its end.
+    pub active: bool,
+    pub pinned: bool,
+    /// Whether no further observation or lesson has room.
+    pub full: bool,
+}
+
+pub(super) struct SeenObservation<'s> {
+    pub id: ContentDigest,
+    pub value: Choice,
+    pub receipt: &'s AnswerReceipt,
+}
+
+/// One field as an owner device may see it. None is not shown, never empty.
+pub(super) struct SeenField<'s> {
+    pub field: Field,
+    pub expires_unix: i64,
+    pub active: bool,
+    pub pinned: bool,
+    pub observations: Option<Vec<SeenObservation<'s>>>,
+    /// With whether the owner gave it an own wording.
+    pub lessons: Option<Vec<(&'s LearningCandidate, bool)>>,
+}
+
+impl Preferences {
+    pub(super) fn facts(&self, field: Field, at: i64) -> Option<Facts> {
+        let policy = self.fields.iter().find(|p| p.field == field)?;
+        Some(Facts {
+            active: at < policy.expires_unix,
+            pinned: policy.pinned,
+            full: if learns(field) {
+                policy.lessons.len() >= MAX_LESSONS
+            } else {
+                policy.rows.len() >= MAX_SOURCES
+            },
+        })
+    }
+
+    pub(super) fn expires(&self, field: Field) -> Option<i64> {
+        self.fields
+            .iter()
+            .find(|p| p.field == field)
+            .map(|p| p.expires_unix)
+    }
+
+    /// Whether the field already holds an observation about this decision.
+    pub(super) fn observes(&self, field: Field, decision: &Decision) -> Result<bool> {
+        let key = source(decision)?;
+        Ok(self
+            .fields
+            .iter()
+            .any(|p| p.field == field && p.rows.iter().any(|row| row.source == key)))
+    }
+
+    /// Field of an accepted lesson, and whether it has an own wording.
+    pub(super) fn holding(&self, lesson: &str) -> Option<(Field, bool)> {
+        self.fields.iter().find_map(|p| {
+            let held = p
+                .lessons
+                .iter()
+                .find(|held| held.candidate.id.to_string() == lesson)?;
+            Some((p.field, held.wording.is_some()))
+        })
+    }
+
+    /// How many observations and lessons `next` no longer has. A corrected or
+    /// reworded one is still there.
+    pub(super) fn lost(&self, next: &Self) -> usize {
+        self.fields
+            .iter()
+            .map(|p| {
+                let kept = next.fields.iter().find(|other| other.field == p.field);
+                let rows = p.rows.iter().filter(|row| {
+                    kept.is_none_or(|kept| kept.rows.iter().all(|other| other.source != row.source))
+                });
+                let lessons = p.lessons.iter().filter(|lesson| {
+                    kept.is_none_or(|kept| {
+                        kept.lessons
+                            .iter()
+                            .all(|other| other.candidate.id != lesson.candidate.id)
+                    })
+                });
+                rows.count() + lessons.count()
+            })
+            .sum()
+    }
+
+    /// `own` are the decisions which the asking person may see. None hides
+    /// every observation.
+    pub(super) fn seen<'s>(&'s self, own: Option<&[&'s Decision]>, at: i64) -> Vec<SeenField<'s>> {
+        self.fields
+            .iter()
+            .map(|p| {
+                let active = at < p.expires_unix;
+                let observations = if p.rows.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    own.filter(|_| active).map(|own| {
+                        p.rows
+                            .iter()
+                            .filter_map(|row| {
+                                let decision = own
+                                    .iter()
+                                    .copied()
+                                    .find(|d| source(d).is_ok_and(|id| id == row.source))?;
+                                Some(SeenObservation {
+                                    id: row.id,
+                                    value: row.value,
+                                    receipt: &decision.receipt,
+                                })
+                            })
+                            .collect()
+                    })
+                };
+                let lessons = active.then(|| {
+                    p.lessons
+                        .iter()
+                        .map(|lesson| (&lesson.candidate, lesson.wording.is_some()))
+                        .collect()
+                });
+                SeenField {
+                    field: p.field,
+                    expires_unix: p.expires_unix,
+                    active,
+                    pinned: p.pinned,
+                    observations,
+                    lessons,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Whether retractions and live entries leave no room for a new one.
+pub(super) fn exhausted(state: &State) -> bool {
+    let preferences = &state.preferences;
+    let rows = preferences
+        .fields
+        .iter()
+        .map(|p| p.rows.len())
+        .sum::<usize>();
+    let decisions = state.assignment.as_ref().map_or(0, |a| a.decisions.len());
+    preferences.removed.len() + rows + decisions > MAX_TOMBSTONES
+}
+
+/// Whether an addition still fits. A smaller state always does.
+pub(super) fn fits(locked: &Locked<'_>, next: &State) -> bool {
+    lessons::fits(locked, next).is_ok()
+}
+
+/// The person whose answers this inbox shows, as [`actor`] names it. None
+/// without the right to answer.
+pub(super) fn person(inbox: &InboxPage) -> Result<Option<ContentDigest>> {
+    inbox
+        .answer_scope
+        .as_deref()
+        .filter(|scope| !scope.is_empty())
+        .map(|scope| digest(&("harw.dod.preference.actor/v1", &inbox.owner_epoch, scope)))
+        .transpose()
+}
+
+/// Without a date exactly the end of the learning grant.
+pub(super) fn enabled(
+    current: &State,
+    a: &Assignment,
+    field: Field,
+    expires_at: Option<&str>,
+) -> Result<(State, Value)> {
+    let mut next = current.revised()?;
+    if next.preferences.fields.iter().any(|p| p.field == field) {
+        return Err(denied(
+            "Vor einer neuen Feldfreigabe die bisherige mit disable entziehen.",
+        ));
+    }
+    let limit = a.grant.as_ref().ok_or(HostError::Revoked)?.expires_unix;
+    let end = expires_at.map_or(Ok(limit), |value| expiry(value, now()))?;
+    if end > limit {
+        return Err(HostError::Revoked);
+    }
+    next.preferences.fields.push(Policy {
+        field,
+        enrollment: enrollment(a)?,
+        expires_unix: end,
+        pinned: false,
+        rows: Vec::new(),
+        lessons: Vec::new(),
+    });
+    let mut view = json!({"field":field});
+    show_end(&mut view, "expires_unix", end);
+    Ok((next, view))
+}
+
+pub(super) fn pinned(current: &State, field: Field, pinned: bool) -> Result<(State, Value)> {
+    let mut next = current.revised()?;
+    let p = next.preferences.active_mut(field, now())?;
+    p.pinned = pinned;
+    let view = json!({"field":p.field,"pinned":p.pinned});
+    Ok((next, view))
+}
+
+/// Stays available to the matching owner even when the dispatcher is
+/// unavailable or the assignment expired.
+pub(super) fn cleared(locked: &Locked<'_>, field: Field, disable: bool) -> Result<(State, Value)> {
+    let mut next = locked.current.clone();
+    let a = next
+        .assignment
+        .as_ref()
+        .filter(|a| a.principal.assistant.key == locked.principal.assistant.key)
+        .ok_or(HostError::Revoked)?;
+    next.preferences.clear(field, &a.decisions, disable)?;
+    next.revision = next.next_revision()?.get();
+    Ok((next, json!({"field":field})))
+}
+
+pub(super) fn observed(
+    locked: &Locked<'_>,
+    frame: &Frame,
+    evidence: &Evidence,
+    receipt: &str,
+    choice: (Field, Choice),
+    replaces: Option<&str>,
+) -> Result<(State, Value)> {
+    let decision = receipt_context(locked, frame, evidence, receipt)?;
+    let mut next = locked.current.revised()?;
+    let revision = next.revision;
+    let view = next
+        .preferences
+        .observe(revision, &decision, choice, replaces, now())?;
+    Ok((next, view))
+}
+
+/// The candidate as the named incident supports it now.
+pub(super) fn suggested(
+    locked: &Locked<'_>,
+    a: &Assignment,
+    incident: &str,
+    candidate: &str,
+) -> Result<LearningCandidate> {
+    lessons::offered(locked, a, incident, candidate)
+}
+
+pub(super) fn accepted(
+    current: &State,
+    candidate: LearningCandidate,
+    wording: Option<&str>,
+) -> Result<State> {
+    let mut next = current.revised()?;
+    let revision = next.revision;
+    next.preferences
+        .accept(candidate, wording, revision, now())?;
+    Ok(next)
+}
+
+pub(super) fn declined(current: &State, candidate: &LearningCandidate) -> Result<State> {
+    let mut next = current.revised()?;
+    next.preferences.reject(candidate, now())?;
+    Ok(next)
+}
+
+pub(super) fn reworded(current: &State, lesson: &str, wording: Option<&str>) -> Result<State> {
+    let mut next = current.revised()?;
+    let revision = next.revision;
+    next.preferences.reword(lesson, wording, revision, now())?;
+    Ok(next)
+}
+
+/// Like [`cleared`], for the matching owner in every state of the assistant.
+pub(super) fn removed(locked: &Locked<'_>, lesson: &str) -> Result<State> {
+    let mut next = locked.current.revised()?;
+    next.edit(&locked.principal)?;
+    next.preferences.remove(lesson)?;
+    Ok(next)
+}
+
+/// Where a suggestion for an enabled field stands with the owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Suggested {
+    Open,
+    UpdatesAccepted,
+    Declined,
+}
+
+/// The open and then the declined suggestions of all stored incidents, at most
+/// `room`, and how many more there are.
+pub(super) fn suggestions(
+    locked: &Locked<'_>,
+    a: &Assignment,
+    room: usize,
+) -> Result<(Vec<(Suggested, LearningCandidate)>, usize)> {
+    lessons::entitled(locked, a)?;
+    let mut records = assessment::recorded(locked)?;
+    records.retain(|record| lessons::concerns(record, &locked.rule));
+    records.sort_by_key(|record| (Reverse(record.updated_unix), record.id));
+    let at = now();
+    let mut seen = BTreeSet::new();
+    let mut list = Vec::new();
+    for record in &records {
+        for candidate in lessons::reflected(locked, a, record)? {
+            // The newest incident speaks for a lesson of several ones.
+            if !seen.insert(candidate.id) {
+                continue;
+            }
+            let state = match locked.current.preferences.standing(&candidate, at) {
+                Standing::Open { updates: true } => Suggested::UpdatesAccepted,
+                Standing::Open { updates: false } => Suggested::Open,
+                Standing::Declined => Suggested::Declined,
+                Standing::Accepted | Standing::Disabled => continue,
+            };
+            list.push((state, candidate));
+        }
+    }
+    list.sort_by_key(|(state, _)| *state == Suggested::Declined);
+    let omitted = list.len().saturating_sub(room);
+    list.truncate(room);
+    Ok((list, omitted))
 }
 
 /// Existing authorized receipts can only be used while still accessible
@@ -413,8 +754,8 @@ pub(super) fn run(session: &Session<'_>, change: &Change) -> Result<Value> {
             field,
             receipt,
             value,
+            replaces,
             review,
-            ..
         } => {
             let (prior, occurrence) = selected(session, receipt, *field, *value)?;
             let (state, frame, evidence) = session.acquire(&occurrence)?;
@@ -424,41 +765,22 @@ pub(super) fn run(session: &Session<'_>, change: &Change) -> Result<Value> {
             session.locked(|locked| {
                 let assignment = session.require(&locked, &state)?;
                 frame.revalidate(&assignment.source)?;
-                let decision = receipt_context(&locked, &frame, &evidence, receipt)?;
-                let mut next = locked.current.clone();
-                next.revision = next.next_revision()?.get();
-                let view = next
-                    .preferences
-                    .record(next.revision, &decision, change, now())?;
+                let (next, view) = observed(
+                    &locked,
+                    &frame,
+                    &evidence,
+                    receipt,
+                    (*field, *value),
+                    replaces.as_deref(),
+                )?;
                 publish(&locked, next, review, "record", view)
             })
         }
         Change::Clear(control) | Change::Disable(control) => session.locked(|locked| {
-            // Safety controls stay available to the matching owner even
-            // when the dispatcher is unavailable or the assignment expired.
-            let mut next = locked.current.clone();
-            let a = next
-                .assignment
-                .as_ref()
-                .filter(|a| a.principal.assistant.key == locked.principal.assistant.key)
-                .ok_or(HostError::Revoked)?;
-            next.preferences.clear(
-                control.field,
-                &a.decisions,
-                matches!(change, Change::Disable(_)),
-            )?;
-            next.revision = next.next_revision()?.get();
-            publish(
-                &locked,
-                next,
-                &control.review,
-                if matches!(change, Change::Disable(_)) {
-                    "disable"
-                } else {
-                    "clear"
-                },
-                json!({"field":control.field}),
-            )
+            let disable = matches!(change, Change::Disable(_));
+            let (next, view) = cleared(&locked, control.field, disable)?;
+            let purpose = if disable { "disable" } else { "clear" };
+            publish(&locked, next, &control.review, purpose, view)
         }),
         Change::Review { .. }
         | Change::Accept { .. }
@@ -479,52 +801,22 @@ pub(super) fn run(session: &Session<'_>, change: &Change) -> Result<Value> {
             session.locked(|locked| {
                 let a = session.require(&locked, &state)?;
                 frame.revalidate(&a.source)?;
-                let mut next = locked.current.clone();
-                next.revision = next.next_revision()?.get();
-                let (purpose, review, view) = match change {
+                let (purpose, review, (next, view)) = match change {
                     Change::Show => return projection::show(&locked, &frame),
                     Change::Enable {
                         control,
                         expires_at,
-                    } => {
-                        if next
-                            .preferences
-                            .fields
-                            .iter()
-                            .any(|p| p.field == control.field)
-                        {
-                            return Err(denied(
-                                "Vor einer neuen Feldfreigabe die bisherige mit disable entziehen.",
-                            ));
-                        }
-                        // Without a date exactly the end of the learning grant.
-                        let limit = a.grant.as_ref().ok_or(HostError::Revoked)?.expires_unix;
-                        let end = expires_at
-                            .as_deref()
-                            .map_or(Ok(limit), |value| expiry(value, now()))?;
-                        if end > limit {
-                            return Err(HostError::Revoked);
-                        }
-                        let policy = Policy {
-                            field: control.field,
-                            enrollment: enrollment(a)?,
-                            expires_unix: end,
-                            pinned: false,
-                            rows: Vec::new(),
-                            lessons: Vec::new(),
-                        };
-                        next.preferences.fields.push(policy);
-                        let mut view = json!({"field":control.field});
-                        show_end(&mut view, "expires_unix", end);
-                        ("enable", &control.review, view)
-                    }
+                    } => (
+                        "enable",
+                        &control.review,
+                        enabled(&locked.current, a, control.field, expires_at.as_deref())?,
+                    ),
                     Change::Pin(control) | Change::Unpin(control) => {
-                        let p = next.preferences.active_mut(control.field, now())?;
-                        p.pinned = matches!(change, Change::Pin(_));
+                        let pin = matches!(change, Change::Pin(_));
                         (
                             "pin",
                             &control.review,
-                            json!({"field":p.field,"pinned":p.pinned}),
+                            pinned(&locked.current, control.field, pin)?,
                         )
                     }
                     _ => return Err(HostError::Revoked),
@@ -548,4 +840,262 @@ fn publish(
     let details = json!({"operation":purpose,"projection":view,"local_only":true,
         "enforcement":false,"delegation_changed":false,"answers_automatically":false});
     commit(locked, next, "preference", review, details)
+}
+
+#[cfg(test)]
+mod device_tests {
+    use harw_protocol::dod::{TriageAnswer, incident::Uncertainty};
+
+    use super::*;
+    use crate::personal_uia_defense::{
+        Duty, controls,
+        reflection::{
+            LessonKind,
+            tests::{decision, record},
+        },
+        state::{fixture, unlimited},
+    };
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    const GAP: Uncertainty = Uncertainty::SensorUnbound;
+
+    /// May learn, holds two decisions and has these fields enabled.
+    fn learning(fields: &[Field]) -> TestResult<State> {
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let state = fixture::assigned(&principal, None, unlimited())?;
+        let mut state = state.granted(&principal, &[Duty::Learn], unlimited(), now())?;
+        let mut decisions = vec![
+            decision(7, TriageAnswer::AllowCurrent),
+            decision(2, TriageAnswer::AllowCurrent),
+        ];
+        for row in &mut decisions {
+            row.expires_unix = unlimited();
+        }
+        state.edit(&principal)?.decisions = decisions;
+        for field in fields {
+            let a = state.current(&principal)?;
+            state = enabled(&state, a, *field, None)?.0;
+        }
+        state.preferences.validate(&state)?;
+        Ok(state)
+    }
+
+    fn decisions(state: &State) -> TestResult<&[Decision]> {
+        Ok(&state.assignment.as_ref().ok_or("assignment")?.decisions)
+    }
+
+    #[test]
+    fn a_field_is_enabled_pinned_cleared_and_disabled() -> TestResult {
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let field = Field::WorkingStyle;
+        let state = learning(&[field])?;
+        let a = state.current(&principal)?;
+        assert!(enabled(&state, a, field, None).is_err());
+        assert_eq!(state.preferences.expires(field), Some(unlimited()));
+        assert!(pinned(&state, Field::ReviewFocus, true).is_err());
+
+        let choice = (field, Choice::SummaryFirst);
+        let first = &decisions(&state)?[0];
+        let mut next = state.revised()?;
+        let revision = next.revision;
+        next.preferences
+            .observe(revision, first, choice, None, now())?;
+        next.preferences.validate(&next)?;
+        assert!(next.preferences.observes(field, first)?);
+        assert_eq!(state.preferences.lost(&next.preferences), 0);
+
+        let (held, _) = pinned(&next, field, true)?;
+        let facts = held.preferences.facts(field, now()).ok_or("facts")?;
+        assert!(facts.active && facts.pinned && !facts.full);
+        let second = &decisions(&state)?[1];
+        let mut refused = held.clone();
+        assert!(
+            refused
+                .preferences
+                .observe(held.revision, second, choice, None, now())
+                .is_err()
+        );
+        let (open, _) = pinned(&held, field, false)?;
+        assert!(open.preferences == next.preferences);
+
+        // Taking back also works on a pinned field.
+        for disable in [false, true] {
+            let mut cleared = held.revised()?;
+            cleared
+                .preferences
+                .clear(field, decisions(&held)?, disable)?;
+            cleared.preferences.validate(&cleared)?;
+            assert_eq!(held.preferences.lost(&cleared.preferences), 1);
+            assert_eq!(cleared.preferences.facts(field, now()).is_none(), disable);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_correction_names_exactly_the_shown_observation() -> TestResult {
+        let field = Field::ReviewFocus;
+        let state = learning(&[field])?;
+        let first = &decisions(&state)?[0];
+        let mut next = state.revised()?;
+        let revision = next.revision;
+        let impact = (field, Choice::ExplainImpact);
+        next.preferences
+            .observe(revision, first, impact, None, now())?;
+        let own = [first];
+        let shown = next.preferences.seen(Some(&own), now());
+        let rows = shown[0].observations.as_ref().ok_or("observations")?;
+        assert_eq!((rows.len(), rows[0].value), (1, Choice::ExplainImpact));
+        let id = rows[0].id.to_string();
+        let doubt = (field, Choice::ExplainUncertainty);
+        for replaces in [None, Some("other")] {
+            let mut wrong = next.clone();
+            assert!(
+                wrong
+                    .preferences
+                    .observe(revision, first, doubt, replaces, now())
+                    .is_err()
+            );
+        }
+        let mut corrected = next.revised()?;
+        let revision = corrected.revision;
+        corrected
+            .preferences
+            .observe(revision, first, doubt, Some(&id), now())?;
+        corrected.preferences.validate(&corrected)?;
+        assert_eq!(next.preferences.lost(&corrected.preferences), 0);
+        // The same value once more is no change.
+        let same = corrected.preferences.clone();
+        let shown = same.seen(Some(&own), now());
+        let rows = shown[0].observations.as_ref().ok_or("observations")?;
+        let id = rows[0].id.to_string();
+        corrected
+            .preferences
+            .observe(revision, first, doubt, Some(&id), now())?;
+        assert!(corrected.preferences == same);
+        Ok(())
+    }
+
+    #[test]
+    fn observations_are_shown_only_for_own_decisions() -> TestResult {
+        let field = Field::DecisionPattern;
+        let state = learning(&[field, Field::Limitation])?;
+        let mut next = state.revised()?;
+        let revision = next.revision;
+        for row in decisions(&state)? {
+            next.preferences
+                .observe(revision, row, (field, Choice::Observed), None, now())?;
+        }
+        let hidden = next.preferences.seen(None, now());
+        assert!(hidden[0].observations.is_none());
+        // This one is known to hold none.
+        assert!(hidden[1].observations.as_ref().is_some_and(Vec::is_empty));
+        let own = [&decisions(&state)?[1]];
+        let shown = next.preferences.seen(Some(&own), now());
+        let rows = shown[0].observations.as_ref().ok_or("observations")?;
+        assert_eq!(rows.len(), 1);
+        assert!(*rows[0].receipt == own[0].receipt);
+        next.preferences.fields[0].expires_unix = 1;
+        let ended = next.preferences.seen(Some(&own), now());
+        assert!(!ended[0].active && ended[0].observations.is_none());
+        assert!(ended[0].lessons.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn retractions_leave_room_only_for_themselves() -> TestResult {
+        let mut state = learning(&[])?;
+        assert!(!exhausted(&state));
+        let used = MAX_TOMBSTONES - decisions(&state)?.len();
+        state.preferences.removed = (0..used)
+            .map(|index| ContentDigest::of(&index.to_be_bytes()))
+            .collect();
+        assert!(!exhausted(&state));
+        state.preferences.validate(&state)?;
+        state
+            .preferences
+            .removed
+            .insert(ContentDigest::of(b"one more"));
+        assert!(exhausted(&state));
+        assert!(state.preferences.validate(&state).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_accepts_declines_rewords_and_removes_a_lesson() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let directory = std::fs::File::open(root.path())?;
+        let field = Field::Limitation;
+        let state = learning(&[field, Field::IncidentLesson, Field::DecisionPattern])?;
+        let record = record(&[(60, &[GAP]), (70, &[GAP])])?;
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let name = principal.slot()?;
+        let locked = |state: &State| {
+            Locked::at(
+                &directory,
+                principal.clone(),
+                state.clone(),
+                name.clone(),
+                "exec".into(),
+            )
+        };
+        let a = state.current(&principal)?;
+        let list = lessons::reflected(&locked(&state), a, &record)?;
+        let of = |kind: LessonKind| list.iter().find(|row| row.kind == kind).cloned();
+        let gap = of(LessonKind::KnownGap { gap: GAP }).ok_or("gap")?;
+        let alarm = of(LessonKind::FalseAlarm).ok_or("alarm")?;
+
+        let (closed, _) = pinned(&state, field, true)?;
+        assert!(accepted(&closed, gap.clone(), None).is_err());
+        assert!(declined(&closed, &gap).is_err());
+        let refused = declined(&state, &gap)?;
+        assert!(refused.preferences != state.preferences);
+        assert_eq!(state.preferences.lost(&refused.preferences), 0);
+
+        let id = gap.id.to_string();
+        let held = accepted(&state, gap.clone(), None)?;
+        held.preferences.validate(&held)?;
+        assert_eq!(held.preferences.holding(&id), Some((field, false)));
+        // The same acceptance once more is no change.
+        let again = accepted(&held, gap.clone(), None)?;
+        assert!(again.preferences == held.preferences);
+        assert!(declined(&held, &gap).is_err());
+        let worded = reworded(&held, &id, Some("Eigene Worte"))?;
+        assert_eq!(worded.preferences.holding(&id), Some((field, true)));
+        assert_eq!(held.preferences.lost(&worded.preferences), 0);
+
+        let (closed, _) = pinned(&worded, field, true)?;
+        assert!(reworded(&closed, &id, None).is_err());
+        let gone = removed(&locked(&closed), &id)?;
+        assert!(gone.preferences.holding(&id).is_none());
+        assert_eq!(closed.preferences.lost(&gone.preferences), 1);
+        assert!(removed(&locked(&closed), "other").is_err());
+
+        // An excluded decision takes the lesson with it that relies on it.
+        let alarm_id = alarm.id.to_string();
+        let mut next = accepted(&state, alarm, None)?;
+        let before = next.preferences.clone();
+        let revision = next.revision;
+        let first = &decisions(&state)?[0];
+        let once = (Field::DecisionPattern, Choice::OneOff);
+        next.preferences
+            .observe(revision, first, once, None, now())?;
+        assert_eq!(before.lost(&next.preferences), 1);
+        assert!(next.preferences.holding(&alarm_id).is_none());
+        Ok(())
+    }
+
+    /// The digest which `projection::actor` stores with a decision.
+    #[test]
+    fn a_person_is_named_as_in_stored_decisions() -> TestResult {
+        let epoch = "00000000-0000-4000-8000-000000000003";
+        let expected = digest(&("harw.dod.preference.actor/v1", epoch, "phone"))?;
+        let mut inbox = controls::tests::inbox(epoch);
+        assert!(person(&inbox)?.is_none());
+        inbox.answer_scope = Some(String::new());
+        assert!(person(&inbox)?.is_none());
+        inbox.answer_scope = Some("phone".into());
+        assert_eq!(person(&inbox)?, Some(expected));
+        Ok(())
+    }
 }

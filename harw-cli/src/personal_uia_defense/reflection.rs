@@ -61,10 +61,9 @@ impl LessonKind {
     pub(super) fn field(self) -> Field {
         match self {
             Self::KnownGap { .. } => Field::Limitation,
-            Self::FalseAlarm
-            | Self::LateCoverage
-            | Self::RecoveryHeld
-            | Self::RecoveryReopened => Field::IncidentLesson,
+            Self::FalseAlarm | Self::LateCoverage | Self::RecoveryHeld | Self::RecoveryReopened => {
+                Field::IncidentLesson
+            }
             Self::ReviewRule | Self::ImproveCoverage | Self::CheckRecovery => {
                 Field::PolicyImprovement
             }
@@ -193,20 +192,36 @@ impl LearningCandidate {
     }
 
     pub(super) fn confidence(&self) -> &'static str {
+        match self.support() {
+            Support::Conflicting => "conflicting_evidence",
+            Support::SingleIncident => "single_incident",
+            Support::Repeated => "repeated_observation",
+        }
+    }
+
+    pub(super) fn support(&self) -> Support {
         if !self.conflicts.is_empty() {
-            return "conflicting_evidence";
+            return Support::Conflicting;
         }
         match self.kind {
             LessonKind::LateCoverage
             | LessonKind::RecoveryHeld
             | LessonKind::RecoveryReopened
-            | LessonKind::CheckRecovery => "single_incident",
+            | LessonKind::CheckRecovery => Support::SingleIncident,
             LessonKind::KnownGap { .. }
             | LessonKind::FalseAlarm
             | LessonKind::ReviewRule
-            | LessonKind::ImproveCoverage => "repeated_observation",
+            | LessonKind::ImproveCoverage => Support::Repeated,
         }
     }
+}
+
+/// How far the listed entries carry a candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Support {
+    Conflicting,
+    SingleIncident,
+    Repeated,
 }
 
 /// A plan which was verified once.
@@ -358,16 +373,18 @@ impl Material<'_> {
                 digest: row.id,
                 observed_unix: Some(row.created_unix),
             };
-            list.push(self.candidate(
-                LessonKind::KnownGap { gap },
-                None,
-                with.into_iter().map(source).collect(),
-                without
-                    .into_iter()
-                    .filter(|row| row.created_unix > newest)
-                    .map(source)
-                    .collect(),
-            )?);
+            list.push(
+                self.candidate(
+                    LessonKind::KnownGap { gap },
+                    None,
+                    with.into_iter().map(source).collect(),
+                    without
+                        .into_iter()
+                        .filter(|row| row.created_unix > newest)
+                        .map(source)
+                        .collect(),
+                )?,
+            );
         }
         Ok(list)
     }
@@ -880,24 +897,22 @@ pub(super) mod tests {
         let list = lessons(&quiet, "exec", &calm)?;
         assert!(find(&list, LessonKind::ReviewRule).is_some());
 
-        let conflict = |record: &IncidentRecord,
-                        decisions: &[Decision],
-                        origin: Origin|
-         -> TestResult {
-            let list = lessons(record, "exec", decisions)?;
-            let alarm = find(&list, LessonKind::FalseAlarm).ok_or("alarm")?;
-            assert_eq!(alarm.conflicts.len(), 1, "{origin:?}");
-            assert_eq!(alarm.conflicts[0].origin, origin);
-            assert!(
-                alarm
-                    .sources
-                    .iter()
-                    .all(|row| row.origin == Origin::OperatorDecision)
-            );
-            assert_eq!(alarm.sources.len(), 3);
-            assert!(find(&list, LessonKind::ReviewRule).is_none());
-            Ok(())
-        };
+        let conflict =
+            |record: &IncidentRecord, decisions: &[Decision], origin: Origin| -> TestResult {
+                let list = lessons(record, "exec", decisions)?;
+                let alarm = find(&list, LessonKind::FalseAlarm).ok_or("alarm")?;
+                assert_eq!(alarm.conflicts.len(), 1, "{origin:?}");
+                assert_eq!(alarm.conflicts[0].origin, origin);
+                assert!(
+                    alarm
+                        .sources
+                        .iter()
+                        .all(|row| row.origin == Origin::OperatorDecision)
+                );
+                assert_eq!(alarm.sources.len(), 3);
+                assert!(find(&list, LessonKind::ReviewRule).is_none());
+                Ok(())
+            };
         let mut mixed = calm.to_vec();
         mixed.push(decision(3, NORMAL));
         conflict(&quiet, &mixed, Origin::OperatorDecision)?;

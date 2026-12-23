@@ -193,11 +193,13 @@ pub use chat_settings::{
 };
 mod contact;
 pub use contact::{
-    ASSISTANT_CONTACT_MAX_HOURS, ASSISTANT_CONTACT_MIN_HOURS, ASSISTANT_CONTACT_TOPICS,
-    AssistantContactAction, AssistantContactChange, AssistantContactKind, AssistantContactMode,
-    AssistantContactQuiet, AssistantContactReason, AssistantContactReply, AssistantContactRequest,
-    AssistantContactResult, AssistantContactRule, AssistantContactSource, AssistantContactTarget,
-    AssistantContactTopic, AssistantContactView,
+    ASSISTANT_CONTACT_MAX_HOURS, ASSISTANT_CONTACT_MIN_HOURS, ASSISTANT_CONTACT_OFFERS,
+    ASSISTANT_CONTACT_TOPICS, AssistantContactAction, AssistantContactChange, AssistantContactKind,
+    AssistantContactLookBack, AssistantContactLookBackSetting, AssistantContactMode,
+    AssistantContactOffer, AssistantContactQuiet, AssistantContactReason, AssistantContactReply,
+    AssistantContactRequest, AssistantContactResult, AssistantContactRule, AssistantContactSource,
+    AssistantContactTarget, AssistantContactTopic, AssistantContactTopics,
+    AssistantContactTopicsChange, AssistantContactView,
 };
 mod cooperation;
 pub use cooperation::{
@@ -218,12 +220,21 @@ pub use cooperation::{
 };
 mod defense;
 pub use defense::{
-    ASSISTANT_DEFENSE_ASSIGNMENTS, ASSISTANT_DEFENSE_HOURS, ASSISTANT_DEFENSE_SCOPE_ROWS,
-    AssistantDefenseAction, AssistantDefenseAssignment, AssistantDefenseChange,
-    AssistantDefenseChoices, AssistantDefenseContact, AssistantDefenseDuty,
-    AssistantDefenseEvidence, AssistantDefenseGrant, AssistantDefensePolicy,
+    ASSISTANT_DEFENSE_ASSIGNMENTS, ASSISTANT_DEFENSE_CHECK_SOURCES, ASSISTANT_DEFENSE_HOURS,
+    ASSISTANT_DEFENSE_SCOPE_ROWS, ASSISTANT_DEFENSE_WORDING_BYTES, AssistantDefenseAction,
+    AssistantDefenseAnswer, AssistantDefenseAssignment, AssistantDefenseChange,
+    AssistantDefenseCheckLimits, AssistantDefenseCheckSource, AssistantDefenseChecks,
+    AssistantDefenseChecksState, AssistantDefenseChoices, AssistantDefenseConfidence,
+    AssistantDefenseContact, AssistantDefenseControl, AssistantDefenseControlKind,
+    AssistantDefenseCurrentChecks, AssistantDefenseDecision, AssistantDefenseDecisionUse,
+    AssistantDefenseDuty, AssistantDefenseEvidence, AssistantDefenseField,
+    AssistantDefenseFieldValue, AssistantDefenseGrant, AssistantDefenseLearnedField,
+    AssistantDefenseLearning, AssistantDefenseLesson, AssistantDefenseLessonKind,
+    AssistantDefenseLessonOrigin, AssistantDefenseLessonSource, AssistantDefenseMissing,
+    AssistantDefenseObservation, AssistantDefensePermittedChecks, AssistantDefensePolicy,
     AssistantDefenseProcessor, AssistantDefenseReply, AssistantDefenseRequest,
-    AssistantDefenseResult, AssistantDefenseScope, AssistantDefenseView, AssistantDefenseWork,
+    AssistantDefenseResult, AssistantDefenseScope, AssistantDefenseSuggestion,
+    AssistantDefenseSuggestionState, AssistantDefenseView, AssistantDefenseWork,
     AssistantDefenseWorkKind, AssistantDefenseWorkState, AssistantHumanAction, AssistantQuietHours,
 };
 mod devices;

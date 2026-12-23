@@ -33,7 +33,9 @@ pub(in crate::personal_uia_outreach) struct Args {
 pub(super) enum Access {
     Read,
     Restrict,
-    /// Also raise the mode, the research switch and the frequency.
+    /// Also raise the mode, the research switch and the frequency, allow topics
+    /// that have an outreach right for this device, and switch on the daily look
+    /// back.
     Manage,
     Off,
 }
@@ -196,7 +198,8 @@ pub(in crate::personal_uia_outreach) fn manage(
                 "grant_revision":grant.revision, "expires_at":grant.expires_at, "coordinator_epoch":epoch,
                 "disclosure": ["enabled","paused_until","active_contact_time_zones","quiet_hours","contact_expiry",
                     "contact_mode","research_initiative","interval","limits","topic_count_and_mute_state",
-                    "contact_reason_topic_and_source"],
+                    "contact_reason_topic_and_source","contact_topic_names",
+                    "look_back_state_and_model"],
                 "restrictions":args.access != Access::Read, "watch_allowed": args.allow_watch,
                 "watch_source": "this_device_foreground_unread", "watching":false,
                 "start_contact": manages, "new_recipients":false, "push":false, "model_access":false,

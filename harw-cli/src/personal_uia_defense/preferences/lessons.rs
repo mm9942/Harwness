@@ -134,7 +134,7 @@ impl Lesson {
 }
 
 /// Where a derived candidate stands with the owner.
-enum Standing {
+pub(super) enum Standing {
     Open { updates: bool },
     Accepted,
     Declined,
@@ -157,7 +157,7 @@ impl Preferences {
             .find(|p| p.field == field && at < p.expires_unix)
     }
 
-    fn standing(&self, candidate: &LearningCandidate, at: i64) -> Standing {
+    pub(super) fn standing(&self, candidate: &LearningCandidate, at: i64) -> Standing {
         let Some(policy) = self.live(candidate.kind.field(), at) else {
             return Standing::Disabled;
         };
@@ -197,7 +197,7 @@ impl Preferences {
     }
 
     /// Without a new wording an earlier one of the same lesson stays.
-    fn accept(
+    pub(super) fn accept(
         &mut self,
         candidate: LearningCandidate,
         wording: Option<&str>,
@@ -239,7 +239,7 @@ impl Preferences {
         Ok(view)
     }
 
-    fn reject(&mut self, candidate: &LearningCandidate, at: i64) -> Result<Value> {
+    pub(super) fn reject(&mut self, candidate: &LearningCandidate, at: i64) -> Result<Value> {
         let policy = self.changeable(candidate.kind.field(), at)?;
         if policy
             .lessons
@@ -254,7 +254,13 @@ impl Preferences {
         Ok(json!({"rejected":described(candidate), "changes_proposal":false}))
     }
 
-    fn reword(&mut self, id: &str, wording: Option<&str>, revision: u64, at: i64) -> Result<Value> {
+    pub(super) fn reword(
+        &mut self,
+        id: &str,
+        wording: Option<&str>,
+        revision: u64,
+        at: i64,
+    ) -> Result<Value> {
         let wording = own_text(wording)?;
         let field = self
             .fields
@@ -277,7 +283,7 @@ impl Preferences {
     }
 
     /// Also for a pinned or ended field.
-    fn remove(&mut self, id: &str) -> Result<Value> {
+    pub(super) fn remove(&mut self, id: &str) -> Result<Value> {
         let lesson = self
             .fields
             .iter_mut()
@@ -292,7 +298,7 @@ impl Preferences {
 }
 
 /// Whether this assignment lets its stored incidents be used for learning.
-fn entitled(locked: &Locked<'_>, a: &Assignment) -> Result<()> {
+pub(super) fn entitled(locked: &Locked<'_>, a: &Assignment) -> Result<()> {
     if locked.rule != a.principal.rule {
         return Err(denied(&format!(
             "Lernen ist nur für die führende Regel {} dieser Zuweisung verfügbar.",
@@ -315,7 +321,7 @@ fn entitled(locked: &Locked<'_>, a: &Assignment) -> Result<()> {
         .map(|_| ())
 }
 
-fn concerns(record: &IncidentRecord, rule: &str) -> bool {
+pub(super) fn concerns(record: &IncidentRecord, rule: &str) -> bool {
     record.occurrences.iter().any(|row| row.rule == rule)
 }
 
@@ -344,7 +350,7 @@ fn verified(locked: &Locked<'_>, a: &Assignment, record: &IncidentRecord) -> Opt
     })
 }
 
-fn reflected(
+pub(super) fn reflected(
     locked: &Locked<'_>,
     a: &Assignment,
     record: &IncidentRecord,
@@ -422,7 +428,7 @@ fn confirmed<T>(
 }
 
 /// The candidate as the incident supports it now.
-fn offered(
+pub(super) fn offered(
     locked: &Locked<'_>,
     a: &Assignment,
     incident: &str,
@@ -437,7 +443,7 @@ fn offered(
 }
 
 /// Only for commands which add content. One that shrinks the state passes.
-fn fits(locked: &Locked<'_>, next: &State) -> Result<()> {
+pub(super) fn fits(locked: &Locked<'_>, next: &State) -> Result<()> {
     let size = |state: &State| {
         serde_json::to_vec(state)
             .map(|bytes| bytes.len())

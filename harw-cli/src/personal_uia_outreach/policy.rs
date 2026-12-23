@@ -270,11 +270,9 @@ impl Basis {
                 authorization.fact_digest,
             )),
             // An edited fact is no reason for a second follow-up.
-            Self::FollowUp { previous } => digest(&(
-                "harw.personal-uia.follow-up-opening/v1",
-                instance,
-                previous,
-            )),
+            Self::FollowUp { previous } => {
+                digest(&("harw.personal-uia.follow-up-opening/v1", instance, previous))
+            }
             Self::Connection {
                 other,
                 fact_revision,
@@ -313,9 +311,7 @@ impl Basis {
             Self::TopicQuestion {} => true,
             Self::ResearchFinding { .. } => rule == Some(Rule::ResearchInitiative),
             Self::Connection { other, .. } => {
-                rule == Some(Rule::Personal)
-                    && other.valid()
-                    && *other != authorization.topic
+                rule == Some(Rule::Personal) && other.valid() && *other != authorization.topic
             }
             Self::Suggestion {} | Self::FollowUp { .. } | Self::ReflectionSummary { .. } => {
                 rule == Some(Rule::Personal)
@@ -375,7 +371,9 @@ impl Default for Standing {
 impl Standing {
     fn valid(&self) -> bool {
         interval_valid(self.interval_hours)
-            && self.weekly_limit.is_none_or(|limit| (1..=7).contains(&limit))
+            && self
+                .weekly_limit
+                .is_none_or(|limit| (1..=7).contains(&limit))
             && self.quiet.as_ref().is_none_or(Quiet::valid)
             && (self.quiet.is_some() || !(self.personal || self.research_initiative))
             && self
@@ -419,6 +417,10 @@ pub(super) enum Update {
     Mute(Topic),
     /// The key of a muted topic. No dropped contact comes back.
     Unmute(ContentDigest),
+    /// Never replaces the row of another device, unlike [`Outbox::allow`].
+    Allow(AllowedTopic),
+    /// Withdraws the row and what was queued because of it.
+    Disallow(Topic),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -758,14 +760,7 @@ impl Outbox {
         now: Timestamp,
     ) -> Result<ContentDigest, HostError> {
         let revision = self.revision.checked_add(1).ok_or_else(invalid)?;
-        let occurrence = self.push(
-            authorization,
-            Basis::default(),
-            timing,
-            None,
-            revision,
-            now,
-        )?;
+        let occurrence = self.push(authorization, Basis::default(), timing, None, revision, now)?;
         self.revision = revision;
         self.enabled = true;
         Ok(occurrence)
@@ -939,7 +934,13 @@ impl Outbox {
         horizon_free: bool,
         now: Timestamp,
     ) -> Result<ContactDecision, HostError> {
-        self.propose_for(candidate, &Basis::default(), authorization, horizon_free, now)
+        self.propose_for(
+            candidate,
+            &Basis::default(),
+            authorization,
+            horizon_free,
+            now,
+        )
     }
 
     /// `term` is proposed at, not before and expires at.
@@ -1057,9 +1058,10 @@ impl Outbox {
         // A single approval is itself the permission for its topic.
         let agreed = candidate.kind == ContactKind::AgreedFollowUp;
         let allowed = agreed
-            || standing.topics.iter().any(|row| {
-                row.topic == authorization.topic && row.owner == authorization.owner
-            });
+            || standing
+                .topics
+                .iter()
+                .any(|row| row.topic == authorization.topic && row.owner == authorization.owner);
         let hours = interval_hours.max(standing.interval_hours);
         let scope = authorization.scope()?;
         let policy = ContactPolicy {
@@ -1191,6 +1193,24 @@ impl Outbox {
             },
             Update::Unmute(key) if self.muted.contains(key) => Effect::Raises,
             Update::Unmute(_) => Effect::Unchanged,
+            Update::Allow(row) => {
+                if row
+                    .topic
+                    .key()
+                    .map_or(true, |key| self.muted.contains(&key))
+                {
+                    return Effect::Refused;
+                }
+                match standing.topics.iter().find(|own| own.topic == row.topic) {
+                    Some(own) if own == row => Effect::Unchanged,
+                    None if standing.topics.len() < MAX_TOPICS => Effect::Raises,
+                    _ => Effect::Refused,
+                }
+            }
+            Update::Disallow(topic) if standing.topics.iter().any(|row| row.topic == *topic) => {
+                Effect::Reduces
+            }
+            Update::Disallow(_) => Effect::Unchanged,
         }
     }
 
@@ -1219,6 +1239,10 @@ impl Outbox {
                 }
                 Update::Mute(_) => "Die Liste stummer Themen ist voll, oder das Thema ist ungültig.",
                 Update::Unmute(_) => "Dieses Thema ist nicht stummgeschaltet.",
+                Update::Allow(_) => {
+                    "Das Thema ist stummgeschaltet oder über ein anderes Gerät erlaubt, oder die Liste der erlaubten Themen ist voll."
+                }
+                Update::Disallow(_) => "Dieses Thema ist nicht erlaubt.",
             }
             .into(),
         )
@@ -1300,6 +1324,8 @@ impl Outbox {
             Update::Unmute(key) => {
                 self.muted.remove(&key);
             }
+            Update::Allow(row) => self.allow(row)?,
+            Update::Disallow(topic) => self.disallow(&topic),
         }
         if let Some(standing) = &mut self.standing {
             standing.considered_at = None;
@@ -1372,8 +1398,8 @@ impl Outbox {
             last <= now && now.duration_since(last) < CONSIDER_AGAIN
         });
         // Research initiative needs contact at all, but not the personal mode.
-        let chooses = self.mode() == ContactMode::Personal
-            || (self.enabled && standing.research_initiative);
+        let chooses =
+            self.mode() == ContactMode::Personal || (self.enabled && standing.research_initiative);
         if !chooses
             || recent
             || self.paused(now)
@@ -1595,7 +1621,10 @@ mod feedback_tests {
         assert_eq!(store.effect(&Update::Mute(topic.clone())), Effect::Reduces);
         assert_eq!(store.change(Update::Mute(topic.clone()))?, 1);
         assert!(store.muted.contains(&key) && store.revision == revision + 1);
-        assert_eq!(store.effect(&Update::Mute(topic.clone())), Effect::Unchanged);
+        assert_eq!(
+            store.effect(&Update::Mute(topic.clone())),
+            Effect::Unchanged
+        );
         assert_eq!(store.change(Update::Mute(topic))?, 0);
         assert_eq!(store.revision, revision + 1);
 
@@ -1694,6 +1723,70 @@ mod kind_tests {
         }
         store.change(Update::Mode(ContactMode::Personal))?;
         Ok(store)
+    }
+
+    #[test]
+    fn a_reviewed_topic_never_replaces_the_row_of_another_device() -> TestResult {
+        let now = now()?;
+        let mut store = personal(now)?;
+        let own = allowed(&approved("sketch", now)?);
+        assert_eq!(store.effect(&Update::Allow(own.clone())), Effect::Unchanged);
+        let mut other = own.clone();
+        other.device = "tablet".try_into()?;
+        assert_eq!(store.effect(&Update::Allow(other.clone())), Effect::Refused);
+        assert!(store.change(Update::Allow(other)).is_err());
+
+        let new = allowed(&approved("travel", now)?);
+        store.change(Update::Mute(new.topic.clone()))?;
+        assert_eq!(store.effect(&Update::Allow(new.clone())), Effect::Refused);
+        store.change(Update::Unmute(new.topic.key()?))?;
+        let revision = store.revision;
+        assert_eq!(store.effect(&Update::Allow(new.clone())), Effect::Raises);
+        assert_eq!(store.change(Update::Allow(new.clone()))?, 0);
+        assert_eq!(store.revision, revision + 1);
+        assert_eq!(store.change(Update::Allow(new))?, 0);
+        assert_eq!(store.revision, revision + 1);
+
+        let mut count = 0;
+        while store.standing_mut().topics.len() < MAX_TOPICS {
+            count += 1;
+            store.allow(allowed(&approved(&format!("topic-{count}"), now)?))?;
+        }
+        let late = Update::Allow(allowed(&approved("late", now)?));
+        assert_eq!(store.effect(&late), Effect::Refused);
+        assert!(store.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn a_withdrawn_topic_takes_its_waiting_message_along() -> TestResult {
+        let now = now()?;
+        let mut store = personal(now)?;
+        let auth = approved("sketch", now)?;
+        assert_eq!(
+            offer(&mut store, &auth, &Basis::default(), now)?,
+            ContactDecision::Eligible
+        );
+        // The journal has the same form as before this change existed.
+        let stored = serde_json::to_value(&store)?;
+        let mut store: Outbox = serde_json::from_value(stored.clone())?;
+        assert_eq!(serde_json::to_value(&store)?, stored);
+
+        let revision = store.revision;
+        let withdraw = || Update::Disallow(auth.topic.clone());
+        assert_eq!(store.effect(&withdraw()), Effect::Reduces);
+        assert_eq!(store.change(withdraw())?, 1);
+        assert_eq!(store.revision, revision + 1);
+        assert!(matches!(
+            store.events[0].state,
+            State::Suppressed {
+                reason: Suppression::Withdrawn
+            }
+        ));
+        assert_eq!(store.effect(&withdraw()), Effect::Unchanged);
+        assert_eq!(store.change(withdraw())?, 0);
+        assert_eq!(store.revision, revision + 1);
+        Ok(())
     }
 
     fn connection(other: &Authorization) -> Basis {
@@ -1851,7 +1944,12 @@ mod kind_tests {
         store.change(Update::Mode(ContactMode::Personal))?;
         assert!(!store.open_to(OutreachKind::TopicQuestion));
         assert_eq!(
-            offer(&mut store, &approved("sketch", now)?, &Basis::default(), now)?,
+            offer(
+                &mut store,
+                &approved("sketch", now)?,
+                &Basis::default(),
+                now
+            )?,
             ContactDecision::Disabled
         );
         // A single approval does not depend on the kinds.
@@ -1883,14 +1981,20 @@ mod kind_tests {
         let mut edited = sketch.clone();
         edited.fact_revision += 1;
         let follow_up = Basis::FollowUp { previous };
-        assert_eq!(follow_up.occurrence(&sketch)?, follow_up.occurrence(&edited)?);
+        assert_eq!(
+            follow_up.occurrence(&sketch)?,
+            follow_up.occurrence(&edited)?
+        );
         // One result is told once, whatever topic it matches.
         assert_eq!(
             finding("one")?.occurrence(&sketch)?,
             finding("one")?.occurrence(&garden)?
         );
         let suggestion = Basis::Suggestion {};
-        assert_ne!(suggestion.occurrence(&sketch)?, suggestion.occurrence(&edited)?);
+        assert_ne!(
+            suggestion.occurrence(&sketch)?,
+            suggestion.occurrence(&edited)?
+        );
         Ok(())
     }
 

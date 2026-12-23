@@ -291,6 +291,8 @@ pub struct AssistantAdmission {
     member: VerifiedUserMembership,
     capability: AssistantCapability,
     notebook_access: bool,
+    /// Only for a companion read. None without the right to answer.
+    dod_answer_actor: Option<String>,
     effective_capabilities: Vec<AssistantCapability>,
     settings_scope: Option<harw_types::ContentDigest>,
     lifecycle_scope: Option<harw_types::ContentDigest>,
@@ -300,6 +302,12 @@ pub struct AssistantAdmission {
 }
 
 impl AssistantAdmission {
+    /// The actor of this device's own DoD answers, derived by the host.
+    #[must_use]
+    pub fn dod_answer_actor(&self) -> Option<&str> {
+        self.dod_answer_actor.as_deref()
+    }
+
     #[must_use]
     pub fn instance(&self) -> &AssistantInstanceRef {
         &self.instance
@@ -657,6 +665,10 @@ impl HostConnection {
             member,
             capability,
             notebook_access,
+            // Kept out of ordinary admissions, which are compared as a whole.
+            dod_answer_actor: (notebook_access && caps.observe)
+                .then(|| self.dod_own_answers())
+                .flatten(),
             cycle: None,
             // The base presentation remains compatible with existing readers.
             // Separate persona and delegation rights never enter its snapshot.

@@ -400,9 +400,10 @@ fn settled(result: &Outcome) -> Result<Value> {
         Outcome::Unchanged => Ok(json!({"status":"unchanged"})),
         Outcome::Conflict => Ok(json!({"status":"conflict"})),
         Outcome::Protected => Ok(json!({"status":"protected"})),
-        Outcome::View { .. } | Outcome::Review { .. } | Outcome::Reason { .. } => {
-            Err(Failure::Changed)
-        }
+        Outcome::View { .. }
+        | Outcome::Review { .. }
+        | Outcome::Reason { .. }
+        | Outcome::Topics { .. } => Err(Failure::Changed),
     }
 }
 
