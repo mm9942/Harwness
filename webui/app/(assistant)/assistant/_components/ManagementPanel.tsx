@@ -7,6 +7,7 @@ import {
 import { AutomationRow, Automations, Contacts, ControlSummary, Schedules } from "./AutomationControls";
 import { ScheduleRow } from "./NotebookPanel";
 import { CodeForm } from "./CodeForm";
+import { GoalDraftView, GoalEdit, GoalFacts, GoalSummary, noEffect, type GoalFormState } from "./GoalControls";
 import { MemoryPanel, RightsSummary, SettingsSummary, SharedSummary } from "./MemoryPanel";
 import type { Run } from "./useAssistant";
 
@@ -26,6 +27,9 @@ function Summary({ view, change }: { view: Current; change: Change }) {
   if (view.status === "space_settings") return <SettingsSummary view={view} change={change} />;
   if (view.status === "scheduling" || view.status === "outreach" || view.status === "automation") {
     return <ControlSummary view={view} change={change} />;
+  }
+  if (change.kind === "create_goal" || change.kind === "edit_goal_details" || change.kind === "activate_goal") {
+    return <GoalSummary view={view} change={change} />;
   }
   if (change.kind === "learn" && view.status === "learning") {
     const row = view.rows.find(item => item.handle === change.proposal);
@@ -70,15 +74,14 @@ function Summary({ view, change }: { view: Current; change: Change }) {
   return null;
 }
 
-function PlanRow({ row, text, label, goal, busy, invoke }: {
+function PlanRow({ row, text, label, goal, facts, form, busy, invoke }: {
   row: NonNullable<Planning["goal"]> | Planning["tasks"][number]; text: string; label: string;
-  goal?: boolean; busy: boolean; invoke: Invoke;
+  goal?: boolean; facts?: ReactNode; form?: ReactNode; busy: boolean; invoke: Invoke;
 }) {
   const [draft, setDraft] = useState(text);
   return <article>
-    <p><bdi>{row.id}</bdi> · {label}</p>
-    <p>{text}</p>
-    {row.can_edit && <>
+    {facts ?? <><p><bdi>{row.id}</bdi> · {label}</p><p>{text}</p></>}
+    {form ?? (row.can_edit && <>
       <label>{goal ? "Zielentwurf" : "Aufgabenentwurf"}
         <input autoComplete="off" spellCheck={false} disabled={busy} maxLength={512} value={draft}
           onChange={event => setDraft(event.currentTarget.value)} />
@@ -87,20 +90,25 @@ function PlanRow({ row, text, label, goal, busy, invoke }: {
       <button disabled={busy || text === draft || !safeText(draft, 512)} onClick={() => invoke({
         op: "preview", change: { kind: goal ? "edit_goal" : "edit_task", handle: row.handle, text: draft },
       })}>Änderung prüfen</button>
-    </>}
+    </>)}
     {row.can_block && <button disabled={busy} onClick={() => invoke({
       op: "preview", change: { kind: goal ? "block_goal" : "block_task", handle: row.handle },
     })}>Sperre prüfen</button>}
   </article>;
 }
 
-function PlanView({ view, busy, invoke }: { view: Planning; busy: boolean; invoke: Invoke }) {
+type GoalForms = { form?: GoalFormState; setForm: (form: GoalFormState) => void };
+
+function PlanView({ view, busy, invoke, ...forms }: GoalForms & { view: Planning; busy: boolean; invoke: Invoke }) {
   const { goal, plan } = view;
   return <>
     {goal && <>
       <h3>Ziel · Revision {goal.revision}</h3>
       <PlanRow key={goal.handle} row={goal} text={goal.statement} label={goalStates[goal.status]} goal
+        facts={<GoalFacts goal={goal} />} form={goal.details?.can_edit
+          ? <GoalEdit view={view} goal={goal} busy={busy || !view.writable} invoke={invoke} {...forms} /> : undefined}
         busy={busy || !view.writable} invoke={invoke} />
+      <p>{noEffect}</p>
     </>}
     {plan && <>
       <h3>Plan · Revision {plan.revision}</h3>
@@ -124,13 +132,20 @@ const notices = {
   applied: "Änderung gespeichert. Für weitere Änderungen kann eine neue Gerätefreigabe erforderlich sein.",
   rejected: "Vorschlag abgelehnt.",
   unchanged: "Der geprüfte Wert gilt bereits.",
+  not_offered: "Zielentwürfe sind auf diesem Server nicht verfügbar. Er braucht eine neuere harw-Version.",
 };
 
 export function ManagementPanel({ view, host, busy, pending, run, dismiss, extra }: {
   view?: Management; host: string; busy: boolean; pending: boolean; run: Run; dismiss: () => void;
   extra?: ReactNode;
 }) {
-  const invoke: Invoke = (operation, code) => { void run({ action: "manage", operation }, code); };
+  // An expired page must not discard typed text. A sent change ends the form,
+  // whatever its outcome.
+  const [form, setForm] = useState<GoalFormState>();
+  const invoke: Invoke = (operation, code) => {
+    if (operation.op === "apply") setForm(undefined);
+    void run({ action: "manage", operation }, code);
+  };
   const page = view && "valid_ms" in view ? view : undefined;
   const request = page?.review;
   const disabled = pending || busy;
@@ -142,6 +157,7 @@ export function ManagementPanel({ view, host, busy, pending, run, dismiss, extra
       <button disabled={disabled} onClick={() => invoke({ op: "learning" })}>Lernvorschläge</button>
       <button disabled={disabled} onClick={() => invoke({ op: "memory" })}>Gedächtnis</button>
       <button disabled={disabled} onClick={() => invoke({ op: "planning" })}>Ziele und Plan</button>
+      <button disabled={disabled} onClick={() => invoke({ op: "goal_draft" })}>Zielentwurf</button>
       <button disabled={disabled} onClick={() => invoke({ op: "scheduling", note: null })}>Zeitpläne</button>
       <button disabled={disabled} onClick={() => invoke({ op: "outreach" })}>Kontakte und Hinweise</button>
     </div>
@@ -178,7 +194,8 @@ export function ManagementPanel({ view, host, busy, pending, run, dismiss, extra
       {page?.status === "scheduling" && <Schedules view={page} busy={disabled} invoke={invoke} />}
       {page?.status === "automation" && <Automations view={page} busy={disabled} invoke={invoke} />}
       {page?.status === "outreach" && <Contacts key={page.checked_at} view={page} busy={disabled} invoke={invoke} />}
-      {page?.status === "planning" && <PlanView view={page} busy={disabled} invoke={invoke} />}
+      {page?.status === "planning" && <PlanView view={page} busy={disabled} invoke={invoke} form={form} setForm={setForm} />}
+      {page?.status === "goal_draft" && <GoalDraftView view={page} busy={disabled} invoke={invoke} form={form} setForm={setForm} />}
       {(page?.status === "memory" || page?.status === "facts" || page?.status === "fact"
         || page?.status === "shared" || page?.status === "shared_space" || page?.status === "rights"
         || page?.status === "space_settings")

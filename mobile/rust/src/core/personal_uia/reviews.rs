@@ -36,6 +36,18 @@ pub enum MobilePersonalUiaOwnerCommand {
     PreviewGoal {
         replacement: Option<String>,
     },
+    /// The own draft goal of this device. Reads only.
+    GoalDraft,
+    /// Changes the shown goal or draft. `ConfirmPlan` confirms it.
+    PreviewGoalEdit {
+        goal: MobileGoalInput,
+    },
+    /// A new draft goal. `ConfirmPlan` creates it.
+    PreviewGoalCreate {
+        goal: MobileGoalInput,
+    },
+    /// Shows both goals. `ConfirmPlan` then makes the draft the current one.
+    PreviewGoalActivate,
     PreviewTask {
         index: u32,
         replacement: Option<String>,
@@ -522,6 +534,63 @@ pub struct MobilePlanningItem {
     pub status: String,
     pub editable: bool,
     pub blockable: bool,
+    /// Only for goals. None means not reported, never that nothing is set.
+    #[uniffi(default = None)]
+    pub details: Option<MobileGoalDetails>,
+}
+
+/// Orders nothing by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileGoalPriority {
+    Low,
+    Normal,
+    High,
+}
+
+/// What a goal says beside its text. None of it starts, blocks or finishes
+/// anything.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileGoalDetails {
+    /// None means that the owner set none.
+    pub priority: Option<MobileGoalPriority>,
+    /// None means that the owner set none.
+    pub due_at: Option<String>,
+    /// The first ones of `criteria_total`.
+    pub criteria: Vec<String>,
+    pub criteria_total: u16,
+    /// IDs of other goals. Their state is not known here.
+    pub depends_on: Vec<String>,
+    /// Whether priority and due date can change.
+    pub can_edit: bool,
+    pub can_edit_criteria: bool,
+    pub can_edit_dependencies: bool,
+}
+
+/// The complete goal as the owner wants it. Rust sends only the parts that
+/// differ from the shown goal, but always the whole priority and due date.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileGoalInput {
+    pub statement: String,
+    pub priority: Option<MobileGoalPriority>,
+    pub due_at: Option<String>,
+    pub criteria: Vec<String>,
+    pub depends_on: Vec<String>,
+}
+
+/// Where the own draft goal of this device stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileGoalDraftState {
+    /// The server does not know goal drafts. Never the same as `Empty`.
+    Unsupported,
+    /// This release does not include goals.
+    NotReleased,
+    /// None was created yet.
+    Empty,
+    Open,
+    /// The last draft became the current goal.
+    Activated,
+    /// An interrupted write that only the local owner can settle.
+    Unclear,
 }
 
 #[derive(uniffi::Record)]
@@ -939,6 +1008,31 @@ pub enum MobilePersonalUiaOwnerResult {
         target: MobilePlanningItem,
         goal: bool,
         replacement: Option<String>,
+    },
+    GoalPreview {
+        /// The goal as it was shown. None for a new draft.
+        former: Option<Box<MobilePlanningItem>>,
+        goal: MobileGoalInput,
+        /// Whether this changes the current goal and not the draft.
+        current: bool,
+    },
+    GoalDraft {
+        state: MobileGoalDraftState,
+        draft: Option<Box<MobilePlanningItem>>,
+        /// The released current goal. None also means that the project has one
+        /// that is not released.
+        current: Option<Box<MobilePlanningItem>>,
+        can_create: bool,
+        can_activate: bool,
+    },
+    GoalActivation {
+        /// The draft, which becomes the current goal.
+        goal: Box<MobilePlanningItem>,
+        /// None only if the project has no current goal.
+        replaces: Option<Box<MobilePlanningItem>>,
+    },
+    GoalActivated {
+        revision: u64,
     },
     Sources {
         partial: bool,

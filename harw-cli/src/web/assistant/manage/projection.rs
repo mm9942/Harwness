@@ -63,6 +63,35 @@ fn shared_records(rows: &[SharedRecord]) -> Vec<Value> {
         .collect()
 }
 
+/// A goal without its handle. The details are null if the host did not report
+/// them. Inside them null means that the owner set none.
+fn goal_value(row: &GoalRow) -> Value {
+    let details = row.details.as_ref().map(|details| {
+        json!({"priority":details.priority,
+            "due_at":details.due_at.map(|due| due.to_string()),
+            "criteria":details.criteria,"criteria_total":details.criteria_total,
+            "depends_on":details.depends_on,"can_edit":details.can_edit,
+            "can_edit_criteria":details.can_edit_criteria,
+            "can_edit_dependencies":details.can_edit_dependencies})
+    });
+    json!({"id":row.id,"revision":row.revision.to_string(),"statement":row.statement,
+        "status":row.status,"can_edit":row.can_edit,"can_block":row.can_block,"details":details})
+}
+
+fn goal_target(row: GoalRow) -> Target {
+    let details = row.details.as_ref().filter(|details| details.can_edit);
+    Target::Goal(EditTarget {
+        parts: details.map(|details| Parts {
+            criteria: details.can_edit_criteria,
+            dependencies: details.can_edit_dependencies,
+        }),
+        id: row.id,
+        revision: row.revision,
+        edit: row.can_edit,
+        block: row.can_block,
+    })
+}
+
 impl Visit {
     pub(super) fn index(&mut self, target: Target) -> Result<String> {
         let handle = token()?;
@@ -103,6 +132,8 @@ impl Visit {
         self.rights_at = None;
         self.right_offer = None;
         self.settings_offer = None;
+        self.draft = None;
+        self.activation = None;
         self.preview = None;
         self.next = None;
         match (read, answer) {
@@ -146,6 +177,7 @@ impl Visit {
             (Read::Plan(offset), Answer::Plan(reply)) => {
                 self.planning_projection(offset, reply.result)
             }
+            (Read::Draft, Answer::Plan(reply)) => self.draft_projection(reply.result),
             _ => Err(Failure::Changed),
         }
     }
@@ -462,6 +494,11 @@ impl Visit {
     }
 
     pub(super) fn planning_projection(&mut self, offset: u16, result: Goals) -> Result<Value> {
+        // The normal answer after an activation, until the owner confirms the
+        // release again.
+        if matches!(result, Goals::Conflict) {
+            return Ok(json!({"status":"conflict"}));
+        }
         let Goals::View {
             goal,
             plan,
@@ -478,14 +515,8 @@ impl Visit {
         self.plan_version = version;
         let goal = goal
             .map(|row| {
-                let mut value = serde_json::to_value(&row).map_err(|_| Failure::Invalid)?;
-                value["revision"] = json!(row.revision.to_string());
-                value["handle"] = json!(self.index(Target::Goal(EditTarget {
-                    id: row.id,
-                    revision: row.revision,
-                    edit: row.can_edit,
-                    block: row.can_block,
-                }))?);
+                let mut value = goal_value(&row);
+                value["handle"] = json!(self.index(goal_target(row))?);
                 Ok::<_, Failure>(value)
             })
             .transpose()?;
@@ -499,6 +530,7 @@ impl Visit {
                     revision,
                     edit: row.can_edit,
                     block: row.can_block,
+                    parts: None,
                 }))?);
                 Ok(value)
             })
@@ -511,5 +543,59 @@ impl Visit {
         Ok(
             json!({"status":"planning","goal":goal,"plan":plan,"tasks":tasks,"offset":offset,"more":more}),
         )
+    }
+
+    /// The own draft goal. The current one is shown without a handle.
+    pub(super) fn draft_projection(&mut self, result: Goals) -> Result<Value> {
+        let (state, draft, current, create_expected, can_activate) = match result {
+            Goals::Draft {
+                state,
+                draft,
+                current,
+                create_expected,
+                can_activate,
+            } => (state, draft, current, create_expected, can_activate),
+            Goals::Conflict => return Ok(json!({"status":"conflict"})),
+            _ => return Err(Failure::Changed),
+        };
+        let draft = draft
+            .map(|row| {
+                let mut value = goal_value(&row);
+                value["handle"] = json!(self.index(goal_target(*row))?);
+                Ok::<_, Failure>(value)
+            })
+            .transpose()?;
+        let shown = current.as_deref().map(goal_value);
+        self.draft = Some(DraftPage {
+            create_expected,
+            can_activate,
+            current: current.map(|row| (row.id.clone(), row.revision)),
+        });
+        Ok(
+            json!({"status":"goal_draft","state":state,"draft":draft,"current":shown,
+            "can_create":create_expected.is_some(),"can_activate":can_activate}),
+        )
+    }
+
+    /// Both complete goals for the browser and a summary for the device. Their
+    /// digest becomes part of the checksum.
+    pub(super) fn activation_effect(
+        &mut self,
+        goal: &GoalRow,
+        replaces: Option<&GoalRow>,
+    ) -> Result<(Value, String)> {
+        let goals = json!({"goal":goal_value(goal),"replaces":replaces.map(goal_value)});
+        self.activation = Some(digest(&goals)?);
+        let name =
+            |row: &GoalRow| format!("{} Revision {} „{}“", row.id, row.revision, row.statement);
+        let summary = format!(
+            "Zielentwurf {} wird aktuelles Ziel · {}",
+            name(goal),
+            replaces.map_or_else(
+                || "kein Ziel wird ersetzt".to_owned(),
+                |row| format!("ersetzt Ziel {}", name(row))
+            )
+        );
+        Ok((goals, summary))
     }
 }

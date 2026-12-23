@@ -15,6 +15,8 @@ pub enum ManagementCommand {
         handle: String,
     },
     Planning {},
+    /// The own draft goal of this device.
+    GoalDraft {},
     Scheduling {
         note: Option<String>,
     },
@@ -78,6 +80,14 @@ pub enum MemoryLearning {
     Off,
     Manual,
     ApprovedAutomatic,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalPriority {
+    Low,
+    Normal,
+    High,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -181,6 +191,34 @@ pub enum ManagedChange {
     BlockGoal {
         handle: String,
     },
+    /// No field can be left out. Null keeps the text or a list as it is, and
+    /// null removes the priority or the due date.
+    EditGoalDetails {
+        handle: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        text: Option<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        priority: Option<GoalPriority>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        due_at: Option<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        criteria: Option<Vec<String>>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        depends_on: Option<Vec<String>>,
+    },
+    CreateGoal {
+        text: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        priority: Option<GoalPriority>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        due_at: Option<String>,
+        criteria: Vec<String>,
+        depends_on: Vec<String>,
+    },
+    /// Makes the shown draft the current goal.
+    ActivateGoal {
+        handle: String,
+    },
     EditTask {
         handle: String,
         text: String,
@@ -241,6 +279,8 @@ impl ManagedChange {
             Self::Learn { .. }
                 | Self::EditTask { .. }
                 | Self::EditGoal { .. }
+                | Self::EditGoalDetails { .. }
+                | Self::CreateGoal { .. }
                 | Self::Snooze { .. }
                 | Self::WatchInbox { enabled: false }
                 | Self::QuietHours { .. }
@@ -407,6 +447,50 @@ mod tests {
         }
         assert!(
             serde_json::from_value::<ManagementCommand>(json!({"op":"rights"}))
+                .is_ok_and(|op| !op.needs_device())
+        );
+    }
+
+    #[test]
+    fn goal_changes_name_every_value_and_only_an_activation_needs_the_device() {
+        let parse = |change: serde_json::Value| {
+            serde_json::from_value::<ManagementCommand>(
+                json!({"op":"apply", "review":"once", "change":change}),
+            )
+        };
+        let edit = json!({"kind":"edit_goal_details","handle":"known","text":null,
+            "priority":null,"due_at":null,"criteria":null,"depends_on":null});
+        let create = json!({"kind":"create_goal","text":"Plant a garden","priority":"high",
+            "due_at":null,"criteria":[],"depends_on":[]});
+        for change in [edit, create] {
+            assert!(parse(change.clone()).is_ok_and(|op| !op.needs_device()));
+            let names: Vec<_> = change
+                .as_object()
+                .into_iter()
+                .flat_map(|fields| fields.keys().cloned())
+                .collect();
+            for missing in names {
+                let mut open = change.clone();
+                if let Some(fields) = open.as_object_mut() {
+                    fields.remove(&missing);
+                }
+                assert!(parse(open).is_err(), "{missing}");
+            }
+            for extra in ["expected", "replaces", "revision", "id"] {
+                let mut foreign = change.clone();
+                foreign[extra] = json!("foreign");
+                assert!(parse(foreign).is_err());
+            }
+        }
+        let activate = json!({"kind":"activate_goal","handle":"known"});
+        assert!(parse(activate.clone()).is_ok_and(|op| op.needs_device()));
+        for extra in ["expected", "replaces", "revision", "id"] {
+            let mut foreign = activate.clone();
+            foreign[extra] = json!("foreign");
+            assert!(parse(foreign).is_err());
+        }
+        assert!(
+            serde_json::from_value::<ManagementCommand>(json!({"op":"goal_draft"}))
                 .is_ok_and(|op| !op.needs_device())
         );
     }

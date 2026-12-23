@@ -12,7 +12,7 @@ use harw_types::{ContentDigest, DeviceId};
 use harwness_sdk::{ASSISTANT_MEMORY_BYTES, ASSISTANT_PLANNING_TEXT_BYTES};
 
 use super::super::notebook::arguments::read;
-use super::{CHANGED, Change, Fact, Learn, Plan, Right, Timestamp};
+use super::{CHANGED, Change, Fact, Learn, OwnerEditor, Plan, Right, Timestamp};
 
 #[derive(Debug, Args)]
 pub(in super::super) struct Learning {
@@ -713,6 +713,8 @@ impl Memory {
     }
 }
 
+const WRONG_FORM: &str = "Das Formular ist ungültig. priority und due sind Pflicht.";
+
 #[derive(Debug, Args)]
 pub(in super::super) struct Planning {
     #[command(subcommand)]
@@ -736,6 +738,30 @@ enum PlanningAction {
     EditTask(PlanningEdit),
     /// Die Aufgabe im geprüften Plan als blockiert markieren.
     BlockTask(PlanningEdit),
+    /// Eigenen Zielentwurf dieses Geräts und das aktuelle Ziel anzeigen.
+    InspectDraft,
+    /// Neuen Zielentwurf aus einem Formular von stdin prüfen. Er startet nichts.
+    CreateGoal {
+        /// „create_expected“ aus der aktuellen Entwurfsansicht.
+        #[arg(long)]
+        expected: u64,
+        #[command(flatten)]
+        step: PlanningStep,
+    },
+    /// Text, Priorität, Fälligkeit, Erfolgskriterien und Abhängigkeiten aus einem
+    /// Formular von stdin prüfen. Je eine Zeile „text:“, „priority:“ und „due:“, dazu
+    /// „criterion:“ und „goal:“ je Eintrag. „none“ entfernt einen Wert.
+    EditGoalDetails(PlanningEdit),
+    /// Den eigenen Entwurf als aktuelles Ziel prüfen. Die Vorschau zeigt beide Ziele.
+    ActivateGoal {
+        #[command(flatten)]
+        edit: PlanningEdit,
+        /// Kennung des aktuellen Ziels aus der Entwurfsansicht. Ohne aktuelles Ziel weglassen.
+        #[arg(long, requires = "replaced_revision")]
+        replaces: Option<String>,
+        #[arg(long, requires = "replaces")]
+        replaced_revision: Option<u64>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -745,6 +771,12 @@ struct PlanningEdit {
     /// Zielrevision oder bei einer Aufgabe die Revision des Plans.
     #[arg(long)]
     revision: u64,
+    #[command(flatten)]
+    step: PlanningStep,
+}
+
+#[derive(Debug, Args)]
+struct PlanningStep {
     /// Freigabewert der Ziel- oder Aufgabenzeile.
     #[arg(long)]
     review: String,
@@ -758,42 +790,65 @@ struct PlanningEdit {
 impl Planning {
     pub(in super::super) fn command(self) -> Result<(Plan, Option<String>), String> {
         let input = || read(ASSISTANT_PLANNING_TEXT_BYTES).map(|s| s.as_str().to_owned());
-        let (change, edit) = match self.action {
+        let form = || read(OwnerEditor::GOAL_FORM_BYTES);
+        let (change, step) = match self.action {
             PlanningAction::Inspect { offset, review } => {
-                return Ok((Plan::Inspect { offset }, review));
+                return Ok((Plan::InspectAll { offset }, review));
             }
+            PlanningAction::InspectDraft => return Ok((Plan::InspectDraft {}, None)),
+            PlanningAction::CreateGoal { expected, step } => (
+                OwnerEditor::new_goal(expected, &form()?).ok_or(WRONG_FORM)?,
+                step,
+            ),
+            PlanningAction::EditGoalDetails(e) => (
+                OwnerEditor::goal_parts(&e.id, e.revision, &form()?).ok_or(WRONG_FORM)?,
+                e.step,
+            ),
+            PlanningAction::ActivateGoal {
+                edit: e,
+                replaces,
+                replaced_revision,
+            } => (
+                Change::ActivateGoal {
+                    id: e.id,
+                    revision: e.revision,
+                    replaces,
+                    expected: replaced_revision.unwrap_or(0),
+                },
+                e.step,
+            ),
             PlanningAction::EditGoal(e) => (
                 Change::EditGoal {
-                    id: e.id.clone(),
+                    id: e.id,
                     expected: e.revision,
                     statement: input()?,
                 },
-                e,
+                e.step,
             ),
             PlanningAction::BlockGoal(e) => (
                 Change::BlockGoal {
-                    id: e.id.clone(),
+                    id: e.id,
                     expected: e.revision,
                 },
-                e,
+                e.step,
             ),
             PlanningAction::EditTask(e) => (
                 Change::EditTask {
-                    id: e.id.clone(),
+                    id: e.id,
                     expected: e.revision,
                     objective: input()?,
                 },
-                e,
+                e.step,
             ),
             PlanningAction::BlockTask(e) => (
                 Change::BlockTask {
-                    id: e.id.clone(),
+                    id: e.id,
                     expected: e.revision,
                 },
-                e,
+                e.step,
             ),
         };
-        let action = match (edit.confirm, edit.until) {
+        let action = match (step.confirm, step.until) {
             (None, None) => Plan::Preview { change },
             (Some(review), Some(until)) => Plan::Apply {
                 change,
@@ -802,7 +857,7 @@ impl Planning {
             },
             _ => return Err(CHANGED.into()),
         };
-        Ok((action, Some(edit.review)))
+        Ok((action, Some(step.review)))
     }
 }
 
@@ -826,6 +881,72 @@ mod tests {
             .map_err(|error| error.to_string())?
             .memory
             .command()
+    }
+
+    #[derive(Parser)]
+    struct Plans {
+        #[command(flatten)]
+        planning: Planning,
+    }
+
+    /// Never parses a change with a text, which reads stdin.
+    fn plan(arguments: &str) -> Result<(Plan, Option<String>), String> {
+        Plans::try_parse_from(std::iter::once("planning").chain(arguments.split_whitespace()))
+            .map_err(|error| error.to_string())?
+            .planning
+            .command()
+    }
+
+    #[test]
+    fn planning_reads_ask_for_every_detail_and_need_no_text() -> Result<(), String> {
+        assert!(plan("inspect")? == (Plan::InspectAll { offset: 0 }, None));
+        assert!(
+            plan("inspect --offset 8 --review token")?
+                == (Plan::InspectAll { offset: 8 }, Some("token".into()))
+        );
+        assert!(plan("inspect-draft")? == (Plan::InspectDraft {}, None));
+        assert!(plan("inspect-draft --review token").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_activation_names_the_replaced_goal_completely_or_not_at_all() -> Result<(), String> {
+        let draft = "activate-goal --id draft --revision 3 --review token";
+        let change = |replaces: Option<&str>, expected| Change::ActivateGoal {
+            id: "draft".into(),
+            revision: 3,
+            replaces: replaces.map(str::to_owned),
+            expected,
+        };
+        let (action, review) = plan(draft)?;
+        assert!(
+            action
+                == Plan::Preview {
+                    change: change(None, 0)
+                }
+        );
+        assert_eq!(review.as_deref(), Some("token"));
+        let replacing = format!("{draft} --replaces other --replaced-revision 2");
+        let (action, _) = plan(&format!(
+            "{replacing} --confirm sum --until 2027-01-03T08:30:00Z"
+        ))?;
+        assert!(matches!(
+            action,
+            Plan::Apply {
+                change: applied,
+                review,
+                ..
+            } if applied == change(Some("other"), 2) && review == "sum"
+        ));
+        for partial in [
+            "--replaces other",
+            "--replaced-revision 2",
+            "--confirm sum",
+            "--until 2027-01-03T08:30:00Z",
+        ] {
+            assert!(plan(&format!("{draft} {partial}")).is_err(), "{partial}");
+        }
+        Ok(())
     }
 
     const READER: &str = "--space team --assistant second --right read";

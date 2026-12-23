@@ -4,8 +4,8 @@
 
 mod manage;
 pub use manage::{
-    GrantRight, ManagedChange, ManagementCommand, MemoryLearning, MemoryRight, SharedPurpose,
-    SharedRight,
+    GoalPriority, GrantRight, ManagedChange, ManagementCommand, MemoryLearning, MemoryRight,
+    SharedPurpose, SharedRight,
 };
 
 use std::sync::{Arc, OnceLock};

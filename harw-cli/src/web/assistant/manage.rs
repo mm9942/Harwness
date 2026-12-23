@@ -14,7 +14,8 @@ use std::num::NonZeroU64;
 
 use harw_protocol::uia::{
     AssistantAutomationAction as Automate, AssistantAutomationReply as Automations,
-    AssistantAutomationRow, AssistantLearningAction as Learn, AssistantLearningReply as Learned,
+    AssistantAutomationRow, AssistantGoalPriority as Priority, AssistantGoalRow as GoalRow,
+    AssistantLearningAction as Learn, AssistantLearningReply as Learned,
     AssistantLearningResult as Decision, AssistantMemoryAccess as Access,
     AssistantMemoryAction as Memory, AssistantMemoryGrantAction as Rights,
     AssistantMemoryGrantOffer as RightOffer, AssistantMemoryGrantResult as RightsView,
@@ -38,9 +39,11 @@ use harw_protocol::uia::{
 use harw_tui::hosted::HostedConnector as _;
 use harw_types::DeviceId;
 use harw_web::assistant::{
-    GrantRight, ManagedChange as Change, ManagementCommand as Op, MemoryRight, SharedPurpose,
-    SharedRight,
+    GoalPriority, GrantRight, ManagedChange as Change, ManagementCommand as Op, MemoryRight,
+    SharedPurpose, SharedRight,
 };
+// The parent's alias is hidden by the local `Call`.
+use harwness_sdk::RemoteCallErrorKind;
 use harwness_sdk::{AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS};
 use jiff::Timestamp;
 use zeroize::Zeroizing;
@@ -62,6 +65,12 @@ struct Visit {
     handles: Vec<(String, Target)>,
     memory_revision: Option<u64>,
     plan_version: Option<(String, u64)>,
+    /// This host refused the question for the details of a goal.
+    plain_plan: bool,
+    /// The own draft goal while it is this page.
+    draft: Option<DraftPage>,
+    /// Both goals as the host showed them for an activation.
+    activation: Option<blake3::Hash>,
     reminder: Option<notebook::ReminderNote>,
     schedule_expiry: Option<Timestamp>,
     outreach: Option<recurring::Outreach>,
@@ -135,6 +144,23 @@ struct EditTarget {
     revision: u64,
     edit: bool,
     block: bool,
+    /// Present if priority and due date can change. A task has none.
+    parts: Option<Parts>,
+}
+
+/// Lists of a goal that can change besides its priority and due date.
+struct Parts {
+    criteria: bool,
+    dependencies: bool,
+}
+
+/// What the next change of the draft goal refers to. The browser gets neither
+/// `create_expected` nor a handle for the current goal.
+struct DraftPage {
+    create_expected: Option<u64>,
+    can_activate: bool,
+    /// ID and revision of the released current goal.
+    current: Option<(String, u64)>,
 }
 
 struct Proposal {
@@ -149,6 +175,7 @@ enum Read {
     Search(String, u16),
     Record(Fact),
     Plan(u16),
+    Draft,
     Scheduling(u16),
     Automation(u16),
     Outreach,
@@ -227,6 +254,7 @@ impl Session {
                 | Op::Memory {}
                 | Op::Search { .. }
                 | Op::Planning {}
+                | Op::GoalDraft {}
                 | Op::Scheduling { .. }
                 | Op::Automation {}
                 | Op::Outreach {}
@@ -333,7 +361,11 @@ impl Session {
                         space: row.space.clone(),
                         fact: row.fact.clone(),
                     }),
-                    Read::Plan(offset) => Call::Plan(Plan::Inspect { offset: *offset }),
+                    Read::Plan(offset) if visit.plain_plan => {
+                        Call::Plan(Plan::Inspect { offset: *offset })
+                    }
+                    Read::Plan(offset) => Call::Plan(Plan::InspectAll { offset: *offset }),
+                    Read::Draft => Call::Plan(Plan::InspectDraft {}),
                     Read::Scheduling(offset) => {
                         Call::Schedule(Schedule::Inspect { offset: *offset })
                     }
@@ -378,6 +410,8 @@ impl Session {
             _ => None,
         };
         let selected = &self.selection;
+        // An older host refuses exactly these two reads as invalid data.
+        let (mut plain, mut missing) = (false, false);
         let result = match call {
             Call::Learn(action) => self
                 .client
@@ -389,11 +423,32 @@ impl Session {
                 .memory_if_current(selected, visit.grant, visit.share, action, current)
                 .await
                 .map(|(reply, shared)| Answer::Memory(reply, shared)),
-            Call::Plan(action) => self
-                .client
-                .planning_if_current(selected, visit.grant, visit.share, action, current)
-                .await
-                .map(Answer::Plan),
+            Call::Plan(action) => {
+                let (grant, share) = (visit.grant, visit.share);
+                let mut reply = self
+                    .client
+                    .planning_if_current(selected, grant, share, action.clone(), &current)
+                    .await;
+                if matches!(
+                    reply,
+                    Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+                ) {
+                    match action {
+                        Plan::InspectAll { offset } => {
+                            plain = true;
+                            let action = Plan::Inspect { offset };
+                            reply = self
+                                .client
+                                .planning_if_current(selected, grant, share, action, &current)
+                                .await;
+                        }
+                        Plan::InspectDraft {} => missing = true,
+                        // No preview and no change is ever sent again.
+                        _ => {}
+                    }
+                }
+                reply.map(Answer::Plan)
+            }
             Call::Schedule(action) => self
                 .client
                 .scheduling_if_current(selected, visit.grant, visit.share, action, current)
@@ -413,6 +468,9 @@ impl Session {
         let answer = match result {
             Ok(reply) => reply,
             Err(error) => {
+                if missing {
+                    return Ok(json!({"status":"not_offered"}));
+                }
                 let failure = Failure::from(error);
                 if matches!(failure, Failure::Denied | Failure::Unsupported) {
                     self.refresh_permissions().await?;
@@ -429,6 +487,7 @@ impl Session {
                 };
             }
         };
+        visit.plain_plan |= plain;
 
         // SDK validation binds instance, definition and config to this same
         // live selection. Also keep the shorter optional sharing lease here.
@@ -523,6 +582,31 @@ impl Session {
                     let mut data =
                         self.preview_change(home, &mut visit, proposal, Some(summary), start)?;
                     data["effect"] = effect;
+                    self.management.0 = Some(visit);
+                    return Ok(data);
+                }
+                Answer::Plan(Planned {
+                    result:
+                        Goals::ReviewActivation {
+                            review,
+                            review_until,
+                            goal,
+                            replaces,
+                        },
+                    ..
+                }) => {
+                    let (goals, summary) = visit.activation_effect(&goal, replaces.as_deref())?;
+                    // The checksum on both devices covers both goals.
+                    proposal.digest = visit.proof(self, grant, &change)?;
+                    proposal.approval = Some((review, review_until));
+                    visit.until =
+                        visit
+                            .until
+                            .min(until)
+                            .min(grant_deadline(start, checked, review_until)?);
+                    let mut data =
+                        self.preview_change(home, &mut visit, proposal, Some(summary), start)?;
+                    data["goals"] = goals;
                     self.management.0 = Some(visit);
                     return Ok(data);
                 }
@@ -791,8 +875,18 @@ impl Visit {
             self.share,
             note,
             change,
-            (&self.offer, &self.right_offer, &self.settings_offer),
+            self.returned(),
         ))
+    }
+
+    /// What the host returned for the preview of this visit.
+    fn returned(&self) -> impl serde::Serialize + '_ {
+        (
+            &self.offer,
+            &self.right_offer,
+            &self.settings_offer,
+            self.activation.map(|hash| *hash.as_bytes()),
+        )
     }
 
     fn new(grant: NonZeroU64, until: Instant) -> Self {
@@ -804,6 +898,9 @@ impl Visit {
             handles: vec![],
             memory_revision: None,
             plan_version: None,
+            plain_plan: false,
+            draft: None,
+            activation: None,
             reminder: None,
             schedule_expiry: None,
             outreach: None,
@@ -826,6 +923,7 @@ impl Visit {
             Op::Learning {} => Ok(Read::Learn),
             Op::Memory {} => Ok(Read::Memory),
             Op::Planning {} => Ok(Read::Plan(0)),
+            Op::GoalDraft {} => Ok(Read::Draft),
             Op::Scheduling { .. } => Ok(Read::Scheduling(0)),
             Op::Automation {} => Ok(Read::Automation(0)),
             Op::Outreach {} => Ok(Read::Outreach),

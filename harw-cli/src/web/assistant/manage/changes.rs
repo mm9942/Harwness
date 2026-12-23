@@ -32,6 +32,20 @@ pub(super) fn memory_name(space: &str, fact: Option<&str>) -> String {
     fact.map_or_else(|| space.to_owned(), |fact| format!("{space}/{fact}"))
 }
 
+fn goal_priority(priority: GoalPriority) -> Priority {
+    match priority {
+        GoalPriority::Low => Priority::Low,
+        GoalPriority::Normal => Priority::Normal,
+        GoalPriority::High => Priority::High,
+    }
+}
+
+/// None removes the due date.
+fn goal_due(due: Option<&str>) -> Result<Option<Timestamp>> {
+    due.map(|due| due.parse::<Timestamp>().map_err(|_| Failure::Invalid))
+        .transpose()
+}
+
 /// End in host time. No days last until the owner withdraws.
 fn end_after(checked: Timestamp, days: Option<u16>) -> Result<Option<Timestamp>> {
     days.map(|days| {
@@ -484,8 +498,32 @@ impl Visit {
     }
 
     pub(super) fn plan_change(&self, change: &Change) -> Result<(Edit, Option<String>)> {
+        if let Change::CreateGoal {
+            text,
+            priority,
+            due_at,
+            criteria,
+            depends_on,
+        } = change
+        {
+            let page = self.draft.as_ref().ok_or(Failure::Review)?;
+            return Ok((
+                Edit::CreateGoal {
+                    expected: page.create_expected.ok_or(Failure::Review)?,
+                    statement: text.clone(),
+                    priority: priority.map(goal_priority),
+                    due_at: goal_due(due_at.as_deref())?,
+                    criteria: criteria.clone(),
+                    depends_on: depends_on.clone(),
+                },
+                None,
+            ));
+        }
         let (handle, goal) = match change {
-            Change::EditGoal { handle, .. } | Change::BlockGoal { handle } => (handle, true),
+            Change::EditGoal { handle, .. }
+            | Change::EditGoalDetails { handle, .. }
+            | Change::ActivateGoal { handle }
+            | Change::BlockGoal { handle } => (handle, true),
             Change::EditTask { handle, .. } | Change::BlockTask { handle } => (handle, false),
             _ => return Err(Failure::Review),
         };
@@ -503,6 +541,58 @@ impl Visit {
                 },
                 None,
             )),
+            Change::EditGoalDetails {
+                text,
+                priority,
+                due_at,
+                criteria,
+                depends_on,
+                ..
+            } => {
+                let parts = row.parts.as_ref().ok_or(Failure::Review)?;
+                if text.is_some() && !row.edit
+                    || criteria.is_some() && !parts.criteria
+                    || depends_on.is_some() && !parts.dependencies
+                {
+                    return Err(Failure::Review);
+                }
+                Ok((
+                    Edit::EditGoalDetails {
+                        id,
+                        expected,
+                        statement: text.clone(),
+                        priority: priority.map(goal_priority),
+                        due_at: goal_due(due_at.as_deref())?,
+                        criteria: criteria.clone(),
+                        depends_on: depends_on.clone(),
+                    },
+                    None,
+                ))
+            }
+            Change::ActivateGoal { .. } => {
+                let page = self
+                    .draft
+                    .as_ref()
+                    .filter(|page| page.can_activate)
+                    .ok_or(Failure::Review)?;
+                let (replaces, current) = match &page.current {
+                    Some((id, revision)) => (Some(id.clone()), *revision),
+                    None => (None, 0),
+                };
+                // The review shows the summary of the host's preview instead.
+                Ok((
+                    Edit::ActivateGoal {
+                        id,
+                        revision: expected,
+                        replaces,
+                        expected: current,
+                    },
+                    Some(format!(
+                        "Zielentwurf {} Revision {expected} wird aktuelles Ziel",
+                        row.id
+                    )),
+                ))
+            }
             Change::BlockGoal { .. } if row.block => Ok((
                 Edit::BlockGoal { id, expected },
                 Some(format!("Ziel {} Revision {expected} sperren", row.id)),

@@ -309,6 +309,38 @@ only while the project has no current goal. A release that was given with
 again. The preview shows this as `confirm_again_for_goals`. After a draft became
 the current goal, a release with `--goal` must be confirmed again.
 
+From the device, the same steps work in the terminal view (Ctrl+P, then "Own goal
+draft") and on the command line:
+
+| Command after `harw --json uia chat --host ALIAS --instance UIA` | Use |
+| --- | --- |
+| `planning inspect-draft` | Shows the draft, the released current goal and `data.result.state`. |
+| `planning create-goal --expected N --review TOKEN` | `N` is `data.result.create_expected`, `TOKEN` is `data.create_review`. Reads the form from stdin. |
+| `planning edit-goal-details --id ID --revision N --review TOKEN` | Values of the row in `data.targets`. Reads the form from stdin. |
+| `planning activate-goal --id ID --revision N --review TOKEN` | Values of the draft in `data.targets`. With a current goal add `--replaces ID --replaced-revision N` from `data.result.current`. |
+
+The form has one part per line. `priority` and `due` are always required, because
+a missing value would remove the stored one. `none` removes a value or empties a
+list. Without a `text`, `criterion` or `goal` line that part stays as it is:
+
+```text
+text: Plant a garden
+priority: high
+due: 2030-01-01T00:00:00Z
+criterion: Two beds
+criterion: One tree
+goal: none
+```
+
+Each command first returns a preview. Repeat it with the same stdin and `--review`
+from `data.apply_review`, `--confirm` from `data.result.review` and `--until` from
+`data.result.review_until`. In the terminal the form must be finished within the 90
+seconds of its view. The state `not_offered` in `data.state` means that the server
+needs a newer harw version, not that there is no draft. If the outcome of a
+confirmed step is unknown, do not repeat it. Read the state again with
+`planning inspect-draft`. A goal, a due date or a dependency starts, blocks and
+finishes nothing.
+
 `remind`, `research` and `edit` take `--time-zone ZONE` and one `--timing` value:
 
 | Timing | Use |

@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.MobileAutomationStep
+import uniffi.harw_mobile_ffi.MobileGoalInput
 import uniffi.harw_mobile_ffi.MobileLearningScope
 import uniffi.harw_mobile_ffi.MobileLearningValue
 import uniffi.harw_mobile_ffi.MobileMemoryRight
@@ -18,6 +19,7 @@ import uniffi.harw_mobile_ffi.MobileSharedMemoryRight
 class PersonalUiaOwnerReviewsTest {
     @Test
     fun changesAlwaysRequireConfirmationEvenWhenRemovingAPermission() {
+        val goal = MobileGoalInput("Goal", null, null, emptyList(), emptyList())
         val reads = listOf(
             Command.Suggest("selector"), Command.Learning, Command.Planning, Command.Memory, Command.Scheduling, Command.Outreach,
             Command.Get(0u), Command.Search(""), Command.Next, Command.PreviewTask(0u, null),
@@ -29,6 +31,7 @@ class PersonalUiaOwnerReviewsTest {
             Command.PreviewSharedGrant(0u, 0u, MobileSharedMemoryRight.READ, MobileSharedMemoryPurpose.CONVERSATION, null),
             Command.Automation(MobileAutomationStep.Open), Command.Automation(MobileAutomationStep.Notes("", null)),
             Command.Automation(MobileAutomationStep.UseNote(0u)), Command.Automation(MobileAutomationStep.Resume(0u, null)),
+            Command.GoalDraft, Command.PreviewGoalActivate, Command.PreviewGoalEdit(goal), Command.PreviewGoalCreate(goal),
         )
         reads.forEach { assertFalse(it.writesOwnerState()) }
         val writes = listOf(

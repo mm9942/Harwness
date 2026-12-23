@@ -76,7 +76,8 @@ mod slots;
 pub use reviews::{
     MobileAutomationChange, MobileAutomationEnd, MobileAutomationKind, MobileAutomationResearch,
     MobileAutomationRow, MobileAutomationRule, MobileAutomationSource, MobileAutomationStatus,
-    MobileAutomationStep, MobileAutomationTiming, MobileAutomationView, MobileLearningProposal,
+    MobileAutomationStep, MobileAutomationTiming, MobileAutomationView, MobileGoalDetails,
+    MobileGoalDraftState, MobileGoalInput, MobileGoalPriority, MobileLearningProposal,
     MobileLearningScope, MobileLearningValue, MobileMemoryAccess, MobileMemoryDisclosure,
     MobileMemoryGrantProposal, MobileMemoryGrantRight, MobileMemoryGrantRow,
     MobileMemoryGrantState, MobileMemoryHeldRight, MobileMemoryLearning, MobileMemoryMessage,

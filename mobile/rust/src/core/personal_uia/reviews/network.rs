@@ -45,7 +45,7 @@ enum Binding {
 enum Action {
     Note(suggestion::Operation),
     Learning(AssistantLearningAction),
-    Planning(AssistantPlanningAction, Option<planning::Preview>),
+    Planning(AssistantPlanningAction, Option<Box<planning::Preview>>),
     Memory(AssistantMemoryAction),
     MemoryRights(memory::RightsPage),
     Outreach(AssistantOutreachAction, Option<outreach::Preview>),
@@ -122,7 +122,10 @@ impl MobilePersonalUiaVisit {
                 Command::Outreach => Action::Outreach(AssistantOutreachAction::Inspect, None),
                 Command::Learning => Action::Learning(AssistantLearningAction::List),
                 Command::Planning => {
-                    Action::Planning(AssistantPlanningAction::Inspect { offset: 0 }, None)
+                    Action::Planning(AssistantPlanningAction::InspectAll { offset: 0 }, None)
+                }
+                Command::GoalDraft => {
+                    Action::Planning(AssistantPlanningAction::InspectDraft {}, None)
                 }
                 Command::Memory => Action::Memory(AssistantMemoryAction::Overview),
                 _ => return Err(Status::RefreshRequired),
@@ -247,8 +250,32 @@ impl MobilePersonalUiaVisit {
                     action,
                 };
                 request.validate().map_err(|_| Status::Denied)?;
-                let reply = self.exchange_planning(request, (writing, until)).await?;
-                (planning::project(reply, preview)?, writing)
+                let older = planning::older(&request.action);
+                let first = self
+                    .exchange_planning(request.clone(), (writing, until))
+                    .await;
+                let (reply, known) = match (first, older) {
+                    // An older host refuses these reads, which is visible here
+                    // only as unavailable. The plain read tells it from a lost
+                    // connection. Neither of them stores anything.
+                    (Err(Status::Unavailable), Some(action)) => {
+                        let read = AssistantPlanningRequest {
+                            action,
+                            ..request.clone()
+                        };
+                        (self.exchange_planning(read, (false, until)).await?, false)
+                    }
+                    // The host can still answer these after it stored the
+                    // change.
+                    (Err(Status::Revoked | Status::Denied | Status::Busy), _) if writing => {
+                        return Err(Status::Unconfirmed);
+                    }
+                    (reply, _) => (reply?, true),
+                };
+                (
+                    planning::project(reply, &request.action, known, preview)?,
+                    writing,
+                )
             }
             Action::Memory(action) => {
                 let writing = action.writes();

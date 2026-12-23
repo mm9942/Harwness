@@ -17,6 +17,10 @@ export const learningModes = {
   off: "Lernt nichts", manual: "Vorschläge warten auf dich", approved_automatic: "Übernimmt Vorschläge ohne Nachfrage",
 };
 export type LearningMode = keyof typeof learningModes;
+export const goalPriorities = { low: "Niedrig", normal: "Normal", high: "Hoch" };
+export type GoalPriority = keyof typeof goalPriorities;
+/** Always complete. Null removes the value. */
+type GoalTerms = { priority: GoalPriority | null; due_at: string | null };
 export type Change =
   | Control
   | { kind: "learn"; proposal: string; accept: boolean }
@@ -24,7 +28,10 @@ export type Change =
   | { kind: "create"; source: string; fact: string; text: string }
   | { kind: "correct" | "edit_goal" | "edit_task"; handle: string; text: string }
   | { kind: "forget"; handle: string }
-  | { kind: "block_goal" | "block_task"; handle: string }
+  | { kind: "block_goal" | "block_task" | "activate_goal"; handle: string }
+  // Null as text or list leaves it as it is.
+  | GoalTerms & { kind: "edit_goal_details"; handle: string; text: string | null; criteria: string[] | null; depends_on: string[] | null }
+  | GoalTerms & { kind: "create_goal"; text: string; criteria: string[]; depends_on: string[] }
   | { kind: "revoke"; handle: string; right: Right }
   | { kind: "share_create"; space: string }
   | { kind: "share_grant"; space: string; recipient: string; right: SharedRight; purpose: SharedPurpose; days: number | null }
@@ -34,7 +41,7 @@ export type Change =
   | { kind: "configure_space"; handle: string; learning: LearningMode; retain_days: number | null; review_days: number | null };
 
 export type ManagementCommand =
-  | { op: "learning" | "memory" | "planning" | "outreach" | "shared" | "rights" | "space_settings" | "automation" }
+  | { op: "learning" | "memory" | "planning" | "goal_draft" | "outreach" | "shared" | "rights" | "space_settings" | "automation" }
   | { op: "scheduling"; note: string | null }
   | { op: "search"; query: string }
   | { op: "fact"; handle: string }
@@ -62,7 +69,7 @@ export const taskStates = {
 };
 
 type Review = { handle: string; change: Change; device: boolean; fingerprint: string; message?: string;
-  details?: AutomationDetails; effect?: Effect };
+  details?: AutomationDetails; effect?: Effect; goals?: ReviewedGoals };
 type Lease = { valid_ms: number; writable: boolean; review?: Review };
 type Access = { view: boolean; save: boolean; forget: boolean; select: boolean; revoke: boolean; share?: boolean };
 export type SharedRight = "read" | "write";
@@ -105,7 +112,19 @@ export type Fact = {
   inference: boolean; inference_revision: string | null; outreach: boolean; outreach_revision: string | null;
 };
 type Item = { handle: string; id: string; can_edit: boolean; can_block: boolean };
-type Goal = Item & { revision: string; statement: string; status: keyof typeof goalStates };
+/** Null means that the owner set none. */
+export type GoalDetails = GoalTerms & {
+  criteria: string[]; criteria_total: number; depends_on: string[];
+  can_edit: boolean; can_edit_criteria: boolean; can_edit_dependencies: boolean;
+};
+/** Without `details` the host did not report them. */
+export type GoalText = {
+  id: string; revision: string; statement: string; status: keyof typeof goalStates;
+  can_edit: boolean; can_block: boolean; details?: GoalDetails | null;
+};
+type Goal = GoalText & { handle: string };
+/** Both goals of an activation, as the host returned them. */
+type ReviewedGoals = { goal: GoalText; replaces: GoalText | null };
 type Task = Item & { objective: string; status: keyof typeof taskStates };
 type Plan = { id: string; revision: string; statement: string; total: number; completed: number };
 export type Memory = Lease & { status: "memory"; partial: boolean; can_select: boolean; access: Access; sources: Source[]; revision: string };
@@ -117,6 +136,10 @@ export type Facts = Lease & Recall & { status: "facts"; partial: boolean; access
 export type OpenFact = Lease & Recall & { status: "fact"; access: Access; row: Fact; text: string };
 export type Planning = Lease & { status: "planning"; goal: Goal | null; plan: Plan | null;
   tasks: Task[]; more: string | null; offset: number };
+export type GoalDraft = Lease & {
+  status: "goal_draft"; state: "not_released" | "empty" | "open" | "activated" | "unclear";
+  draft: Goal | null; current: GoalText | null; can_create: boolean; can_activate: boolean;
+};
 export type Learning = Lease & { status: "learning"; rows: Proposal[]; revision: string };
 export type SharedMemory = Lease & {
   status: "shared"; revision: string; spaces: (SharedCounts & { handle: string })[];
@@ -130,9 +153,9 @@ export type MemoryRights = Lease & {
 export type MemorySettings = Lease & {
   status: "space_settings"; can_change: boolean; can_shorten: boolean; rows: SpaceSettingsRow[];
 };
-export type Current = Memory | Facts | OpenFact | SharedMemory | SharedDetail | MemoryRights | MemorySettings | Planning | Learning | (Lease & (Scheduling | Outreach | Automation));
+export type Current = Memory | Facts | OpenFact | SharedMemory | SharedDetail | MemoryRights | MemorySettings | Planning | GoalDraft | Learning | (Lease & (Scheduling | Outreach | Automation));
 export type Management = Current | {
-  status: "applied" | "unchanged" | "rejected" | "protected" | "conflict" | "expired" | "unavailable" | "uncertain";
+  status: "applied" | "unchanged" | "rejected" | "protected" | "conflict" | "expired" | "unavailable" | "uncertain" | "not_offered";
   revision?: string | null; replay?: boolean; scheduled?: Schedule; automation?: AutomationEntry;
 };
 
@@ -231,6 +254,71 @@ function sameAccess(before: Access, after: Access) {
 }
 function item(row: Item) {
   return isToken(row.handle) && alias(row.id) && flags(row.can_edit, row.can_block);
+}
+function goalList(rows: unknown, count: number, valid: (row: string) => boolean) {
+  return Array.isArray(rows) && rows.length <= count && new Set(rows).size === rows.length
+    && rows.every(row => typeof row === "string" && valid(row));
+}
+function goalLine(value: string) {
+  return safeText(value, 512);
+}
+function goalId(value: string) {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(value);
+}
+function goalTerms(row: GoalTerms) {
+  return (row.priority === null || label(goalPriorities, row.priority)) && (row.due_at === null || date(row.due_at));
+}
+function goalDetails(row: GoalDetails, editable: boolean) {
+  return goalTerms(row) && Number.isInteger(row.criteria_total) && row.criteria_total >= 0 && row.criteria_total <= 65535
+    && Array.isArray(row.criteria) && row.criteria.length === Math.min(row.criteria_total, 16)
+    && Array.isArray(row.depends_on) && row.depends_on.length <= 8
+    && [...row.criteria, ...row.depends_on].every(goalLine)
+    && flags(row.can_edit, row.can_edit_criteria, row.can_edit_dependencies)
+    && (editable || !row.can_edit && !row.can_edit_criteria && !row.can_edit_dependencies);
+}
+/** `all` refuses a goal without its details. */
+function goalRow(row: GoalText, writable: boolean, all: boolean) {
+  const draft = writable && row.status === "draft";
+  return alias(row.id) && revision(row.revision) && goalLine(row.statement) && label(goalStates, row.status)
+    && flags(row.can_edit, row.can_block) && (!row.can_edit || draft)
+    && (!row.can_block || writable && row.status === "active")
+    && (row.details == null ? !all : goalDetails(row.details, draft));
+}
+function goalContent({ id, revision: version, statement, status, details }: GoalText) {
+  return JSON.stringify([id, version, statement, status, details?.priority, details?.due_at, details?.criteria,
+    details?.criteria_total, details?.depends_on]);
+}
+// The confirmation shows what the host returned. It must be exactly the shown
+// draft and the shown current goal. No other change carries goals.
+function matchesGoals(goals: ReviewedGoals | undefined, page: Current, change: Change) {
+  if (change.kind !== "activate_goal") return goals === undefined;
+  return !!goals && page.status === "goal_draft" && !!page.draft && goalRow(goals.goal, page.writable, true)
+    && goalContent(goals.goal) === goalContent(page.draft)
+    && (goals.replaces === null ? page.current === null
+      : !!page.current && goalRow(goals.replaces, page.writable, true) && goalContent(goals.replaces) === goalContent(page.current));
+}
+function differs(next: string[] | null, shown: string[]) {
+  return next !== null && JSON.stringify(next) !== JSON.stringify(shown);
+}
+/** Whether this page offers exactly this change of a goal. */
+export function permittedGoal(page: Current, change: Change) {
+  if (change.kind === "create_goal") {
+    return page.status === "goal_draft" && page.can_create && goalLine(change.text) && goalTerms(change)
+      && goalList(change.criteria, 16, goalLine) && goalList(change.depends_on, 8, goalId);
+  }
+  if (change.kind === "activate_goal") {
+    return page.status === "goal_draft" && page.can_activate && page.draft?.handle === change.handle;
+  }
+  if (change.kind !== "edit_goal_details") return false;
+  const goal = page.status === "planning" ? page.goal : page.status === "goal_draft" ? page.draft : null;
+  const details = goal?.details;
+  if (!goal || goal.handle !== change.handle || !details?.can_edit || !goalTerms(change)) return false;
+  return (change.text === null || goal.can_edit && goalLine(change.text))
+    && (change.criteria === null || details.can_edit_criteria && goalList(change.criteria, 16, goalLine))
+    && (change.depends_on === null || details.can_edit_dependencies && goalList(change.depends_on, 8, goalId))
+    && (change.priority !== details.priority || change.due_at !== details.due_at
+      || change.text !== null && change.text !== goal.statement
+      || differs(change.criteria, details.criteria) || differs(change.depends_on, details.depends_on));
 }
 
 function date(value: unknown) {
@@ -355,7 +443,7 @@ function matchesSettings(
 
 export function deviceRequired(action: Change) {
   if (action.kind === "watch_inbox") return action.enabled;
-  return !["learn", "edit_goal", "edit_task", "snooze", "quiet_hours", "pause_outreach"].includes(action.kind);
+  return !["learn", "edit_goal", "edit_goal_details", "create_goal", "edit_task", "snooze", "quiet_hours", "pause_outreach"].includes(action.kind);
 }
 
 /** Another device can also get a right that this one already has. */
@@ -399,6 +487,10 @@ function allowed(page: Current, change: Change) {
       return row?.handle === change.handle && ("text" in change
         ? row.can_edit && safeText(change.text, 512) : row.can_block);
     }
+    case "edit_goal_details":
+    case "create_goal":
+    case "activate_goal":
+      return permittedGoal(page, change);
     case "share_create":
       return page.status === "shared" && memoryKey(change.space) && !page.spaces.some(row => row.space === change.space);
     case "share_grant": {
@@ -434,7 +526,7 @@ function allowed(page: Current, change: Change) {
 
 export function readManagement(data: unknown, command: ManagementCommand, previous?: Management, note?: ReminderSource): Management {
   const view = data as Management | { status: "review"; valid_ms: number; review: string; device: boolean; fingerprint: string; message?: string;
-    details?: AutomationDetails; effect?: Effect };
+    details?: AutomationDetails; effect?: Effect; goals?: ReviewedGoals };
   if (command.op === "apply" && (!previous || !("valid_ms" in previous)
     || !previous.review || previous.review.handle !== command.review
     || JSON.stringify(previous.review.change) !== JSON.stringify(command.change))) throw Error();
@@ -444,13 +536,16 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
       || !previous.writable && !sharedChange(command.change) || !allowed(previous, command.change) || !lease(view.valid_ms) || view.valid_ms > previous.valid_ms
       || (previous.status === "automation" ? !inspectReview(view.details, view.message, previous, command.change)
         : view.details !== undefined || (command.change.kind === "remind" ? !safeText(view.message, 4096, true) : view.message !== undefined))
-      || !matchesEffect(view.effect, previous, command.change)
+      || !matchesEffect(view.effect, previous, command.change) || !matchesGoals(view.goals, previous, command.change)
       || !isToken(view.review) || !isToken(view.fingerprint) || view.device !== deviceRequired(command.change)) throw Error();
     return { ...previous, valid_ms: view.valid_ms, review: { handle: view.review, change: command.change,
-      device: view.device, fingerprint: view.fingerprint, message: view.message, details: view.details, effect: view.effect } };
+      device: view.device, fingerprint: view.fingerprint, message: view.message, details: view.details, effect: view.effect,
+      goals: view.goals } };
   }
-  if (["conflict", "protected", "unavailable", "uncertain", "applied", "rejected", "unchanged"].includes(view.status)) {
+  if (["conflict", "protected", "unavailable", "uncertain", "applied", "rejected", "unchanged", "not_offered"].includes(view.status)) {
     const terminal = view as Exclude<Management, Current>;
+    // Only an older host lacks this page. No other failure means that.
+    if (terminal.status === "not_offered" && command.op !== "goal_draft") throw Error();
     if (terminal.revision != null && !revision(terminal.revision, true)) throw Error();
     if (terminal.replay !== undefined && !flags(terminal.replay)) throw Error();
     if (["applied", "rejected", "unchanged"].includes(terminal.status)) {
@@ -567,10 +662,7 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
         || previous.plan.revision !== plan.revision || offset !== previous.offset + previous.tasks.length)) throw Error();
       if (!(command.op === "planning" && offset === 0 || command.op === "more") || !bounded(tasks, 8)
         || !Number.isInteger(offset) || offset < 0 || !plan && (tasks.length || offset || view.more)
-        || (goal !== null && (!item(goal) || !safeText(goal.statement, 512) || !revision(goal.revision)
-          || !label(goalStates, goal.status)
-          || (goal.can_edit && (!view.writable || goal.status !== "draft"))
-          || (goal.can_block && (!view.writable || goal.status !== "active"))))
+        || (goal !== null && (!item(goal) || !goalRow(goal, view.writable, false)))
         || (plan !== null && (!alias(plan.id) || !revision(plan.revision) || !safeText(plan.statement, 512)
           || !Number.isInteger(plan.total) || !Number.isInteger(plan.completed)
           || plan.completed < 0 || plan.completed > plan.total || plan.total > 65535
@@ -580,6 +672,19 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
           || !label(taskStates, task.status) || task.handle === goal?.handle
           || (task.can_edit && (!view.writable || task.status !== "draft"))
           || (task.can_block && (!view.writable || !["draft", "ready"].includes(task.status))))) throw Error();
+      break;
+    }
+    case "goal_draft": {
+      const { state, draft, current } = view;
+      const open = state === "open";
+      const usable = open || state === "empty" || state === "activated";
+      if (command.op !== "goal_draft" || !usable && state !== "not_released" && state !== "unclear"
+        || !flags(view.can_create, view.can_activate) || usable && !view.writable
+        || (draft !== null) !== open || view.can_activate && !open
+        || (draft !== null && (!item(draft) || !goalRow(draft, view.writable, true) || draft.status !== "draft"))
+        || (current !== null && (!open && state !== "empty" || "handle" in current
+          || !goalRow(current, view.writable, true) || current.id === draft?.id))
+        || view.can_create && state !== "empty" && state !== "activated" || state === "empty" && !view.can_create) throw Error();
       break;
     }
     default: throw Error();

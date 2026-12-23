@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  type Change, type Facts, type Learning, type Management, type Memory, type Planning,
+  type Change, type Facts, type GoalDraft, type GoalText, type Learning, type Management, type Memory, type Planning,
   readManagement, safeText,
 } from "../assistantManagement";
 
@@ -128,5 +128,72 @@ describe("one-use owner management visits", () => {
     expect(() => readManagement(review, { op: "preview", change: {
       kind: "block_task", handle: tasks[0]!.handle,
     } }, previous)).toThrow();
+  });
+
+  const details = { priority: null, due_at: "2030-01-01T00:00:00.123456789Z", criteria: ["Two beds"], criteria_total: 1,
+    depends_on: ["g-soil"], can_edit: true, can_edit_criteria: true, can_edit_dependencies: false };
+  const idea: GoalText = { id: "ab".repeat(8), revision: "3", statement: "Plant a garden", status: "draft",
+    can_edit: true, can_block: false, details };
+  const goal: GoalText = { ...idea, id: "cd".repeat(8), revision: "5", statement: "Clear the yard", status: "active", can_edit: false,
+    details: { ...details, can_edit: false, can_edit_criteria: false } };
+  const open: GoalDraft = { status: "goal_draft", ...lease, state: "open", draft: { ...idea, handle: first }, current: goal,
+    can_create: false, can_activate: true };
+  const none = { draft: null, current: null, can_create: false, can_activate: false };
+  const ask = { op: "goal_draft" } as const;
+
+  it("accepts each state of the draft goal only with its own parts", () => {
+    for (const view of [open, { ...open, ...none, state: "not_released" }, { ...open, ...none, state: "unclear" },
+      { ...open, ...none, state: "activated" }, { ...open, ...none, state: "empty", can_create: true, current: goal }]) {
+      expect(readManagement(view, ask)).toEqual(view);
+    }
+    for (const wrong of [{ ...open, draft: null }, { ...open, can_create: true }, { ...open, state: "empty" }, { ...open, state: "other" },
+      { ...open, writable: false }, { ...open, current: { ...goal, handle: second } }, { ...open, current: { ...goal, id: idea.id } },
+      { ...open, draft: { ...idea, handle: first, details: null } }, { ...open, ...none, state: "empty" },
+      { ...open, ...none, state: "unclear", can_create: true }]) {
+      expect(() => readManagement(wrong, ask)).toThrow();
+    }
+    expect(() => readManagement(open, { op: "planning" })).toThrow();
+    expect(readManagement({ status: "not_offered" }, ask)).toMatchObject({ status: "not_offered" });
+    expect(() => readManagement({ status: "not_offered" }, { op: "planning" })).toThrow();
+  });
+
+  it("shows exactly both goals before an activation", () => {
+    const visit = readManagement(open, ask);
+    const command = { op: "preview", change: { kind: "activate_goal", handle: first } } as const;
+    const goals = { goal: idea, replaces: goal };
+    expect(readManagement({ ...review, goals }, command, visit)).toMatchObject({ review: { goals, device: true } });
+    for (const wrong of [undefined, { ...goals, replaces: null }, { ...goals, goal: { ...idea, statement: "Other" } },
+      { ...goals, replaces: { ...goal, details: { ...goal.details!, priority: "high" } } }]) {
+      expect(() => readManagement({ ...review, goals: wrong }, command, visit)).toThrow();
+    }
+    expect(() => readManagement({ ...review, goals }, command, readManagement({ ...open, can_activate: false }, ask))).toThrow();
+  });
+
+  it("sends an edit only for a changed value that this device can change", () => {
+    const visit = readManagement(open, ask);
+    const change = { kind: "edit_goal_details", handle: first, text: null, priority: "high", due_at: details.due_at,
+      criteria: null, depends_on: null } as const;
+    const local = { ...review, device: false };
+    const preview = (part: object) => () => readManagement(local, { op: "preview", change: { ...change, ...part } as Change }, visit);
+    expect(preview({})).not.toThrow();
+    expect(preview({ priority: null, due_at: null })).not.toThrow();
+    for (const wrong of [{ priority: null }, { due_at: "" }, { priority: "urgent" }, { text: "" }, { depends_on: [] },
+      { criteria: ["a", "a"] }, { handle: second }]) {
+      expect(preview(wrong)).toThrow();
+    }
+    expect(() => readManagement({ ...local, goals: { goal: idea, replaces: null } }, { op: "preview", change }, visit)).toThrow();
+    const empty = readManagement({ ...open, ...none, state: "empty", can_create: true }, ask);
+    const create: Change = { kind: "create_goal", text: "Plant", priority: null, due_at: null, criteria: [], depends_on: [] };
+    expect(readManagement(local, { op: "preview", change: create }, empty)).toMatchObject({ review: { device: false } });
+    expect(() => readManagement(local, { op: "preview", change: create }, visit)).toThrow();
+  });
+
+  it("keeps goals without reported details readable", () => {
+    const view: Planning = { status: "planning", ...lease, goal: { ...idea, handle: first, details: null }, plan: null,
+      tasks: [], offset: 0, more: null };
+    expect(readManagement(view, { op: "planning" })).toEqual(view);
+    expect(readManagement({ ...view, goal: { ...idea, handle: first } }, { op: "planning" })).toBeTruthy();
+    expect(() => readManagement({ ...view, goal: { ...idea, handle: first, details: { ...details, criteria_total: 2 } } },
+      { op: "planning" })).toThrow();
   });
 });

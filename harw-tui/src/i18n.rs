@@ -116,6 +116,10 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
         include_str!("locales/assistant/uia_result_decision.json"),
     ),
     (
+        "uia_goals",
+        include_str!("locales/assistant/uia_goals.json"),
+    ),
+    (
         "uia_provisioning",
         include_str!("locales/assistant/uia_provisioning.json"),
     ),

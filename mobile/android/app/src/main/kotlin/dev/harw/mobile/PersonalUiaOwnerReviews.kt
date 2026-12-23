@@ -51,7 +51,8 @@ internal fun Command.writesOwnerState(): Boolean = when (this) {
     Command.SharedMemory, is Command.OpenShared, is Command.PreviewSharedGrant, Command.MemoryProfile,
     Command.MemoryGrants, is Command.PreviewMemoryGrant,
     Command.MemorySettings, is Command.PreviewMemorySettings,
-    is Command.Search, is Command.Get, is Command.PreviewGoal, is Command.PreviewTask -> false
+    is Command.Search, is Command.Get, is Command.PreviewGoal, is Command.PreviewTask,
+    Command.GoalDraft, is Command.PreviewGoalEdit, is Command.PreviewGoalCreate, Command.PreviewGoalActivate -> false
     is Command.Automation -> step.changesSchedule()
     Command.SaveSuggestion, Command.ConfirmSchedule, Command.ConfirmOutreach, Command.ConfirmPlan, is Command.Decide, is Command.Create, is Command.Update,
     is Command.Forget, is Command.Revoke, is Command.Select,
@@ -65,6 +66,7 @@ internal class OwnerActions(
     val load: (Command) -> Unit,
     val review: (Command, String) -> Unit,
     val changed: (Boolean) -> Unit,
+    val goals: GoalForms = GoalForms(),
 )
 
 private class ConfirmOwner(val command: Command, val description: String)
@@ -82,6 +84,9 @@ private class OwnerWindow(val title: Int, val initial: Command) {
     var pending by mutableStateOf<ConfirmOwner?>(null)
     var dirty by mutableStateOf(false)
     var discard by mutableStateOf(false)
+    // A whole goal takes longer to type than one page lives. This ends only
+    // with the window.
+    val goals = GoalForms()
 
     fun clear() {
         pending = null
@@ -110,6 +115,7 @@ internal fun PersonalUiaOwnerReviews(
         active = null
         window.running?.cancel()
         window.clear()
+        window.goals.open = null
     }
     DisposableEffect(access, entry.slot, entry.reference, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -151,6 +157,9 @@ internal fun PersonalUiaOwnerReviews(
                 val result = pending
                 when (val status = result?.status) {
                     Status.READY -> {
+                        // Any other answer keeps the typed goal for a new preview.
+                        val answer = result?.result
+                        if (answer is Outcome.Applied || answer is Outcome.GoalActivated) window.goals.open = null
                         if (result?.result == null) window.notice = failure else {
                             val next = OwnerPage(result, started)
                             if (next.remaining() == 0L) {
@@ -198,6 +207,7 @@ internal fun PersonalUiaOwnerReviews(
     listOf(
         R.string.owner_learning to Command.Learning,
         R.string.owner_planning to Command.Planning,
+        R.string.uia_goals_draft_title to Command.GoalDraft,
         R.string.owner_memory to Command.Memory,
         R.string.owner_outreach to Command.Outreach,
         R.string.owner_scheduling to Command.Scheduling,
@@ -252,6 +262,7 @@ internal fun PersonalUiaOwnerReviews(
             }
         },
         changed = { if (window.page === page) window.dirty = it },
+        goals = window.goals,
     )
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
         AlertDialog(
@@ -269,9 +280,17 @@ internal fun PersonalUiaOwnerReviews(
                                 Text(stringResource(if (window.writing) R.string.uia_notes_writing else R.string.uia_management_check))
                             } else {
                                 window.notice?.let { Text(stringResource(it)) }
+                                // An unconfirmed change offers no reload in this window.
+                                if (page == null && window.goals.open != null &&
+                                    window.notice != R.string.uia_management_unconfirmed) {
+                                    Text(stringResource(R.string.uia_goals_kept))
+                                }
                                 if (page != null && remaining > 0L && page.remaining() > 0L) {
                                     if (!canChange()) Text(stringResource(R.string.uia_management_pending))
-                                    OwnerResults(page.response.result, actions, access.memoryPicks, page.response.review)
+                                    OwnerResults(
+                                        page.response.result, actions, access.memoryPicks, page.response.review,
+                                        goals = window.initial === Command.Planning || window.initial === Command.GoalDraft,
+                                    )
                                 }
                             }
                         }
@@ -341,6 +360,7 @@ private fun OwnerResults(
     actions: OwnerActions,
     picks: PersonalUiaMemoryPicks,
     review: uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerReview?,
+    goals: Boolean,
 ) {
     when (result) {
         is Outcome.Suggestion -> {
@@ -373,6 +393,13 @@ private fun OwnerResults(
         is Outcome.Learned -> LearningDecision(result)
         is Outcome.Plan -> PlanningView(result, actions)
         is Outcome.Preview -> PlanningPreview(result, actions)
+        is Outcome.GoalPreview -> GoalPreviewView(result, actions)
+        is Outcome.GoalDraft -> GoalDraftView(result, actions)
+        is Outcome.GoalActivation -> GoalActivationView(result, actions)
+        is Outcome.GoalActivated -> {
+            Text(stringResource(R.string.uia_goals_activated_done, result.revision.toString()))
+            Text(stringResource(R.string.uia_goals_release_renew))
+        }
         is Outcome.Sources -> MemorySources(result, actions)
         is Outcome.Records -> MemoryRecords(result, actions, picks, review)
         is Outcome.Record -> MemoryRecord(result, actions, picks, review)
@@ -391,6 +418,7 @@ private fun OwnerResults(
         is Outcome.Conflict -> {
             Text(stringResource(R.string.owner_conflict))
             result.currentRevision?.let { Text(stringResource(R.string.uia_notes_later, it.toString())) }
+            if (goals) Text(stringResource(R.string.uia_goals_release_changed))
         }
         Outcome.Protected -> Text(stringResource(R.string.owner_protected))
         null -> Text(stringResource(R.string.uia_management_unavailable))
