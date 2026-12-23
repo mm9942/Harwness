@@ -101,6 +101,7 @@
     <string name="project_memory_reads_general">Reads: general memory</string>
     <string name="project_memory_reads_projects">Reads: other projects</string>
     <string name="project_memory_reads_both">Reads: general memory and other projects</string>
+    <string name="project_memory_learned_in">Learned here belongs to: %1$s</string>
     <string name="project_memory_restart">To go on with a new, empty memory, run this command in the project folder on the server: %1$s</string>
     <string name="project_memory_restart_assistant">To go on with a new, empty memory, choose “%1$s” in the list of projects.</string>
     <string name="project_memory_restart_phone">This project cannot get a new memory on this phone. Create a new project to go on.</string>

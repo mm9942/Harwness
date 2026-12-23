@@ -101,6 +101,7 @@
     <string name="project_memory_reads_general">Lee: memoria general</string>
     <string name="project_memory_reads_projects">Lee: otros proyectos</string>
     <string name="project_memory_reads_both">Lee: memoria general y otros proyectos</string>
+    <string name="project_memory_learned_in">Lo aprendido aquí pertenece a: %1$s</string>
     <string name="project_memory_restart">Para seguir con una memoria nueva y vacía, ejecuta este comando en la carpeta del proyecto en el servidor: %1$s</string>
     <string name="project_memory_restart_assistant">Para seguir con una memoria nueva y vacía, elige «%1$s» en la lista de proyectos.</string>
     <string name="project_memory_restart_phone">Este proyecto no puede recibir una memoria nueva en este teléfono. Crea un proyecto nuevo para seguir.</string>

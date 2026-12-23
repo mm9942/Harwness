@@ -69,6 +69,10 @@ pub struct MobileProjectMemoryBadge {
     /// grants nothing. Absent for a folder that is only locked by a project.
     #[uniffi(default = None)]
     pub project_id: Option<String>,
+    /// Project that knowledge learned in this chat belongs to, when it is not
+    /// the chat's own. `None` = the host names none.
+    #[uniffi(default = None)]
+    pub learned_in: Option<String>,
 }
 
 impl fmt::Debug for MobileProjectMemoryBadge {
@@ -269,8 +273,30 @@ impl From<wire::ProjectMemoryBadge> for MobileProjectMemoryBadge {
                 .part_id
                 .and(badge.project_id)
                 .map(|id| id.as_str().to_owned()),
+            learned_in: badge.learned_in.and_then(shown_project_name),
         }
     }
+}
+
+/// The label of a named project, or its key, as bounded single-line text.
+/// `None` when neither can be shown.
+fn shown_project_name(name: wire::ProjectMemoryName) -> Option<String> {
+    [name.label, name.project_key].into_iter().find_map(|text| {
+        let kept: String = text
+            .chars()
+            .filter(|ch| {
+                !ch.is_control()
+                    && !matches!(
+                        ch,
+                        '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                            | '\u{2066}'..='\u{206f}'
+                    )
+            })
+            .collect();
+        let short: String = kept.trim().chars().take(80).collect();
+        let short = short.trim();
+        harw_protocol::uia::is_safe_display_name(short).then(|| short.to_owned())
+    })
 }
 
 impl From<wire::ProjectMemorySource> for MobileProjectMemorySource {

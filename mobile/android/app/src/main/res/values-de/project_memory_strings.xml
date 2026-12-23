@@ -101,6 +101,7 @@
     <string name="project_memory_reads_general">Liest: allgemeines Gedächtnis</string>
     <string name="project_memory_reads_projects">Liest: andere Projekte</string>
     <string name="project_memory_reads_both">Liest: allgemeines Gedächtnis und andere Projekte</string>
+    <string name="project_memory_learned_in">Hier Gelerntes gehört zu: %1$s</string>
     <string name="project_memory_restart">Um mit einem neuen, leeren Gedächtnis weiterzumachen, führe diesen Befehl im Projektordner auf dem Server aus: %1$s</string>
     <string name="project_memory_restart_assistant">Um mit einem neuen, leeren Gedächtnis weiterzumachen, wähle in der Projektliste „%1$s“.</string>
     <string name="project_memory_restart_phone">Dieses Projekt kann auf diesem Handy kein neues Gedächtnis bekommen. Lege ein neues Projekt an, um weiterzumachen.</string>

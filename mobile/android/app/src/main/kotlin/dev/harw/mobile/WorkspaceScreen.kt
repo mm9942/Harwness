@@ -204,7 +204,7 @@ internal fun chatProject(row: MobileSessionRow?, windowProject: String?, project
     return ChatProject(key, project?.displayLabel(), row?.memory ?: project?.memory)
 }
 
-/** The row of [sessionId]: from the open project, else read once per connection and change of a memory state. */
+/** The row of [sessionId]: from the open project, else read again on a new connection, memory state or chat state. */
 @Composable
 private fun rememberChatRow(
     state: WorkspaceState,
@@ -216,8 +216,8 @@ private fun rememberChatRow(
     val scope = remember(state.local, state.profile, state.profileCatalog, state.deviceNodeId) { sessionHomeScope(state) }
     val generation = state.generation
     val badges = remember(state.projects) { state.projects.associate { it.projectKey to it.memory } }
-    // A new chat gets its row only after the host lists it.
-    val listed = state.sessions.any { it.sessionId == sessionId }
+    // A new chat gets its row only after the host lists it. A turn can change what its row says about memory.
+    val listed = state.sessions.firstOrNull { it.sessionId == sessionId }?.state
     var row by remember(connection, scope, generation, sessionId) { mutableStateOf<MobileSessionRow?>(null) }
     LaunchedEffect(connection, scope, generation, sessionId, badges, state.online, listed, shown == null) {
         if (shown != null || scope == null || generation == null || !state.online) return@LaunchedEffect
@@ -226,7 +226,7 @@ private fun rememberChatRow(
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
-            null
+            row // A failed read does not clear what is already known about this chat.
         }
     }
     return shown ?: row
@@ -265,15 +265,17 @@ private fun ChatProjectLine(
     val names = remember(context, owner, state.projects) { owner?.let { readProjectNames(context, it) }.orEmpty() }
     val name = names[project.key]?.takeUnless(String::isBlank) ?: project.label
         ?: stringResource(R.string.unified_home_unnamed)
+    val learnedIn = projectMemoryLearnedIn(project.memory)
     val parts = listOf(
         stringResource(R.string.project_memory_value, stringResource(R.string.directory_project), name),
-    ) + projectMemoryHeaderParts(project.memory).map { stringResource(it) }
+    ) + projectMemoryHeaderParts(project.memory).map { stringResource(it) } +
+        listOfNotNull(learnedIn?.let { stringResource(R.string.project_memory_learned_in, it) })
     Text(
         parts.joinToString(" · "),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = 2,
+        maxLines = if (learnedIn == null) 2 else 3,
         overflow = TextOverflow.Ellipsis,
     )
 }

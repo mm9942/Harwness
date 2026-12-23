@@ -907,6 +907,10 @@ internal fun projectMemoryHeaderParts(badge: MobileProjectMemoryBadge?): List<In
     MobileProjectMemoryState.UNKNOWN -> listOf(R.string.project_memory_badge_unknown)
 }
 
+/** The project that knowledge learned in this chat goes to, when the host names another one. */
+internal fun projectMemoryLearnedIn(badge: MobileProjectMemoryBadge?): String? =
+    badge?.learnedIn?.takeIf(String::isNotBlank)
+
 /** Missing settings are not the same as no rights. */
 @StringRes
 private fun readsText(settings: MobileProjectMemorySettings?): Int = when {

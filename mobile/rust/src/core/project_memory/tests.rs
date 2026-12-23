@@ -215,6 +215,32 @@ fn a_missing_value_stays_unknown() -> TestResult {
 }
 
 #[test]
+fn the_project_that_new_knowledge_goes_to_is_shown_cleaned() {
+    let badge = |learned_in: Option<(&str, &str)>| -> MobileProjectMemoryBadge {
+        ProjectMemoryBadge {
+            state: ProjectMemoryState::Ordinary,
+            project_id: None,
+            part_id: None,
+            settings: None,
+            learned_in: learned_in.map(|(project_key, label)| ProjectMemoryName {
+                project_key: project_key.into(),
+                label: label.into(),
+            }),
+        }
+        .into()
+    };
+    let shown = |key: &str, label: &str| badge(Some((key, label))).learned_in;
+
+    assert_eq!(shown(KEY, "Garden").as_deref(), Some("Garden"));
+    assert_eq!(shown(KEY, " Gar\nden\u{202e} ").as_deref(), Some("Garden"));
+    assert_eq!(shown(KEY, &"a".repeat(200)), Some("a".repeat(80)));
+    assert_eq!(shown(KEY, " \n ").as_deref(), Some(KEY));
+    assert_eq!(shown(" ", ""), None);
+    assert_eq!(badge(None).learned_in, None);
+    assert!(!format!("{:?}", badge(Some((KEY, "Garden")))).contains("Garden"));
+}
+
+#[test]
 fn unknown_wire_values_stay_unknown() -> TestResult {
     let state: ProjectMemoryState = serde_json::from_str("\"from_a_newer_host\"")?;
     assert_eq!(
