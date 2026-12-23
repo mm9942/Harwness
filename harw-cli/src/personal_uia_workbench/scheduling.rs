@@ -1,10 +1,11 @@
 //! Device authority for remote scheduling is separate from sharing notes.
 //! Replacing the underlying share revokes controls and the schedules it
-//! authorized. The base grant only covers one-shot reminders. Recurring
-//! reminders, unattended research, read-only watches and later reflections with
-//! overviews each need their own enrollment on top of it. All four are off by
-//! default and none implies another. A topic research needs two of them, the
-//! one for research and the one for reflections, and ends with either.
+//! authorized, and voids the website answers of the device. The base grant
+//! only covers one-shot reminders. Recurring reminders, unattended research,
+//! read-only watches and later reflections with overviews each need their own
+//! enrollment on top of it. All four are off by default and none implies
+//! another. A topic research needs two of them, the one for research and the
+//! one for reflections, and ends with either.
 use harw_ops::workbench::agenda::{Action, Binding, Entry, Status};
 use harw_session_host::HostError;
 use harw_types::WorkId;
@@ -175,14 +176,20 @@ pub(super) fn withdraw(
             }
         }
     }
-    // The progress of an ended topic research must not outlive it.
-    session.state.agenda.settle_surveys();
-    end_watches(&mut session.state, binding);
-    session
-        .state
-        .scheduling
-        .retain(|row| &row.binding != binding);
+    end_right(&mut session.state, binding);
     Ok(())
+}
+
+/// Removes the grant of this device and what counts only with it. Answers of
+/// the owner and of other devices stay. The caller ended the listed schedules
+/// before and saves all of it at once.
+fn end_right(state: &mut State, binding: &Binding) {
+    // The progress of an ended topic research must not outlive it.
+    state.agenda.settle_surveys();
+    // A local research goes on, but asks the owner again about these websites.
+    state.agenda.void_domain_answers(binding.digest);
+    end_watches(state, binding);
+    state.scheduling.retain(|row| &row.binding != binding);
 }
 
 /// Ends what this device created remotely. Watches of the local command stay.
@@ -465,7 +472,7 @@ mod tests {
     use harw_knowledge::workbench::assistant::{
         AssistantScope, Author, NoteChange, NoteContent, Notebook,
     };
-    use harw_ops::workbench::agenda::{Agenda, Plan, Question};
+    use harw_ops::workbench::agenda::{Agenda, Parked, Plan, Question, ResearchProgress};
     use harw_types::{ContentDigest, DeviceId};
     use jiff::{SignedDuration, Timestamp};
 
@@ -774,6 +781,84 @@ mod tests {
         end_watches(&mut state, &binding);
         let left = state.watches.iter().map(|watch| watch.id.as_str());
         assert_eq!(left.collect::<Vec<_>>(), ["local", "other"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_withdrawn_right_voids_only_the_website_answers_of_its_device() -> TestResult {
+        let scope = AssistantScope::from_catalog_digest(ContentDigest::of(b"instance"));
+        let now = Timestamp::now();
+        let list = ContentDigest::of(b"no list");
+        let phone = binding()?;
+        let mut tablet = binding()?;
+        tablet.device = DeviceId::try_from_str("tablet")?;
+        tablet.digest = ContentDigest::of(b"tablet");
+        // Set up with the local command, so no grant lists it.
+        let row = entry(topic()?)?;
+        let id = row.plan.id.clone();
+        let mut progress = ResearchProgress::new(id.clone(), row.approval, now, now);
+        let answers = [
+            ("phone.example.org", Some(phone.digest)),
+            ("tablet.example.org", Some(tablet.digest)),
+            ("owner.example.org", None),
+        ];
+        progress.parked = Some(Parked {
+            hosts: answers.iter().map(|(host, _)| (*host).to_owned()).collect(),
+            decided: Vec::new(),
+            message: "May I read this?".into(),
+            notice: WorkId::try_from_str("notice")?,
+            asked: true,
+            created_at: now,
+            until: now.checked_add(SignedDuration::from_hours(1))?,
+        });
+        let mut agenda = Agenda::default();
+        agenda.entries.push(row);
+        agenda.set_survey(progress)?;
+        for (host, remote) in answers {
+            agenda.decide_domain(&id, host, true, list, remote, now)?;
+        }
+        let mut held = grant()?;
+        held.automation_research = true;
+        let mut other = grant()?;
+        other.binding = tablet.clone();
+        other.automation_research = true;
+        let mut state = State {
+            notes: Notebook::new(scope),
+            setup_proposal: None,
+            setup_steps: Vec::new(),
+            agenda,
+            enrolled: vec![phone.clone(), tablet.clone()],
+            sharing: Vec::new(),
+            planning: Vec::new(),
+            scheduling: vec![held, other],
+            diagnosis: Default::default(),
+            watches: Vec::new(),
+        };
+        assert_eq!(state.agenda.domain_decisions(&id, list).count(), 3);
+
+        end_right(&mut state, &phone);
+        let left = state
+            .agenda
+            .domain_decisions(&id, list)
+            .map(|row| row.host.as_str());
+        assert_eq!(
+            left.collect::<Vec<_>>(),
+            ["tablet.example.org", "owner.example.org"]
+        );
+        // The research itself goes on, and the other device keeps its right.
+        assert!(
+            state
+                .agenda
+                .find(&id)
+                .is_some_and(|row| row.status == Status::Scheduled)
+        );
+        assert!(
+            state
+                .scheduling
+                .iter()
+                .map(|grant| &grant.binding)
+                .eq([&tablet])
+        );
         Ok(())
     }
 }

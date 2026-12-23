@@ -82,8 +82,8 @@ pub(in crate::personal_uia_workbench) struct Added {
     pub(in crate::personal_uia_workbench) review: ContentDigest,
 }
 
-/// How often a step after the creation of a plan is tried while another
-/// writer holds the lock, and the time between two of them.
+/// How often a closing step after a change is tried while another writer
+/// holds the lock, and the time between two of them.
 const STEP_ATTEMPTS: usize = 4;
 const STEP_PAUSE: Duration = Duration::from_millis(25);
 
@@ -111,7 +111,7 @@ fn renew() -> HostError {
     )
 }
 
-/// Whether one step after a creation took effect. Only a lock that another
+/// Whether a closing step after a change took effect. Only a lock that another
 /// writer holds is tried again, because then nothing was written.
 fn settled<T>(step: impl Fn() -> PlanResult<T>) -> bool {
     for attempt in 1..=STEP_ATTEMPTS {
@@ -339,9 +339,8 @@ impl Grant {
     /// means that nothing was written. Any error of a confirmed call means
     /// that something may have been, so nobody may repeat it.
     ///
-    /// The store has no single step for a proposed plan. It creates the plan
-    /// as the active one, so the two steps after that make it a proposal and
-    /// return to the former plan.
+    /// The store writes the plan as a proposal in one step, and the active
+    /// plan stays the active one.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::personal_uia_workbench) fn create_plan(
         &self,
@@ -367,10 +366,10 @@ impl Grant {
             return Ok(None);
         }
         let actor = self.actor();
-        // Only this event names the former plan. If a later step is lost, the
-        // owner can see there which plan was active.
+        // This event names the plan that was active. Events of earlier versions,
+        // whose creation could stop between its steps, have the same form.
         let creator = format!("{actor};former-plan={}", new.former.as_str());
-        let created = plans.create_for_tenant(
+        let created = plans.create_proposed_for_tenant(
             new.id.clone(),
             objective.to_owned(),
             Some(tenant.clone()),
@@ -387,12 +386,6 @@ impl Grant {
             ) => return Ok(None),
             Err(_) => return Err(unavailable()),
         };
-        // Both run in any case, so that one failure leaves as little as possible.
-        let proposed = settled(|| plans.set_approval(&new.id, PlanApproval::Proposed, &actor));
-        let returned = settled(|| plans.switch_plan(&new.former, &actor));
-        if !(proposed && returned) {
-            return Err(unavailable());
-        }
         Ok(Some((new.seen, event.revision.value())))
     }
 
@@ -1283,6 +1276,7 @@ mod tests {
             .create(&grant, objective, None, true)?
             .ok_or("no review")?;
         assert_eq!((revision, f.known()?), (0, 1));
+        let before = f.plans()?.current()?.revision;
         // The review does not depend on the time.
         assert_eq!(f.create(&grant, objective, None, true)?, Some((seen, 0)));
         let made = f.create(&grant, objective, Some(seen), true)?;
@@ -1303,12 +1297,46 @@ mod tests {
         assert!(f.create(&grant, objective, None, true)?.is_none());
         assert_eq!(f.known()?, 2);
 
+        // The former plan is unchanged and the only active one.
+        assert_eq!(plans.current()?.revision, before);
+        assert!(
+            plans
+                .list_plans()?
+                .iter()
+                .all(|plan| plan.active == (plan.id == former))
+        );
+
         // Only the first event of the new plan names the former one.
         plans.switch_plan(&id, "human:fixture")?;
         let events = plans.history(None)?;
         let first = events.first().ok_or("no event")?;
         assert!(first.actor.starts_with("owner-device:"));
         assert!(first.actor.ends_with(";former-plan=plan"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_that_an_earlier_version_left_unfinished_stays_as_it_is() -> TestResult {
+        let f = Fixture::new()?;
+        let grant = f.grant(true)?;
+        let objective = "Plant the garden";
+        let (seen, _) = f
+            .create(&grant, objective, None, true)?
+            .ok_or("no review")?;
+        // An earlier version created the plan as the active one and stopped.
+        let id = PlanId::new(NEW);
+        f.plans()?.create_for_tenant(
+            id.clone(),
+            objective.into(),
+            Some(f.tenant.clone()),
+            "owner-device:x;former-plan=plan",
+        )?;
+        assert!(f.create(&grant, objective, Some(seen), true)?.is_none());
+        assert_eq!(f.known()?, 2);
+        let plans = f.plans()?;
+        assert_eq!(plans.current()?.id, id);
+        assert_eq!(plans.plan_meta(&id)?.approval, PlanApproval::Confirmed);
+        assert_eq!(plans.history(None)?.len(), 1);
         Ok(())
     }
 

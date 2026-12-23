@@ -244,6 +244,47 @@ pub trait PlanStore: Send + Sync {
         }
     }
 
+    /// Legt einen vorgeschlagenen Plan an, ohne ihn aktiv zu machen.
+    ///
+    /// # Description
+    /// Wie [`Self::create_for_tenant`], aber der neue Plan trägt von Anfang an
+    /// [`PlanApproval::Proposed`], und der aktive Plan bleibt unverändert —
+    /// auch dann, wenn keiner aktiv ist. Der neue Plan ist zu keinem Zeitpunkt
+    /// aktiv oder bestätigt, auch nicht nach einem Absturz mitten im Anlegen.
+    ///
+    /// `current`, `revision`, `history` und `apply` beziehen sich weiter auf
+    /// den aktiven Plan. Den neuen Plan liefern [`Self::plan_by_id`] und
+    /// [`Self::plan_meta`].
+    ///
+    /// Die Standardimplementierung (Fremd- und Test-Stores) lehnt immer ab,
+    /// auch ohne Mandant. Sie weicht nie auf Anlegen plus
+    /// [`Self::set_approval`] und [`Self::switch_plan`] aus: dazwischen wäre
+    /// der Plan aktiv und bestätigt. `InMemoryPlanStore` und `FilePlanStore`
+    /// überschreiben die Methode.
+    ///
+    /// # Arguments
+    /// - `plan_id` (`PlanId`): Bezeichner des neuen Plans.
+    /// - `goal` (`String`): Ziel-Statement.
+    /// - `tenant` (`Option<TenantId>`): Mandant aus dem serverseitigen
+    ///   Kontext; `None` legt einen ungescopten Plan an.
+    /// - `actor` (`&str`): Akteur (runtime-gesetzt).
+    ///
+    /// # Errors
+    /// - [`PlanError::PlanExists`]: die ID ist vergeben; nichts ändert sich.
+    /// - [`PlanError::CatalogUnsupported`] (Standardimplementierung).
+    /// - Sonst wie [`Self::apply`] für `Create`.
+    fn create_proposed_for_tenant(
+        &self,
+        _plan_id: PlanId,
+        _goal: String,
+        _tenant: Option<harw_types::TenantId>,
+        _actor: &str,
+    ) -> PlanResult<PlanEvent> {
+        Err(PlanError::CatalogUnsupported {
+            operation: "create_proposed_for_tenant",
+        })
+    }
+
     /// Gibt die Event-History zurück.
     ///
     /// # Arguments

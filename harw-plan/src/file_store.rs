@@ -17,6 +17,8 @@
 //! [`PlanError::CommitIndeterminate`] and fences this instance until reopening.
 //! Create and catalog activation are separate records: activation failure
 //! after Create also requires explicit recovery, never blind replay.
+//! A proposed create never activates its plan. Its catalog entry is written
+//! before the plan, so a crash in between leaves an ignored entry and no plan.
 //!
 //! # Concurrency
 //! Lock order is caller JobLeaseGuard (when present), local write lock, then
@@ -1657,22 +1659,24 @@ impl FilePlanStore {
 ///
 /// `tenant` wirkt nur auf `Create` (landet in [`Plan::tenant`]); jede
 /// andere Aktion ignoriert ihn — der Mandant eines Plans ist nach dem
-/// Anlegen unveränderlich.
+/// Anlegen unveränderlich. Auch `proposed` wirkt nur auf `Create`: der neue
+/// Plan ist dann von Anfang an vorgeschlagen, und der aktive Plan bleibt.
 impl FilePlanStore {
     fn apply_with_tenant(
         &self,
         action: PlanAction,
         tenant: Option<harw_types::TenantId>,
+        proposed: bool,
         actor: &str,
     ) -> PlanResult<PlanEvent> {
         let mut inner = self.write_inner()?;
 
         let now = OffsetDateTime::now_utc();
 
-        // `Create` legt einen **weiteren** Plan an und macht ihn aktiv
-        // (Runde 5, Teil P). Eine vergebene ID — auch die eines beim Start
-        // geladenen oder archivierten Plans — wird abgelehnt: `Create`
-        // überschreibt nie.
+        // `Create` legt einen **weiteren** Plan an und macht ihn aktiv, außer
+        // bei `proposed` (Runde 5, Teil P). Eine vergebene ID — auch die eines
+        // beim Start geladenen oder archivierten Plans — wird abgelehnt:
+        // `Create` überschreibt nie.
         if let PlanAction::Create { plan_id, goal } = &action {
             self.config
                 .validate_action(&action, 0)
@@ -1707,6 +1711,17 @@ impl FilePlanStore {
                 actor: actor.to_owned(),
                 applied_at: now,
             };
+            let mut meta = PlanMeta::default();
+            if proposed {
+                meta.approval = PlanApproval::Proposed;
+                // The index comes first and names the unchanged active plan.
+                // A plan without an entry counts as confirmed, and without an
+                // index it could even become the active one. An entry without
+                // a plan is ignored, so the WAL append stays the commit point.
+                let mut index = inner.index();
+                index.plans.insert(plan_id.as_str().to_owned(), meta);
+                self.record_outcome(Self::write_index(&inner.root, &index))?;
+            }
             let published = self.publish(&inner.root, &plan, std::slice::from_ref(&event))?;
             inner.plans.push(Slot {
                 plan: plan.clone(),
@@ -1716,9 +1731,12 @@ impl FilePlanStore {
                 receipts: Vec::new(),
                 next_revision: revision.next(),
                 seal: published.seal,
-                meta: PlanMeta::default(),
+                meta,
                 wal_offset: published.wal_offset,
             });
+            if proposed {
+                return Ok(event);
+            }
             inner.active = Some(plan_id.clone());
             // Plan creation and catalog activation are separate durable
             // records. If activation fails, do not report full Create success
@@ -1868,7 +1886,7 @@ impl PlanStore for FilePlanStore {
     }
 
     fn apply(&self, action: PlanAction, actor: &str) -> PlanResult<PlanEvent> {
-        self.apply_with_tenant(action, None, actor)
+        self.apply_with_tenant(action, None, false, actor)
     }
 
     fn create_for_tenant(
@@ -1878,7 +1896,17 @@ impl PlanStore for FilePlanStore {
         tenant: Option<harw_types::TenantId>,
         actor: &str,
     ) -> PlanResult<PlanEvent> {
-        self.apply_with_tenant(PlanAction::Create { plan_id, goal }, tenant, actor)
+        self.apply_with_tenant(PlanAction::Create { plan_id, goal }, tenant, false, actor)
+    }
+
+    fn create_proposed_for_tenant(
+        &self,
+        plan_id: PlanId,
+        goal: String,
+        tenant: Option<harw_types::TenantId>,
+        actor: &str,
+    ) -> PlanResult<PlanEvent> {
+        self.apply_with_tenant(PlanAction::Create { plan_id, goal }, tenant, true, actor)
     }
 
     fn apply_batch(
@@ -3499,6 +3527,176 @@ mod tests {
             ))
         ));
         assert_eq!(wider.current()?.revision, RevisionId::new(3));
+        Ok(())
+    }
+
+    fn create_proposed(store: &FilePlanStore, id: &str, goal: &str) -> PlanResult<PlanEvent> {
+        store.create_proposed_for_tenant(
+            PlanId::new(id),
+            goal.to_owned(),
+            Some(harw_types::TenantId::from_str("tenant-a")),
+            "owner",
+        )
+    }
+
+    #[test]
+    fn proposed_create_never_changes_the_active_plan() -> TestResult {
+        let dir = TempDir::new()?;
+        let first = make_store(&dir)?;
+        create(&first, "p-active", "active")?;
+        first.apply(
+            PlanAction::AddNode {
+                node: make_node("t-1"),
+            },
+            "owner",
+        )?;
+        let second = make_store(&dir)?;
+        let event = create_proposed(&first, "p-new", "proposed")?;
+        assert_eq!(event.revision, RevisionId::new(1));
+
+        let (active, new) = (PlanId::new("p-active"), PlanId::new("p-new"));
+        let reopened = make_store(&dir)?;
+        for store in [&first, &second, &reopened] {
+            let current = store.current()?;
+            assert_eq!(current.id, active);
+            assert_eq!(current.revision, RevisionId::new(2));
+            assert_eq!(store.revision(), RevisionId::new(2));
+            assert_eq!(store.history(None)?.len(), 2);
+            assert_eq!(store.plan_meta(&active)?, PlanMeta::default());
+            let listed = store.list_plans()?;
+            assert_eq!(listed.len(), 2);
+            assert!(
+                listed
+                    .iter()
+                    .all(|summary| summary.active == (summary.id == active))
+            );
+            let plan = store.plan_by_id(&new)?;
+            assert_eq!(plan.revision, RevisionId::new(1));
+            assert_eq!(plan.goal_statement, "proposed");
+            assert_eq!(
+                plan.tenant,
+                Some(harw_types::TenantId::from_str("tenant-a"))
+            );
+            assert!(plan.nodes.is_empty());
+            let meta = store.plan_meta(&new)?;
+            assert!(meta.approval == PlanApproval::Proposed && !meta.archived);
+        }
+
+        first.apply(
+            PlanAction::AddNode {
+                node: make_node("t-2"),
+            },
+            "owner",
+        )?;
+        assert_eq!(second.plan_by_id(&active)?.nodes.len(), 2);
+        assert!(second.plan_by_id(&new)?.nodes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_proposed_create_writes_nothing() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create(&store, "p-active", "active")?;
+        create_proposed(&store, "p-new", "proposed")?;
+        let index_path = FilePlanStore::index_path(dir.path());
+        let index = std::fs::read(&index_path)?;
+
+        for id in ["p-new", "p-active"] {
+            assert!(matches!(
+                create_proposed(&store, id, "another goal"),
+                Err(PlanError::PlanExists { .. })
+            ));
+            assert_eq!(std::fs::read(&index_path)?, index);
+            assert_eq!(history_lines(&dir, id)?, 1);
+        }
+        let new = PlanId::new("p-new");
+        assert_eq!(store.plan_by_id(&new)?.goal_statement, "proposed");
+        assert_eq!(store.plan_meta(&new)?.approval, PlanApproval::Proposed);
+        assert_eq!(store.list_plans()?.len(), 2);
+        let current = store.current()?;
+        assert_eq!(current.id, PlanId::new("p-active"));
+        assert_eq!(current.goal_statement, "active");
+        assert_eq!(
+            store.plan_meta(&current.id)?.approval,
+            PlanApproval::Confirmed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_proposed_create_leaves_no_plan_and_can_be_retried() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create(&store, "p-active", "active")?;
+        // A file in place of the plan directory stops the creation after the
+        // catalog entry and before the plan.
+        let blocker = dir.path().join("plans/p-new");
+        std::fs::write(&blocker, b"")?;
+        let result = create_proposed(&store, "p-new", "proposed");
+        assert!(result.is_err());
+        assert!(!matches!(result, Err(PlanError::PlanExists { .. })));
+
+        let (active, new) = (PlanId::new("p-active"), PlanId::new("p-new"));
+        let index = FilePlanStore::read_index(dir.path())?.ok_or(TestError::Missing("index"))?;
+        assert_eq!(index.active_id(), Some(active.clone()));
+        assert_eq!(index.meta(&new).approval, PlanApproval::Proposed);
+        let reopened = make_store(&dir)?;
+        for store in [&store, &reopened] {
+            assert_eq!(store.current()?.id, active);
+            assert!(matches!(
+                store.plan_by_id(&new),
+                Err(PlanError::PlanUnknown { .. })
+            ));
+            assert_eq!(store.list_plans()?.len(), 1);
+        }
+
+        std::fs::remove_file(&blocker)?;
+        create_proposed(&store, "p-new", "proposed")?;
+        let reopened = make_store(&dir)?;
+        assert_eq!(reopened.current()?.id, active);
+        assert_eq!(reopened.plan_meta(&new)?.approval, PlanApproval::Proposed);
+        assert_eq!(history_lines(&dir, "p-new")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn proposed_create_activates_nothing_in_an_empty_store() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create_proposed(&store, "p-new", "proposed")?;
+        let reopened = make_store(&dir)?;
+        for store in [&store, &reopened] {
+            assert!(matches!(store.current(), Err(PlanError::PlanNotFound)));
+            assert_eq!(store.revision(), RevisionId::new(0));
+            let listed = store.list_plans()?;
+            assert_eq!(listed.len(), 1);
+            assert!(
+                listed
+                    .iter()
+                    .all(|plan| !plan.active && plan.meta.approval == PlanApproval::Proposed)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proposed_create_keeps_the_active_plan_of_a_legacy_store() -> TestResult {
+        let dir = TempDir::new()?;
+        create(&make_store(&dir)?, "a", "legacy")?;
+        std::fs::remove_file(FilePlanStore::index_path(dir.path()))?;
+
+        // Without an index the larger ID would win at the same revision.
+        let store = make_store(&dir)?;
+        create_proposed(&store, "z", "proposed")?;
+        let reopened = make_store(&dir)?;
+        for store in [&store, &reopened] {
+            assert_eq!(store.current()?.id, PlanId::new("a"));
+            assert_eq!(
+                store.plan_meta(&PlanId::new("z"))?.approval,
+                PlanApproval::Proposed
+            );
+        }
         Ok(())
     }
 }

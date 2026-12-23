@@ -130,10 +130,15 @@ impl Reach {
             decisions: state
                 .agenda
                 .domain_decisions(id, sources_digest(policy)?)
-                // The answer of a removed device no longer counts.
+                // The answer of a device counts only while it holds the research right.
                 .filter(|row| {
-                    row.remote
-                        .is_none_or(|digest| state.enrolled.iter().any(|row| row.digest == digest))
+                    row.remote.is_none_or(|digest| {
+                        state.scheduling.iter().any(|grant| {
+                            grant.binding.digest == digest
+                                && grant.automation_research
+                                && grant.covers(owner.record.config_revision)
+                        })
+                    })
                 })
                 .map(|row| (row.host.clone(), row.allowed))
                 .collect(),
