@@ -9,6 +9,62 @@ export const checks = {
   configured_uia_installed: "UIA installiert",
 };
 
+// The further rows of a recurring setup check.
+export const healthChecks = {
+  gateway_service: "Gateway-Dienst",
+  local_listener: "Lokaler Anschluss",
+  update: "Aktualisierung",
+  access_expiry: "Ablauf von Zugriffen",
+  onion_identity: "Private Adresse",
+  configuration: "Konfiguration",
+  setup_steps: "Einrichtungsschritte",
+};
+
+export const healthStates = {
+  pass: "In Ordnung",
+  warn: "Warnung",
+  fail: "Fehler",
+  unknown: "Unbekannt",
+  absent: "Nicht vorhanden",
+};
+
+export const healthReasons = {
+  running: "Läuft",
+  stopped: "Angehalten",
+  not_installed: "Nicht installiert",
+  foreign_service: "Der Dienst gehört nicht zu dieser Installation",
+  listening: "Der Anschluss ist offen",
+  not_listening: "Der Anschluss ist nicht offen",
+  not_configured: "Nicht eingerichtet",
+  up_to_date: "Aktuell",
+  update_available: "Eine neuere Version ist verfügbar",
+  update_dismissed: "Eine neuere Version wurde zurückgestellt",
+  not_checked: "Noch nicht geprüft",
+  stale: "Die letzte Prüfung ist veraltet",
+  other_channel: "Die letzte Prüfung gilt für einen anderen Kanal",
+  check_failed: "Die Prüfung ist fehlgeschlagen",
+  no_expiry: "Kein Ablauf",
+  not_soon: "Kein Zugriff endet in den nächsten 30 Tagen",
+  expires_soon: "Ein Zugriff endet bald",
+  ready: "Eingerichtet",
+  managed: "Wird verwaltet",
+  incomplete: "Unvollständig",
+  unchanged: "Entspricht dem freigegebenen Stand",
+  drifted: "Weicht vom freigegebenen Stand ab",
+  no_plan: "Kein Einrichtungsplan",
+  settled: "Die Belege melden kein Problem",
+  step_running: "Ein Schritt läuft",
+  step_failed: "Ein Schritt ist fehlgeschlagen",
+  step_uncertain: "Das Ergebnis eines Schritts ist unbekannt",
+  unreadable: "Nicht lesbar",
+};
+
+export const healthExpiries = {
+  days30: "innerhalb von 30 Tagen",
+  days7: "innerhalb von 7 Tagen",
+  day1: "innerhalb eines Tages",
+};
+
 export const effects = {
   replaces_selection: "Bisherige Auswahl ersetzen",
   personal_context_on_next_start: "Persönlichen Kontext beim nächsten Start laden",
@@ -157,7 +213,18 @@ export type SetupSteps = {
   question_approval?: string;
 };
 
-type Health = Record<keyof typeof checks, boolean> & { observed_at: string };
+export type ExtendedHealth = {
+  rows: {
+    check: keyof typeof healthChecks; state: keyof typeof healthStates; reason: keyof typeof healthReasons;
+    // Text for the operator of that computer, only for a warning or an error.
+    command: string | null;
+  }[];
+  expires_within?: keyof typeof healthExpiries;
+  latest_version?: string;
+};
+
+// Without `extended` nothing further was checked or sent.
+type Health = Record<keyof typeof checks, boolean> & { observed_at: string; extended?: ExtendedHealth };
 // A comparison for the local operator. The browser can neither approve nor apply it.
 type Comparison = { review_key: string; expires_at: string; valid_ms: number };
 export type SelectionProposal = Comparison & Record<keyof typeof effects, boolean> & {
@@ -473,6 +540,23 @@ function validSteps(value: SetupSteps) {
     && value.done === required.filter(step => step.state === "verified" && step.reason !== "drift").length;
 }
 
+/** The same rules as the host applies to the rows it sends. */
+function validExtended(value: ExtendedHealth): boolean {
+  if (value === null || !Array.isArray(value.rows) || value.rows.length < 1 || value.rows.length > 7) return false;
+  const { rows, expires_within: within, latest_version: version } = value;
+  return rows.every(row => known(healthChecks, row.check) && known(healthStates, row.state)
+      && known(healthReasons, row.reason)
+      && (row.state === "warn" || row.state === "fail"
+        ? typeof row.command === "string" && validCommand(row.command)
+        : row.command === null))
+    && new Set(rows.map(row => row.check)).size === rows.length
+    && (within !== undefined) === rows.some(row => row.check === "access_expiry" && row.state === "warn")
+    && (within === undefined || known(healthExpiries, within))
+    && (version !== undefined) === rows.some(row =>
+      row.check === "update" && row.state === "warn" && row.reason === "update_available")
+    && (version === undefined || (typeof version === "string" && /^[A-Za-z0-9.+-]{1,64}$/.test(version)));
+}
+
 // Starts a question that the host answers from its own setup checks.
 const setupDirective = "/setup";
 const maxMessageBytes = 4096;
@@ -506,6 +590,7 @@ export function readSetup(data: unknown): Setup {
     const health = view.handoff.health;
     if (health !== null && (timestamp(health.observed_at) < start
       || (Object.keys(checks) as (keyof typeof checks)[]).some(key => typeof health[key] !== "boolean"))) throw Error();
+    if (health?.extended !== undefined && !validExtended(health.extended)) throw Error();
     const steps = view.handoff.steps;
     if (steps !== undefined && !validSteps(steps)) throw Error();
     // An older gateway omits the field.

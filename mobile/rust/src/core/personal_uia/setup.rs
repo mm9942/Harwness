@@ -68,6 +68,28 @@ pub struct MobilePersonalUiaSetupHealth {
     pub local_storage_ready: bool,
     pub configured_model_available: bool,
     pub configured_uia_installed: bool,
+    /// None means not checked or not sent, never healthy.
+    #[uniffi(default = None)]
+    pub extended: Option<MobilePersonalUiaSetupExtendedHealth>,
+}
+
+/// One further check at its observation. There is no apply handle.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobilePersonalUiaSetupHealthRow {
+    pub check: MobilePersonalUiaSetupHealthCheck,
+    pub state: MobilePersonalUiaSetupHealthState,
+    pub reason: MobilePersonalUiaSetupHealthReason,
+    /// Text for the operator of that computer, only for warn and fail. The
+    /// app never runs it.
+    pub command: Option<String>,
+}
+
+/// The further checks of one observation.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobilePersonalUiaSetupExtendedHealth {
+    pub rows: Vec<MobilePersonalUiaSetupHealthRow>,
+    pub expires_within: Option<MobilePersonalUiaSetupExpiry>,
+    pub latest_version: Option<String>,
 }
 
 /// A closed copy of one protocol code. A new code there is a compile error here.
@@ -195,6 +217,73 @@ mirror! {
         Operator,
         Reconcile,
         Repair,
+    }
+}
+
+mirror! {
+    /// What one further check looks at.
+    MobilePersonalUiaSetupHealthCheck of AssistantSetupHealthCheck {
+        GatewayService,
+        LocalListener,
+        Update,
+        AccessExpiry,
+        OnionIdentity,
+        Configuration,
+        SetupSteps,
+    }
+}
+
+mirror! {
+    /// `Unknown` could not be checked and `Absent` does not exist there.
+    MobilePersonalUiaSetupHealthState of AssistantSetupHealthState {
+        Pass,
+        Warn,
+        Fail,
+        Unknown,
+        Absent,
+    }
+}
+
+mirror! {
+    /// Why a further check has its state.
+    MobilePersonalUiaSetupHealthReason of AssistantSetupHealthReason {
+        Running,
+        Stopped,
+        NotInstalled,
+        ForeignService,
+        Listening,
+        NotListening,
+        NotConfigured,
+        UpToDate,
+        UpdateAvailable,
+        UpdateDismissed,
+        NotChecked,
+        Stale,
+        OtherChannel,
+        CheckFailed,
+        NoExpiry,
+        NotSoon,
+        ExpiresSoon,
+        Ready,
+        Managed,
+        Incomplete,
+        Unchanged,
+        Drifted,
+        NoPlan,
+        Settled,
+        StepRunning,
+        StepFailed,
+        StepUncertain,
+        Unreadable,
+    }
+}
+
+mirror! {
+    /// The range in which the earliest access ends.
+    MobilePersonalUiaSetupExpiry of AssistantSetupExpiry {
+        Days30,
+        Days7,
+        Day1,
     }
 }
 
@@ -356,6 +445,44 @@ fn mobile_steps(value: &harw_protocol::uia::AssistantSetupSteps) -> MobilePerson
 }
 
 #[cfg(feature = "onion")]
+fn mobile_health(value: harw_protocol::uia::AssistantSetupHealth) -> MobilePersonalUiaSetupHealth {
+    use harw_protocol::uia::AssistantSetupHealthAction as Action;
+    MobilePersonalUiaSetupHealth {
+        observed_at: value.observed_at.to_string(),
+        local_configuration_valid: value.local_configuration_valid,
+        auth_file_private: value.auth_file_private,
+        local_storage_ready: value.local_storage_ready,
+        configured_model_available: value.configured_model_available,
+        configured_uia_installed: value.configured_uia_installed,
+        extended: value
+            .extended
+            .map(|extended| MobilePersonalUiaSetupExtendedHealth {
+                rows: extended
+                    .rows
+                    .into_iter()
+                    .map(|row| MobilePersonalUiaSetupHealthRow {
+                        check: row.check.into(),
+                        state: row.state.into(),
+                        reason: row.reason.into(),
+                        command: row.next_action().map(|action| {
+                            match action {
+                                Action::GatewayStatus => "harw gateway status",
+                                Action::UpdateCheck => "harw update --check",
+                                Action::DeviceList => "harw device list",
+                                Action::SetupStatus => "harw setup status",
+                                Action::SetupProgress => "harw setup progress",
+                            }
+                            .to_owned()
+                        }),
+                    })
+                    .collect(),
+                expires_within: extended.expires_within.map(Into::into),
+                latest_version: extended.latest_version,
+            }),
+    }
+}
+
+#[cfg(feature = "onion")]
 fn protocol_step(id: MobilePersonalUiaSetupStepId) -> harw_protocol::uia::AssistantSetupStepId {
     use MobilePersonalUiaSetupStepId as Id;
     use harw_protocol::uia::AssistantSetupStepId as Step;
@@ -471,16 +598,10 @@ impl MobilePersonalUiaVisit {
                         .handoff
                         .as_ref()
                         .map(|item| item.handed_off_at.to_string()),
-                    health: reply.handoff.and_then(|item| item.health).map(|value| {
-                        MobilePersonalUiaSetupHealth {
-                            observed_at: value.observed_at.to_string(),
-                            local_configuration_valid: value.local_configuration_valid,
-                            auth_file_private: value.auth_file_private,
-                            local_storage_ready: value.local_storage_ready,
-                            configured_model_available: value.configured_model_available,
-                            configured_uia_installed: value.configured_uia_installed,
-                        }
-                    }),
+                    health: reply
+                        .handoff
+                        .and_then(|item| item.health)
+                        .map(mobile_health),
                 }
             }
         }
@@ -491,6 +612,9 @@ impl MobilePersonalUiaVisit {
 mod tests {
     use super::*;
     use harw_protocol::uia::{
+        AssistantSetupExpiry, AssistantSetupExtendedHealth, AssistantSetupHealth,
+        AssistantSetupHealthCheck as Check, AssistantSetupHealthReason as HealthReason,
+        AssistantSetupHealthRow, AssistantSetupHealthState as HealthState,
         AssistantSetupPlanState as PlanState, AssistantSetupProposal as Proposal,
         AssistantSetupStep, AssistantSetupStepId as Step, AssistantSetupStepReason as Reason,
         AssistantSetupStepState as State, AssistantSetupSteps, AssistantSetupTopology as Topology,
@@ -697,5 +821,90 @@ mod tests {
             Some(MobilePersonalUiaSetupOperation::Unsupported)
         );
         assert!(view.command.is_none());
+    }
+
+    fn health(extended: Option<AssistantSetupExtendedHealth>) -> AssistantSetupHealth {
+        AssistantSetupHealth {
+            observed_at: jiff::Timestamp::UNIX_EPOCH,
+            local_configuration_valid: true,
+            auth_file_private: true,
+            local_storage_ready: true,
+            configured_model_available: true,
+            configured_uia_installed: true,
+            extended,
+        }
+    }
+
+    #[test]
+    fn missing_further_checks_stay_missing() {
+        assert!(mobile_health(health(None)).extended.is_none());
+    }
+
+    #[test]
+    fn further_checks_keep_their_state_and_name_a_command_only_for_findings() {
+        let row = |check, state, reason| AssistantSetupHealthRow {
+            check,
+            state,
+            reason,
+        };
+        let view = mobile_health(health(Some(AssistantSetupExtendedHealth {
+            rows: vec![
+                row(
+                    Check::GatewayService,
+                    HealthState::Pass,
+                    HealthReason::Running,
+                ),
+                row(
+                    Check::Update,
+                    HealthState::Warn,
+                    HealthReason::UpdateAvailable,
+                ),
+                row(
+                    Check::SetupSteps,
+                    HealthState::Fail,
+                    HealthReason::StepFailed,
+                ),
+                row(
+                    Check::Configuration,
+                    HealthState::Unknown,
+                    HealthReason::Unreadable,
+                ),
+                row(
+                    Check::OnionIdentity,
+                    HealthState::Absent,
+                    HealthReason::NotConfigured,
+                ),
+            ],
+            expires_within: Some(AssistantSetupExpiry::Days7),
+            latest_version: Some("9.9.9".into()),
+        })));
+        let Some(extended) = view.extended else {
+            panic!("further checks were shared");
+        };
+        assert_eq!(
+            extended
+                .rows
+                .iter()
+                .map(|row| (row.state, row.command.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (MobilePersonalUiaSetupHealthState::Pass, None),
+                (
+                    MobilePersonalUiaSetupHealthState::Warn,
+                    Some("harw update --check")
+                ),
+                (
+                    MobilePersonalUiaSetupHealthState::Fail,
+                    Some("harw setup progress")
+                ),
+                (MobilePersonalUiaSetupHealthState::Unknown, None),
+                (MobilePersonalUiaSetupHealthState::Absent, None),
+            ]
+        );
+        assert_eq!(
+            extended.expires_within,
+            Some(MobilePersonalUiaSetupExpiry::Days7)
+        );
+        assert_eq!(extended.latest_version.as_deref(), Some("9.9.9"));
     }
 }

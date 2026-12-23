@@ -4,6 +4,7 @@ import {
   actions, advice, answers, approvals, checks, consequences, effects, operations, preferences, progress,
   proposalEffects, proposalTitles, reversibilities, setupPlans, setupQuestion, setupTopologies, sources, stepActions, stepDetails,
   stepReasons, stepStates, stepTargets, stepTitles, uncertainties,
+  healthChecks, healthExpiries, healthReasons, healthStates, type ExtendedHealth,
   type Candidate, type Detail, type Incidents, type Operation, type PreparedProposal, type Prior, type Proposal,
   type Reference, type SelectionProposal, type Setup, type SetupStep, type SetupSteps,
   doneSteps, limits, openSteps, protectedTargets, reviewOutcomes, reviewReadings, stepBlocks, targetClasses, type Containment, type PlanStep, type Review,
@@ -187,6 +188,27 @@ function SetupQuestion({ approval, busy, ask }: { approval: string; busy: boolea
   </section>;
 }
 
+/** Further rows of a recurring check. Missing rows are never shown as healthy. */
+function FurtherChecks({ value, observed }: { value?: ExtendedHealth; observed: string }) {
+  if (!value) return <p>Weitere Prüfungen: Es wurde nichts geprüft oder nichts übertragen.</p>;
+  return <section>
+    <h4>Weitere Prüfungen vom <Time value={observed} /></h4>
+    <dl className="assistant-facts">
+      {value.rows.map(row => <div key={row.check}>
+        <dt>{healthChecks[row.check]}</dt>
+        <dd>
+          {healthStates[row.state]} · {healthReasons[row.reason]}
+          {row.check === "access_expiry" && value.expires_within
+            && ` · Ein Zugriff endet ${healthExpiries[value.expires_within]}.`}
+          {row.check === "update" && value.latest_version
+            && <> · Neuere Version: <bdi>{value.latest_version}</bdi></>}
+          {row.command && <> · <code>{row.command}</code></>}
+        </dd>
+      </div>)}
+    </dl>
+  </section>;
+}
+
 export function SetupEvidence({ setup, busy, run, ask }: Props & { setup?: Setup; ask?: Ask }): JSX.Element {
   const handoff = setup?.status === "ready" ? setup.handoff : undefined;
   const health = handoff?.health;
@@ -209,6 +231,7 @@ export function SetupEvidence({ setup, busy, run, ask }: Props & { setup?: Setup
               <div key={key}><dt>{checks[key]}</dt><dd>{health[key] ? "Ja" : "Nein"}</dd></div>)}
           </dl>
           <p>Die lokale Prüfung gibt keine Auskunft über die aktuelle Verbindung zum Anbieter oder Gateway.</p>
+          <FurtherChecks value={health.extended} observed={health.observed_at} />
         </> : <p>Keine lokalen Prüfergebnisse geteilt.</p>}
       </article>}
     </>

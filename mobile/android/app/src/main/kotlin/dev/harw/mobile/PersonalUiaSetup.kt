@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -30,7 +31,13 @@ import java.time.format.FormatStyle
 import kotlinx.coroutines.delay
 import uniffi.harw_mobile_ffi.MobileDeviceSetupState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetup
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupExpiry
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupExtendedHealth
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupHealth
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupHealthCheck
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupHealthReason
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupHealthRow
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupHealthState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupOperation
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupPlanState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupProposal
@@ -370,6 +377,120 @@ internal fun SetupApprovalNote(command: String) {
     }
 }
 
+internal fun MobilePersonalUiaSetupExtendedHealth.findings() = rows.filter {
+    it.state == MobilePersonalUiaSetupHealthState.WARN || it.state == MobilePersonalUiaSetupHealthState.FAIL
+}
+
+private fun healthCheckText(value: MobilePersonalUiaSetupHealthCheck): Int = when (value) {
+    MobilePersonalUiaSetupHealthCheck.GATEWAY_SERVICE -> R.string.uia_setup_health_check_gateway_service
+    MobilePersonalUiaSetupHealthCheck.LOCAL_LISTENER -> R.string.uia_setup_health_check_local_listener
+    MobilePersonalUiaSetupHealthCheck.UPDATE -> R.string.uia_setup_health_check_update
+    MobilePersonalUiaSetupHealthCheck.ACCESS_EXPIRY -> R.string.uia_setup_health_check_access_expiry
+    MobilePersonalUiaSetupHealthCheck.ONION_IDENTITY -> R.string.uia_setup_health_check_onion_identity
+    MobilePersonalUiaSetupHealthCheck.CONFIGURATION -> R.string.uia_setup_health_check_configuration
+    MobilePersonalUiaSetupHealthCheck.SETUP_STEPS -> R.string.uia_setup_health_check_setup_steps
+}
+
+private fun healthStateText(value: MobilePersonalUiaSetupHealthState): Int = when (value) {
+    MobilePersonalUiaSetupHealthState.PASS -> R.string.uia_setup_health_state_pass
+    MobilePersonalUiaSetupHealthState.WARN -> R.string.uia_setup_health_state_warn
+    MobilePersonalUiaSetupHealthState.FAIL -> R.string.uia_setup_health_state_fail
+    MobilePersonalUiaSetupHealthState.UNKNOWN -> R.string.uia_setup_health_state_unknown
+    MobilePersonalUiaSetupHealthState.ABSENT -> R.string.uia_setup_health_state_absent
+}
+
+private fun healthReasonText(value: MobilePersonalUiaSetupHealthReason): Int = when (value) {
+    MobilePersonalUiaSetupHealthReason.RUNNING -> R.string.uia_setup_health_reason_running
+    MobilePersonalUiaSetupHealthReason.STOPPED -> R.string.uia_setup_health_reason_stopped
+    MobilePersonalUiaSetupHealthReason.NOT_INSTALLED -> R.string.uia_setup_health_reason_not_installed
+    MobilePersonalUiaSetupHealthReason.FOREIGN_SERVICE -> R.string.uia_setup_health_reason_foreign_service
+    MobilePersonalUiaSetupHealthReason.LISTENING -> R.string.uia_setup_health_reason_listening
+    MobilePersonalUiaSetupHealthReason.NOT_LISTENING -> R.string.uia_setup_health_reason_not_listening
+    MobilePersonalUiaSetupHealthReason.NOT_CONFIGURED -> R.string.uia_setup_health_reason_not_configured
+    MobilePersonalUiaSetupHealthReason.UP_TO_DATE -> R.string.uia_setup_health_reason_up_to_date
+    MobilePersonalUiaSetupHealthReason.UPDATE_AVAILABLE -> R.string.uia_setup_health_reason_update_available
+    MobilePersonalUiaSetupHealthReason.UPDATE_DISMISSED -> R.string.uia_setup_health_reason_update_dismissed
+    MobilePersonalUiaSetupHealthReason.NOT_CHECKED -> R.string.uia_setup_health_reason_not_checked
+    MobilePersonalUiaSetupHealthReason.STALE -> R.string.uia_setup_health_reason_stale
+    MobilePersonalUiaSetupHealthReason.OTHER_CHANNEL -> R.string.uia_setup_health_reason_other_channel
+    MobilePersonalUiaSetupHealthReason.CHECK_FAILED -> R.string.uia_setup_health_reason_check_failed
+    MobilePersonalUiaSetupHealthReason.NO_EXPIRY -> R.string.uia_setup_health_reason_no_expiry
+    MobilePersonalUiaSetupHealthReason.NOT_SOON -> R.string.uia_setup_health_reason_not_soon
+    MobilePersonalUiaSetupHealthReason.EXPIRES_SOON -> R.string.uia_setup_health_reason_expires_soon
+    MobilePersonalUiaSetupHealthReason.READY -> R.string.uia_setup_health_reason_ready
+    MobilePersonalUiaSetupHealthReason.MANAGED -> R.string.uia_setup_health_reason_managed
+    MobilePersonalUiaSetupHealthReason.INCOMPLETE -> R.string.uia_setup_health_reason_incomplete
+    MobilePersonalUiaSetupHealthReason.UNCHANGED -> R.string.uia_setup_health_reason_unchanged
+    MobilePersonalUiaSetupHealthReason.DRIFTED -> R.string.uia_setup_health_reason_drifted
+    MobilePersonalUiaSetupHealthReason.NO_PLAN -> R.string.uia_setup_health_reason_no_plan
+    MobilePersonalUiaSetupHealthReason.SETTLED -> R.string.uia_setup_health_reason_settled
+    MobilePersonalUiaSetupHealthReason.STEP_RUNNING -> R.string.uia_setup_health_reason_step_running
+    MobilePersonalUiaSetupHealthReason.STEP_FAILED -> R.string.uia_setup_health_reason_step_failed
+    MobilePersonalUiaSetupHealthReason.STEP_UNCERTAIN -> R.string.uia_setup_health_reason_step_uncertain
+    MobilePersonalUiaSetupHealthReason.UNREADABLE -> R.string.uia_setup_health_reason_unreadable
+}
+
+private fun healthExpiryText(value: MobilePersonalUiaSetupExpiry): Int = when (value) {
+    MobilePersonalUiaSetupExpiry.DAYS30 -> R.string.uia_setup_health_expiry_days30
+    MobilePersonalUiaSetupExpiry.DAYS7 -> R.string.uia_setup_health_expiry_days7
+    MobilePersonalUiaSetupExpiry.DAY1 -> R.string.uia_setup_health_expiry_day1
+}
+
+@Composable
+private fun healthLine(row: MobilePersonalUiaSetupHealthRow): String = stringResource(
+    R.string.uia_setup_health_row,
+    stringResource(healthCheckText(row.check)),
+    stringResource(healthStateText(row.state)),
+)
+
+/** Only the warnings and failures. Nothing here never means that all is well. */
+@Composable
+private fun SetupHealthFindings(value: MobilePersonalUiaSetupExtendedHealth) {
+    val findings = value.findings()
+    if (findings.isEmpty()) return
+    Text(stringResource(R.string.uia_setup_health_findings), color = MaterialTheme.colorScheme.error)
+    findings.forEach { Text(healthLine(it), color = MaterialTheme.colorScheme.error) }
+}
+
+/** Every further check of one observation. A command is only text for the
+ * operator of that computer. */
+@Composable
+private fun SetupExtendedHealth(value: MobilePersonalUiaSetupExtendedHealth?) {
+    if (value == null) {
+        Text(stringResource(R.string.uia_setup_health_none))
+        return
+    }
+    Text(
+        stringResource(R.string.uia_setup_health_title),
+        Modifier.semantics { heading() },
+        style = MaterialTheme.typography.titleSmall,
+    )
+    val findings = value.findings()
+    value.rows.forEach { row ->
+        Text(
+            healthLine(row),
+            color = if (row in findings) MaterialTheme.colorScheme.error else Color.Unspecified,
+        )
+        Text(stringResource(healthReasonText(row.reason)), style = MaterialTheme.typography.bodySmall)
+        val expiry = value.expiresWithin
+        if (row.check == MobilePersonalUiaSetupHealthCheck.ACCESS_EXPIRY && expiry != null) {
+            Text(stringResource(healthExpiryText(expiry)), style = MaterialTheme.typography.bodySmall)
+        }
+        val latest = value.latestVersion
+        if (row.check == MobilePersonalUiaSetupHealthCheck.UPDATE && latest != null) {
+            Text(
+                stringResource(R.string.uia_setup_health_latest, latest),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        row.command?.let { command ->
+            SelectionContainer {
+                Text(command, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
 /** Foreground single-use view. The enclosing dialog releases the whole
  * projection on pause or selection change. No continuous health assumption.
  * [onRecheck] starts one new read of the whole setup. With [source], the setup
@@ -414,6 +535,8 @@ internal fun PersonalUiaSetup(
         return
     }
     Text(stringResource(R.string.uia_setup_handoff, personalUiaTimestamp(handedOff)))
+    // Findings stay visible above the long list of steps.
+    value.health?.extended?.let { SetupHealthFindings(it) }
     value.proposal?.let { proposal ->
         val operation = proposal.operation
         if (operation == null) ProfileSelectionProposal(proposal) else PreparedSetupProposal(proposal, operation)
@@ -446,5 +569,6 @@ internal fun PersonalUiaSetup(
     health.observations().forEach { (label, available) ->
         Text(stringResource(if (available) R.string.uia_setup_yes else R.string.uia_setup_no, stringResource(label)))
     }
+    SetupExtendedHealth(health.extended)
     Text(stringResource(R.string.uia_setup_boundary), style = MaterialTheme.typography.bodySmall)
 }

@@ -2,8 +2,8 @@
 //! DoD assignments. Neither surface offers a write or an answer operation.
 use harw_protocol::dod::AssignedIncidentDetail;
 use harwness_sdk::{
-    AssignedIncident, AssistantSetupProposal, AssistantSetupStepId, AssistantSetupSteps, DodError,
-    DodQuestion,
+    AssignedIncident, AssistantSetupHealth, AssistantSetupHealthAction, AssistantSetupProposal,
+    AssistantSetupStepId, AssistantSetupSteps, DodError, DodQuestion,
 };
 
 use super::*;
@@ -145,6 +145,45 @@ fn recheck_step(name: String) -> Result<AssistantSetupStepId> {
         .ok()
         .filter(|step| step.rechecks_locally())
         .ok_or(Failure::Invalid)
+}
+
+/// Fixed text for the operator of that computer. The browser cannot run it.
+fn health_command(action: AssistantSetupHealthAction) -> &'static str {
+    match action {
+        AssistantSetupHealthAction::GatewayStatus => "harw gateway status",
+        AssistantSetupHealthAction::UpdateCheck => "harw update --check",
+        AssistantSetupHealthAction::DeviceList => "harw device list",
+        AssistantSetupHealthAction::SetupStatus => "harw setup status",
+        AssistantSetupHealthAction::SetupProgress => "harw setup progress",
+    }
+}
+
+/// The local observation. Further checks are left out, never null, where
+/// nothing was checked or sent.
+fn health_view(health: &AssistantSetupHealth) -> Value {
+    let mut view = json!({
+        "observed_at":health.observed_at.to_string(),
+        "local_configuration_valid":health.local_configuration_valid,
+        "auth_file_private":health.auth_file_private,
+        "local_storage_ready":health.local_storage_ready,
+        "configured_model_available":health.configured_model_available,
+        "configured_uia_installed":health.configured_uia_installed,
+    });
+    if let Some(extended) = &health.extended {
+        view["extended"] = json!({
+            "rows":extended.rows.iter().map(|row| json!({
+                "check":row.check, "state":row.state, "reason":row.reason,
+                "command":row.next_action().map(health_command),
+            })).collect::<Vec<_>>(),
+        });
+        if let Some(within) = extended.expires_within {
+            view["extended"]["expires_within"] = json!(within);
+        }
+        if let Some(version) = &extended.latest_version {
+            view["extended"]["latest_version"] = json!(version);
+        }
+    }
+    view
 }
 
 /// Approves the setup results for the model, for one device. Text for the
@@ -290,14 +329,7 @@ impl Session {
                 let mut view = json!({
                     "handed_off_at":handoff.handed_off_at.to_string(),
                     "proposal":proposal,
-                    "health":handoff.health.map(|h| json!({
-                        "observed_at":h.observed_at.to_string(),
-                        "local_configuration_valid":h.local_configuration_valid,
-                        "auth_file_private":h.auth_file_private,
-                        "local_storage_ready":h.local_storage_ready,
-                        "configured_model_available":h.configured_model_available,
-                        "configured_uia_installed":h.configured_uia_installed,
-                    }))
+                    "health":handoff.health.as_ref().map(health_view)
                 });
                 // Left out for an older host and where they are not shared.
                 if let Some(steps) = &handoff.steps {
@@ -604,6 +636,55 @@ mod tests {
         assert_eq!(view["command"], "harw setup cancel");
         assert_eq!(view["steps"][0]["action"], "wait");
         assert!(view["steps"][0]["command"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn further_checks_are_omitted_when_missing_and_name_a_command_only_for_findings()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let base = json!({
+            "observed_at":"2026-03-01T12:00:00Z", "local_configuration_valid":true,
+            "auth_file_private":true, "local_storage_ready":false,
+            "configured_model_available":true, "configured_uia_installed":true,
+        });
+        let plain: AssistantSetupHealth = serde_json::from_value(base.clone())?;
+        assert_eq!(health_view(&plain), base);
+
+        let mut input = base.clone();
+        input["extended"] = json!({"rows":[
+            {"check":"gateway_service", "state":"pass", "reason":"running"},
+            {"check":"update", "state":"warn", "reason":"not_checked"},
+            {"check":"configuration", "state":"fail", "reason":"drifted"},
+            {"check":"local_listener", "state":"unknown", "reason":"check_failed"},
+            {"check":"onion_identity", "state":"absent", "reason":"not_configured"},
+        ]});
+        let health: AssistantSetupHealth = serde_json::from_value(input.clone())?;
+        assert_eq!(
+            health_view(&health)["extended"],
+            json!({"rows":[
+                {"check":"gateway_service", "state":"pass", "reason":"running", "command":null},
+                {"check":"update", "state":"warn", "reason":"not_checked",
+                 "command":"harw update --check"},
+                {"check":"configuration", "state":"fail", "reason":"drifted",
+                 "command":"harw setup status"},
+                {"check":"local_listener", "state":"unknown", "reason":"check_failed",
+                 "command":null},
+                {"check":"onion_identity", "state":"absent", "reason":"not_configured",
+                 "command":null},
+            ]})
+        );
+
+        input["extended"] = json!({
+            "rows":[
+                {"check":"access_expiry", "state":"warn", "reason":"expires_soon"},
+                {"check":"update", "state":"warn", "reason":"update_available"},
+            ],
+            "expires_within":"day1", "latest_version":"1.2.3",
+        });
+        let health: AssistantSetupHealth = serde_json::from_value(input)?;
+        let view = health_view(&health);
+        assert_eq!(view["extended"]["expires_within"], "day1");
+        assert_eq!(view["extended"]["latest_version"], "1.2.3");
         Ok(())
     }
 

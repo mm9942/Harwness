@@ -216,3 +216,87 @@ describe("Frage zur Einrichtung", () => {
     await expect(ask("", { question_approval: null })).rejects.toThrow();
   });
 });
+
+describe("weitere Prüfungen", () => {
+  const observed_at = "2026-03-01T12:00:05Z";
+  const health = {
+    observed_at, local_configuration_valid: true, auth_file_private: true, local_storage_ready: true,
+    configured_model_available: true, configured_uia_installed: true,
+  };
+  const row = (check: string, state: string, reason: string, command: string | null = null) =>
+    ({ check, state, reason, command });
+  const update = row("update", "warn", "update_available", "harw update --check");
+  const expiry = row("access_expiry", "warn", "expires_soon", "harw device list");
+  const offer = (extended?: unknown) => ({
+    status: "ready",
+    handoff: { handed_off_at, health: extended === undefined ? health : { ...health, extended } },
+  });
+
+  it("zeigt fehlende weitere Prüfungen nicht als in Ordnung", async () => {
+    await render(offer());
+    expect(container.textContent).toContain("Weitere Prüfungen: Es wurde nichts geprüft oder nichts übertragen.");
+    expect(container.textContent).not.toContain("In Ordnung");
+  });
+
+  it("zeigt jeden Zustand in Worten und den Befehl nur als Text bei Warnung und Fehler", async () => {
+    await render(offer({
+      rows: [
+        row("gateway_service", "pass", "running"),
+        update,
+        row("configuration", "fail", "drifted", "harw setup status"),
+        row("local_listener", "unknown", "check_failed"),
+        row("onion_identity", "absent", "not_configured"),
+      ],
+      latest_version: "1.2.3",
+    }));
+    const rows = [...container.querySelectorAll("section dl > div")];
+    const shown = [
+      ["Gateway-Dienst", "In Ordnung"], ["Aktualisierung", "Warnung"], ["Konfiguration", "Fehler"],
+      ["Lokaler Anschluss", "Unbekannt"], ["Private Adresse", "Nicht vorhanden"],
+    ];
+    expect(rows).toHaveLength(shown.length);
+    shown.forEach(([name, state], index) => {
+      expect(rows[index]!.querySelector("dt")!.textContent).toBe(name);
+      expect(rows[index]!.querySelector("dd")!.textContent).toContain(state);
+    });
+    for (const quiet of rows.slice(3)) {
+      expect(quiet.textContent).not.toContain("In Ordnung");
+      expect(quiet.textContent).not.toContain("Warnung");
+      expect(quiet.querySelector("code")).toBeNull();
+    }
+    expect([...container.querySelectorAll("code")].map(code => code.textContent))
+      .toEqual(["harw update --check", "harw setup status"]);
+    expect([...container.querySelectorAll("button")].map(button => button.textContent)).toEqual(["Übergabe prüfen"]);
+    expect(container.querySelector("a")).toBeNull();
+    expect([...container.querySelectorAll("time")].map(time => time.dateTime)).toContain("2026-03-01T12:00:05.000Z");
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("nennt die Spanne bis zum Ende eines Zugriffs und die neuere Version", async () => {
+    await render(offer({ rows: [expiry, update], expires_within: "days7", latest_version: "1.2.3" }));
+    expect(container.textContent).toContain("Ein Zugriff endet innerhalb von 7 Tagen.");
+    expect(container.textContent).toContain("Neuere Version: 1.2.3");
+  });
+
+  it("verwirft ungültige weitere Prüfungen", () => {
+    const pass = row("gateway_service", "pass", "running");
+    for (const extended of [
+      null,
+      { rows: [] },
+      { rows: [pass, pass] },
+      { rows: [{ ...pass, check: "other" }] },
+      { rows: [{ ...pass, state: "other" }] },
+      { rows: [{ ...pass, reason: "other" }] },
+      { rows: [{ ...pass, command: "harw gateway status" }] },
+      { rows: [{ ...pass, state: "unknown", command: "harw gateway status" }] },
+      { rows: [{ ...pass, state: "warn" }] },
+      { rows: [pass], expires_within: "day1" },
+      { rows: [expiry] },
+      { rows: [pass], latest_version: "1.2.3" },
+      { rows: [update] },
+      { rows: [update], latest_version: "a b" },
+    ]) {
+      expect(() => readSetup(offer(extended)), JSON.stringify(extended)).toThrow();
+    }
+  });
+});

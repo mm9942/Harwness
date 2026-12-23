@@ -94,7 +94,10 @@ pub use reviews::{
 };
 mod workbench;
 pub use setup::{
-    MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupOperation,
+    MobilePersonalUiaSetup, MobilePersonalUiaSetupExpiry, MobilePersonalUiaSetupExtendedHealth,
+    MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupHealthCheck,
+    MobilePersonalUiaSetupHealthReason, MobilePersonalUiaSetupHealthRow,
+    MobilePersonalUiaSetupHealthState, MobilePersonalUiaSetupOperation,
     MobilePersonalUiaSetupPlanState, MobilePersonalUiaSetupProposal, MobilePersonalUiaSetupStep,
     MobilePersonalUiaSetupStepAction, MobilePersonalUiaSetupStepId,
     MobilePersonalUiaSetupStepReason, MobilePersonalUiaSetupStepState,
