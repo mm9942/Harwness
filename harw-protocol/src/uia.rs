@@ -76,7 +76,10 @@ pub use planning::{
     AssistantPlanningReply, AssistantPlanningRequest, AssistantPlanningResult, AssistantTaskRow,
 };
 mod project;
-pub use project::{AssistantProjectReply, AssistantProjectRequest};
+pub use project::{
+    AssistantProjectAction, AssistantProjectRefusal, AssistantProjectReply,
+    AssistantProjectRequest, AssistantProjectResult, AssistantProjectRow,
+};
 mod scheduling;
 mod workbench;
 pub use scheduling::{
@@ -768,7 +771,7 @@ impl fmt::Display for UiaProtocolError {
             Self::Submit => "invalid persistent UIA submit request or receipt",
             Self::Activity => "invalid persistent UIA job status request or reply",
             Self::OwnerWorkReference => "invalid persistent UIA owner work reference",
-            Self::Project => "invalid persistent UIA project binding",
+            Self::Project => "invalid persistent UIA project request or reply",
         })
     }
 }

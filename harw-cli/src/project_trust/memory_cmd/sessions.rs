@@ -124,15 +124,28 @@ pub(super) fn profile_roots(home: &Path, profile: &str) -> Scan<Vec<PathBuf>> {
 /// Alle Sitzungswurzeln aller Profile und gehosteten UIAs; `None`, wenn sich
 /// eine nicht bestimmen lässt.
 pub(crate) fn all_session_roots(home: &Path) -> Option<Vec<PathBuf>> {
-    let mut roots: Vec<PathBuf> = hosted_bases(home)
-        .ok()?
-        .iter()
-        .map(|base| base.join(HOSTED_TRANSCRIPTS))
-        .collect();
+    let mut roots = hosted_session_roots(home)?;
     for profile in profiles(home).ok()? {
         roots.extend(profile_roots(home, &profile).ok()?);
     }
     Some(roots)
+}
+
+/// Instanzverzeichnisse aller gehosteten UIAs, unter denen ihre Teile liegen;
+/// `None`, wenn sie nicht vollständig lesbar sind.
+pub(crate) fn hosted_part_bases(home: &Path) -> Option<Vec<PathBuf>> {
+    hosted_bases(home).ok()
+}
+
+/// Sitzungswurzeln aller gehosteten UIAs; `None` wie bei [`hosted_part_bases`].
+pub(crate) fn hosted_session_roots(home: &Path) -> Option<Vec<PathBuf>> {
+    let bases = hosted_part_bases(home)?;
+    Some(
+        bases
+            .iter()
+            .map(|base| base.join(HOSTED_TRANSCRIPTS))
+            .collect(),
+    )
 }
 
 /// Alle Teile unter `base`, auch gelöschte.
@@ -254,4 +267,10 @@ pub(super) fn any_open(chats: &[BoundChat]) -> Scan<bool> {
         }
     }
     Ok(false)
+}
+
+/// Ob ein Chat des Projekts gerade offen ist; `None`, wenn sich das nicht
+/// prüfen lässt.
+pub(crate) fn project_chat_open(home: &Path, project: &ProjectId) -> Option<bool> {
+    any_open(&bound_to_project(home, project).ok()?).ok()
 }

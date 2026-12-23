@@ -38,7 +38,10 @@ use harw_home::{ProjectId, ProjectRegistry, RegistryState, TrustRecord, TrustSta
 use crate::cli::ProjectAction;
 
 mod memory_cmd;
-pub(crate) use memory_cmd::all_session_roots;
+pub(crate) use memory_cmd::{
+    all_session_roots, hosted_part_bases, hosted_session_roots, project_chat_open, stop_part_jobs,
+    unknown_origin_entries,
+};
 
 const NOT_REVIEWABLE: &str = "Projekt nicht registriert, in Bearbeitung oder Ordner geändert. Mit harw project status prüfen.";
 

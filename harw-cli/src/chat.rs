@@ -345,6 +345,7 @@ pub fn run_chat(
             let other_agent = startup.agent.as_ref().is_some_and(|agent| {
                 config.harness.active_agent_definition.as_ref() != Some(agent)
             });
+            let started_agent = startup.agent.clone();
             let inputs = ChatRuntimeInputs::new(spec, &config, &agents, startup, verbose)?;
 
             let local_memory = inputs.local_memory.clone();
@@ -433,6 +434,20 @@ pub fn run_chat(
                     Some(access) => sources.with_access_requests(access),
                     None => sources,
                 };
+            // Die Projekte dieses Rechners, nur für den Menschen am Terminal.
+            let sources = match crate::local_projects::for_chat(
+                &home,
+                &local_memory,
+                config
+                    .harness
+                    .session_listener
+                    .share_new_project_root
+                    .as_deref(),
+                started_agent.as_deref(),
+            ) {
+                Some(projects) => sources.with_projects(projects),
+                None => sources,
+            };
             let sources = if config.harness.tools.plan.enabled
                 && config.harness.tools.plan.persist
                 && assembly

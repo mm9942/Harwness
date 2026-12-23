@@ -279,6 +279,7 @@ fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
                                 | harw_protocol::channel::ASSISTANT_COOPERATION_FEATURE
                                 | harw_protocol::channel::ASSISTANT_DEFENSE_FEATURE
                                 | harw_protocol::channel::ASSISTANT_SESSION_CONTROL_FEATURE
+                                | harw_protocol::channel::ASSISTANT_PROJECT_FEATURE
                                 | harw_protocol::channel::ASSISTANT_SUBMIT_V2_FEATURE
                                 | harw_protocol::channel::ASSISTANT_HISTORY_V2_FEATURE
                                 | harw_protocol::channel::ASSISTANT_TURN_LIVE_FEATURE

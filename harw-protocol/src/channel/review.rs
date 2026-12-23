@@ -7,7 +7,7 @@ use super::{
     ASSISTANT_LEARNING_CONTROL_FEATURE, ASSISTANT_LEARNING_FEATURE, ASSISTANT_MEMORY_FEATURE,
     ASSISTANT_NOTEBOOK_FEATURE, ASSISTANT_NOTICES_FEATURE, ASSISTANT_OUTREACH_FEATURE,
     ASSISTANT_PERSONA_EDITOR_FEATURE, ASSISTANT_PLANNING_FEATURE, ASSISTANT_POLICY_FEATURE,
-    ASSISTANT_PROVISIONING_FEATURE, ASSISTANT_RESULT_DECISION_FEATURE,
+    ASSISTANT_PROJECT_FEATURE, ASSISTANT_PROVISIONING_FEATURE, ASSISTANT_RESULT_DECISION_FEATURE,
     ASSISTANT_SCHEDULING_FEATURE, ASSISTANT_SESSION_CONTROL_FEATURE, ASSISTANT_THREADS_FEATURE,
     ASSISTANT_TOPICS_FEATURE, ASSISTANT_WATCHES_FEATURE, ASSISTANT_WORK_CONTROL_FEATURE,
     ASSISTANT_WORK_LIST_FEATURE,
@@ -19,9 +19,10 @@ use crate::methods::{
     METHOD_ASSISTANT_LEARNING, METHOD_ASSISTANT_LEARNING_CONTROL, METHOD_ASSISTANT_MEMORY,
     METHOD_ASSISTANT_NOTEBOOK, METHOD_ASSISTANT_NOTICES, METHOD_ASSISTANT_OUTREACH,
     METHOD_ASSISTANT_PERSONA_EDITOR, METHOD_ASSISTANT_PLANNING, METHOD_ASSISTANT_POLICY,
-    METHOD_ASSISTANT_PROVISIONING, METHOD_ASSISTANT_RESULT_DECISION, METHOD_ASSISTANT_SCHEDULING,
-    METHOD_ASSISTANT_SESSION_CONTROL, METHOD_ASSISTANT_THREADS, METHOD_ASSISTANT_TOPICS,
-    METHOD_ASSISTANT_WATCHES, METHOD_ASSISTANT_WORK_CONTROL, METHOD_ASSISTANT_WORK_LIST,
+    METHOD_ASSISTANT_PROJECT, METHOD_ASSISTANT_PROVISIONING, METHOD_ASSISTANT_RESULT_DECISION,
+    METHOD_ASSISTANT_SCHEDULING, METHOD_ASSISTANT_SESSION_CONTROL, METHOD_ASSISTANT_THREADS,
+    METHOD_ASSISTANT_TOPICS, METHOD_ASSISTANT_WATCHES, METHOD_ASSISTANT_WORK_CONTROL,
+    METHOD_ASSISTANT_WORK_LIST,
 };
 
 /// A separately authorized operation. No carrier may mix domains.
@@ -54,10 +55,11 @@ pub enum AssistantReview {
     Cooperation,
     Defense,
     SessionControl,
+    Project,
 }
 
 impl AssistantReview {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Learning,
         Self::Memory,
         Self::Planning,
@@ -85,6 +87,7 @@ impl AssistantReview {
         Self::Cooperation,
         Self::Defense,
         Self::SessionControl,
+        Self::Project,
     ];
 
     #[must_use]
@@ -127,6 +130,7 @@ impl AssistantReview {
             Self::Cooperation => ASSISTANT_COOPERATION_FEATURE,
             Self::Defense => ASSISTANT_DEFENSE_FEATURE,
             Self::SessionControl => ASSISTANT_SESSION_CONTROL_FEATURE,
+            Self::Project => ASSISTANT_PROJECT_FEATURE,
         }
     }
 
@@ -160,6 +164,7 @@ impl AssistantReview {
             Self::Cooperation => METHOD_ASSISTANT_COOPERATION,
             Self::Defense => METHOD_ASSISTANT_DEFENSE,
             Self::SessionControl => METHOD_ASSISTANT_SESSION_CONTROL,
+            Self::Project => METHOD_ASSISTANT_PROJECT,
         }
     }
 }
@@ -284,6 +289,11 @@ mod tests {
                 Review::SessionControl,
                 "assistant.session-control.v1",
                 "assistant.session-control",
+            ),
+            (
+                Review::Project,
+                "assistant.project.v1",
+                "assistant.project.bind",
             ),
         ];
         assert_eq!(names.map(|(kind, _, _)| kind), Review::ALL);

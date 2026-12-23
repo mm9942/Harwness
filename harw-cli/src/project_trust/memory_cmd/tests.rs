@@ -6,8 +6,10 @@ use harw_home::project_registry::{
     CreateIsolated, begin_create, begin_delete, begin_relink, pending_relink,
 };
 use harw_memory::{Fact, FactScope, FactStore, FactType};
-use harw_session_store::{HolderKind, SessionLease, TranscriptStore, meta};
-use harw_types::SessionId;
+use harw_session_store::{
+    HolderKind, RecordKind, SessionLease, TranscriptRecord, TranscriptStore, meta,
+};
+use harw_types::{SessionId, ThreadRef};
 
 use super::texts::SOURCE_UNAVAILABLE;
 use super::*;
@@ -262,10 +264,7 @@ fn an_unreadable_chat_prevents_isolation() -> TestResult {
 
     let text = refused(create(&world.home, request(&folder, true), &mut never))?;
 
-    assert!(
-        text.contains("nicht alle gespeicherten Chats"),
-        "{text}"
-    );
+    assert!(text.contains("nicht alle gespeicherten Chats"), "{text}");
     assert_eq!(state_of(&world, &folder)?, ProjectMemoryState::Ordinary);
     Ok(())
 }
@@ -394,11 +393,7 @@ fn an_unavailable_source_is_never_explained() -> TestResult {
     ok(create(&world.home, request(&reader, false), &mut never))?;
 
     for source in ["garden", "gibt-es-nicht"] {
-        let text = refused(run(
-            &world.home,
-            select_action(&reader, source),
-            &mut never,
-        ))?;
+        let text = refused(run(&world.home, select_action(&reader, source), &mut never))?;
         assert_eq!(text, SOURCE_UNAVAILABLE);
     }
     ok(run(
@@ -406,11 +401,7 @@ fn an_unavailable_source_is_never_explained() -> TestResult {
         release_action(&garden, OnOff::On),
         &mut yes,
     ))?;
-    ok(run(
-        &world.home,
-        select_action(&reader, "garden"),
-        &mut yes,
-    ))?;
+    ok(run(&world.home, select_action(&reader, "garden"), &mut yes))?;
     assert!(show(&world, &reader)?.contains("garden ("));
 
     ok(run(
@@ -431,8 +422,14 @@ fn a_moved_project_keeps_its_memory_and_chats() -> TestResult {
     let id = world.session(&old, "garden-1")?;
     let sessions = world.sessions()?;
     let key = harw_home::project_key(&old);
-    meta::set_project(&sessions, &id, Some(&old.join("src")), Some(&old), Some(&key))
-        .map_err(ctx("tag session"))?;
+    meta::set_project(
+        &sessions,
+        &id,
+        Some(&old.join("src")),
+        Some(&old),
+        Some(&key),
+    )
+    .map_err(ctx("tag session"))?;
     let new = old.with_file_name("orchard");
     std::fs::rename(&old, &new).map_err(ctx("move project"))?;
 
@@ -447,6 +444,48 @@ fn a_moved_project_keeps_its_memory_and_chats() -> TestResult {
     assert_eq!(found.project_key, Some(harw_home::project_key(&new)));
     let text = ok(run(&world.home, relink_action(&new), &mut never))?;
     assert!(text.contains("nichts zu tun"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_moved_project_leaves_the_chats_of_a_hosted_uia_alone() -> TestResult {
+    let world = World::new()?;
+    let old = isolated(&world, "garden")?;
+    let project = record(&world, &old)?;
+    let base = crate::session_serve_remote::remote_state_dir(&world.home)
+        .map_err(TestError::Unexpected)?
+        .join("personal-uia/instances/x");
+    std::fs::create_dir_all(&base).map_err(ctx("instance directory"))?;
+    let uia = harw_home::UiaPrincipal::hosted("assistant-x").map_err(ctx("hosted principal"))?;
+    let part = project.part_id(&uia);
+    harw_memory::ProjectPartStore::new(harw_home::project_parts_dir(&base))
+        .create(
+            &harw_memory::PartId::parse(part.as_str()).map_err(ctx("part id"))?,
+            &harw_memory::ProjectId::parse(project.id.as_str()).map_err(ctx("project id"))?,
+        )
+        .map_err(ctx("create hosted part"))?;
+    let transcripts = base.join("transcripts");
+    let chat = SessionId::from_str("hosted-1");
+    let route = harw_session_store::PartId::parse(part.as_str()).map_err(ctx("session part"))?;
+    harw_session_store::bind_session(&transcripts, &chat, &route).map_err(ctx("bind chat"))?;
+    TranscriptStore::new(&transcripts)
+        .append(&TranscriptRecord::new(
+            chat,
+            ThreadRef::from_str("root"),
+            0,
+            jiff::Timestamp::now(),
+            RecordKind::Turn,
+            serde_json::json!({}),
+        ))
+        .map_err(ctx("append record"))?;
+    let before = tree(&transcripts)?;
+    let new = old.with_file_name("orchard");
+    std::fs::rename(&old, &new).map_err(ctx("move project"))?;
+
+    ok(run(&world.home, relink_action(&new), &mut yes))?;
+
+    assert_eq!(state_of(&world, &new)?, ProjectMemoryState::Isolated);
+    assert_eq!(tree(&transcripts)?, before);
     Ok(())
 }
 
@@ -531,11 +570,7 @@ fn an_interrupted_delete_is_completed_without_a_question() -> TestResult {
     )
     .map_err(ctx("begin delete"))?;
 
-    ok(run(
-        &world.home,
-        delete_action(&folder, false),
-        &mut never,
-    ))?;
+    ok(run(&world.home, delete_action(&folder, false), &mut never))?;
 
     // Es gilt die Wahl beim Beginn: mit Chats.
     assert!(!transcript(&world, &id)?.exists());

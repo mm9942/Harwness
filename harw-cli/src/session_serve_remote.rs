@@ -568,23 +568,24 @@ fn open_share(config: &RemoteServeConfig) -> Result<Option<SharedProfile>, Strin
         "[session_listener] share_tenant fehlt für share_profile_sessions".to_owned()
     })?;
     let sessions_root = crate::runtime_entry::profile_sessions_root(&config.home)?;
-    let index = Arc::new(
-        FsProfileIndex::open(
-            sessions_root.clone(),
-            IndexOptions {
-                since: share.since,
-                share_roots: share.roots.clone(),
-                new_project_root: share.new_project_root.clone(),
-            },
-        )
-        .with_project_memory(
-            &config.home,
-            vec![
-                config.state_dir.join(SESSIONS_DIR_NAME),
-                config.remote_dir().join(SESSIONS_DIR_NAME),
-            ],
-        ),
+    let index = FsProfileIndex::open(
+        sessions_root.clone(),
+        IndexOptions {
+            since: share.since,
+            share_roots: share.roots.clone(),
+            new_project_root: share.new_project_root.clone(),
+        },
+    )
+    .with_project_memory(
+        &config.home,
+        vec![
+            config.state_dir.join(SESSIONS_DIR_NAME),
+            config.remote_dir().join(SESSIONS_DIR_NAME),
+        ],
     );
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let index = index.with_hosted_assistants(config.remote_dir(), tenant.clone());
+    let index = Arc::new(index);
     Ok(Some(SharedProfile {
         sessions_root,
         index,

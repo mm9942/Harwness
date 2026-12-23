@@ -56,7 +56,7 @@ pub const METHOD_ASSISTANT_RESULT_DECISION: &str = "assistant.result-decision";
 pub const METHOD_ASSISTANT_COOPERATION: &str = "assistant.cooperation";
 pub const METHOD_ASSISTANT_DEFENSE: &str = "assistant.defense-assignment";
 pub const METHOD_ASSISTANT_SESSION_CONTROL: &str = "assistant.session-control";
-/// First request on a fresh Assistant channel that serves one project conversation.
+/// Lists and opens the conversations of one assistant in projects with their own memory.
 pub const METHOD_ASSISTANT_PROJECT: &str = "assistant.project.bind";
 pub const METHOD_SESSION_LIST: &str = "session.list";
 pub const METHOD_SESSION_CREATE: &str = "session.create";

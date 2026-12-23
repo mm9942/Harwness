@@ -302,6 +302,12 @@ impl AssistantPermissionsReply {
                 Selection,
             ),
             route(
+                methods::METHOD_ASSISTANT_PROJECT,
+                channel::ASSISTANT_PROJECT_FEATURE,
+                ReadConversation,
+                Selection,
+            ),
+            route(
                 methods::METHOD_ASSISTANT_HISTORY,
                 channel::ASSISTANT_HISTORY_FEATURE,
                 ReadConversation,
@@ -448,6 +454,10 @@ mod tests {
         for (method, status) in [
             (
                 methods::METHOD_ASSISTANT_NOTICES,
+                AssistantRouteStatus::CheckAtUse,
+            ),
+            (
+                methods::METHOD_ASSISTANT_PROJECT,
                 AssistantRouteStatus::CheckAtUse,
             ),
             (

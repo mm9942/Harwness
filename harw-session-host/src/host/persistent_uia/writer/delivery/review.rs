@@ -19,13 +19,13 @@ use harw_protocol::{
         AssistantNoticesReply, AssistantNoticesRequest, AssistantOutreachReply,
         AssistantOutreachRequest, AssistantPersonaEditorReply, AssistantPersonaEditorRequest,
         AssistantPlanningReply, AssistantPlanningRequest, AssistantPolicyReply,
-        AssistantPolicyRequest, AssistantProvisioningReply, AssistantProvisioningRequest,
-        AssistantResultDecisionReply, AssistantResultDecisionRequest, AssistantSchedulingReply,
-        AssistantSchedulingRequest, AssistantSessionReply, AssistantSessionRequest,
-        AssistantThreadsReply, AssistantThreadsRequest, AssistantTopicsReply,
-        AssistantTopicsRequest, AssistantWatchesReply, AssistantWatchesRequest,
-        AssistantWorkControlReply, AssistantWorkControlRequest, AssistantWorkListReply,
-        AssistantWorkListRequest,
+        AssistantPolicyRequest, AssistantProjectReply, AssistantProjectRequest,
+        AssistantProvisioningReply, AssistantProvisioningRequest, AssistantResultDecisionReply,
+        AssistantResultDecisionRequest, AssistantSchedulingReply, AssistantSchedulingRequest,
+        AssistantSessionReply, AssistantSessionRequest, AssistantThreadsReply,
+        AssistantThreadsRequest, AssistantTopicsReply, AssistantTopicsRequest,
+        AssistantWatchesReply, AssistantWatchesRequest, AssistantWorkControlReply,
+        AssistantWorkControlRequest, AssistantWorkListReply, AssistantWorkListRequest,
     },
 };
 use harw_types::PermissionTier;
@@ -419,6 +419,15 @@ review_path!(
     AssistantSessionRequest,
     AssistantSessionReply
 );
+review_path!(
+    project,
+    AssistantProjectProvider,
+    install_persistent_uia_project,
+    persistent_uia_project_available,
+    persistent_uia_project,
+    AssistantProjectRequest,
+    AssistantProjectReply
+);
 
 /// The installed features that a confirmed proposal may use. It keeps no host
 /// alive and looks a feature up at the moment of its use. It admits nobody:
@@ -486,5 +495,6 @@ impl SessionHost {
             || self.persistent_uia_cooperation_available()
             || self.persistent_uia_defense_available()
             || self.persistent_uia_session_control_available()
+            || self.persistent_uia_project_available()
     }
 }

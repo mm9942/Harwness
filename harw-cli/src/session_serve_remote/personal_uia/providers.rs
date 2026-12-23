@@ -15,6 +15,7 @@ mod notebook2;
 mod notices;
 mod persona_editor;
 mod policy;
+mod project;
 mod provisioning;
 mod result_decision;
 mod session_control;
@@ -61,7 +62,7 @@ impl Mount<'_> {
 
 type Install = fn(&Mount<'_>) -> Result<(), HostError>;
 
-const PROVIDERS: [(AssistantReview, Install); 22] = [
+const PROVIDERS: [(AssistantReview, Install); 23] = [
     (AssistantReview::PersonaEditor, persona_editor::install),
     (AssistantReview::LearningControl, learning_control::install),
     (AssistantReview::ChatSettings, chat_settings::install),
@@ -84,6 +85,7 @@ const PROVIDERS: [(AssistantReview, Install); 22] = [
     (AssistantReview::Cooperation, cooperation::install),
     (AssistantReview::Defense, defense::install),
     (AssistantReview::SessionControl, session_control::install),
+    (AssistantReview::Project, project::install),
 ];
 
 /// One failed provider leaves only its own kind unavailable.

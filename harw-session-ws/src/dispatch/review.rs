@@ -13,10 +13,10 @@ use harw_protocol::{
         AssistantChatSettingsRequest, AssistantContactRequest, AssistantCooperationRequest,
         AssistantDefenseRequest, AssistantDevicesRequest, AssistantIntentsRequest,
         AssistantLearningControlRequest, AssistantNotebook2Request, AssistantNoticesRequest,
-        AssistantPersonaEditorRequest, AssistantPolicyRequest, AssistantProvisioningRequest,
-        AssistantResultDecisionRequest, AssistantSessionRequest, AssistantThreadsRequest,
-        AssistantTopicsRequest, AssistantWatchesRequest, AssistantWorkControlRequest,
-        AssistantWorkListRequest,
+        AssistantPersonaEditorRequest, AssistantPolicyRequest, AssistantProjectRequest,
+        AssistantProvisioningRequest, AssistantResultDecisionRequest, AssistantSessionRequest,
+        AssistantThreadsRequest, AssistantTopicsRequest, AssistantWatchesRequest,
+        AssistantWorkControlRequest, AssistantWorkListRequest,
     },
 };
 
@@ -62,6 +62,7 @@ fn available(carrier: &AssistantCarrier, domain: Domain) -> bool {
         Domain::Cooperation => carrier.reader.cooperation_available(),
         Domain::Defense => carrier.reader.defense_available(),
         Domain::SessionControl => carrier.reader.session_control_available(),
+        Domain::Project => carrier.reader.project_available(),
     }
 }
 
@@ -137,7 +138,7 @@ pub(super) async fn execute(
     if domain == Domain::Memory
         && matches!(
             params.pointer("/action/kind").and_then(Value::as_str),
-            Some("shared" | "profile" | "rights" | "settings")
+            Some("shared" | "profile" | "rights" | "settings" | "candidates")
         )
         && !carrier
             .features
@@ -192,6 +193,7 @@ pub(super) async fn execute(
         Domain::Cooperation => invoke!(AssistantCooperationRequest, cooperation),
         Domain::Defense => invoke!(AssistantDefenseRequest, defense),
         Domain::SessionControl => invoke!(AssistantSessionRequest, session_control),
+        Domain::Project => invoke!(AssistantProjectRequest, project),
     };
     if !available(carrier, domain) {
         return Dispatched::Response(unavailable(response.id));
@@ -216,12 +218,15 @@ mod tests {
 
     use harw_protocol::{
         PortFuture,
-        channel::{ASSISTANT_LEARNING_FEATURE, ASSISTANT_MEMORY_FEATURE},
-        methods::METHOD_ASSISTANT_MEMORY,
+        channel::{
+            ASSISTANT_LEARNING_FEATURE, ASSISTANT_MEMORY_FEATURE, ASSISTANT_PROJECT_FEATURE,
+        },
+        methods::{METHOD_ASSISTANT_MEMORY, METHOD_ASSISTANT_PROJECT},
         session_wire::{AttachAck, FrameEnvelope, RespondResult, SessionSummary, SubmitResult},
         uia::{
             AssistantMemoryAccess, AssistantMemoryProfileAction, AssistantMemoryResult,
-            AssistantSharedMemoryAction, AssistantSharedMemoryResult,
+            AssistantProjectReply, AssistantProjectResult, AssistantSharedMemoryAction,
+            AssistantSharedMemoryResult,
         },
     };
     use serde_json::json;
@@ -330,6 +335,34 @@ mod tests {
                                 assistants: Vec::new(),
                             },
                         },
+                    },
+                    guard: PrivateResponseGuard::new(|write| write()),
+                })
+            })
+        }
+        fn project_available(&self) -> bool {
+            true
+        }
+        fn project(
+            &self,
+            request: AssistantProjectRequest,
+        ) -> PortFuture<'_, PrivateResponse<AssistantProjectReply>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                let time = |text: &str| {
+                    text.parse::<jiff::Timestamp>()
+                        .map_err(|_| PortError::NotFound)
+                };
+                Ok(PrivateResponse {
+                    value: AssistantProjectReply {
+                        instance: request.instance,
+                        definition: request.definition,
+                        config_revision: request.config_revision,
+                        grant_revision: request.grant_revision,
+                        checked_at: time("2026-01-01T00:00:00Z")?,
+                        expires_at: time("2026-01-01T00:01:00Z")?,
+                        writable: false,
+                        result: AssistantProjectResult::View { rows: Vec::new() },
                     },
                     guard: PrivateResponseGuard::new(|write| write()),
                 })
@@ -469,6 +502,56 @@ mod tests {
             assert_eq!(code == error_codes::INVALID_PARAMS, !admitted);
             assert_eq!(reader.0.load(Ordering::Relaxed), usize::from(admitted));
         }
+        Ok(())
+    }
+
+    fn projects() -> TestResult<Value> {
+        let mut list = shared();
+        list["action"] = json!({ "kind": "list" });
+        list.as_object_mut()
+            .ok_or("no request")?
+            .remove("sharing_revision");
+        Ok(list)
+    }
+
+    fn denied(answer: &Dispatched) -> bool {
+        matches!(
+            answer,
+            Dispatched::Response(response)
+                if response.error.as_ref().is_some_and(|error| error.code == error_codes::DENIED)
+        )
+    }
+
+    #[tokio::test]
+    async fn a_project_visit_serves_exactly_one_project_request() -> TestResult {
+        let (ports, reader) = open();
+        let ack = greet(&ports, SESSION_WIRE_MINOR, &[ASSISTANT_PROJECT_FEATURE])
+            .await?
+            .ok_or("refused")?;
+        assert_eq!(ack.features, [ASSISTANT_PROJECT_FEATURE]);
+        let caps = ASSISTANT_SUBMIT_CAPS;
+        let answer = call(&ports, caps, METHOD_ASSISTANT_PROJECT, projects()?).await;
+        let Dispatched::GuardedResponse { response, .. } = answer else {
+            return Err("unexpected outcome".into());
+        };
+        assert!(response.error.is_none());
+        assert_eq!(reader.0.load(Ordering::Relaxed), 1);
+        let again = call(&ports, caps, METHOD_ASSISTANT_PROJECT, projects()?).await;
+        assert!(denied(&again));
+        assert_eq!(reader.0.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn another_visit_never_reaches_the_projects() -> TestResult {
+        let (ports, reader) = open();
+        greet(&ports, SESSION_WIRE_MINOR, &[ASSISTANT_MEMORY_FEATURE])
+            .await?
+            .ok_or("refused")?;
+        let caps = ASSISTANT_SUBMIT_CAPS;
+        let answer = call(&ports, caps, METHOD_ASSISTANT_PROJECT, projects()?).await;
+        assert!(denied(&answer));
+        assert_eq!(reader.0.load(Ordering::Relaxed), 0);
         Ok(())
     }
 }

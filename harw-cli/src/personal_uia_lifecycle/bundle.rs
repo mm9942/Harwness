@@ -211,6 +211,8 @@ pub(super) fn classify(name: &str, legacy: bool) -> Name {
         "turn-metrics-v1.sealed" => Name::LeftOut("turn_metrics"),
         // An older copy could offer a change again that was already made.
         "intents-v1.sealed" => Name::LeftOut("intent_proposals"),
+        // An older copy could decide an event again.
+        "wake-decisions-v1.sealed" => Name::LeftOut("wake_decisions"),
         PROJECT_PARTS => Name::Projects,
         _ if name.starts_with(".uia-key-") => Name::LeftOut("local_keys"),
         _ => Name::Unknown,

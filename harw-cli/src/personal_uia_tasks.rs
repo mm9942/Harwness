@@ -216,11 +216,9 @@ pub(crate) fn admit_with(
     };
     let mut outcome = None;
     within_right(&mut || {
-        outcome = Some(
-            target.with_current_work_directory_at_live_epoch(|directory, _, record, _| {
-                call.admit(directory, record)
-            })?,
-        );
+        outcome = Some(target.with_current_work_directory_at_live_epoch(
+            |directory, _, record, _| call.admit(directory, record),
+        )?);
         Ok(())
     })?;
     let (admission, ready) = outcome.ok_or(HostError::Revoked)?;
@@ -300,9 +298,7 @@ fn recover_workspaces(target: &Target, open: BTreeMap<PathBuf, HashSet<WorkId>>)
 
 /// Unfinished jobs of recorded requests by workspace. This also completes the
 /// marker of a job whose admission was interrupted right after it.
-pub(crate) fn unfinished(
-    target: &Target,
-) -> Result<BTreeMap<PathBuf, HashSet<WorkId>>, HostError> {
+pub(crate) fn unfinished(target: &Target) -> Result<BTreeMap<PathBuf, HashSet<WorkId>>, HostError> {
     let jobs = profile_jobs(target)?;
     target.with_current_work_directory(|directory, record| {
         record.require_active()?;
@@ -373,7 +369,20 @@ impl Call<'_> {
         {
             return Ok((Admission::Conflict, false));
         }
-        source::verify(self.target, record, self.source)?;
+        match source::verify(self.target, record, self.source) {
+            // A proposal of a wake belongs to no message. Its stored decision
+            // proves it.
+            Err(HostError::NotFound)
+                if self.source.thread.is_none()
+                    && self.target.wake_proposed(
+                        directory,
+                        record,
+                        &self.source.message,
+                        self.source.digest,
+                        &self.spec.objective,
+                    )? => {}
+            result => result?,
+        }
 
         let proposal = prepared.propose(self.jobs, &self.spec.objective)?;
         let replay = prior.is_some();

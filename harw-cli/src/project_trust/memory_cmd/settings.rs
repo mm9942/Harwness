@@ -54,13 +54,7 @@ pub(super) fn set(
     }
     let target = Target::locate(home, project)?;
     let (record, current) = target.open_part()?;
-    let change = confirm_widening(
-        &target.place.part_base,
-        &record.name,
-        &current,
-        change,
-        ask,
-    )?;
+    let change = confirm_widening(&target.place.part_base, &record.name, &current, change, ask)?;
     let policy = update(&target, record, change)?;
     Ok(format!(
         "Projekt „{}“{}\n{}",
@@ -206,7 +200,7 @@ pub(super) fn confirm_widening(
 /// Ältere Einträge ohne verlässliche Herkunft im normalen Gedächtnis dieser UIA:
 /// Fakten und Wissensartikel. `None`, wenn sie sich nicht zählen lassen; das ist
 /// nicht dasselbe wie keine.
-pub(super) fn unknown_entries(part_base: &Path) -> Option<usize> {
+pub(crate) fn unknown_entries(part_base: &Path) -> Option<usize> {
     let facts = match FactStore::open_existing(part_base.join("memories"), FactScope::Global) {
         Ok(store) => store
             .list()
@@ -254,7 +248,11 @@ pub(super) fn list_sources(home: &Path, project: Option<&str>) -> Result<String,
     }
     let mut lines = vec![format!("Auswählbare Quellen für „{}“:", target.name())];
     lines.extend(sources.iter().map(|source| {
-        let mark = if is_selected(&policy, source) { 'x' } else { ' ' };
+        let mark = if is_selected(&policy, source) {
+            'x'
+        } else {
+            ' '
+        };
         format!("  [{mark}] {} ({})", source.name, source.id)
     }));
     Ok(lines.join("\n"))
@@ -343,11 +341,7 @@ pub(super) fn select(
 }
 
 /// `harw project memory select QUELLE --remove`. Fragt nicht: es schränkt ein.
-pub(super) fn deselect(
-    home: &Path,
-    project: Option<&str>,
-    source: &str,
-) -> Result<String, String> {
+pub(super) fn deselect(home: &Path, project: Option<&str>, source: &str) -> Result<String, String> {
     let target = Target::locate(home, project)?;
     target.require_changeable()?;
     let policy = target.policy();

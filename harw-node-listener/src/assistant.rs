@@ -741,6 +741,8 @@ impl AssistantPresentationPort for Reader {
             via persistent_uia_defense_available, persistent_uia_defense;
         session_control_available, session_control: AssistantSessionRequest => AssistantSessionReply
             via persistent_uia_session_control_available, persistent_uia_session_control;
+        project_available, project: AssistantProjectRequest => AssistantProjectReply
+            via persistent_uia_project_available, persistent_uia_project;
     }
 
     conversation_operations! {

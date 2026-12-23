@@ -935,3 +935,49 @@ fn project_memory_names_are_frozen() {
         ]
     );
 }
+
+#[test]
+fn assistant_project_list_shape_is_frozen() -> TestResult {
+    use harw_protocol::uia::{AssistantProjectReply, AssistantProjectRequest};
+
+    let part = "b2".repeat(32);
+    let instance = serde_json::json!({
+        "key": {
+            "scope": {
+                "issuer": "hub", "issuer_key_fingerprint": vec![1u8; 32],
+                "tenant": "tenant", "user_id": "member"
+            },
+            "instance_id": "assistant-1"
+        },
+        "coordinator": {"node": "host", "key_fingerprint": vec![2u8; 32], "epoch": 1}
+    });
+    let definition = serde_json::json!({
+        "id": "personal", "revision": 1, "digest": "ab".repeat(32)
+    });
+    let request = serde_json::json!({
+        "instance": instance, "definition": definition,
+        "config_revision": 5, "grant_revision": 2,
+        "action": {"kind": "list"}
+    });
+    let reply = serde_json::json!({
+        "instance": instance, "definition": definition,
+        "config_revision": 5, "grant_revision": 2,
+        "checked_at": "2026-01-02T10:00:00Z", "expires_at": "2026-01-02T10:01:00Z",
+        "writable": false,
+        "result": {"kind": "view", "rows": [{
+            "project_id": "a1".repeat(16), "part_id": part,
+            "thread": format!("project-{part}"),
+            "label": "Notes", "revision": 3, "state": "isolated",
+            "settings": {
+                "read_general": true, "include_unknown_origin": false,
+                "read_projects": false, "released": true
+            }
+        }]}
+    });
+    let asked: AssistantProjectRequest = serde_json::from_value(request.clone())?;
+    let answered: AssistantProjectReply = serde_json::from_value(reply.clone())?;
+    answered.validate_for(&asked)?;
+    assert_eq!(serde_json::to_value(&asked)?, request);
+    assert_eq!(serde_json::to_value(&answered)?, reply);
+    Ok(())
+}

@@ -8630,7 +8630,7 @@ pub use persistent_uia::{
     AssistantHistoryV2Provider, AssistantHistoryV2Query, AssistantHistoryV2Read,
     AssistantIntentsProvider, AssistantLearningControlProvider, AssistantNotebook2Provider,
     AssistantNoticesProvider, AssistantPersonaEditorProvider, AssistantPolicyProvider,
-    AssistantProvisioningProvider, AssistantResultDecisionProvider,
+    AssistantProjectProvider, AssistantProvisioningProvider, AssistantResultDecisionProvider,
     AssistantSessionControlProvider, AssistantStoredFiles, AssistantSubmitV2Provider,
     AssistantThreadsProvider, AssistantTopicsProvider, AssistantTurnFiles,
     AssistantTurnLiveProvider, AssistantWatchesProvider, AssistantWorkControlProvider,

@@ -19,12 +19,13 @@ use harw_protocol::{
         AssistantNoticesRequest, AssistantOutreachReply, AssistantOutreachRequest,
         AssistantPersonaEditorReply, AssistantPersonaEditorRequest, AssistantPlanningReply,
         AssistantPlanningRequest, AssistantPolicyReply, AssistantPolicyRequest,
-        AssistantProvisioningReply, AssistantProvisioningRequest, AssistantResultDecisionReply,
-        AssistantResultDecisionRequest, AssistantSchedulingReply, AssistantSchedulingRequest,
-        AssistantSessionReply, AssistantSessionRequest, AssistantThreadsReply,
-        AssistantThreadsRequest, AssistantTopicsReply, AssistantTopicsRequest,
-        AssistantWatchesReply, AssistantWatchesRequest, AssistantWorkControlReply,
-        AssistantWorkControlRequest, AssistantWorkListReply, AssistantWorkListRequest,
+        AssistantProjectReply, AssistantProjectRequest, AssistantProvisioningReply,
+        AssistantProvisioningRequest, AssistantResultDecisionReply, AssistantResultDecisionRequest,
+        AssistantSchedulingReply, AssistantSchedulingRequest, AssistantSessionReply,
+        AssistantSessionRequest, AssistantThreadsReply, AssistantThreadsRequest,
+        AssistantTopicsReply, AssistantTopicsRequest, AssistantWatchesReply,
+        AssistantWatchesRequest, AssistantWorkControlReply, AssistantWorkControlRequest,
+        AssistantWorkListReply, AssistantWorkListRequest,
     },
 };
 
@@ -319,6 +320,13 @@ review_connection!(
     session_control,
     AssistantSessionRequest,
     AssistantSessionReply
+);
+review_connection!(
+    AssistantProjectConnection,
+    Project,
+    project,
+    AssistantProjectRequest,
+    AssistantProjectReply
 );
 
 #[cfg(test)]
@@ -698,6 +706,10 @@ mod tests {
             (
                 AssistantReview::SessionControl,
                 AssistantSessionControlConnection::connect_options(),
+            ),
+            (
+                AssistantReview::Project,
+                AssistantProjectConnection::connect_options(),
             ),
         ];
         assert_eq!(

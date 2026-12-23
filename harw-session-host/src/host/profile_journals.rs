@@ -10,7 +10,9 @@ use std::{
 };
 
 use harw_fsutil::{ensure_owned_directory, open_dir_nofollow};
-use harw_session_store::{SessionStoreError, TranscriptStore, lease, meta, session_part};
+use harw_session_store::{
+    PartId, SessionStoreError, TranscriptStore, lease, meta, part_sessions_root, session_part,
+};
 use harw_types::{SessionId, ThreadRef};
 
 use super::{HostConfig, HostError, ProfileShare, RecordStore, SessionHost, ToolHost, TurnDriver};
@@ -188,7 +190,8 @@ impl SeparateJournal {
     pub(super) fn confirm(&self) -> Result<(), HostError> {
         let profile = &self.profile;
         profile.confirm()?;
-        let root = self.personal.parent().ok_or(HostError::Revoked)?;
+        let folder = self.personal.parent().ok_or(HostError::Revoked)?;
+        let (root, part) = transcripts_root(folder).ok_or(HostError::Revoked)?;
         if !root.starts_with(profile.remote.path.join("personal-uia"))
             || !root.ends_with("transcripts")
             || Directory::open(root)?.identity()? == profile.sessions.identity()?
@@ -196,6 +199,16 @@ impl SeparateJournal {
             return Err(HostError::Revoked);
         }
         let id = &self.session;
+        if let Some(part) = &part {
+            if part_sessions_root(root, part)?.as_deref() != Some(folder) {
+                return Err(HostError::Revoked);
+            }
+            Directory::open(folder)?;
+        }
+        // A part needs exactly this route, every other conversation needs none.
+        if session_part(root, id)? != part {
+            return Err(HostError::Revoked);
+        }
         let hosted = RecordStore::new(&profile.host.path);
         absent(&hosted.root().join(format!("{}.json", id.as_str())))?;
         for ordinary in [
@@ -212,6 +225,16 @@ impl SeparateJournal {
         }
         single_file_if_present(&self.personal)?;
         single_file_if_present(&lease::lease_path(root, id)?)
+    }
+}
+
+/// The transcripts folder of a personal session and, in an isolated project,
+/// its part.
+fn transcripts_root(folder: &Path) -> Option<(&Path, Option<PartId>)> {
+    let name = folder.file_name()?.to_str();
+    match name.and_then(|name| PartId::parse(name).ok()) {
+        Some(part) => Some((folder.parent()?.parent()?, Some(part))),
+        None => Some((folder, None)),
     }
 }
 
@@ -234,3 +257,165 @@ fn single_file_if_present(path: &Path) -> Result<(), HostError> {
 
 #[cfg(test)]
 mod tests;
+
+/// Journals of conversations in isolated projects.
+#[cfg(test)]
+mod part_tests {
+    use std::os::unix::fs::{DirBuilderExt as _, symlink};
+
+    use harw_session_store::bind_session;
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn directory(path: &Path) -> io::Result<()> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    }
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        profile: Arc<ProfileJournals>,
+        sessions: PathBuf,
+        transcripts: PathBuf,
+        part: PartId,
+        id: SessionId,
+    }
+
+    impl Fixture {
+        /// The session is not bound yet.
+        fn new() -> TestResult<Self> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().canonicalize()?;
+            let sessions = root.join("sessions");
+            let host = root.join("remote/host");
+            let transcripts = root.join("remote/personal-uia/instances/one/transcripts");
+            directory(&sessions)?;
+            directory(&root.join("remote/sessions"))?;
+            directory(RecordStore::new(&host).root())?;
+            directory(&transcripts)?;
+            Ok(Self {
+                _temp: temp,
+                profile: ProfileJournals::pin(&sessions, &host, &sessions).map(Arc::new)?,
+                sessions,
+                transcripts,
+                part: PartId::parse(&"a1".repeat(32))?,
+                id: SessionId::new(),
+            })
+        }
+
+        fn bound() -> TestResult<Self> {
+            let fx = Self::new()?;
+            bind_session(&fx.transcripts, &fx.id, &fx.part)?;
+            Ok(fx)
+        }
+
+        fn folder(&self, part: &PartId) -> TestResult<PathBuf> {
+            Ok(part_sessions_root(&self.transcripts, part)?.ok_or("missing part")?)
+        }
+
+        /// The journal of this session with its transcript in `folder`.
+        fn journal(&self, folder: &Path) -> SeparateJournal {
+            SeparateJournal {
+                profile: Arc::clone(&self.profile),
+                session: self.id.clone(),
+                personal: folder.join(format!("{}.jsonl", self.id.as_str())),
+            }
+        }
+
+        fn revoked(&self, folder: &Path) -> bool {
+            matches!(self.journal(folder).confirm(), Err(HostError::Revoked))
+        }
+    }
+
+    #[test]
+    fn a_bound_session_is_accepted_only_in_its_own_part() -> TestResult {
+        let fx = Fixture::bound()?;
+        let folder = fx.folder(&fx.part)?;
+        let journal = fx.journal(&folder);
+        let stored = TranscriptStore::new(&fx.transcripts).transcript_path(&fx.id)?;
+        assert_eq!(journal.personal, stored);
+        journal.confirm()?;
+        fs::write(&stored, b"private")?;
+        fs::write(lease::lease_path(&fx.transcripts, &fx.id)?, b"")?;
+        journal.confirm()?;
+        assert_eq!(fs::read(stored)?, b"private");
+
+        let other = PartId::parse(&"b2".repeat(32))?;
+        bind_session(&fx.transcripts, &SessionId::new(), &other)?;
+        assert!(fx.revoked(&fx.folder(&other)?));
+        assert!(fx.revoked(&fx.transcripts));
+        Ok(())
+    }
+
+    #[test]
+    fn a_part_needs_a_route_of_this_session() -> TestResult {
+        let fx = Fixture::new()?;
+        bind_session(&fx.transcripts, &SessionId::new(), &fx.part)?;
+        assert!(fx.revoked(&fx.folder(&fx.part)?));
+        // Without a route the session is an ordinary one, beside the parts.
+        fx.journal(&fx.transcripts).confirm()?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_exact_part_folder_counts() -> TestResult {
+        let fx = Fixture::bound()?;
+        let folder = fx.folder(&fx.part)?;
+        let isolated = folder.parent().ok_or("missing parent")?;
+        let elsewhere = fx.transcripts.join("other").join(fx.part.as_str());
+        let below = folder.join("below");
+        let nested = folder.join(fx.part.as_str());
+        for path in [&elsewhere, &below, &nested] {
+            directory(path)?;
+        }
+        for path in [&elsewhere, &below, &nested, &isolated.join("routes")] {
+            assert!(fx.revoked(path), "{path:?}");
+        }
+        fx.journal(&folder).confirm()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_part_or_a_lost_route_is_an_error() -> TestResult {
+        let fx = Fixture::bound()?;
+        let folder = fx.folder(&fx.part)?;
+        let journal = fx.journal(&folder);
+        let moved = fx.transcripts.join("moved");
+        fs::rename(&folder, &moved)?;
+        symlink(&moved, &folder)?;
+        assert!(journal.confirm().is_err());
+        fs::remove_file(&folder)?;
+        fs::rename(&moved, &folder)?;
+        journal.confirm()?;
+
+        fs::write(&journal.personal, b"private")?;
+        let routes = folder.parent().ok_or("missing parent")?.join("routes");
+        fs::remove_file(routes.join(format!("{}.route.json", fx.id.as_str())))?;
+        assert!(journal.confirm().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn links_and_profile_collisions_are_refused_in_a_part() -> TestResult {
+        let fx = Fixture::bound()?;
+        let journal = fx.journal(&fx.folder(&fx.part)?);
+        let profile = TranscriptStore::new(&fx.sessions);
+        let other = profile.transcript_path(&SessionId::new())?;
+        fs::write(&other, b"ordinary chat")?;
+        fs::hard_link(&other, &journal.personal)?;
+        assert!(matches!(journal.confirm(), Err(HostError::Revoked)));
+        fs::remove_file(&journal.personal)?;
+        journal.confirm()?;
+
+        let same = profile.transcript_path(&fx.id)?;
+        fs::write(&same, b"ordinary chat")?;
+        assert!(matches!(journal.confirm(), Err(HostError::Revoked)));
+        fs::remove_file(same)?;
+        journal.confirm()?;
+        Ok(())
+    }
+}

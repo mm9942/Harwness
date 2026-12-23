@@ -305,6 +305,34 @@ harw uia notebook --device D --instance UIA website --id ID --host example.org -
 
 Add `--every`, `--at` and `--until` or `--count` to repeat it, and `--only-changes` to hear only about changes. A website outside your own list is not read until you decide with `website`. An app or terminal from an earlier version cannot show the schedule page while a topic research is on it, so update your devices first.
 
+### Let the assistant decide after a watched event
+
+By default a watch only tells you that something changed. You can allow one short decision per event: wait, tell you, ask you, or suggest a plan or a task. It uses no tools and starts nothing. A suggestion waits for your confirmation like any other. The switch has no end and holds until you turn it off.
+
+```sh
+harw uia notebook --device D --instance UIA decisions on --per-day 3 --quiet-from 22:00 --quiet-until 08:00
+harw uia notebook --device D --instance UIA decisions status
+harw uia notebook --device D --instance UIA decisions off
+```
+
+`on` first shows a preview and applies it with `--confirm`. `status` lists the last decisions with their reason. No event is decided twice, also after a crash.
+
+### Keep conversations on this device
+
+`harw uia local` opens conversations with your assistant that never leave this device. In the assistant view of a chat, Alt+L opens the same view.
+
+```sh
+harw uia local
+harw uia local --mode private
+harw uia local --mode temporary
+```
+
+- `local` stores the conversation here. A question may go to an API model that you choose for it.
+- `private` stores it here too and uses only a model inside this program. It needs a build with the local model engine.
+- `temporary` stores nothing and ends when you close it.
+
+Every question is shown with its model, its memories and its destination before a separate key sends it. If the outcome is unknown, it is never sent again by itself. A device that does not host the assistant must have opened it once online with this version. On the machine that hosts it, allow the conversation once with `harw uia local-access enable`, or name your owner device with `--device`. An earlier version of Harw cannot read the chat state of a device after that.
+
 ### Open the conversation directly on the server
 
 On the machine that runs the gateway, the owner can open the same conversation as on the phone. This is off by default. Allow it once as the OS user who owns the Harw home:

@@ -978,6 +978,7 @@ impl OnionConnector {
         connect_assistant_session_control,
         AssistantSessionControlConnection
     );
+    assistant_connect!(connect_assistant_project, AssistantProjectConnection);
     assistant_connect!(
         connect_assistant_conversation_v2,
         AssistantConversationV2Connection
@@ -2300,6 +2301,7 @@ assistant_connect_over!(
     connect_assistant_session_control_over,
     AssistantSessionControlConnection
 );
+assistant_connect_over!(connect_assistant_project_over, AssistantProjectConnection);
 assistant_connect_over!(
     connect_assistant_conversation_v2_over,
     AssistantConversationV2Connection

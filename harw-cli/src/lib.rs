@@ -81,6 +81,7 @@ mod jobs_cmd;
 mod knowledge_cmd;
 mod lens;
 mod lifecycle;
+mod local_projects;
 mod mcp;
 mod mcp_auth;
 mod models;
@@ -133,6 +134,8 @@ mod personal_uia_outreach;
 mod personal_uia_persona;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_policy;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_project;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_provision;
 #[cfg(all(target_os = "linux", feature = "onion"))]

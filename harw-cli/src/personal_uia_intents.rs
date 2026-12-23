@@ -40,7 +40,7 @@ pub(crate) use rules::{Kind, due, parse, zone_name};
 
 pub(crate) use targets::label;
 
-use storage::{Added, Row, Writer};
+use storage::{Added, Phase, Row, Writer};
 
 fn unavailable() -> HostError {
     HostError::Denied("Die Vorschläge sind nicht verfügbar.".into())
@@ -148,4 +148,42 @@ pub(crate) fn zone(
             TimeZone::UTC
         }
     })
+}
+
+/// Stores a complete proposal of the host itself, which belongs to no reply.
+/// It is shown at once and has no effect. The same source and body always
+/// give the same row. `None` means there are too many open ones. `authorized`
+/// is checked directly before the write and must ask no store.
+pub(crate) fn propose(
+    directory: &File,
+    key: &AssistantInstanceKey,
+    source: &ItemId,
+    body: AssistantIntentBody,
+    digest: ContentDigest,
+    authorized: impl FnOnce() -> bool,
+) -> Result<Option<String>, HostError> {
+    if !body.valid() || !body.complete() {
+        return Err(unavailable());
+    }
+    let now = Timestamp::now();
+    let writer = Writer::begin(directory, key)?;
+    let mut journal = writer.read()?;
+    journal.tidy(now);
+    let draft = Draft {
+        body,
+        question: None,
+        candidates: Vec::new(),
+    };
+    let mut row = Row::new(key, source, digest, draft, None, now)?;
+    let id = row.id.clone();
+    match journal.add(row.clone()) {
+        Added::Full => return Ok(None),
+        Added::Known => return Ok(Some(id)),
+        Added::New => {}
+    }
+    row.head = Some(source.clone());
+    row.phase = Phase::Pending;
+    journal.put(row)?;
+    writer.save(&journal, authorized)?;
+    Ok(Some(id))
 }

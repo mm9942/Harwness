@@ -517,22 +517,6 @@ fn moved(
         Some(PendingOperation::Relink { .. }) => true,
         None => false,
     };
-    // Eine gehostete UIA führt ihre Chats selbst; hier ließen sie sich nicht
-    // vollständig umschreiben.
-    let mut hosted = record
-        .policies
-        .iter()
-        .any(|policy| policy.principal.profile().is_none());
-    for base in sessions::hosted_bases(home)? {
-        hosted |= !sessions::parts_of(&base, &record.id)?.is_empty();
-    }
-    if hosted {
-        return Err(format!(
-            "Auch eine gehostete UIA hat ein eigenes Gedächtnis in „{}“. Dieser Befehl kann ihre \
-             Chats nicht umziehen; nichts geändert.",
-            record.name
-        ));
-    }
     if sessions::any_open(&sessions::bound_to_project(home, &record.id)?)? {
         return Err(OPEN_CHAT.to_owned());
     }
@@ -829,7 +813,7 @@ impl Part {
 }
 
 /// Beendet alle offenen Aufträge eines Teils.
-fn stop_jobs(part_dir: &Path) -> Result<(), String> {
+pub(crate) fn stop_jobs(part_dir: &Path) -> Result<(), String> {
     if !part_dir.join("jobs").is_dir() {
         return Ok(());
     }

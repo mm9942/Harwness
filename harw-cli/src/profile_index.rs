@@ -23,10 +23,15 @@
 //! Geschrieben wird allein in [`ProjectMemoryAuthority`], beim Binden einer neuen Session
 //! und in [`FsProfileIndex::resume_project_memory`]. Ihre Jobs liest die Übersicht über
 //! [`ProjectJobLedgers`], ebenfalls nur aus dem eigenen Teil dieses Hosts.
+//!
+//! Eine Anfrage mit `instance_id` gilt dem Teil einer hier geführten UIA. Das geht nur mit
+//! [`FsProfileIndex::with_hosted_assistants`]; sonst, und für jede UIA, die nicht eindeutig
+//! dem Besitzer dieses Hosts gehört, gibt es keinen Teil und nie ersatzweise den eigenen.
 
 // Wird erst von der Verdrahtung (S4a) benutzt.
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::collections::btree_map::Entry as GroupEntry;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
@@ -35,9 +40,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use harw_home::project_registry::{
-    CreateIsolated, IsolationRefusal, KnownRelation, NestedChoice, PartState, PendingOperation,
-    PendingWork, PolicyChange, RelinkWork, SessionInventory, SessionLocation, abort_create,
-    activate_create, begin_create, begin_delete, begin_relink, confirm_part_teardown,
+    CreateIsolated, IsolationRefusal, KnownRelation, NestedChoice, PartState, PendingDelete,
+    PendingOperation, PendingWork, PolicyChange, RelinkWork, SessionInventory, SessionLocation,
+    abort_create, activate_create, begin_create, begin_delete, begin_relink, confirm_part_teardown,
     confirm_relink_sessions, deselect_source, finish_delete, finish_relink, pending_operations,
     pending_relink, prepare_create, register_ordinary, released_sources, resolve_nested,
     select_source, update_policy,
@@ -55,6 +60,7 @@ use harw_protocol::project_memory::{
     ProjectMemoryView,
 };
 use harw_protocol::session_wire::{PageParams, ProjectSummary, ProjectsParams};
+use harw_protocol::uia::AssistantInstanceId;
 use harw_session_host::HostError;
 use harw_session_host::index::{
     Admitted, DENIED_PROJECT_MEMORY, ProfileIndex, ProfilePage, ProfileRow,
@@ -68,10 +74,17 @@ use harw_session_store::{
     part_sessions_root, session_part,
 };
 use harw_types::SessionId;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+use harw_types::TenantId;
 use jiff::Timestamp;
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+use crate::personal_uia_project::HostedAssistants;
 
 const JSONL_SUFFIX: &str = ".jsonl";
 const META_SUFFIX: &str = ".meta.json";
+/// Gespräche einer gehosteten UIA in ihrem Instanzverzeichnis.
+pub(crate) const HOSTED_TRANSCRIPTS: &str = "transcripts";
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
 const NO_PROJECT_LABEL: &str = "Ohne Projekt";
@@ -184,37 +197,55 @@ pub(crate) struct FsProfileIndex {
     cache: Mutex<Cache>,
     /// `None`: dieser Index kennt keine Projekte mit eigenem Gedächtnis.
     memory: Option<ProjectScope>,
+    /// `None`: Anfragen für eine gehostete UIA finden nichts.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    hosted: Option<HostedAssistants>,
+}
+
+/// Die kanonischen Formen von `roots`. Eine fehlende Wurzel fällt weg. Waren Wurzeln
+/// konfiguriert, aber keine gültig, bleibt die Einschränkung bestehen (nichts ist erlaubt)
+/// statt stillschweigend aufzuheben.
+pub(crate) fn canonical_share_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut canonical = Vec::with_capacity(roots.len());
+    for root in roots {
+        match std::fs::canonicalize(root) {
+            Ok(root) => canonical.push(root),
+            Err(_) => tracing::warn!("share root does not exist; ignoring it"),
+        }
+    }
+    if !roots.is_empty() && canonical.is_empty() {
+        // Ein leerer Pfad markiert eine gesperrte Wurzel in `within_roots`.
+        canonical.push(PathBuf::new());
+    }
+    canonical
+}
+
+/// Ob `path` unter einer der Wurzeln aus [`canonical_share_roots`] liegt; ohne Wurzeln gibt
+/// es keine Einschränkung.
+pub(crate) fn within_roots(roots: &[PathBuf], path: &Path) -> bool {
+    roots.is_empty()
+        || roots
+            .iter()
+            .any(|root| !root.as_os_str().is_empty() && path.starts_with(root))
 }
 
 impl FsProfileIndex {
     /// Kein I/O außer `canonicalize` der `share_roots` (nicht existierende Wurzeln werden mit
     /// `warn!` ohne Pfad verworfen).
     pub(crate) fn open(sessions_root: PathBuf, options: IndexOptions) -> Self {
-        let mut share_roots = Vec::with_capacity(options.share_roots.len());
-        for root in &options.share_roots {
-            match std::fs::canonicalize(root) {
-                Ok(canonical) => share_roots.push(canonical),
-                Err(_) => tracing::warn!("share root does not exist; ignoring it"),
-            }
-        }
-        // Waren Wurzeln konfiguriert, aber keine gültig, bleibt die Einschränkung bestehen
-        // (nichts ist erlaubt) statt stillschweigend aufzuheben.
-        let restrict_all = !options.share_roots.is_empty() && share_roots.is_empty();
         let options = IndexOptions {
             since: options.since,
-            share_roots,
+            share_roots: canonical_share_roots(&options.share_roots),
             new_project_root: options.new_project_root,
         };
-        let index = Self {
+        Self {
             sessions_root,
             options,
             cache: Mutex::new(Cache::default()),
             memory: None,
-        };
-        if restrict_all {
-            return index.with_deny_all_roots();
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            hosted: None,
         }
-        index
     }
 
     /// Macht die Projekte mit eigenem Gedächtnis aus `home` verfügbar, im Namen des
@@ -234,9 +265,31 @@ impl FsProfileIndex {
         self
     }
 
-    // Ein leerer Pfad markiert eine gesperrte Wurzel in `within_share_roots`.
-    fn with_deny_all_roots(mut self) -> Self {
-        self.options.share_roots = vec![PathBuf::new()];
+    /// Wie [`Self::with_project_memory`], aber im Namen der UIA eines lokalen Chats.
+    #[must_use]
+    pub(crate) fn with_project_memory_as(
+        mut self,
+        home: &Path,
+        principal: UiaPrincipal,
+        other_session_roots: Vec<PathBuf>,
+    ) -> Self {
+        self.memory = ProjectScope::open_as(home, Some(principal), other_session_roots);
+        if self.memory.is_none() {
+            tracing::warn!("profile index: project memory is not available");
+        }
+        self
+    }
+
+    /// Lässt Anfragen mit `instance_id` für die UIAs zu, die dieser Host unter `remote_dir`
+    /// für den Besitzer in `tenant` führt. Nach [`Self::with_project_memory`] aufrufen; ohne
+    /// dessen Home bleibt es wirkungslos.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[must_use]
+    pub(crate) fn with_hosted_assistants(mut self, remote_dir: PathBuf, tenant: TenantId) -> Self {
+        self.hosted = self
+            .memory
+            .as_ref()
+            .map(|scope| HostedAssistants::new(&scope.home, remote_dir, tenant));
         self
     }
 
@@ -692,12 +745,7 @@ impl FsProfileIndex {
     }
 
     fn within_share_roots(&self, path: &Path) -> bool {
-        self.options.share_roots.is_empty()
-            || self
-                .options
-                .share_roots
-                .iter()
-                .any(|root| !root.as_os_str().is_empty() && path.starts_with(root))
+        within_roots(&self.options.share_roots, path)
     }
 }
 
@@ -983,16 +1031,19 @@ impl ProfileIndex for FsProfileIndex {
     }
 }
 
-/// Was dieser Index über Projekte mit eigenem Gedächtnis wissen muss.
-struct ProjectScope {
-    home: PathBuf,
-    profile: String,
-    /// Der Host handelt für das Profil selbst, nie für eine UIA.
-    principal: UiaPrincipal,
-    part_base: PathBuf,
+/// Was dieser Index über Projekte mit eigenem Gedächtnis wissen muss, und für wen er handelt.
+#[derive(Clone)]
+pub(crate) struct ProjectScope {
+    pub(crate) home: PathBuf,
+    pub(crate) profile: String,
+    /// Das Profil selbst oder genau die gehostete UIA in `instance`.
+    pub(crate) principal: UiaPrincipal,
+    pub(crate) part_base: PathBuf,
+    /// `None`: der Host selbst. Antworten nennen diese Angabe unverändert.
+    instance: Option<AssistantInstanceId>,
     other_session_roots: Vec<PathBuf>,
-    /// Lässt immer nur eine Änderung zu.
-    changes: Mutex<CreateRequests>,
+    /// Lässt immer nur eine Änderung zu, auch über [`Self::acting_for`] hinweg.
+    changes: Arc<Mutex<CreateRequests>>,
 }
 
 /// Beantwortete Anfragen für normale Projekte; isolierte stehen in der Registry.
@@ -1002,6 +1053,7 @@ struct CreateRequests(VecDeque<CreateRequest>);
 struct CreateRequest {
     id: String,
     name: String,
+    instance: Option<AssistantInstanceId>,
     project: ProjectId,
 }
 
@@ -1020,23 +1072,71 @@ impl CreateRequests {
 
 impl ProjectScope {
     fn open(home: &Path, other_session_roots: Vec<PathBuf>) -> Option<Self> {
+        Self::open_as(home, None, other_session_roots)
+    }
+
+    /// Ohne `principal` handelt der Bereich für das aktive Profil.
+    fn open_as(
+        home: &Path,
+        principal: Option<UiaPrincipal>,
+        other_session_roots: Vec<PathBuf>,
+    ) -> Option<Self> {
         let home = std::path::absolute(home).ok()?;
         let profile = harw_home::active_profile_name(&home);
+        let principal = match principal {
+            Some(principal) => principal,
+            None => UiaPrincipal::profile_root(profile.as_str()).ok()?,
+        };
         Some(Self {
-            principal: UiaPrincipal::profile_root(profile.as_str()).ok()?,
+            principal,
             part_base: harw_home::profile_dir(&home, &profile).ok()?,
             home,
             profile,
+            instance: None,
             other_session_roots,
-            changes: Mutex::default(),
+            changes: Arc::default(),
         })
+    }
+
+    /// Der Bereich einer gehosteten UIA für ihre Gespräche. `part_base` ist ihr geprüftes
+    /// Instanzverzeichnis.
+    pub(crate) fn hosted(
+        home: &Path,
+        principal: UiaPrincipal,
+        part_base: PathBuf,
+        instance: AssistantInstanceId,
+    ) -> Option<Self> {
+        let mut scope = Self::open_as(home, Some(principal), Vec::new())?;
+        scope.part_base = part_base;
+        scope.instance = Some(instance);
+        Some(scope)
+    }
+
+    /// Derselbe Bereich im Namen einer gehosteten UIA, mit derselben Sperre.
+    fn acting_for(
+        &self,
+        principal: UiaPrincipal,
+        part_base: PathBuf,
+        instance: AssistantInstanceId,
+    ) -> Self {
+        Self {
+            principal,
+            part_base,
+            instance: Some(instance),
+            ..self.clone()
+        }
+    }
+
+    /// Alle Gespräche einer gehosteten UIA. Für den Host selbst ohne Bedeutung.
+    pub(crate) fn hosted_transcripts(&self) -> PathBuf {
+        self.part_base.join(HOSTED_TRANSCRIPTS)
     }
 
     fn lock(&self) -> MutexGuard<'_, CreateRequests> {
         self.changes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn request(&self, folder: &Path) -> Option<MemoryRequest> {
+    pub(crate) fn request(&self, folder: &Path) -> Option<MemoryRequest> {
         Some(MemoryRequest {
             home: self.home.clone(),
             principal: self.principal.clone(),
@@ -1059,19 +1159,35 @@ impl ProjectScope {
         })
     }
 
-    fn records(&self) -> ProjectMemoryResult<Vec<ProjectRecord>> {
-        Ok(match ProjectRegistry::load(&self.home)? {
+    /// Eine fehlende Registry ist nur dann leer, wenn es nirgends Teile gibt, auch nicht bei
+    /// gehosteten UIAs.
+    pub(crate) fn records(&self) -> ProjectMemoryResult<Vec<ProjectRecord>> {
+        let state = match ProjectRegistry::load(&self.home)? {
+            RegistryState::Missing => {
+                let bases =
+                    crate::project_trust::hosted_part_bases(&self.home).ok_or_else(|| {
+                        ProjectMemoryError::RegistryDamaged {
+                            path: harw_home::project_registry_path(&self.home),
+                            reason: "the file is missing and hosted assistants are not readable"
+                                .to_owned(),
+                        }
+                    })?;
+                ProjectRegistry::load_with_part_bases(&self.home, &bases)?
+            }
+            present => present,
+        };
+        Ok(match state {
             RegistryState::Missing => Vec::new(),
             RegistryState::Present(registry) => registry.records().to_vec(),
         })
     }
 
-    fn part_store(&self) -> ProjectPartStore {
+    pub(crate) fn part_store(&self) -> ProjectPartStore {
         ProjectPartStore::new(harw_home::project_parts_dir(&self.part_base))
     }
 
     /// Nur ein nachgeprüfter Ordner gilt als nutzbar.
-    fn state_of(&self, record: &ProjectRecord) -> ProjectMemoryState {
+    pub(crate) fn state_of(&self, record: &ProjectRecord) -> ProjectMemoryState {
         let folder = &record.canonical_root;
         if !record.is_isolated() {
             return if self.is_ordinary(folder) {
@@ -1146,7 +1262,7 @@ impl ProjectScope {
     }
 
     /// Schalter nur dort, wo der Host sie bestätigen kann.
-    fn settings(
+    pub(crate) fn settings(
         &self,
         record: &ProjectRecord,
         state: ProjectMemoryState,
@@ -1225,7 +1341,8 @@ impl ProjectScope {
                 parts.insert(SessionPart::parse(record.part_id(principal).as_str()).ok()?);
             }
         }
-        for dir in self.profile_dirs()? {
+        let hosted = crate::project_trust::hosted_part_bases(&self.home)?;
+        for dir in self.profile_dirs()?.into_iter().chain(hosted) {
             let store = ProjectPartStore::new(harw_home::project_parts_dir(&dir));
             for part in store.list().ok()? {
                 if project.is_none_or(|project| part.project().as_str() == project.as_str()) {
@@ -1643,7 +1760,7 @@ impl FsProfileIndex {
         let mut view = ProjectMemoryView {
             project_key: known.key.clone(),
             label: wire_label(&known.label, &known.key),
-            instance_id: None,
+            instance_id: scope.instance.clone(),
             project_id: None,
             part_id: None,
             revision: 0,
@@ -1725,7 +1842,7 @@ impl FsProfileIndex {
         admitted: Admitted<'_>,
     ) -> Result<ProjectCreateResult, HostError> {
         if let Some(request) = requests.get(&params.request_id) {
-            if request.name != params.name {
+            if request.name != params.name || request.instance != params.instance_id {
                 return Ok(refused(ProjectCreateRefusal::RequestMismatch));
             }
             let record = records
@@ -1764,6 +1881,7 @@ impl FsProfileIndex {
                 requests.remember(CreateRequest {
                     id: params.request_id.clone(),
                     name: params.name.clone(),
+                    instance: params.instance_id.clone(),
                     project: record.id.clone(),
                 });
                 Ok(created(Self::record_view(scope, record)))
@@ -1979,10 +2097,17 @@ impl FsProfileIndex {
         // Ein unlesbares Profil kann Sessions haben, darum gibt es dafür keine Vorgabe.
         roots.extend(crate::project_trust::all_session_roots(&scope.home)?);
         let mut seen = HashSet::new();
-        roots.retain(|root| {
-            seen.insert(std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
-        });
+        roots.retain(|root| seen.insert(canonical_or_plain(root.clone())));
         Some(roots)
+    }
+
+    /// Alle Speicher, in denen Chats des Teils von `scope` liegen können; `None`, wenn einer
+    /// nicht bestimmbar ist. Eine gehostete UIA hat genau einen.
+    fn chat_roots(&self, scope: &ProjectScope) -> Option<Vec<PathBuf>> {
+        if scope.instance.is_some() {
+            return Some(vec![scope.hosted_transcripts()]);
+        }
+        self.session_roots(scope)
     }
 
     /// Wo jede Session dieses Homes lief. Ist eine nicht lesbar, wird nichts isoliert.
@@ -2033,8 +2158,17 @@ impl FsProfileIndex {
             .iter()
             .position(|root| root.new_root == record.canonical_root);
         let parts = scope.parts(&records, Some(&work.project))?;
+        // Ein Gespräch einer gehosteten UIA nennt keinen Ordner. Ein Eintrag hier würde nur
+        // abgeleitete Metadaten in ihr Verzeichnis schreiben.
+        let hosted: HashSet<PathBuf> = crate::project_trust::hosted_session_roots(&scope.home)?
+            .into_iter()
+            .map(canonical_or_plain)
+            .collect();
         let mut moves = Vec::new();
         for sessions_root in self.session_roots(scope)? {
+            if hosted.contains(&canonical_or_plain(sessions_root.clone())) {
+                continue;
+            }
             for part in &parts {
                 let mut groups: BTreeMap<usize, Vec<SessionId>> = BTreeMap::new();
                 for id in recorded_sessions(&sessions_root, Some(part))? {
@@ -2103,7 +2237,7 @@ impl FsProfileIndex {
         part: &harw_memory::PartId,
     ) -> Result<Vec<PathBuf>, Stop> {
         let part = SessionPart::parse(part.as_str()).map_err(|_| Stop::Unavailable)?;
-        let roots = self.session_roots(scope).ok_or(Stop::Unavailable)?;
+        let roots = self.chat_roots(scope).ok_or(Stop::Unavailable)?;
         for root in &roots {
             check_part_chats_idle(root, &part).map_err(|error| match error {
                 SessionStoreError::LeaseHeld { .. } | SessionStoreError::LockContended { .. } => {
@@ -2129,6 +2263,12 @@ impl FsProfileIndex {
         let store = scope.part_store();
         let project = harw_memory::ProjectId::parse(id.as_str()).map_err(|_| Stop::Uncertain)?;
         steps.run(|| store.begin_delete(part, &project))?;
+        // Wie `harw project memory delete`: Die Aufträge enden, bevor ihr Speicher
+        // verschwindet.
+        steps.run(|| {
+            crate::project_trust::stop_part_jobs(&store.part_dir(part))
+                .map_err(|_| StepError::Other)
+        })?;
         // Erst jetzt ist der Teil zu und kein neuer Chat mehr möglich.
         if let Some(roots) = chats {
             let sessions = SessionPart::parse(part.as_str()).map_err(|_| Stop::Uncertain)?;
@@ -2158,8 +2298,34 @@ impl FsProfileIndex {
         }
     }
 
-    /// Setzt beim Start unterbrochene Ordnerwechsel und eigene Löschungen fort. Eine
-    /// offene Anlage bleibt gesperrt, bis ihre Anfrage wiederholt wird.
+    /// Setzt ein vom Besitzer bestätigtes Löschen des Teils von `scope` fort.
+    fn resume_delete(
+        &self,
+        scope: &ProjectScope,
+        steps: &mut Steps<'_>,
+        project: &ProjectId,
+        delete: &PendingDelete,
+    ) -> Result<ProjectRecord, Stop> {
+        let part = harw_home::PartId::derive(project, &scope.principal);
+        let part = harw_memory::PartId::parse(part.as_str()).map_err(|_| Stop::Unavailable)?;
+        // Ist ein Speicher nicht bestimmbar, bleibt das Löschen offen.
+        let chats = delete
+            .include_chats
+            .then(|| self.chat_roots(scope).ok_or(Stop::Unavailable))
+            .transpose()?;
+        Self::ensure_part(scope, steps, project, &part)?;
+        Self::finish_part_delete(
+            scope,
+            steps,
+            project,
+            &part,
+            &delete.operation,
+            chats.as_deref(),
+        )
+    }
+
+    /// Setzt beim Start unterbrochene Ordnerwechsel und Löschungen fort, auch die einer hier
+    /// geführten UIA. Eine offene Anlage bleibt gesperrt, bis ihre Anfrage wiederholt wird.
     pub(crate) fn resume_project_memory(&self) {
         let Some(scope) = &self.memory else {
             return;
@@ -2169,43 +2335,32 @@ impl FsProfileIndex {
             tracing::warn!("profile index: interrupted project changes are not readable");
             return;
         };
-        // Ohne die Einträge ist nicht prüfbar, ob ein Teil einer gehosteten UIA mitmüsste.
-        let Ok(records) = scope.records() else {
+        // `pending_operations` kennt keine gehosteten UIAs: eine verlorene Registry sähe dort
+        // leer aus. Erst dieser Aufruf erkennt sie.
+        if scope.records().is_err() {
             tracing::warn!("profile index: project registry is not readable");
             return;
-        };
+        }
         let admitted = || -> Result<(), HostError> { Ok(()) };
         for work in pending {
             let mut steps = Steps::new(&admitted);
             let resumed = match work {
-                PendingWork::Relink(work) if !has_hosted_part(&records, &work.project) => {
-                    self.finish_move(scope, &mut steps, &work)
-                }
+                PendingWork::Relink(work) => self.finish_move(scope, &mut steps, &work),
                 PendingWork::Delete {
                     project,
                     principal,
                     delete,
                 } if principal == scope.principal => {
-                    let part = harw_home::PartId::derive(&project, &principal);
-                    harw_memory::PartId::parse(part.as_str())
-                        .map_err(|_| Stop::Unavailable)
-                        .and_then(|part| {
-                            // Ist ein Speicher nicht bestimmbar, bleibt das Löschen offen.
-                            let chats = delete
-                                .include_chats
-                                .then(|| self.session_roots(scope).ok_or(Stop::Unavailable))
-                                .transpose()?;
-                            Self::ensure_part(scope, &mut steps, &project, &part)?;
-                            Self::finish_part_delete(
-                                scope,
-                                &mut steps,
-                                &project,
-                                &part,
-                                &delete.operation,
-                                chats.as_deref(),
-                            )
-                        })
+                    self.resume_delete(scope, &mut steps, &project, &delete)
                 }
+                PendingWork::Delete {
+                    project,
+                    principal,
+                    delete,
+                } if matches!(principal, UiaPrincipal::Hosted { .. }) => self
+                    .acting_as(scope, &principal)
+                    .ok_or(Stop::Unavailable)
+                    .and_then(|acting| self.resume_delete(&acting, &mut steps, &project, &delete)),
                 _ => continue,
             };
             if resumed.is_err() {
@@ -2320,15 +2475,22 @@ impl ProjectMemoryAuthority for FsProfileIndex {
         confirmed: bool,
         admitted: Admitted<'_>,
     ) -> Result<ProjectMemoryOutcome<ProjectCreateResult>, HostError> {
-        let scope = self.scope()?;
+        let own = self.scope()?;
         // Erst sperren, dann lesen: sonst fehlt einer Wiederholung, was die erste Anfrage
         // gerade noch angelegt hat.
-        let mut requests = scope.lock();
-        let (None, Ok(records)) = (&params.instance_id, scope.records()) else {
-            return Ok(ProjectMemoryOutcome::Done(refused(
+        let mut requests = own.lock();
+        let unavailable = || {
+            Ok(ProjectMemoryOutcome::Done(refused(
                 ProjectCreateRefusal::Unavailable,
-            )));
+            )))
         };
+        let Ok(records) = own.records() else {
+            return unavailable();
+        };
+        let Ok(scope) = self.acting(own, params.instance_id.as_ref()) else {
+            return unavailable();
+        };
+        let scope = &*scope;
         match params.memory {
             wire::ProjectMemoryChoice::Normal => self
                 .create_ordinary(scope, &mut requests, &records, params, admitted)
@@ -2341,7 +2503,7 @@ impl ProjectMemoryAuthority for FsProfileIndex {
 
     fn view(&self, target: &wire::ProjectMemoryTarget) -> Result<ProjectMemoryView, HostError> {
         let (scope, known) = self.read_target(target)?;
-        Ok(Self::view_of(scope, &known))
+        Ok(Self::view_of(&scope, &known))
     }
 
     fn sources(
@@ -2374,17 +2536,18 @@ impl ProjectMemoryAuthority for FsProfileIndex {
         confirmed: bool,
         admitted: Admitted<'_>,
     ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
-        let scope = self.scope()?;
-        let _changes = scope.lock();
-        let Some((known, released)) =
-            self.change_target(scope, &params.target)?
-                .and_then(|known| {
+        let own = self.scope()?;
+        let _changes = own.lock();
+        let Some((scope, known, released)) =
+            self.change_target(own, &params.target)?
+                .and_then(|(scope, known)| {
                     let released = released_sources(&scope.home, &scope.principal).ok()?;
-                    Some((known, released))
+                    Some((scope, known, released))
                 })
         else {
             return change_outcome(Err(Stop::Unavailable));
         };
+        let scope = &*scope;
         if let Some(stop) =
             stale_target(&known, params.project_id.as_ref(), params.expected_revision)
         {
@@ -2563,8 +2726,7 @@ impl ProjectMemoryAuthority for FsProfileIndex {
             return change_outcome(Err(Stop::Conflict(record.revision)));
         }
         let moved = params.decision == ProjectFolderDecision::Moved;
-        // Teile einer gehosteten UIA kann dieser Host nicht vollständig nachziehen.
-        if moved == folder.nested || (moved && has_hosted_part(&records, &record.id)) {
+        if moved == folder.nested {
             return change_outcome(Err(Stop::Unavailable));
         }
         if !confirmed {
@@ -2615,11 +2777,12 @@ impl ProjectMemoryAuthority for FsProfileIndex {
         confirmed: bool,
         admitted: Admitted<'_>,
     ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
-        let scope = self.scope()?;
-        let _changes = scope.lock();
-        let Some(known) = self.change_target(scope, &params.target)? else {
+        let own = self.scope()?;
+        let _changes = own.lock();
+        let Some((scope, known)) = self.change_target(own, &params.target)? else {
             return change_outcome(Err(Stop::Unavailable));
         };
+        let scope = &*scope;
         if let Some(stop) = stale_target(&known, Some(&params.project_id), params.expected_revision)
         {
             return change_outcome(Err(stop));
@@ -2642,13 +2805,13 @@ impl ProjectMemoryAuthority for FsProfileIndex {
         let Ok(part) = harw_memory::PartId::parse(part.as_str()) else {
             return change_outcome(Err(Stop::Unavailable));
         };
-        // Vor der Rückfrage und noch einmal mit der Bestätigung, vor dem ersten Schritt.
-        let chats = match params
-            .delete_chats
+        // Vor der Rückfrage und noch einmal mit der Bestätigung, vor dem ersten Schritt. Bei
+        // einer gehosteten UIA auch ohne `delete_chats`: läuft dort ein Zug, wird abgelehnt.
+        let chats = match (params.delete_chats || scope.instance.is_some())
             .then(|| self.idle_chat_roots(scope, &part))
             .transpose()
         {
-            Ok(chats) => chats,
+            Ok(chats) => chats.filter(|_| params.delete_chats),
             Err(stop) => return change_outcome(Err(stop)),
         };
         if !confirmed {
@@ -2720,36 +2883,74 @@ impl ProjectJobLedgers for FsProfileIndex {
 }
 
 impl FsProfileIndex {
+    /// Der Bereich, für den eine Anfrage gilt: ohne `instance` der eigene, sonst der dieser
+    /// gehosteten UIA. Nie der eigene als Ersatz.
+    ///
     /// # Errors
-    /// `NotFound` für einen unbekannten Schlüssel; gehostete UIAs verwaltet dieser Index
-    /// nicht.
+    /// `NotFound`, wenn es die UIA hier nicht eindeutig gibt oder dieser Index keine führt.
+    fn acting<'a>(
+        &self,
+        own: &'a ProjectScope,
+        instance: Option<&AssistantInstanceId>,
+    ) -> Result<Cow<'a, ProjectScope>, HostError> {
+        if instance.is_none() {
+            return Ok(Cow::Borrowed(own));
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let (Some(hosted), Some(id)) = (&self.hosted, instance) {
+            let found = hosted.find(id)?;
+            return Ok(Cow::Owned(own.acting_for(
+                found.principal,
+                found.directory,
+                found.key.instance_id,
+            )));
+        }
+        Err(HostError::NotFound)
+    }
+
+    /// Der Bereich der gehosteten UIA `principal`, nur um ein bestätigtes Löschen
+    /// fortzusetzen. `None`: hier gibt es sie gerade nicht oder ihr Verzeichnis fehlt.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn acting_as(&self, own: &ProjectScope, principal: &UiaPrincipal) -> Option<ProjectScope> {
+        let found = self.hosted.as_ref()?.by_principal(principal).ok()??;
+        Some(own.acting_for(found.principal, found.directory, found.key.instance_id))
+    }
+
+    /// Ohne Onion-Teil führt dieser Host keine UIA.
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    fn acting_as(&self, _: &ProjectScope, _: &UiaPrincipal) -> Option<ProjectScope> {
+        None
+    }
+
+    /// # Errors
+    /// `NotFound` für einen unbekannten Schlüssel oder eine unbekannte gehostete UIA.
     fn read_target(
         &self,
         target: &wire::ProjectMemoryTarget,
-    ) -> Result<(&ProjectScope, KnownProject), HostError> {
-        let scope = self.scope()?;
-        if target.instance_id.is_some() {
-            return Err(HostError::Denied(
-                "project memory of a hosted assistant is not available here".into(),
-            ));
-        }
-        let records = scope.records().map_err(|_| registry_unreadable())?;
+    ) -> Result<(Cow<'_, ProjectScope>, KnownProject), HostError> {
+        let own = self.scope()?;
+        let records = own.records().map_err(|_| registry_unreadable())?;
+        let scope = self.acting(own, target.instance_id.as_ref())?;
         let known = self
-            .known_project(scope, &records, &target.project_key)?
+            .known_project(&scope, &records, &target.project_key)?
             .ok_or(HostError::NotFound)?;
         Ok((scope, known))
     }
 
     /// Wie [`Self::read_target`]; `None` steht für jeden Grund, nichts zu ändern.
-    fn change_target(
+    fn change_target<'a>(
         &self,
-        scope: &ProjectScope,
+        own: &'a ProjectScope,
         target: &wire::ProjectMemoryTarget,
-    ) -> Result<Option<KnownProject>, HostError> {
-        match (&target.instance_id, scope.records()) {
-            (None, Ok(records)) => self.known_project(scope, &records, &target.project_key),
-            _ => Ok(None),
-        }
+    ) -> Result<Option<(Cow<'a, ProjectScope>, KnownProject)>, HostError> {
+        let Ok(records) = own.records() else {
+            return Ok(None);
+        };
+        let Ok(scope) = self.acting(own, target.instance_id.as_ref()) else {
+            return Ok(None);
+        };
+        let known = self.known_project(&scope, &records, &target.project_key)?;
+        Ok(known.map(|known| (scope, known)))
     }
 
     fn move_project(
@@ -2791,14 +2992,6 @@ fn stale_target(
     }
 }
 
-fn has_hosted_part(records: &[ProjectRecord], project: &ProjectId) -> bool {
-    records
-        .iter()
-        .filter(|record| record.id == *project)
-        .flat_map(|record| &record.policies)
-        .any(|policy| matches!(policy.principal, UiaPrincipal::Hosted { .. }))
-}
-
 fn created_by<'a>(records: &'a [ProjectRecord], request: &str) -> Option<&'a ProjectRecord> {
     records
         .iter()
@@ -2819,6 +3012,10 @@ fn refused(reason: ProjectCreateRefusal) -> ProjectCreateResult {
     }
 }
 
+fn canonical_or_plain(path: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
 fn denied() -> HostError {
     HostError::Denied(DENIED_PROJECT_MEMORY.into())
 }
@@ -2827,7 +3024,7 @@ fn registry_unreadable() -> HostError {
     HostError::Storage("project registry unreadable".to_owned())
 }
 
-fn wire_project(id: &ProjectId) -> Option<wire::ProjectId> {
+pub(crate) fn wire_project(id: &ProjectId) -> Option<wire::ProjectId> {
     wire::ProjectId::parse(id.as_str()).ok()
 }
 
@@ -2841,7 +3038,7 @@ fn stored_epoch(wire: NonZeroU64) -> u64 {
 }
 
 /// `label`, wenn die Leitung ihn annimmt, sonst `fallback`.
-fn wire_label(label: &str, fallback: &str) -> String {
+pub(crate) fn wire_label(label: &str, fallback: &str) -> String {
     let valid = (1..=256).contains(&label.len()) && !label.chars().any(char::is_control);
     let text = if valid { label } else { fallback };
     text.to_owned()
@@ -5361,6 +5558,337 @@ mod tests {
             assert!(matches!(ledgers.open(&garden), ProjectLedger::Unknown));
         }
         Ok(())
+    }
+
+    /// Verwaltung im Namen gehosteter UIAs.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    mod hosted {
+        use harw_session_host::uia_catalog::PersonalUiaRecord;
+
+        use super::*;
+        use crate::personal_uia_project::tests::{Hosted, hosted_delete_open};
+        use crate::runtime_entry::memory_fixture::tree;
+
+        /// [`Shared`] mit zwei gehosteten UIAs des Besitzers.
+        struct Both {
+            shared: Shared,
+            hosted: Hosted,
+        }
+
+        fn id(record: &PersonalUiaRecord) -> Option<AssistantInstanceId> {
+            Some(record.instance.instance_id.clone())
+        }
+
+        fn of(record: &PersonalUiaRecord, key: &str) -> wire::ProjectMemoryTarget {
+            wire::ProjectMemoryTarget {
+                instance_id: id(record),
+                ..target(key)
+            }
+        }
+
+        impl Both {
+            fn new() -> Result<Self, Box<dyn Error>> {
+                let mut shared = Shared::new()?;
+                let hosted = Hosted::install(&shared.world.home)?;
+                shared.index = shared
+                    .index
+                    .with_hosted_assistants(hosted.remote.clone(), hosted.tenant.clone());
+                Ok(Self { shared, hosted })
+            }
+
+            fn index(&self) -> &FsProfileIndex {
+                &self.shared.index
+            }
+
+            /// Löschen des Teils von `record`, wie ihn sein `view` zeigt.
+            fn deletion(
+                &self,
+                record: &PersonalUiaRecord,
+                view: &ProjectMemoryView,
+                delete_chats: bool,
+            ) -> Result<wire::ProjectMemoryDeleteParams, Box<dyn Error>> {
+                Ok(wire::ProjectMemoryDeleteParams {
+                    target: of(record, &view.project_key),
+                    delete_chats,
+                    ..deletion_with_chats(view)?
+                })
+            }
+        }
+
+        fn release_for(
+            record: &PersonalUiaRecord,
+            view: &ProjectMemoryView,
+        ) -> wire::ProjectMemoryUpdateParams {
+            wire::ProjectMemoryUpdateParams {
+                target: of(record, &view.project_key),
+                project_id: view.project_id.clone(),
+                expected_revision: view.revision,
+                read_general: None,
+                include_unknown_origin: None,
+                read_projects: None,
+                released: Some(true),
+                sources: None,
+                confirmation: None,
+            }
+        }
+
+        fn names_an_instance(view: &ProjectMemoryView) -> Result<bool, Box<dyn Error>> {
+            Ok(serde_json::to_value(view)?.get("instance_id").is_some())
+        }
+
+        #[test]
+        fn an_assistant_has_its_own_part_and_policy() -> TestResult {
+            let both = Both::new()?;
+            let (index, first) = (both.index(), &both.hosted.first);
+            let local = both.shared.isolated("Garden")?;
+            let reader = both.shared.isolated("Reader")?;
+            let key = local.project_key.as_str();
+            assert!(!names_an_instance(&local)?);
+
+            let own = index.view(&of(first, key))?;
+            assert!(names_an_instance(&own)? && own.instance_id == id(first));
+            assert!(own.state == ProjectMemoryState::Isolated);
+            assert!(own.project_id == local.project_id && own.part_id != local.part_id);
+            let other = index.view(&of(&both.hosted.second, key))?;
+            assert!(other.part_id != own.part_id && other.part_id != local.part_id);
+
+            let params = release_for(first, &own);
+            assert!(matches!(
+                index.update(&params, false, &admit)?,
+                ProjectMemoryOutcome::ConfirmFirst
+            ));
+            let released = applied(index.update(&params, true, &admit)?)?;
+            assert!(released.instance_id == id(first));
+            assert!(released.settings.is_some_and(|settings| settings.released));
+            let after = both.shared.view(key)?;
+            assert!(after.settings == local.settings && after.part_id == local.part_id);
+            assert!(!names_an_instance(&after)?);
+
+            // Die Freigabe gilt nur für die UIA, die sie erteilt hat.
+            let offered = index.sources(&of(first, &reader.project_key))?.sources;
+            assert_eq!(offered.len(), 1);
+            assert!(local.project_id.as_ref() == Some(&offered[0].project_id));
+            assert!(
+                index
+                    .sources(&target(&reader.project_key))?
+                    .sources
+                    .is_empty()
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn a_created_project_belongs_to_the_named_assistant() -> TestResult {
+            let both = Both::new()?;
+            let (index, first, second) = (both.index(), &both.hosted.first, &both.hosted.second);
+            for (request_id, memory) in [
+                ("r1", wire::ProjectMemoryChoice::Isolated),
+                ("r2", wire::ProjectMemoryChoice::Normal),
+            ] {
+                let mut params = request(request_id, request_id, memory);
+                params.instance_id = id(first);
+                let view = created_view(index.create(&params, false, &admit)?)?;
+                assert!(view.instance_id == id(first));
+                let again = created_view(index.create(&params, false, &admit)?)?;
+                assert!(again == view);
+                for instance_id in [id(second), None] {
+                    params.instance_id = instance_id;
+                    assert!(is_refused(
+                        &index.create(&params, false, &admit)?,
+                        ProjectCreateRefusal::RequestMismatch
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn an_unknown_or_unconfigured_assistant_never_becomes_the_host() -> TestResult {
+            let both = Both::new()?;
+            let view = both.shared.isolated("Garden")?;
+            let first = &both.hosted.first;
+            let plain = Shared::plain(&both.shared.sessions, &both.shared.parent)
+                .with_project_memory(&both.shared.world.home, Vec::new());
+            let mut unknown = first.clone();
+            unknown.instance.instance_id = AssistantInstanceId::parse("assistant-c")?;
+            for (index, record) in [(&plain, first), (both.index(), &unknown)] {
+                let named = of(record, &view.project_key);
+                assert!(matches!(index.view(&named), Err(HostError::NotFound)));
+                assert!(matches!(index.sources(&named), Err(HostError::NotFound)));
+                let mut params = request("r1", "Orchard", wire::ProjectMemoryChoice::Isolated);
+                params.instance_id = id(record);
+                assert!(is_refused(
+                    &index.create(&params, true, &admit)?,
+                    ProjectCreateRefusal::Unavailable
+                ));
+                let release = release_for(record, &view);
+                assert!(is_unavailable(&index.update(&release, true, &admit)?));
+                let deletion = both.deletion(record, &view, true)?;
+                assert!(is_unavailable(&index.delete(&deletion, true, &admit)?));
+            }
+            assert!(both.shared.view(&view.project_key)? == view);
+            assert_eq!(children(&both.shared.parent)?, 1);
+            Ok(())
+        }
+
+        #[test]
+        fn deleting_an_unused_part_leaves_the_part_of_the_host() -> TestResult {
+            let both = Both::new()?;
+            let (index, second) = (both.index(), &both.hosted.second);
+            let local = both.shared.isolated("Garden")?;
+            let chat = both
+                .shared
+                .session(&both.shared.parent.join("garden"), "sess-garden")?;
+            let own = index.view(&of(second, &local.project_key))?;
+            // Der Teil der UIA, aber ohne ihren Namen.
+            let mut params = both.deletion(second, &own, true)?;
+            params.target.instance_id = None;
+            assert!(is_unavailable(&index.delete(&params, true, &admit)?));
+
+            params.target.instance_id = id(second);
+            let deleted = applied(index.delete(&params, true, &admit)?)?;
+            assert!(deleted.state == ProjectMemoryState::Deleted);
+            assert!(deleted.instance_id == id(second));
+            let after = both.shared.view(&local.project_key)?;
+            assert!(after.state == ProjectMemoryState::Isolated);
+            assert!(index.workdir(&chat)?.is_some());
+            Ok(())
+        }
+
+        #[test]
+        fn a_running_chat_of_the_assistant_keeps_its_part() -> TestResult {
+            let both = Both::new()?;
+            let (index, first) = (both.index(), &both.hosted.first);
+            let local = both.shared.isolated("Garden")?;
+            let project = local.project_id.as_ref().ok_or("project id missing")?;
+            let chat = both.hosted.conversation(first, project)?.session;
+            let transcripts = both.hosted.transcripts(first)?;
+            let own = index.view(&of(first, &local.project_key))?;
+            let lease = SessionLease::acquire(&transcripts, &chat, HolderKind::Gateway)?;
+            for (delete_chats, confirmed) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let params = both.deletion(first, &own, delete_chats)?;
+                assert!(matches!(
+                    index.delete(&params, confirmed, &admit),
+                    Err(HostError::Busy(_))
+                ));
+            }
+            assert!(index.view(&of(first, &local.project_key))? == own);
+            drop(lease);
+            let params = both.deletion(first, &own, false)?;
+            applied(index.delete(&params, true, &admit)?)?;
+            let kept = TranscriptStore::new(&transcripts).transcript_path(&chat)?;
+            assert!(kept.is_file());
+            Ok(())
+        }
+
+        #[test]
+        fn an_interrupted_deletion_waits_for_the_directory_of_its_assistant() -> TestResult {
+            let both = Both::new()?;
+            let (index, second) = (both.index(), &both.hosted.second);
+            let home = &both.shared.world.home;
+            let local = both.shared.isolated("Garden")?;
+            let project = local.project_id.as_ref().ok_or("project id missing")?;
+            let chat = both.hosted.conversation(second, project)?.session;
+            let path =
+                TranscriptStore::new(&both.hosted.transcripts(second)?).transcript_path(&chat)?;
+            let own = index.view(&of(second, &local.project_key))?;
+            let admitted = || match hosted_delete_open(home) {
+                Ok(false) => Ok(()),
+                _ => Err(HostError::Revoked),
+            };
+            let params = both.deletion(second, &own, true)?;
+            assert!(matches!(
+                index.delete(&params, true, &admitted)?,
+                ProjectMemoryOutcome::Done(ProjectMemoryChange::Unknown)
+            ));
+            assert!(hosted_delete_open(home)? && path.is_file());
+
+            let directory = both.hosted.directory(second)?;
+            let away = directory.with_extension("away");
+            std::fs::rename(&directory, &away)?;
+            index.resume_project_memory();
+            assert!(hosted_delete_open(home)? && !directory.exists());
+            std::fs::rename(&away, &directory)?;
+
+            // Ohne die gehosteten UIAs bleibt es ebenfalls offen.
+            Shared::plain(&both.shared.sessions, &both.shared.parent)
+                .with_project_memory(home, Vec::new())
+                .resume_project_memory();
+            assert!(hosted_delete_open(home)? && path.is_file());
+
+            index.resume_project_memory();
+            assert!(!hosted_delete_open(home)? && !path.exists());
+            let deleted = index.view(&of(second, &local.project_key))?;
+            assert!(deleted.state == ProjectMemoryState::Deleted);
+            assert!(both.shared.view(&local.project_key)?.state == ProjectMemoryState::Isolated);
+            Ok(())
+        }
+
+        #[test]
+        fn moving_a_project_does_not_touch_the_chats_of_an_assistant() -> TestResult {
+            let both = Both::new()?;
+            let (index, first) = (both.index(), &both.hosted.first);
+            let local = both.shared.isolated("Garden")?;
+            let project = local.project_id.as_ref().ok_or("project id missing")?;
+            let thread = both.hosted.conversation(first, project)?.session;
+            let transcripts = both.hosted.transcripts(first)?;
+            let before = tree(&transcripts)?;
+            let old = both.shared.parent.join("garden");
+            let new = both.shared.parent.join("orchard");
+            let chat = both.shared.session(&old, "sess-garden")?;
+            std::fs::rename(&old, &new)?;
+
+            let locked = both.shared.view(&project_key(&new))?;
+            let params = wire::ProjectMemoryRelinkParams {
+                project_key: locked.project_key.clone(),
+                project_id: locked.project_id.clone().ok_or("project id missing")?,
+                expected_revision: locked.revision,
+                decision: ProjectFolderDecision::Moved,
+                confirmation: None,
+            };
+            let moved = applied(index.relink(&params, true, &admit)?)?;
+            assert!(moved.state == ProjectMemoryState::Isolated);
+            assert_eq!(index.workdir(&chat)?, Some(new));
+            assert_eq!(tree(&transcripts)?, before);
+            assert!(
+                !before
+                    .iter()
+                    .any(|path| { path.to_str().is_none_or(|path| path.ends_with(META_SUFFIX)) })
+            );
+            let again = both.hosted.conversation(first, project)?;
+            assert_eq!(again.session, thread);
+            Ok(())
+        }
+
+        #[test]
+        fn a_lost_registry_with_only_a_hosted_part_is_not_empty() -> TestResult {
+            let both = Both::new()?;
+            let index = both.index();
+            let local = both.shared.isolated("Garden")?;
+            let project = local.project_id.as_ref().ok_or("project id missing")?;
+            both.hosted.conversation(&both.hosted.first, project)?;
+            let world = &both.shared.world;
+            std::fs::remove_file(harw_home::project_registry_path(&world.home))?;
+            std::fs::remove_dir_all(harw_home::project_parts_dir(&world.profile_dir()))?;
+            assert!(matches!(
+                ProjectRegistry::load(&world.home)?,
+                RegistryState::Missing
+            ));
+
+            assert!(matches!(
+                index.view(&target(&local.project_key)),
+                Err(HostError::Storage(_))
+            ));
+            let request = request("r2", "Second", wire::ProjectMemoryChoice::Isolated);
+            assert!(is_refused(
+                &index.create(&request, true, &admit)?,
+                ProjectCreateRefusal::Unavailable
+            ));
+            assert!(nothing_listed(both.shared.ledgers(), true));
+            Ok(())
+        }
     }
 
     #[test]

@@ -137,7 +137,9 @@ pub const ASSISTANT_RESULT_DECISION_FEATURE: &str = "assistant.result-decision.v
 pub const ASSISTANT_COOPERATION_FEATURE: &str = "assistant.cooperation.v1";
 pub const ASSISTANT_DEFENSE_FEATURE: &str = "assistant.defense-assignment.v1";
 pub const ASSISTANT_SESSION_CONTROL_FEATURE: &str = "assistant.session-control.v1";
-/// Binds a new channel to one project conversation before any other request.
+/// Lists and opens the conversations of one assistant in projects with their
+/// own memory. Later requests select one by thread ID, so no channel is bound
+/// to a project.
 pub const ASSISTANT_PROJECT_FEATURE: &str = "assistant.project.v1";
 mod review;
 pub use review::AssistantReview;

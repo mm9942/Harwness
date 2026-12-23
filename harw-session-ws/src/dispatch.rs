@@ -456,6 +456,7 @@ pub trait AssistantPresentationPort: Send + Sync {
         defense_available, defense: AssistantDefenseRequest => AssistantDefenseReply;
         session_control_available, session_control:
             AssistantSessionRequest => AssistantSessionReply;
+        project_available, project: AssistantProjectRequest => AssistantProjectReply;
     }
 
     // The live view on its own carrier, and the files of a conversation. None
@@ -1670,6 +1671,7 @@ async fn dispatch_assistant(
         | harw_protocol::methods::METHOD_ASSISTANT_COOPERATION
         | harw_protocol::methods::METHOD_ASSISTANT_DEFENSE
         | harw_protocol::methods::METHOD_ASSISTANT_SESSION_CONTROL
+        | harw_protocol::methods::METHOD_ASSISTANT_PROJECT
         | METHOD_ASSISTANT_SETTINGS
         | METHOD_ASSISTANT_LIFECYCLE
         | METHOD_ASSISTANT_DISCOVERY

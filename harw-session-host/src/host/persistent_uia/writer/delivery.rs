@@ -20,10 +20,10 @@ pub use review::{
     AssistantLearningControlProvider, AssistantLearningProvider, AssistantMemoryProvider,
     AssistantNotebook2Provider, AssistantNoticesProvider, AssistantOutreachProvider,
     AssistantPersonaEditorProvider, AssistantPlanningProvider, AssistantPolicyProvider,
-    AssistantProvisioningProvider, AssistantResultDecisionProvider, AssistantSchedulingProvider,
-    AssistantSessionControlProvider, AssistantThreadsProvider, AssistantTopicsProvider,
-    AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
-    PersistentUiaReviewTargets,
+    AssistantProjectProvider, AssistantProvisioningProvider, AssistantResultDecisionProvider,
+    AssistantSchedulingProvider, AssistantSessionControlProvider, AssistantThreadsProvider,
+    AssistantTopicsProvider, AssistantWatchesProvider, AssistantWorkControlProvider,
+    AssistantWorkListProvider, PersistentUiaReviewTargets,
 };
 pub use setup::{
     AssistantNotebookDeliveryGuard, AssistantNotebookWitness, AssistantSetupProjection,

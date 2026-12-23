@@ -634,6 +634,7 @@ fn exports(target: &Target) -> Result<Vec<Holding>, HostError> {
             "chat-tools-used-v1.sealed" => "chat_tools_used",
             "turn-metrics-v1.sealed" => "turn_metrics",
             "intents-v1.sealed" => "intent_proposals",
+            "wake-decisions-v1.sealed" => "wake_decisions",
             name if name.starts_with("persona-") => "persona",
             name if name.starts_with("memory-spaces-") => "memory_spaces",
             _ => {

@@ -546,9 +546,18 @@ pub(crate) struct LocalMemory {
     profile: String,
     sessions_root: PathBuf,
     context: Arc<ResolvedHomeContext>,
+    /// Die UIA ließ sich nicht bestimmen; `request.principal` ist dann nur ein
+    /// Ersatz.
+    unknown_uia: bool,
 }
 
 impl LocalMemory {
+    /// Die UIA dieses Chats; `None`, wenn sie unbekannt ist. Nie ersatzweise
+    /// das Profil.
+    pub(crate) fn principal(&self) -> Option<&UiaPrincipal> {
+        (!self.unknown_uia).then_some(&self.request.principal)
+    }
+
     /// Löst das Projekt für einen Chat auf, der gleich arbeitet: registriert
     /// ein gewöhnliches Projekt und legt das Projekt-Home an.
     ///
@@ -626,6 +635,7 @@ impl LocalMemory {
             profile,
             sessions_root: sessions_root.to_path_buf(),
             context: Arc::new(context),
+            unknown_uia,
         })
     }
 
@@ -1150,7 +1160,10 @@ mod tests {
                 .ok_or(TestError::Missing("known UIA"))
         };
         let profile = UiaPrincipal::profile_root("default").map_err(ctx("profile root"))?;
-        let ir = agents.agent_irs.get(UIA).ok_or(TestError::Missing("UIA IR"))?;
+        let ir = agents
+            .agent_irs
+            .get(UIA)
+            .ok_or(TestError::Missing("UIA IR"))?;
         let uia = UiaPrincipal::local_definition("default", ir.id.to_string())
             .map_err(ctx("local definition"))?;
 
@@ -1250,7 +1263,12 @@ mod tests {
         let inside = world.memory(&garden)?;
         let outside = world.memory(&shop)?;
         assert!(inside.is_isolated() && !outside.is_isolated());
-        assert!(outside.session_part().map_err(TestError::Unexpected)?.is_none());
+        assert!(
+            outside
+                .session_part()
+                .map_err(TestError::Unexpected)?
+                .is_none()
+        );
 
         for (memory, session) in [(&inside, &own), (&outside, &ordinary)] {
             memory

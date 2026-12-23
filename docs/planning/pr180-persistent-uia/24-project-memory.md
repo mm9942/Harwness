@@ -134,7 +134,7 @@ In a hosted UIA the canonical conversation may name an ordinary project, which o
 - Feature `project_memory_v1`: `project.create`, `project.memory.get`, `.update`, `.sources`, `.relink`, `.delete`. Creation carries name, memory choice, two read settings, release and request ID; it returns the real `project_key`, which `session.create_in` does not. It commits part, route, protection entries and marker before it activates the registry record and the first session.
 - Changes use revision compare-and-set. Widening access, relink and delete need owner confirmation; agents and model tools cannot call these methods.
 - `ProjectSummary` and `SessionRow` gain optional memory fields; both tolerate unknown fields. Strict parameter structs stay unchanged.
-- Assistant feature `assistant.project.v1` binds a new channel to one project conversation before any other request. Existing requests keep their shape.
+- Assistant feature `assistant.project.v1` lists and opens the conversations of one assistant in isolated projects (plan 30). No channel is bound to a project. Existing requests keep their shape.
 - Without the feature, the host omits isolated projects and sessions and denies `create_in`, project assignment, attach, submit and history for them.
 
 ## K8 — Clients

@@ -27,11 +27,11 @@ pub use delivery::{
     AssistantHistoryV2Details, AssistantHistoryV2Provider, AssistantHistoryV2Query,
     AssistantHistoryV2Read, AssistantInboxDeliveryGuard, AssistantIntentsProvider,
     AssistantLearningControlProvider, AssistantNotebook2Provider, AssistantNoticesProvider,
-    AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProvisioningProvider,
-    AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantSubmitV2Provider,
-    AssistantThreadsProvider, AssistantTopicsProvider, AssistantTurnLiveProvider,
-    AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
-    PersistentUiaReviewTargets,
+    AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProjectProvider,
+    AssistantProvisioningProvider, AssistantResultDecisionProvider,
+    AssistantSessionControlProvider, AssistantSubmitV2Provider, AssistantThreadsProvider,
+    AssistantTopicsProvider, AssistantTurnLiveProvider, AssistantWatchesProvider,
+    AssistantWorkControlProvider, AssistantWorkListProvider, PersistentUiaReviewTargets,
 };
 pub use delivery::{
     AssistantLearningProvider, AssistantMemoryProvider, AssistantOutreachProvider,

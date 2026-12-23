@@ -13,10 +13,12 @@ use super::{
     persona_editor::{fresh, page, token},
     submit_wire::valid_request_id,
 };
+use crate::project_memory::PartId;
 
 pub const ASSISTANT_THREADS_PAGE: usize = 32;
 const MAX_THREADS: u16 = 256;
 const MAX_THREAD_ID_BYTES: usize = 96;
+const PROJECT_PREFIX: &str = "project-";
 
 /// Stable identifier assigned by the host. The name is presentation.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -31,6 +33,19 @@ impl AssistantThreadId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The conversation of one isolated project part. As every thread ID it is
+    /// a selection and never a grant.
+    #[must_use]
+    pub fn for_project(part: &PartId) -> Self {
+        Self(format!("{PROJECT_PREFIX}{}", part.as_str()))
+    }
+
+    /// Only the exact form that [`Self::for_project`] writes.
+    #[must_use]
+    pub fn project_part(&self) -> Option<PartId> {
+        PartId::parse(self.0.strip_prefix(PROJECT_PREFIX)?).ok()
     }
 }
 
@@ -655,6 +670,40 @@ mod tests {
             assert!(AssistantThreadId::parse(wrong).is_err());
         }
         assert!(AssistantThreadId::parse(&"a".repeat(97)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_thread_names_exactly_its_part() -> TestResult {
+        let hex = "b2".repeat(32);
+        let part = PartId::parse(&hex).map_err(ctx("part"))?;
+        let thread = AssistantThreadId::for_project(&part);
+        assert_eq!(thread.as_str(), format!("project-{hex}"));
+        assert!(thread.as_str().len() <= MAX_THREAD_ID_BYTES);
+        let wire = serde_json::to_value(&thread).map_err(ctx("encode"))?;
+        assert_eq!(wire, json!(format!("project-{hex}")));
+        let back: AssistantThreadId = serde_json::from_value(wire).map_err(ctx("decode"))?;
+        assert_eq!(back, thread);
+        assert_eq!(back.project_part(), Some(part));
+        Ok(())
+    }
+
+    #[test]
+    fn a_near_miss_is_an_ordinary_thread() -> TestResult {
+        let hex = "b2".repeat(32);
+        for other in [
+            format!("project-{}", &hex[1..]),
+            format!("project-{hex}b"),
+            format!("project-B{}", &hex[1..]),
+            format!("Project-{hex}"),
+            format!("project_{hex}"),
+            format!("project-{hex}-1"),
+            hex.clone(),
+            format!("thread-{}", "a1".repeat(16)),
+        ] {
+            let thread = AssistantThreadId::parse(&other).map_err(ctx("thread"))?;
+            assert_eq!(thread.project_part(), None, "{other}");
+        }
         Ok(())
     }
 }

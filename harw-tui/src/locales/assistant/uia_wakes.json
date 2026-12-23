@@ -70,5 +70,29 @@
     "ko": "저장된 기억",
     "vi": "một ký ức đã lưu",
     "hi": "एक सहेजी गई याद"
+  },
+  "uia_wakes.reason": {
+    "en": "Why: {reason}",
+    "de": "Grund: {reason}",
+    "es": "Motivo: {reason}",
+    "fr": "Raison : {reason}",
+    "pt": "Motivo: {reason}",
+    "ja": "理由: {reason}",
+    "zh-CN": "原因：{reason}",
+    "ko": "이유: {reason}",
+    "vi": "Lý do: {reason}",
+    "hi": "कारण: {reason}"
+  },
+  "uia_wakes.suggested": {
+    "en": "Suggestion, nothing has started: {objective}",
+    "de": "Vorschlag, noch nichts gestartet: {objective}",
+    "es": "Sugerencia, no se ha iniciado nada: {objective}",
+    "fr": "Suggestion, rien n’a démarré : {objective}",
+    "pt": "Sugestão, nada foi iniciado: {objective}",
+    "ja": "提案（まだ何も開始していません）: {objective}",
+    "zh-CN": "建议，尚未开始任何操作：{objective}",
+    "ko": "제안, 아직 시작된 것은 없습니다: {objective}",
+    "vi": "Đề xuất, chưa có gì bắt đầu: {objective}",
+    "hi": "सुझाव, अभी कुछ शुरू नहीं हुआ है: {objective}"
   }
 }

@@ -266,6 +266,13 @@ review_call!(
     AssistantSessionRequest, AssistantSessionAction, AssistantSessionReply,
     [sharing_revision: Option<NonZeroU64>, node: NodeId]
 );
+review_call!(
+    /// List the projects with their own memory, open the conversation of one,
+    /// or start it empty after its memory was deleted.
+    read_only project, project_if_current, connect_assistant_project,
+    AssistantProjectRequest, AssistantProjectAction, AssistantProjectReply,
+    []
+);
 
 #[cfg(test)]
 mod tests {

@@ -102,10 +102,11 @@ pub use host::{
     AssistantChatSettingsProvider, AssistantContactProvider, AssistantCooperationProvider,
     AssistantDefenseProvider, AssistantDevicesProvider, AssistantIntentsProvider,
     AssistantLearningControlProvider, AssistantNotebook2Provider, AssistantNoticesProvider,
-    AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProvisioningProvider,
-    AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantThreadsProvider,
-    AssistantTopicsProvider, AssistantWatchesProvider, AssistantWorkControlProvider,
-    AssistantWorkListProvider, PersistentUiaReviewTargets,
+    AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProjectProvider,
+    AssistantProvisioningProvider, AssistantResultDecisionProvider,
+    AssistantSessionControlProvider, AssistantThreadsProvider, AssistantTopicsProvider,
+    AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
+    PersistentUiaReviewTargets,
 };
 pub use host::{
     AssistantAttachmentCapabilityProvider, AssistantAttachmentPutProvider,

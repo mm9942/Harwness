@@ -5,6 +5,8 @@
 //! the receipt there too. The security consumer reserves an occurrence before
 //! its optional message and is independent of the mandatory alerts. The look
 //! back makes one attempt a day and reserves it before its single request.
+//! The wakes consumer decides about one watch event at a time. It reserves the
+//! occurrence before its single request and only does so where it is on.
 //! Timers are hints: a delayed tick must never create a second occurrence.
 //! The measurements consumer has no cursor. It samples the queue rarely, saves
 //! counts only and starts nothing.
@@ -53,6 +55,7 @@ enum Consumer {
     Watches,
     Security,
     Reflection,
+    Wakes,
     Measurements,
 }
 
@@ -63,6 +66,7 @@ pub(in crate::session_serve_remote) struct EventDrivers {
     watches: JoinHandle<()>,
     security: JoinHandle<()>,
     reflection: JoinHandle<()>,
+    wakes: JoinHandle<()>,
     measurements: JoinHandle<()>,
 }
 
@@ -112,6 +116,7 @@ impl EventMount {
             watches: start(Consumer::Watches),
             security: start(Consumer::Security),
             reflection: start(Consumer::Reflection),
+            wakes: start(Consumer::Wakes),
             measurements: tokio::spawn(Arc::clone(&mount).measure(
                 Arc::clone(&host),
                 shutdown.clone(),
@@ -338,6 +343,9 @@ impl EventMount {
                 .await
                 .is_ok_and(|result| result.is_ok())
             }
+            Consumer::Wakes => Source::decision_tick(&self.home, host, &self.remote, &instances)
+                .await
+                .is_ok(),
             Consumer::Measurements => {
                 let mount = Arc::clone(self);
                 tokio::task::spawn_blocking(move || {
@@ -359,6 +367,7 @@ impl Consumer {
             Self::Watches => "watches",
             Self::Security => "security",
             Self::Reflection => "reflection",
+            Self::Wakes => "wakes",
             Self::Measurements => "measurements",
         }
     }
@@ -375,13 +384,14 @@ impl Consumer {
 impl EventDrivers {
     pub(in crate::session_serve_remote) async fn join(self) {
         // Do not detach a started blocking write during listener shutdown.
-        let (notebook, outreach, work, watches, security, reflection, measurements) = tokio::join!(
+        let (notebook, outreach, work, watches, security, reflection, wakes, measurements) = tokio::join!(
             self.notebook,
             self.outreach,
             self.work,
             self.watches,
             self.security,
             self.reflection,
+            self.wakes,
             self.measurements
         );
         if notebook.is_err()
@@ -390,6 +400,7 @@ impl EventDrivers {
             || watches.is_err()
             || security.is_err()
             || reflection.is_err()
+            || wakes.is_err()
             || measurements.is_err()
         {
             tracing::warn!("Personal UIA event task stopped unexpectedly");

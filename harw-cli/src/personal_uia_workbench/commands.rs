@@ -193,6 +193,8 @@ enum Command {
     Topic(super::topics::Args),
     /// Lesende Beobachtungen anlegen, anzeigen und entfernen.
     Watch(super::watches::Args),
+    /// Einzelne Entscheidungen nach einem Ereignis einer Beobachtung ein- und ausschalten.
+    Decisions(super::wake::Args),
     /// Einmalige, ausdrücklich geprüfte Diagnose eines freigegebenen Endpunkts.
     Diagnose(super::diagnosis::Args),
     /// Prüft oder erteilt dem ausgewählten Owner-Gerät Zugriff auf dieses Notizbuch.
@@ -738,6 +740,7 @@ fn dispatch(
         Command::Watch(args) => {
             super::watches::manage(owner, session, &binding, args, seen.as_ref())
         }
+        Command::Decisions(args) => super::wake::manage(owner, session, &binding, args),
         Command::Share { access, confirm } => {
             sharing(owner, session, &binding, access, confirm.as_deref())
         }

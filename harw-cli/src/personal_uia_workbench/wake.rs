@@ -1,5 +1,8 @@
 //! Bounded wake-ups of a personal instance, the only implementation of them.
 //! A wake is one occurrence of a reviewed schedule with at most one model call.
+//! The other form is a single decision after an event of a watch, see
+//! [`decision`]. It has its own switch and its own sealed [`journal`], and no
+//! schedule.
 //!
 //! [`gather`] reads recorded results under the notebook lock. It never opens a
 //! memory and never contacts anything. [`think`] runs without any lock, reads
@@ -7,6 +10,9 @@
 //! before and after its request. The scheduler stores and delivers the result.
 //! A wake has no tools, sends no term, URL or page text of a research and
 //! gives no right to anything.
+
+mod decision;
+mod journal;
 
 use std::{
     num::NonZeroU64,
@@ -47,6 +53,8 @@ use crate::{
 };
 
 use super::{Owner, Session, authorized_owner, jobs::Attempt, store::State, unavailable};
+
+pub(super) use decision::{Args, manage, retire};
 
 /// Reserved wall time of one wake, equal to its lease in `jobs.rs`.
 pub(super) const WALL: Duration = Duration::from_secs(90);

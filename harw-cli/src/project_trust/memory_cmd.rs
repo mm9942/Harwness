@@ -18,9 +18,13 @@
 //! verknüpft und löscht, [`sessions`] findet die gespeicherten Chats.
 
 mod lifecycle;
+pub(crate) use lifecycle::stop_jobs as stop_part_jobs;
 mod sessions;
-pub(crate) use sessions::all_session_roots;
+pub(crate) use sessions::{
+    all_session_roots, hosted_part_bases, hosted_session_roots, project_chat_open,
+};
 mod settings;
+pub(crate) use settings::unknown_entries as unknown_origin_entries;
 #[cfg(test)]
 mod tests;
 mod texts;

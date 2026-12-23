@@ -6,6 +6,7 @@ use harw_job_runtime::JobState;
 use std::os::unix::fs::OpenOptionsExt as _;
 
 use super::*;
+use crate::personal_uia_workbench::setup::Source;
 
 const TEXT: &str = "Remember to buy the evening train ticket";
 const HISTORY: &[&str] = &["history", "--id", "one"];
@@ -362,5 +363,88 @@ fn interrupted_reminder_delivery_can_be_withdrawn_before_retry() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+/// One pass of the single decisions with a gateway that still runs.
+fn decide(owner: &OwnerFixture, origin: &Target, epoch: NonZeroU64) -> TestResult<Vec<Value>> {
+    Ok(owner.authhub.block_on(Source::decision_pass(
+        &owner.home,
+        origin,
+        &instance(&owner.record, epoch),
+        Arc::new(|| true),
+    ))?)
+}
+
+/// Names of the journal and its two locks, as far as they exist.
+fn decision_files(origin: &Target) -> TestResult<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(origin.instance_dir())? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.contains("wake-decisions") {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+#[test]
+fn without_the_switch_a_decision_pass_leaves_no_trace() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (owner, origin, _, _, epoch) = enroll(root.path())?;
+    assert!(decide(&owner, &origin, epoch)?.is_empty());
+    let next = restart(&owner)?;
+    assert!(decide(&owner, &origin, next)?.is_empty());
+    assert!(decision_files(&origin)?.is_empty());
+    assert_eq!(contact(&owner, ORIGIN, INBOX)?["events"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn a_stored_answer_is_one_inbox_entry_after_every_restart() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (owner, origin, _, _, first) = enroll(root.path())?;
+    Source::seed_decision(&owner.home, &origin, Some("The watched job is done."))?;
+    // A gateway that no longer runs delivers nothing.
+    let stopped = owner.authhub.block_on(Source::decision_pass(
+        &owner.home,
+        &origin,
+        &instance(&owner.record, first),
+        Arc::new(|| false),
+    ))?;
+    assert_eq!(stopped[0]["outcome"], "waiting");
+    assert_eq!(contact(&owner, ORIGIN, INBOX)?["events"], json!([]));
+    for _ in 0..2 {
+        let epoch = restart(&owner)?;
+        for _ in 0..2 {
+            let rows = decide(&owner, &origin, epoch)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["decision"], "answer");
+            assert_eq!(rows[0]["outcome"], "entered");
+        }
+        let page = contact(&owner, ORIGIN, INBOX)?;
+        let events = page["events"].as_array().ok_or("no events")?;
+        assert_eq!(events.len(), 1);
+        let message = events[0]["message"].as_str().ok_or("no message")?;
+        assert!(message.starts_with("The watched job is done."));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reserved_decision_is_never_asked_again_after_a_restart() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (owner, origin, _, _, _) = enroll(root.path())?;
+    Source::seed_decision(&owner.home, &origin, None)?;
+    for _ in 0..2 {
+        let epoch = restart(&owner)?;
+        let rows = decide(&owner, &origin, epoch)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["outcome"], "interrupted");
+        assert!(rows[0]["decision"].is_null() && rows[0]["tokens"].is_null());
+        assert_eq!(contact(&owner, ORIGIN, INBOX)?["events"], json!([]));
+    }
+    // The same occurrence cannot be entered a second time either.
+    assert!(Source::seed_decision(&owner.home, &origin, None).is_err());
     Ok(())
 }
