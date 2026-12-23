@@ -17,7 +17,7 @@
     <string name="uia_threads_archive">Archivieren</string>
     <string name="uia_threads_restore">Zurückholen</string>
     <string name="uia_threads_archive_confirm">„%1$s“ archivieren? Es wird nichts gelöscht. Du kannst sie jederzeit zurückholen.</string>
-    <string name="uia_threads_note">Diese Unterhaltung nimmt noch keine Dateien an und nutzt keine Werkzeuge.</string>
+    <string name="uia_threads_note">Diese Unterhaltung nimmt noch keine Dateien an.</string>
     <string name="uia_threads_read_only">Dieses Gerät kann die Unterhaltungen sehen, aber nicht ändern oder öffnen.</string>
     <string name="uia_threads_busy">Du kannst wechseln, wenn die aktuelle Nachricht oder Seite fertig ist.</string>
     <string name="uia_threads_too_many">Es gibt schon 64 benannte Unterhaltungen. Archivierte zählen mit.</string>

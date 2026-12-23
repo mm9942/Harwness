@@ -128,6 +128,50 @@ Client address. This offline command leaves enrollment, journals and running
 services unchanged. An enrolled Worker needs a separately coordinated
 migration before changing its control address.
 
+A Fleet Hub on the phone can change its Onion address without pairing its
+Workers again. Each Worker, the previous Hub and every other Hub peer then
+needs the Hub's address key, entered once by hand. Older binaries refuse
+unknown configuration fields, so install a build with these keys on every
+Worker and on the previous Hub before you add either one.
+
+```toml
+# top level, before the first [table] header
+address_state = "/absolute/path/fleet-address-state"
+
+# under the [[service_peers]] entry of that Hub (role = "hub_candidate")
+[service_peers.address_key]
+version = 1
+public_key_hex = "<public_key_hex of hub_address_key>"
+```
+
+`address_state` is an existing private directory (mode 0700), given as an
+absolute path without symlinks and owned by the service user. It must not
+contain, or lie inside, the service, outbound, journal or configuration file
+directories. Set it exactly when a Hub peer has an `address_key`. The address
+key is allowed only on a Hub service peer, never under `[local]`, its
+`version` is not zero, and it differs from every pinned surrender or address
+key. Keep that peer's `onion` as paired, also after a switch. Keep the state
+directory; missing or inconsistent state is refused.
+
+1. Set up the key: on the phone, with the Hub service stopped, choose "Set up
+   address key", then "Copy public enrollment details". From
+   `hub_address_key` take only `version` and `public_key_hex`; any other field
+   of it is refused as unknown.
+2. Enter it on all peers, after updating their binary, and restart their Fleet
+   service.
+3. Prepare: with the Hub running, choose "Prepare new address". The old
+   address stays in use. "Discard" abandons the change; an expired offer must
+   be discarded before preparing again.
+4. Switch: "Switch" becomes available once every required peer, the previous
+   Hub included, has reached the new address. A peer without the new build or
+   the key blocks it.
+5. Drain: the old address closes after at most about 10 minutes, sooner once
+   all required peers report the change, and is never used again.
+
+A desktop Owner profile of the Hub, as passed with `--hub-profile`, keeps the
+old address and stops working after the drain; a desktop Hub cannot change its
+own address.
+
 ## Onion publication and recovery
 
 For a fixed address, follow the [encrypted Client and Internal backup

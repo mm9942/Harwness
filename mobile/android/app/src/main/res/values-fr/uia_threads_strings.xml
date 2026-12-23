@@ -17,7 +17,7 @@
     <string name="uia_threads_archive">Archiver</string>
     <string name="uia_threads_restore">Récupérer</string>
     <string name="uia_threads_archive_confirm">Archiver « %1$s » ? Rien n’est supprimé. Vous pouvez la récupérer à tout moment.</string>
-    <string name="uia_threads_note">Cette conversation n’accepte pas encore de fichiers et n’utilise aucun outil.</string>
+    <string name="uia_threads_note">Cette conversation n’accepte pas encore de fichiers.</string>
     <string name="uia_threads_read_only">Cet appareil peut voir les conversations, mais ne peut ni les modifier ni les ouvrir.</string>
     <string name="uia_threads_busy">Vous pourrez changer quand le message ou la page en cours sera terminé.</string>
     <string name="uia_threads_too_many">Il y a déjà 64 conversations nommées. Celles archivées comptent aussi.</string>

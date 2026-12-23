@@ -9546,6 +9546,131 @@ async fn refused_images_store_one_notice_and_do_not_block_the_next_message() -> 
     Ok(())
 }
 
+fn is_tool_image_notice(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::Error(error)
+        if error.message == crate::history::REJECTED_TOOL_IMAGES_NOTICE && !error.retryable)
+}
+
+/// A tool round that opened one picture and was not answered yet. With
+/// `followed`, a second call of the same response ran after it.
+fn push_opened_image(session: &mut AgentSession, followed: bool) -> TestResult {
+    let media = harw_protocol::MediaRef::new(
+        harw_types::ContentDigest::of(b"refused tool image"),
+        harw_protocol::ImageFormat::Png,
+        10,
+        4,
+        4,
+    )
+    .map_err(|e| TestError::Unexpected(e.to_string()))?;
+    let descriptor =
+        serde_json::to_value(harw_media::tool_image::ImageToolResult::ImageInspection {
+            media,
+            detail: None,
+        })?;
+    let history = session.history_mut();
+    history.push_user_text("open the picture");
+    let view = ToolCallId::new();
+    history.push_tool_call(
+        view.clone(),
+        "fs.view_image",
+        serde_json::json!({"path": "a.png"}),
+    );
+    history.push_tool_result(view, ToolCallResult::success(descriptor), 1);
+    if followed {
+        let lookup = ToolCallId::new();
+        history.push_tool_call(lookup.clone(), "lookup", serde_json::json!({}));
+        history.push_tool_result(lookup, ToolCallResult::success(serde_json::json!("ok")), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_tool_images_store_one_notice_and_do_not_block_the_next_message() -> TestResult {
+    for followed in [false, true] {
+        let (tx, _events) = mpsc::unbounded_channel();
+        let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+        let registry = ExtensionRegistryBuilder::default()
+            .tool_provider(StubToolProvider::with_names(&["lookup"]))
+            .build();
+        let mut session = AgentSession::new(AgentRole::Assistant, None, registry, tx)
+            .with_activation(SessionActivation::new(ToolProfile::Full))
+            .with_turn_event_sink(turn_tx);
+        let store = crate::state_store::InMemoryStateStore::new();
+        push_opened_image(&mut session, followed)?;
+        assert_eq!(
+            session.history().refused_images_notice(),
+            Some(crate::history::REJECTED_TOOL_IMAGES_NOTICE)
+        );
+
+        let refusing = ImageRefusalModel::new(vec![Err(crate::model::ModelError::RequestFailed(
+            PROVIDER_REASON.to_owned(),
+        ))]);
+        let result = run_turn(&mut session, &refusing, &store, TurnInput::user("continue")).await;
+        assert!(
+            matches!(
+                &result,
+                Err(CoreError::Model(crate::model::ModelError::RequestFailed(reason)))
+                    if reason == PROVIDER_REASON
+            ),
+            "{result:?}"
+        );
+        assert_eq!(refusing.sent_images(), vec![1]);
+        assert!(matches!(
+            session.state(),
+            crate::session::SessionState::Idle
+        ));
+        assert!(drain_turn_events(&mut turn_rx).iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnFailed { reason, .. } if reason.contains(PROVIDER_REASON)
+        )));
+        // The tool round was only put into the memory of the session.
+        let durable = store
+            .load_history(session.id())
+            .await
+            .map_err(ctx("reload refused turn"))?;
+        let [TurnItem::UserMessage(_), stored] = durable.items() else {
+            return Err(TestError::Unexpected(format!("{:?}", durable.items())));
+        };
+        assert!(is_tool_image_notice(stored), "{stored:?}");
+        let items = session.history().items();
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| is_tool_image_notice(item))
+                .count(),
+            1
+        );
+        assert!(!items.iter().any(is_image_notice));
+        assert!(!serde_json::to_string(session.history())?.contains(PROVIDER_REASON));
+
+        let answering = ImageRefusalModel::new(Vec::new());
+        let outcome = run_turn(
+            &mut session,
+            &answering,
+            &store,
+            TurnInput::user("then without the picture"),
+        )
+        .await
+        .map_err(ctx("the next message is answered"))?;
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        assert_eq!(answering.sent_images(), vec![0]);
+        let durable = store
+            .load_history(session.id())
+            .await
+            .map_err(ctx("reload answered turn"))?;
+        assert_eq!(
+            durable
+                .items()
+                .iter()
+                .filter(|item| is_tool_image_notice(item))
+                .count(),
+            1
+        );
+        assert!(session.history().refused_images_notice().is_none());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn images_stay_after_a_tool_round_and_after_a_timeout() -> TestResult {
     let after_tool_round = vec![

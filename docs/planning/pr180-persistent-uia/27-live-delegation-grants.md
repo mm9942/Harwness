@@ -81,10 +81,10 @@ It uses `dod_taint::pending_ask_reason`.
 | TUI | shows the reason, labelled "Security rule" | own label, long text readable |
 | Phone, hosted | reason is part of `summary`, stored with the approval | check on the phone |
 | SDK remote | `describe` keeps `summary` as the reason | nothing |
-| Web | shows and answers requests of its own store | hosted sessions, through the session host |
+| Web | shows and answers requests of its own store and of hosted sessions | nothing |
 | Telegram | starts no agents | nothing |
 
-**Checked in TG-E:** A right request of a child wakes an idle hosted UIA for one background turn; a busy one gets the message in its next round. **Open:** the security page of the web client does not yet show or answer requests of hosted sessions. They lie in another store and are bound to another approver, and only the session host can resume the waiting turn. The answer has to go through that host.
+**Checked in TG-E:** A right request of a child wakes an idle hosted UIA for one background turn; a busy one gets the message in its next round. The security page of the web client shows and answers requests of hosted sessions through the local socket of the session host, which resumes the waiting turn.
 
 ## Audit
 

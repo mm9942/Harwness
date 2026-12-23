@@ -17,7 +17,7 @@
     <string name="uia_threads_archive">Archive</string>
     <string name="uia_threads_restore">Bring back</string>
     <string name="uia_threads_archive_confirm">Archive “%1$s”? Nothing is deleted. You can bring it back at any time.</string>
-    <string name="uia_threads_note">This conversation takes no files yet and uses no tools.</string>
+    <string name="uia_threads_note">This conversation takes no files yet.</string>
     <string name="uia_threads_read_only">This device can see the conversations but cannot change or open them.</string>
     <string name="uia_threads_busy">You can switch when the current message or page is finished.</string>
     <string name="uia_threads_too_many">There are already 64 named conversations. Archived ones count too.</string>

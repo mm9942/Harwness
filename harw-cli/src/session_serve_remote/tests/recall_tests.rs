@@ -1,5 +1,6 @@
 //! Product-path recall test. Only synthetic facts and a loopback model are used.
 
+mod backup;
 #[path = "../personal_uia/cycle_admission.rs"]
 mod cycle_admission;
 mod device_setup;
